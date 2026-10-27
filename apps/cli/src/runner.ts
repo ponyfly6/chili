@@ -1,5 +1,5 @@
 import { preparePromptCommandSubmission } from "@chili/commands";
-import type { SubmitPromptInput } from "@chili/core";
+import type { SubmitPromptInput, SubmitPromptResult } from "@chili/core";
 import type { ModelSelection, ReasoningLevel, ServiceTier, SessionId } from "@chili/protocol";
 import type { CliHarness } from "./harness.js";
 
@@ -14,6 +14,8 @@ export interface RunPromptOptions {
   reasoningLevel?: ReasoningLevel;
   serviceTier?: ServiceTier;
   signal?: AbortSignal;
+  /** JSON tasks publish their own final record instead of terminal diagnostics. */
+  quiet?: boolean;
 }
 
 export type RunSessionPromptOptions = Omit<
@@ -26,7 +28,7 @@ export type RunSessionPromptOptions = Omit<
  * state at construction time; repeating them here would turn defaults into
  * per-turn overrides and bypass capability normalization for the selected model.
  */
-export function runSessionPrompt(options: RunSessionPromptOptions): Promise<void> {
+export function runSessionPrompt(options: RunSessionPromptOptions): Promise<SubmitPromptResult> {
   return runPrompt(options);
 }
 
@@ -54,10 +56,11 @@ export async function runSessionCommand(options: RunSessionCommandOptions): Prom
     ...(prepared.toolPolicy ? { toolPolicy: prepared.toolPolicy } : {}),
     maxTurns: options.maxTurns,
     ...(options.signal ? { signal: options.signal } : {}),
+    ...(options.quiet ? { quiet: true } : {}),
   });
 }
 
-export async function runPrompt(options: RunPromptOptions): Promise<void> {
+export async function runPrompt(options: RunPromptOptions): Promise<SubmitPromptResult> {
   const input: SubmitPromptInput = {
     sessionId: options.sessionId,
     text: options.prompt,
@@ -72,23 +75,25 @@ export async function runPrompt(options: RunPromptOptions): Promise<void> {
     options.signal ? { ...input, signal: options.signal } : input,
   );
 
+  if (options.quiet) return result;
   console.log("");
   if (result.status === "failed" || result.status === "cancelled") {
     console.error(`[turn:${result.status}] ${result.error?.message ?? "unknown error"}`);
-    return;
+    return result;
   }
 
   if (result.status === "max_turns") {
     console.error("[warning] stopped after max continuation turns");
-    return;
+    return result;
   }
 
   if (isOutputLimitFinishReason(result.finishReason)) {
     console.error(`[warning] model stopped at ${result.finishReason}; response may be truncated`);
   }
+  return result;
 }
 
-function isOutputLimitFinishReason(reason: string | undefined): boolean {
+export function isOutputLimitFinishReason(reason: string | undefined): boolean {
   if (!reason) return false;
   const normalized = reason.toLowerCase();
   return normalized === "length" || normalized === "max_tokens" || normalized === "max_output_tokens";

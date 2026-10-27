@@ -17,7 +17,7 @@ import {
   timestampNow,
 } from "@chili/protocol";
 import { randomUUID } from "node:crypto";
-import { ToolDeniedError, ToolValidationError, UnknownToolError, isAbortError, toError } from "./errors.js";
+import { ToolDeniedError, ToolResourceError, ToolValidationError, UnknownToolError, isAbortError, toError } from "./errors.js";
 import { validateToolSchema } from "./input-schema.js";
 import { canonicalToolResources } from "./resource-policy.js";
 import { validateStructuredToolData } from "./structured-data.js";
@@ -358,13 +358,26 @@ export class ToolExecutor {
     const tool = input.catalogTool ?? await this.toolForContext(input.toolName, toolRegistryContext(input));
     if (!tool) throw new UnknownToolError(input.toolName);
     const validated = await this.validate(tool, input.input, toolRegistryContext(input), input.signal);
-    const originalSpec = this.resourceSpec(tool, validated);
-    if (originalSpec !== false) await canonicalToolResources(input.cwd, originalSpec);
-    const preparedInput = tool.prepareInput ? await tool.prepareInput(validated, toolRegistryContext(input)) : validated;
-    await validateToolSchema(tool, preparedInput, input.signal);
-    const validatedInput = freezePreparedValue(preparedInput);
-    const preparedSpec = this.resourceSpec(tool, validatedInput);
-    const spec = preparedSpec === false ? false : await canonicalToolResources(input.cwd, preparedSpec);
+    let validatedInput: unknown;
+    let originalSpec: ExecutableResourceSpec | false;
+    let spec: ExecutableResourceSpec | false;
+    try {
+      originalSpec = this.resourceSpec(tool, validated);
+      if (originalSpec !== false) await canonicalToolResources(input.cwd, originalSpec);
+      const preparedInput = tool.prepareInput ? await tool.prepareInput(validated, toolRegistryContext(input)) : validated;
+      await validateToolSchema(tool, preparedInput, input.signal);
+      validatedInput = freezePreparedValue(preparedInput);
+      const preparedSpec = this.resourceSpec(tool, validatedInput);
+      spec = preparedSpec === false ? false : await canonicalToolResources(input.cwd, preparedSpec);
+    } catch (error) {
+      throwIfAborted(input.signal);
+      // Only input/resource failures become per-call feedback. Programming,
+      // catalog, scheduling and audit failures must still stop the dispatch.
+      if (error instanceof ToolResourceError || isPreparationFileError(error)) {
+        throw new ToolValidationError(tool.name, toError(error).message);
+      }
+      throw error;
+    }
     const explicit = await this.resolvePredicate(tool.isConcurrencySafe, validatedInput);
     const isConcurrencySafe = !tool.isOrchestrator && (explicit ?? (await this.resolvePredicate(tool.isReadOnly, validatedInput)) ?? false);
     throwIfAborted(input.signal);
@@ -1037,6 +1050,11 @@ export class ToolExecutor {
         : {}),
     };
   }
+}
+
+function isPreparationFileError(error: unknown): boolean {
+  return error instanceof Error && "code" in error
+    && ["ENOENT", "ENOTDIR", "EACCES", "EPERM", "ELOOP"].includes(String(error.code));
 }
 
 function errorDetailsPayload(

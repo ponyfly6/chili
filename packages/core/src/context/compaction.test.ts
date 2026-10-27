@@ -1108,7 +1108,7 @@ test("compaction rejects oversized fixed instructions instead of clipping the pr
       budgetChars: 1_000,
     },
     instructions: "focus".repeat(1_000),
-  })).rejects.toThrow("complete message/tool group");
+  })).rejects.toThrow("request budget");
 
   expect(modelInputs).toHaveLength(0);
 });

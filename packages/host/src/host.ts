@@ -435,7 +435,7 @@ export async function createChiliHost(options: ChiliHostOptions): Promise<ChiliH
       maxResultOutputBytes: 128_000,
     });
     const childContextBudget = {
-      maxInputChars: 500_000,
+      fallbackInputChars: 500_000,
       maxToolResultChars: 80_000,
       preserveRecentMessages: 12,
     };
@@ -501,7 +501,7 @@ export async function createChiliHost(options: ChiliHostOptions): Promise<ChiliH
       maxResultOutputBytes: 256_000,
     });
     const runtimeContextBudget = {
-      maxInputChars: 500_000,
+      fallbackInputChars: 500_000,
       maxToolResultChars: 80_000,
       preserveRecentMessages: 12,
     };

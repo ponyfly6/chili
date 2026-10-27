@@ -1,5 +1,6 @@
 import { lstat, opendir, readFile, realpath, stat } from "node:fs/promises";
 import { dirname, relative, resolve } from "node:path";
+import { ToolResourceError } from "./errors.js";
 
 const PROTECTED_WORKSPACE_METADATA = [".git", ".chili"] as const;
 const MAX_GITDIR_POINTER_BYTES = 4_096;
@@ -25,10 +26,10 @@ export function resolveWorkspacePath(
   const relativePath = relative(workspace, absolutePath);
   if (relativePath === "") {
     if (options.allowWorkspaceRoot) return { absolutePath, relativePath: "." };
-    throw new Error(`Path must stay inside the workspace: ${path}`);
+    throw new ToolResourceError(`Path must stay inside the workspace: ${path}`);
   }
   if (!isSafeRelativePath(relativePath)) {
-    throw new Error(`Path must stay inside the workspace: ${path}`);
+    throw new ToolResourceError(`Path must stay inside the workspace: ${path}`);
   }
   return { absolutePath, relativePath: toPosixPath(relativePath) };
 }
@@ -59,7 +60,7 @@ export async function assertWritablePathInsideWorkspace(
 
   try {
     await lstat(target.absolutePath);
-    throw new Error(`Path must stay inside the workspace: ${originalPath}`);
+    throw new ToolResourceError(`Path must stay inside the workspace: ${originalPath}`);
   } catch (error) {
     if (!isNotFound(error)) throw error;
   }
@@ -130,7 +131,7 @@ async function nearestExistingParent(path: string): Promise<string> {
 function assertRealPathInsideWorkspace(workspaceRealPath: string, targetRealPath: string, originalPath: string): void {
   const rel = relative(workspaceRealPath, targetRealPath);
   if (rel === "" || isSafeRelativePath(rel)) return;
-  throw new Error(`Path must stay inside the workspace: ${originalPath}`);
+  throw new ToolResourceError(`Path must stay inside the workspace: ${originalPath}`);
 }
 
 async function assertLogicalPathOutsideProtectedMetadata(
@@ -275,7 +276,7 @@ async function assertExistingTargetHasSingleLink(path: string, originalPath: str
   try {
     const info = await stat(path);
     if (!info.isFile() || info.nlink <= 1) return;
-    throw new Error(
+    throw new ToolResourceError(
       `Direct writes refuse existing multi-link targets: ${originalPath} has ${info.nlink} hard links`,
     );
   } catch (error) {
@@ -331,7 +332,7 @@ function pathWithCaseVariant(path: string): string | undefined {
 }
 
 function protectedMetadataPathError(originalPath: string): Error {
-  return new Error(`Path points to protected workspace metadata: ${originalPath}`);
+  return new ToolResourceError(`Path points to protected workspace metadata: ${originalPath}`);
 }
 
 function isNotFound(error: unknown): boolean {

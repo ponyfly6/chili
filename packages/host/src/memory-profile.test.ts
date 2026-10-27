@@ -112,8 +112,9 @@ test("Memory paths do not expand ordinary file access or a child Agent's write s
     requests.push(input);
     const step = requests.filter((request) => request.sessionId === input.sessionId).length;
     if (directFileAttempt) {
-      yield { type: "tool_call", name: directFileAttempt, input: { filePath: personalFile, ...(directFileAttempt === "write" ? { content: "forbidden direct write" } : {}) } };
-      yield { type: "finish", reason: "tool_use" };
+      if (step === 1) yield { type: "tool_call", name: directFileAttempt, input: { filePath: personalFile, ...(directFileAttempt === "write" ? { content: "forbidden direct write" } : {}) } };
+      else yield { type: "text_delta", text: "The path is outside the workspace." };
+      yield { type: "finish", reason: step === 1 ? "tool_use" : "stop" };
       return;
     }
     if (input.sessionId === rootSession) {
@@ -138,8 +139,12 @@ test("Memory paths do not expand ordinary file access or a child Agent's write s
       directFileAttempt = operation;
       const session = await host.service.createSession();
       const result = await host.service.submitPrompt({ sessionId: session.sessionId, text: `Try a direct ${operation} of the supplied Memory path.` });
-      expect(result.status).toBe("failed");
-      if (result.status === "failed") expect(String(result.error)).toContain("inside the workspace");
+      expect(result.status).toBe("completed");
+      const results = (await host.store.messages(session.sessionId)).flatMap((message) => message.parts)
+        .filter((part) => part.type === "tool_result");
+      expect(results).toHaveLength(1);
+      expect(results[0]!.error).toContain("inside the workspace");
+      expect(await readFile(personalFile, "utf8")).toBe("original preference");
     }
     directFileAttempt = undefined;
     rootSession = (await host.service.createSession()).sessionId;

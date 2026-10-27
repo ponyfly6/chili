@@ -134,6 +134,71 @@ test("a compaction marker cannot cover itself or future history", () => {
   }
 });
 
+test("known model windows retain usable history beyond the fallback character threshold and ceiling", () => {
+  for (const count of [20, 30]) {
+    const history = Array.from({ length: count }, (_, index) => message(`large-${index}`, [{ type: "text", text: "a".repeat(22_000) }]));
+    const built = new ContextWindowBuilder({ fallbackInputChars: 500_000, preserveRecentMessages: 12 }).build(history, {
+      contextWindowTokens: 1_000_000, requestMaxOutputTokens: 32_000,
+    });
+    expect(built.messages).toEqual(history);
+    expect(built.compactionBoundary).toBeUndefined();
+    expect(built.overflow).toBeUndefined();
+    expect(built.usage.budgetTokens).toBe(1_000_000 - 32_000 - 2_048);
+    expect(built.usage.budgetChars).toBe(built.usage.budgetTokens! * 4);
+  }
+});
+
+test("explicit character ceilings remain hard limits even with a large known model window", () => {
+  const history = Array.from({ length: 4 }, (_, index) => message(`explicit-${index}`, [{ type: "text", text: "a".repeat(22_000) }]));
+  const built = new ContextWindowBuilder({ maxInputChars: 30_000, fallbackInputChars: 500_000 }).build(history, {
+    contextWindowTokens: 1_000_000, requestMaxOutputTokens: 32_000,
+  });
+  expect(built.messages).toHaveLength(1);
+  expect(built.usage.contextChars).toBeLessThanOrEqual(30_000);
+  expect(built.usage.budgetChars).toBe(30_000);
+  expect(built.compactionBoundary?.budgetChars).toBe(30_000);
+});
+
+test("unknown model windows still use the configured fallback to trigger compaction and bound history", () => {
+  const builder = new ContextWindowBuilder({ fallbackInputChars: 500_000, preserveRecentMessages: 12 });
+  for (const count of [20, 30]) {
+    const history = Array.from({ length: count }, (_, index) => message(`unknown-${index}`, [{ type: "text", text: "a".repeat(22_000) }]));
+    const built = builder.build(history);
+    expect(built.compactionBoundary).toBeDefined();
+    expect(built.usage.contextChars).toBeLessThanOrEqual(500_000);
+    expect(built.usage.budgetChars).toBe(500_000);
+    expect(built.usage.budgetTokens).toBeUndefined();
+  }
+});
+
+test("model-driven compaction reserves fixed input and output and uses token density for non-ASCII history", () => {
+  const history = Array.from({ length: 8 }, (_, index) => message(`dense-${index}`, [{ type: "text", text: "界".repeat(5_000) }]));
+  const builder = new ContextWindowBuilder({ fallbackInputChars: 500_000, preserveRecentMessages: 2 });
+  const relaxed = builder.build(history, { contextWindowTokens: 100_000, requestMaxOutputTokens: 10_000 });
+  expect(relaxed.messages).toHaveLength(8);
+  expect(relaxed.compactionBoundary).toBeUndefined();
+
+  const tight = builder.build(history, {
+    contextWindowTokens: 50_000, requestMaxOutputTokens: 10_000, system: ["界".repeat(8_000)],
+  });
+  expect(tight.messages.length).toBeLessThan(8);
+  expect(tight.usage.estimatedRequestTokens).toBeLessThanOrEqual(50_000);
+  expect(tight.usage.outputReserveTokens).toBe(10_000);
+  expect(tight.usage.fixedInputTokens).toBeGreaterThanOrEqual(8_000);
+  expect(tight.compactionBoundary?.budgetChars).toBe(tight.usage.budgetTokens! * 4);
+});
+
+test("using a model window does not remove per-message resource protection", () => {
+  const original = message("bounded-part", [{ type: "text", text: "x".repeat(100_000) }]);
+  const built = new ContextWindowBuilder({ fallbackInputChars: 100, maxMessagePartChars: 80_000 }).build([original], {
+    contextWindowTokens: 1_000_000, requestMaxOutputTokens: 32_000,
+  });
+  const part = built.messages[0]!.parts[0]!;
+  expect(part.type === "text" && part.text.length).toBeLessThanOrEqual(80_000);
+  expect(part.type === "text" && part.text.length).toBeGreaterThan(100);
+  expect(original.parts[0]!.type === "text" && original.parts[0]!.text.length).toBe(100_000);
+});
+
 function textMessage(id: string): Message {
   return message(id, [{ type: "text", text: `content of ${id}` }]);
 }

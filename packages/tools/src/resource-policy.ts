@@ -2,6 +2,7 @@ import { realpath, stat } from "node:fs/promises";
 import { dirname, relative, resolve } from "node:path";
 import { assertPathOutsideProtectedWorkspaceMetadata, isSafeRelativePath, resolveWorkspacePath, toPosixPath } from "./workspace-path.js";
 import type { ToolResourceSpecWithDefaults } from "./types.js";
+import { ToolResourceError } from "./errors.js";
 
 const FILE_PERMISSIONS = new Set(["read", "read_image", "write", "edit", "glob", "grep"]);
 export const FILE_READ_PERMISSIONS = ["read", "read_image", "glob", "grep"] as const;
@@ -34,7 +35,7 @@ export async function canonicalResourcePattern(cwd: string, pattern: string, lit
   const path = suffix ? resolve(target, suffix) : target;
   const normalized = relative(workspace, path);
   if (normalized !== "" && !isSafeRelativePath(normalized)) {
-    throw new Error(`Path must stay inside the workspace: ${pattern}`);
+    throw new ToolResourceError(`Path must stay inside the workspace: ${pattern}`);
   }
   return normalized === "" ? "." : toPosixPath(normalized);
 }
@@ -65,7 +66,7 @@ async function canonicalExistingAncestor(path: string): Promise<string> {
     const canonical = await realpath(path);
     const info = await stat(canonical);
     if (info.isFile() && info.nlink > 1) {
-      throw new Error("Resource permissions refuse multi-link targets because file aliases cannot be safely authorized.");
+      throw new ToolResourceError("Resource permissions refuse multi-link targets because file aliases cannot be safely authorized.");
     }
     return canonical;
   } catch (error) {

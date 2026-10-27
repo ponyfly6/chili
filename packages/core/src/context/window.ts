@@ -10,7 +10,10 @@ import {
 } from "@chili/protocol";
 
 export interface ContextBudgetOptions {
+  /** Optional hard history ceiling, applied even when the model window is known. */
   maxInputChars?: number;
+  /** History ceiling when model limits are unavailable; known windows use tokens. */
+  fallbackInputChars?: number;
   compactionThresholdRatio?: number;
   maxToolResultChars?: number;
   maxTotalToolResultChars?: number;
@@ -108,6 +111,7 @@ const DEFAULT_FRAMING_SAFETY_TOKENS = 2048;
 
 export class ContextWindowBuilder {
   private readonly maxInputChars: number;
+  private readonly hasInputCharsLimit: boolean;
   private readonly maxToolResultChars: number;
   private readonly maxTotalToolResultChars: number;
   private readonly compactedToolResultChars: number;
@@ -121,7 +125,9 @@ export class ContextWindowBuilder {
   private readonly framingSafetyTokens: number;
 
   constructor(options: ContextBudgetOptions = {}) {
-    this.maxInputChars = finiteHardLimit(options.maxInputChars, DEFAULT_MAX_INPUT_CHARS);
+    this.hasInputCharsLimit = options.maxInputChars !== undefined;
+    this.maxInputChars = finiteHardLimit(options.maxInputChars,
+      finiteHardLimit(options.fallbackInputChars, DEFAULT_MAX_INPUT_CHARS));
     this.maxToolResultChars = finiteHardLimit(options.maxToolResultChars, DEFAULT_MAX_TOOL_RESULT_CHARS);
     this.maxTotalToolResultChars = finiteHardLimit(
       options.maxTotalToolResultChars,
@@ -146,6 +152,7 @@ export class ContextWindowBuilder {
 
   build(messages: readonly Message[], surface: ContextRequestSurface = {}): ContextBuildResult {
     const normalizedSurface = this.normalizeSurface(surface);
+    const enforceInputChars = this.hasInputCharsLimit || !positiveInteger(normalizedSurface.contextWindowTokens);
     const snapshottedMessages = messages.map(snapshotMessage);
     const rawChars = estimateMessages(snapshottedMessages);
     const compactedMessages = compactedMessageView(snapshottedMessages).filter(hasContextParts);
@@ -164,7 +171,7 @@ export class ContextWindowBuilder {
     );
     const truncated = boundStoredSystemInstructions(
       compactedMessages
-        .map((message) => this.truncateMessage(message, omittedToolCallIds))
+        .map((message) => this.truncateMessage(message, omittedToolCallIds, enforceInputChars))
         .map((message) => ({
           ...message,
           parts: message.parts.filter(
@@ -214,8 +221,9 @@ export class ContextWindowBuilder {
     }
     const withinTokenBudget = !surfaceBudget || (truncatedTokens ?? 0) <= surfaceBudget.historyBudgetTokens;
 
-    if (truncatedChars <= this.maxInputChars && withinTokenBudget) {
-      const boundary = this.chooseBoundary(compactedMessages, "token_budget", truncatedChars);
+    if ((!enforceInputChars || truncatedChars <= this.maxInputChars) && withinTokenBudget) {
+      const boundary = this.chooseBoundary(compactedMessages, "token_budget", truncatedChars,
+        undefined, this.historyBudgetChars(surfaceBudget));
       const tokenThresholdReached = surfaceBudget
         && (truncatedTokens ?? 0) >= Math.floor(surfaceBudget.historyBudgetTokens * this.compactionThresholdRatio);
       return {
@@ -230,7 +238,7 @@ export class ContextWindowBuilder {
           compactedToolResults: toolCompacted.compactedToolResults,
           omittedMessages: compactedMessagesOmitted,
         }),
-        ...((truncatedChars >= threshold || tokenThresholdReached) && boundary
+        ...(((enforceInputChars && truncatedChars >= threshold) || tokenThresholdReached) && boundary
           ? { compactionBoundary: boundary }
           : {}),
       };
@@ -244,7 +252,7 @@ export class ContextWindowBuilder {
       if (!message) continue;
       const costChars = estimateMessage(message);
       const costTokens = surfaceBudget ? estimateMessageTokens(message) : 0;
-      const exceedsChars = usedChars + costChars > this.maxInputChars;
+      const exceedsChars = enforceInputChars && usedChars + costChars > this.maxInputChars;
       const exceedsTokens = surfaceBudget && usedTokens + costTokens > surfaceBudget.historyBudgetTokens;
       if (exceedsChars || exceedsTokens) break;
       selected.unshift(message);
@@ -263,6 +271,7 @@ export class ContextWindowBuilder {
       lastOmittedMessage
         ? compactedMessages.findIndex((message) => message.id === lastOmittedMessage.id)
         : 0,
+      this.historyBudgetChars(surfaceBudget),
     );
     const result: ContextBuildResult = {
       messages: pairedSelected,
@@ -373,7 +382,7 @@ export class ContextWindowBuilder {
     const usage: ContextUsage = {
       rawChars: input.rawChars,
       contextChars: input.contextChars,
-      budgetChars: this.maxInputChars,
+      budgetChars: this.historyBudgetChars(input.surfaceBudget),
       truncatedToolResults: input.truncatedToolResults,
       compactedToolResults: input.compactedToolResults,
       omittedMessages: input.omittedMessages,
@@ -390,6 +399,12 @@ export class ContextWindowBuilder {
     return usage;
   }
 
+  private historyBudgetChars(surfaceBudget?: ResolvedSurfaceBudget): number {
+    return surfaceBudget && !this.hasInputCharsLimit
+      ? Math.min(Number.MAX_SAFE_INTEGER, surfaceBudget.historyBudgetTokens * 4)
+      : this.maxInputChars;
+  }
+
   compactionBoundary(messages: readonly Message[], reason: CompactionBoundary["reason"]): CompactionBoundary | undefined {
     const compactedMessages = compactedMessageView(messages).filter(hasContextParts);
     const estimatedChars = estimateMessages(compactedMessages);
@@ -397,12 +412,14 @@ export class ContextWindowBuilder {
     return this.chooseBoundary(compactedMessages, reason, estimatedChars, preferredIndex);
   }
 
-  private truncateMessage(message: Message, omittedToolCallIds: Set<string>): Message {
+  private truncateMessage(message: Message, omittedToolCallIds: Set<string>, enforceInputChars: boolean): Message {
     const parts = message.parts.flatMap((part): MessagePart[] => {
       const next = this.truncatePart(part, omittedToolCallIds);
       return next ? [next] : [];
     });
-    const messageTextBudget = Math.max(0, this.maxInputChars - message.role.length - 32);
+    const messageTextBudget = enforceInputChars
+      ? Math.max(0, this.maxInputChars - message.role.length - 32)
+      : this.maxMessagePartChars;
     return {
       ...message,
       parts: boundJoinedMessageText(parts, Math.min(this.maxMessagePartChars, messageTextBudget)),
@@ -632,6 +649,7 @@ export class ContextWindowBuilder {
     reason: CompactionBoundary["reason"],
     estimatedChars: number,
     preferredIndex?: number,
+    budgetChars = this.maxInputChars,
   ): CompactionBoundary | undefined {
     if (messages.length === 0) return undefined;
     const candidateIndex = preferredIndex ?? Math.max(0, messages.length - this.preserveRecentMessages - 1);
@@ -644,7 +662,7 @@ export class ContextWindowBuilder {
       boundaryMessageId: boundaryMessage.id,
       reason,
       estimatedChars,
-      budgetChars: this.maxInputChars,
+      budgetChars,
     };
   }
 }
