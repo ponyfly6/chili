@@ -67,6 +67,13 @@ Budgeting retains material boundaries. With several prompt materials it omits
 whole items that cannot fit rather than joining all rules and cutting the middle.
 A single oversized material is explicitly truncated and recorded. Tool schemas,
 images, history and output reservations remain inside the shared context budget.
+With a known model window, history admission and automatic compression use the
+remaining token budget after fixed prompts, tool definitions, output reservation
+and framing. `fallbackInputChars` applies only when model limits are unavailable
+(160,000 by default; Host uses 500,000). An explicitly configured `maxInputChars`
+remains an additional hard ceiling. Per-message, tool-result, image and prompt
+item limits apply in both cases. The reported `budgetChars` is the hard/fallback
+ceiling, or the token budget's ASCII-equivalent estimate when tokens govern.
 
 Compaction cannot end between a tool call and its result, and cannot summarize a
 still-pending call. A missing finish event, cancellation or output-limit finish
@@ -126,7 +133,8 @@ records original source hash/length, rendered hash, actual sent hash, applicable
 scope/revision, and omission/truncation reason. Source matching consumes content
 occurrences, so empty fragments, duplicate text, and budget omission cannot shift
 IDs. JSON key ordering alone does not count as truncation. A compaction request
-also records its batch/stage, original message IDs, and previous/draft summary
+also records its batch/stage, original message IDs, source-fragment ranges when
+needed, and previous/draft summary
 hashes, instead of mislabeling all serialized source messages as omitted.
 
 Current user corrections and current rules/Memory versions explicitly supersede
@@ -152,17 +160,25 @@ prefix, or no replacement**. Coverage does not mean lossless semantics.
   form contiguous groups. An actual result is the completion fact; a stale stored
   call status alone is insufficient. Open calls stay outside the boundary, and
   malformed/duplicate associations cannot be summarized.
-- Whole groups are packed into sequential batches. Each batch receives the
-  previous batch's complete summary, plus the next contiguous groups. Draft and
-  the existing optional review see identical complete source. Only after every
+- Whole groups are packed into sequential batches. A group too large for one
+  request is processed as contiguous excerpts of its original serialized text,
+  with group identity, message IDs, tool-call associations and UTF-16 ranges.
+  Excerpts never split a surrogate pair, skip characters or use the clipped
+  history projection. Each batch receives the previous batch's complete summary
+  plus the next groups or excerpt. Draft and the existing optional review see
+  identical source. Only after every
   batch succeeds may the original boundary and corresponding source IDs be
   returned. The default is at most eight batches (sixteen model calls with
   review); `maxBatches` can be configured up to 32. There are no partial commits,
   recursive retries, or additional evaluator models.
-- Character limits are hard admission limits, not slicing instructions:
-  120,000 source characters including carried summary, 160,000 prompt characters,
-  and 16,000 summary characters by default. Model limits come from the selected
-  router/provider descriptor. When a model window is known, the summary character
+- Explicit source/prompt character limits remain hard limits for each request.
+  Without overrides, known model windows use their token capacity for batch
+  admission, with an ASCII-equivalent serialization ceiling; unknown windows
+  fall back to 120,000 source characters including carried summary and 160,000
+  prompt characters. Large-window history can therefore be summarized without
+  exhausting eight artificially small batches. The summary limit remains 16,000
+  characters by default. Model limits come from the selected router/provider
+  descriptor. When a model window is known, the summary character
   allowance is capped at one quarter of it; output reservation is the smaller of
   that allowance and the provider output allowance. This avoids reserving an
   entire large provider generation limit for a small summary.
@@ -172,8 +188,11 @@ prefix, or no replacement**. Coverage does not mean lossless semantics.
   permitted review draft (one estimated token per character). Review is checked
   again using the actual draft. Part/prompt clipping is disabled on this path;
   overlong or incomplete output fails instead of becoming a clipped summary.
-- A single message/tool group or existing summary that cannot fit is rejected.
-  It is neither skipped nor split within its body. Existing attachment metadata
+- Source fragments use the same bounded batch loop, with no partial coverage
+  commits. A request that cannot fit even source provenance, one complete
+  character and the carried summary fails. Exhausting the batch limit also
+  preserves all history. An existing summary is processed together with new
+  history before coverage can advance. Existing attachment metadata
   and artifact references remain available through the current formatter; this
   change does not add storage references or a long-term memory system.
 - Runtime validates the prospective summary plus retained tail against the
@@ -201,6 +220,21 @@ of summaries, can lose meaning. No test here promises preservation of every fact
 No EventStore signature, persisted event format, SQLite schema, SSE protocol, or
 authorization interface changed. Store implementations must preserve the existing
 batch commit behavior. Final tool authorization and dispatch were not modified.
+
+### Transient stream recovery
+
+Task requests share one bounded `retryPolicy.maxAttempts` allowance across failures
+before and after output starts. Only retryable provider failures qualify; cancellation,
+consumer persistence failures, request-identity audit failures, and non-retryable
+protocol/output-limit errors terminate normally.
+
+Before retrying a partial response, the runtime commits its unfinished content as
+failed and terminalizes its undispatched tools. It then rebuilds context from durable
+history, applies the ordinary budget and compaction checks, and persists a new prepared
+request. A fresh assistant message holds the resumed output. Previously completed
+tool results remain in history; the runtime never replays their execution. Incomplete
+arguments never reach a tool handler. Recovery is a request retry, not a new task
+state machine or an unbounded continuation loop.
 
 ### Research provenance
 
@@ -276,3 +310,24 @@ accepting clipped source as successful coverage.
 roles, empty/replaced fragments, original/display provenance, same-text material
 identities, full request budgets, updates/deletion without stale loads, and real
 main/child Agent profile/project/session isolation.
+
+## Opt-in live compaction probes
+
+These scripts use the configured MiniMax credentials and synthetic data only;
+they are excluded from the default test gate. The default selection is
+`minimax/MiniMax-M3.1-Flash-Preview`, overridable with `--model`.
+
+```sh
+bun scripts/probe-context-minimax.ts --case all --out .chili/context-probe
+bun scripts/probe-host-compaction-minimax.ts --output .chili/host-probe --seed trial-1
+```
+
+The context probe checks forced fragmentation, three successive handoffs,
+3 million source characters, exact source coverage and summary-only questions.
+The Host probe reads one complete 150k+ tool result, interrupts live summary
+verification, then performs three compactions and real file writes. Its initial
+read has one tool-bearing turn so truncated previews cannot cause rereads before
+compression. Subsequent source files are unavailable and only writes are allowed.
+Reports retain usage, timings, summaries, independent fact checks and failures.
+Use a fresh output directory per run; passing synthetic trials is evidence for
+these cases, not a guarantee of lossless summarization on arbitrary projects.

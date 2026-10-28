@@ -247,7 +247,7 @@ export function usage(): string {
     "  --yes, -y           Full Access: execute tools without automatic review",
     "  --mcp               Connect configured MCP servers for this CLI run",
     "  --no-mcp            Do not connect configured MCP servers",
-    "  --json              Print machine-readable JSON for supported read commands",
+    "  --json              Task JSONL events and result, or JSON for supported read commands",
     "  --user              Use user scope for memory or skills commands",
     "  --project           Use project scope for memory or skills commands",
     "  --text <prompt>     Assemble prompt-debug as if this current-turn text were submitted",

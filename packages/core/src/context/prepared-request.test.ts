@@ -269,6 +269,25 @@ test("compaction refuses incomplete model output without producing replacement h
   await expect(service.compact({ sessionId: source.sessionId, turnId: "compact" as never, messages: [source], boundary: { boundaryMessageId: source.id, reason: "manual", estimatedChars: 80, budgetChars: 100 } })).rejects.toThrow("explicit finish");
 });
 
+test("prepared compaction records fragment ranges without claiming an entire source message was included", () => {
+  const original = message("source", "Original evidence that spans multiple compaction requests.");
+  const excerpt = message("fragment-request", "excerpt");
+  const fragment = { group: 0, startChar: 0, endChar: 20, totalChars: 60 };
+  const built = new ContextWindowBuilder().build([excerpt]);
+  const prepared = prepareModelRequest({
+    purpose: "compaction",
+    modelInput: { sessionId: original.sessionId, turnId: "compact" as never, messages: [excerpt], tools: [], system: [] },
+    sourceMessages: [original], sourceSurface: {}, usage: built.usage,
+    compactionSource: { messageIds: [original.id], batch: 1, stage: "draft", fragment },
+  });
+  expect(prepared.sources.find((source) => source.id === original.id)).toMatchObject({
+    status: "truncated", reason: "compaction_source_fragment", metadata: { sourceFragment: fragment },
+  });
+  expect(prepared.sources.find((source) => source.id === excerpt.id)).toMatchObject({
+    status: "included", reason: "compaction_request", metadata: { sourceFragment: fragment, sourceMessageIds: [original.id] },
+  });
+});
+
 test("compaction boundaries preserve pending actions and cross-message call result pairs", () => {
   const initial = message("goal", "Current goal: complete the parser. Pending: run validation.");
   const call = message("call", "");

@@ -87,10 +87,13 @@ export function prepareModelRequest(input: PrepareModelRequestInput): PreparedMo
     const version = contentHash(message);
     if (compactionSource) {
       sources.push({ id: message.id, kind: "message", version,
-        status: compactionIds.has(message.id) ? "included" : "omitted",
-        reason: compactionIds.has(message.id) ? "compaction_serialized_source" : "outside_compaction_batch",
+        status: compactionIds.has(message.id) ? compactionSource.fragment ? "truncated" : "included" : "omitted",
+        reason: compactionIds.has(message.id)
+          ? compactionSource.fragment ? "compaction_source_fragment" : "compaction_serialized_source"
+          : "outside_compaction_batch",
         metadata: { role: message.role, partIds: message.parts.map((part) => part.id),
           batch: compactionSource.batch, stage: compactionSource.stage,
+          ...(compactionSource.fragment ? { sourceFragment: { ...compactionSource.fragment } } : {}),
           representation: "text_and_attachment_metadata" },
       });
       continue;
@@ -109,6 +112,7 @@ export function prepareModelRequest(input: PrepareModelRequestInput): PreparedMo
       sources.push({ id: message.id, kind: "message", version: contentHash(message), status: "included",
         reason: "compaction_request",
         metadata: { sourceMessageIds: [...compactionSource.messageIds], batch: compactionSource.batch, stage: compactionSource.stage,
+          ...(compactionSource.fragment ? { sourceFragment: { ...compactionSource.fragment } } : {}),
           ...(compactionSource.previousSummary ? { previousSummaryVersion: contentHash(compactionSource.previousSummary) } : {}),
           ...(compactionSource.draftSummary ? { draftSummaryVersion: contentHash(compactionSource.draftSummary) } : {}),
         },

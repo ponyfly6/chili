@@ -58,7 +58,7 @@ function harness(model: ModelRouter, doomLoopGuard?: DoomLoopGuardOptions) {
 }
 
 for (const toolFormat of ["legacy", "streamed"] as const) {
-  test(`rejects EOF after a complete ${toolFormat} tool input and preserves usage`, async () => {
+  test(`exhausts EOF retries after a complete ${toolFormat} tool input and preserves total usage`, async () => {
     let requests = 0;
     const fixture = harness({
       async *stream(input): AsyncIterable<ModelStreamEvent> {
@@ -80,10 +80,13 @@ for (const toolFormat of ["legacy", "streamed"] as const) {
     if (result.status !== "failed") return;
     expect(result.error.name).toBe("ModelStreamIncompleteError");
     expect(result.error.message).toContain("explicit finish event");
-    expect(result.usage).toEqual(usage);
+    expect(result.usage).toEqual({ inputTokens: 30, outputTokens: 12, totalTokens: 42 });
     expect(fixture.executed).toEqual([]);
-    expect(requests).toBe(1);
+    expect(requests).toBe(3);
+    expect(await fixture.store.events({ sessionId, type: "turn.retry_scheduled" })).toHaveLength(2);
     expect(await fixture.store.events({ sessionId, type: "tool.call_finished" })).toMatchObject([
+      { payload: { status: "failed", synthetic: true } },
+      { payload: { status: "failed", synthetic: true } },
       { payload: { status: "failed", synthetic: true } },
     ]);
     expect(await fixture.store.events({ sessionId, type: "turn.completed" })).toMatchObject([
@@ -121,8 +124,10 @@ for (const reason of ["length", "max_tokens", "max_output_tokens"] as const) {
 }
 
 test("does not promote text EOF to a successful prompt or final answer", async () => {
+  let requests = 0;
   const fixture = harness({
     async *stream(): AsyncIterable<ModelStreamEvent> {
+      requests++;
       yield { type: "text_delta", phase: "commentary", text: "Still checking." };
       yield { type: "metadata", usage };
     },
@@ -132,11 +137,14 @@ test("does not promote text EOF to a successful prompt or final answer", async (
 
   expect(result.status).toBe("failed");
   expect(result.turns).toHaveLength(1);
-  expect(result.turns[0]?.usage).toEqual(usage);
+  expect(result.turns[0]?.usage).toEqual({ inputTokens: 30, outputTokens: 12, totalTokens: 42 });
+  expect(requests).toBe(3);
+  expect(await fixture.store.events({ sessionId: session.sessionId, type: "turn.retry_scheduled" })).toHaveLength(2);
   const statuses = await fixture.store.events({ sessionId: session.sessionId, type: "session.status_changed" });
   expect(statuses.at(-1)).toMatchObject({ payload: { status: "failed" } });
   const parts = (await fixture.store.messages(session.sessionId)).flatMap((message) => message.parts);
   expect(parts.filter((part) => part.type === "text" && !part.synthetic && part.phase === "final_answer")).toEqual([]);
+  expect(parts.filter((part) => part.type === "text" && part.completion === "failed")).toHaveLength(3);
 });
 
 test("rejects an empty finish reason", async () => {
@@ -515,7 +523,7 @@ test("flushes complete text and reasoning at response finish when block end sign
 });
 
 for (const termination of ["cancelled", "failed", "eof"] as const) {
-  test(`preserves completed blocks and saves unfinished content once on ${termination}`, async () => {
+  test(`preserves completed blocks and saves unfinished content once per attempt on ${termination}`, async () => {
     const controller = new AbortController();
     let requests = 0;
     const fixture = harness({
@@ -528,7 +536,7 @@ for (const termination of ["cancelled", "failed", "eof"] as const) {
         yield { type: "text_delta", text: "Partial " };
         yield { type: "text_delta", text: "answer" };
         if (termination === "cancelled") controller.abort();
-        else if (termination === "failed") yield { type: "error", error: new Error("network connection closed") };
+        else if (termination === "failed") yield { type: "error", error: Object.assign(new Error("terminal provider failure"), { retryable: false }) };
       },
     });
     const sessionId = await fixture.runtime.createSession({ cwd: tmpdir() });
@@ -539,14 +547,16 @@ for (const termination of ["cancelled", "failed", "eof"] as const) {
     expect(await fixture.store.events({ sessionId, type: "turn.completed" })).toMatchObject([
       { payload: { status: completion, reason: result.error.message } },
     ]);
-    expect(requests).toBe(1);
+    const attempts = termination === "eof" ? 3 : 1;
+    expect(requests).toBe(attempts);
+    expect(await fixture.store.events({ sessionId, type: "turn.retry_scheduled" })).toHaveLength(attempts - 1);
     const parts = (await fixture.store.messages(sessionId)).flatMap((message) => message.parts);
-    expect(parts).toMatchObject([
+    expect(parts).toMatchObject(Array.from({ length: attempts }, () => [
       { type: "reasoning", text: "Completed thinking.", completion: "completed" },
       { type: "reasoning", text: "More thinking", completion },
       { type: "text", text: "Partial answer", completion },
-    ]);
-    expect(await fixture.store.events({ sessionId, type: "message.part_committed" })).toHaveLength(3);
+    ]).flat());
+    expect(await fixture.store.events({ sessionId, type: "message.part_committed" })).toHaveLength(3 * attempts);
     expect(await fixture.store.events({ sessionId, type: "message.part_delta" })).toHaveLength(0);
   });
 }

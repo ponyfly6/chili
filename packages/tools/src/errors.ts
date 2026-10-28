@@ -14,6 +14,14 @@ export class ToolValidationError extends Error {
   }
 }
 
+/** A requested resource cannot be used; this is feedback for one tool call. */
+export class ToolResourceError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "ToolResourceError";
+  }
+}
+
 export class ToolDeniedError extends Error {
   constructor(toolName: string, feedback?: string) {
     super(feedback ? `Tool denied: ${toolName}. ${feedback}` : `Tool denied: ${toolName}`);

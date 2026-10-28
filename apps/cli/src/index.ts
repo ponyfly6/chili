@@ -18,10 +18,12 @@ import type {
   SessionId,
   SnapshotId,
 } from "@chili/protocol";
+import { normalizePersistedError } from "@chili/protocol";
 import { startRuntimeHttpServer } from "@chili/server";
 import { loadSkillSettings, loadSkills, updateSkillDisabledSetting, type Skill } from "@chili/skills";
 import { inspectSqliteEventStore } from "@chili/store";
-import { parseArgs, usage } from "./args.js";
+import { CliTaskOutput, cliTaskExitCode } from "./task-output.js";
+import { parseArgs, usage, type CliArgs } from "./args.js";
 import { cliVersion } from "./version.js";
 import { applyCliEnvironmentDefaults, cliEnvironmentDefaults } from "./environment-defaults.js";
 import { createCliHarness } from "./harness.js";
@@ -44,6 +46,23 @@ async function main(): Promise<void> {
     return;
   }
   const args = parseArgs(process.argv.slice(2));
+  if (args.command === "run" && args.json && !args.prompt) {
+    throw new Error("--json requires a prompt for a non-interactive task.");
+  }
+  const output = args.command === "run" && args.json ? new CliTaskOutput() : undefined;
+  try {
+    await runCli(args, output);
+  } catch (error) {
+    const currentExitCode = typeof process.exitCode === "number" ? process.exitCode : 0;
+    process.exitCode = currentExitCode === 130 || currentExitCode === 143 ? currentExitCode : 1;
+    output?.fail(error);
+    throw error;
+  } finally {
+    if (output) process.exitCode = output.finish();
+  }
+}
+
+async function runCli(args: CliArgs, output?: CliTaskOutput): Promise<void> {
   if (args.command === "version") {
     console.log(`chili ${cliVersion}`);
     return;
@@ -79,6 +98,7 @@ async function main(): Promise<void> {
     yes: args.yes,
     quiet: args.command === "sessions" || args.command === "prompt-debug" || args.command === "mcp" || args.json,
     mcpConnectMode,
+    ...(output ? { onEvent: (event) => output.event(event) } : {}),
   };
   const envDefaults = cliEnvironmentDefaults(process.env);
   const modelDefaults = applyCliEnvironmentDefaults({
@@ -96,7 +116,10 @@ async function main(): Promise<void> {
     onFirstSignal: ({ signal, exitCode }) => {
       const currentExitCode = typeof process.exitCode === "number" ? process.exitCode : 0;
       process.exitCode = Math.max(currentExitCode, exitCode);
-      console.log(`\n[interrupt] ${signal} received; shutting down...`);
+      output?.cancel(signal, exitCode);
+      const message = `\n[interrupt] ${signal} received; shutting down...`;
+      if (output) console.error(message);
+      else console.log(message);
     },
   });
   let harness: Awaited<ReturnType<typeof createCliHarness>>;
@@ -176,15 +199,19 @@ async function main(): Promise<void> {
     };
     const session = await resolveSession(args.resume ? { ...sessionInput, resume: args.resume } : sessionInput);
 
-    console.log(`[session] ${session.sessionId}${session.isNew ? " (new)" : " (resumed)"}`);
+    output?.setSession(session.sessionId);
+    if (!output) console.log(`[session] ${session.sessionId}${session.isNew ? " (new)" : " (resumed)"}`);
     if (args.prompt) {
-      await runSessionPrompt({
+      const result = await runSessionPrompt({
         harness,
         sessionId: session.sessionId,
         prompt: args.prompt,
         maxTurns: args.maxTurns,
         signal: signalLifecycle.signal,
+        quiet: Boolean(output),
       });
+      output?.complete(result);
+      process.exitCode = Math.max(typeof process.exitCode === "number" ? process.exitCode : 0, cliTaskExitCode(result));
       // Let active agent inputs settle before closing this process.
       if (!signalLifecycle.signal.aborted) await harness.waitForAgents();
       return;
@@ -1065,6 +1092,9 @@ async function repl(input: {
           maxTurns: input.maxTurns,
           signal: interrupt.signal,
         });
+      } catch (error) {
+        if (input.shutdownSignal.aborted) return;
+        console.error(`[turn:failed] ${normalizePersistedError(error).message}`);
       } finally {
         interrupt.dispose();
       }

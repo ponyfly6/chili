@@ -1,7 +1,8 @@
 import { expect, test } from "bun:test";
 import type { Message, MessageId, PartId, SessionId, TimestampMs, ToolCallId, TurnId } from "@chili/protocol";
-import { ContextCompactionService, type ContextCompactionInput, type ContextCompactionResult } from "./compaction.js";
+import { ContextCompactionService, type CompactionRequestSource, type ContextCompactionInput, type ContextCompactionResult } from "./compaction.js";
 import { compactedMessageView, ContextWindowBuilder } from "./window.js";
+import { formatCompactionSourceMessages } from "./format.js";
 import type { ModelRouter, ModelStreamEvent, ModelStreamInput } from "../runtime.js";
 
 const sessionId = "session_coverage" as SessionId;
@@ -59,15 +60,19 @@ test("tool content text is complete evidence alongside the output and image meta
   }
 });
 
-test("oversized tool content cannot bypass admission through a short output preview", async () => {
+test("oversized tool content is covered through bounded fragments alongside its short output preview", async () => {
   const messages = toolMessages("oversized-content", "short display");
   const resultPart = messages[1]!.parts[0]!;
   if (resultPart.type !== "tool_result") throw new Error("expected result");
   resultPart.content = [{ type: "text", text: "x".repeat(121_000) }];
   const recorded = recordingModel();
-  await expect(new ContextCompactionService({ model: recorded.model }).compact(compactionInput(messages)))
-    .rejects.toThrow("complete message/tool group");
-  expect(recorded.requests).toHaveLength(0);
+  const result = await new ContextCompactionService({ model: recorded.model }).compact(compactionInput(messages));
+  expect(result.sourceMessageIds).toEqual(messages.map((message) => message.id));
+  for (const verification of [false, true]) {
+    const fragments = recorded.requests.filter((request) => isVerification(request) === verification).map(sourceFragment);
+    expect(fragments).toHaveLength(2);
+    expect(fragments.map((fragment) => fragment.text).join("")).toBe(formatCompactionSourceMessages(messages));
+  }
 });
 
 for (const [stage, failAt] of [["first draft", 1], ["first review", 2], ["later draft", 3], ["later review", 4]] as const) {
@@ -146,17 +151,24 @@ test("cancellation while preparing the request prevents the model from starting"
   expect(recorded.requests).toHaveLength(0);
 });
 
-test("oversized single messages and complete tool groups are rejected without clipped model requests", async () => {
+test("oversized messages and complete tool groups retain every source character across bounded requests", async () => {
   for (const messages of [
     [textMessage("oversized", "DO_NOT_CLIP_".repeat(1_000))],
     toolMessages("oversized_tool", "FULL_TOOL_RESULT_".repeat(1_000)),
   ]) {
     const recorded = recordingModel();
     const before = structuredClone(messages);
-    await expect(new ContextCompactionService({
-      model: recorded.model, maxSourceChars: 2_000,
-    }).compact(compactionInput(messages))).rejects.toThrow(/complete message\/tool group/);
-    expect(recorded.requests).toHaveLength(0);
+    const result = await new ContextCompactionService({
+      model: recorded.model, maxSourceChars: 4_000,
+    }).compact(compactionInput(messages));
+    expect(result.sourceMessageIds).toEqual(messages.map((message) => message.id));
+    for (const verification of [false, true]) {
+      const requests = recorded.requests.filter((request) => isVerification(request) === verification);
+      expect(requests.length).toBeGreaterThan(1);
+      expect(requests.every((request) => conversationSource(request).length <= 4_000)).toBe(true);
+      expect(requests.map(sourceFragment).map((fragment) => fragment.text).join(""))
+        .toBe(formatCompactionSourceMessages(messages));
+    }
     expect(compactedMessageView(messages)).toEqual(before);
   }
 });
@@ -226,6 +238,38 @@ test("a small model window budgets complete evidence, focus, system prompt, revi
   }
 });
 
+test("a large known window compacts multi-million-character history without exhausting fallback-size batches", async () => {
+  const messages = batchHistory(90, 40_000);
+  const recorded = recordingModel();
+  recorded.model.resolveRequestLimits = () => ({ contextWindowTokens: 1_000_000, requestMaxOutputTokens: 32_000 });
+  const result = await new ContextCompactionService({ model: recorded.model }).compact(compactionInput(messages));
+  expect(result.sourceMessageIds).toEqual(messages.map((message) => message.id));
+  expect(recorded.requests).toHaveLength(2);
+  for (const request of recorded.requests) {
+    const source = conversationSource(request);
+    expect(source.length).toBeGreaterThan(3_600_000);
+    for (const message of messages) expect(source).toContain(textOf(message));
+    const built = new ContextWindowBuilder({
+      maxMessagePartChars: Number.MAX_SAFE_INTEGER,
+      maxPromptItemChars: Number.MAX_SAFE_INTEGER,
+    }).build(request.messages, {
+      contextWindowTokens: 1_000_000, requestMaxOutputTokens: request.maxTokens!, system: request.system,
+    });
+    expect(built.messages).toEqual(request.messages);
+    expect(built.usage.estimatedRequestTokens).toBeLessThanOrEqual(1_000_000);
+  }
+});
+
+test("explicit compaction source limits remain bounded with a known large model window", async () => {
+  const messages = batchHistory(4, 2_000);
+  const recorded = recordingModel();
+  recorded.model.resolveRequestLimits = () => ({ contextWindowTokens: 1_000_000, requestMaxOutputTokens: 32_000 });
+  const result = await new ContextCompactionService({ model: recorded.model, maxSourceChars: 3_000 }).compact(compactionInput(messages));
+  expect(result.sourceMessageIds).toEqual(messages.map((message) => message.id));
+  expect(recorded.requests).toHaveLength(8);
+  expect(recorded.requests.every((request) => conversationSource(request).length <= 3_000)).toBe(true);
+});
+
 test("impossible fixed prompt and model budgets fail before sending or trimming evidence", async () => {
   const messages = [textMessage("tiny", "ORIGINAL_EVIDENCE")];
   const tiny = recordingModel();
@@ -240,7 +284,7 @@ test("impossible fixed prompt and model budgets fail before sending or trimming 
   expect(longFocus.requests).toHaveLength(0);
 });
 
-test("an existing large summary is either covered completely with new history or rejected intact", async () => {
+test("an existing large summary and new history are fully covered even when their group requires fragments", async () => {
   const old = textMessage("old", "raw history already represented");
   const existingSummary = `OLD_SUMMARY_BEGIN_${"s".repeat(1_400)}_OLD_SUMMARY_END`;
   const existing = summaryMessage("existing", {
@@ -257,13 +301,70 @@ test("an existing large summary is either covered completely with new history or
   expect(recorded.requests.every((request) => conversationSource(request).includes(textOf(added)))).toBe(true);
   expect(result.sourceMessageIds).toEqual([existing.id, added.id]);
 
-  const tooSmall = recordingModel();
+  const smaller = recordingModel();
   const before = structuredClone(messages);
-  await expect(new ContextCompactionService({ model: tooSmall.model, maxSourceChars: 1_700 }).compact(compactionInput(messages)))
-    .rejects.toThrow(/complete message\/tool group/);
-  expect(tooSmall.requests).toHaveLength(0);
+  const fragmented = await new ContextCompactionService({ model: smaller.model, maxSourceChars: 1_700 }).compact(compactionInput(messages));
+  expect(fragmented.sourceMessageIds).toEqual([existing.id, added.id]);
+  expect(smaller.requests.filter((request) => !isVerification(request)).map(sourceFragment).map((fragment) => fragment.text).join(""))
+    .toBe(formatCompactionSourceMessages([existing, added]));
   expect(messages).toEqual(before);
   expect(compactedMessageView(messages).map((message) => message.id)).toEqual([existing.id, added.id]);
+});
+
+for (const size of [150_000, 256 * 1024]) {
+  test(`a legal ${size}-character read is fully covered with source ranges and tool association`, async () => {
+    const output = `FIRST_REQUIREMENT_${"x".repeat(size / 2)}MIDDLE_REQUIREMENT_${"🙂".repeat(size / 4)}LAST_REQUIREMENT`;
+    const messages = toolMessages("large_read", output);
+    const before = structuredClone(messages);
+    const recorded = recordingModel();
+    const prepared: CompactionRequestSource[] = [];
+    const result = await new ContextCompactionService({ model: recorded.model }).compact({
+      ...compactionInput(messages), onPreparedRequest: async (_request, source) => { prepared.push(source); },
+    });
+    const raw = formatCompactionSourceMessages(messages);
+    for (const verification of [false, true]) {
+      const fragments = recorded.requests.filter((request) => isVerification(request) === verification).map(sourceFragment);
+      expect(fragments.length).toBeGreaterThan(1);
+      expect(fragments.map((fragment) => fragment.text).join("")).toBe(raw);
+      let position = 0;
+      for (const fragment of fragments) {
+        expect(fragment.startChar).toBe(position);
+        expect(fragment.totalChars).toBe(raw.length);
+        expect(fragment.text).toBe(raw.slice(fragment.startChar, fragment.endChar));
+        expect(new TextDecoder().decode(new TextEncoder().encode(fragment.text))).toBe(fragment.text);
+        expect(fragment.messageIds).toEqual(messages.map((message) => message.id));
+        expect(fragment.toolCalls).toEqual([{ callId: "call_large_read", toolName: "test_tool" }]);
+        position = fragment.endChar;
+      }
+      expect(position).toBe(raw.length);
+    }
+    expect(prepared.every((source) => source.fragment && source.messageIds.length === 2)).toBe(true);
+    expect(result.sourceMessageIds).toEqual(messages.map((message) => message.id));
+    expect(messages).toEqual(before);
+  });
+}
+
+test("failure or cancellation in a later oversized-group fragment leaves the whole group retryable", async () => {
+  for (const abort of [false, true]) {
+    const messages = toolMessages("fragment_failure", "x".repeat(256 * 1024));
+    const before = structuredClone(messages);
+    const controller = new AbortController();
+    const recorded = recordingModel((_request, call) => {
+      if (call === 4) {
+        if (abort) controller.abort(new Error("fragment cancelled"));
+        else throw new Error("fragment review failed");
+      }
+      return "<context_summary>handoff</context_summary>";
+    });
+    await expect(new ContextCompactionService({ model: recorded.model }).compact({
+      ...compactionInput(messages), signal: controller.signal,
+    })).rejects.toThrow(abort ? "fragment cancelled" : "fragment review failed");
+    expect(recorded.requests).toHaveLength(4);
+    expect(compactedMessageView(messages)).toEqual(before);
+    const retry = recordingModel();
+    expect((await new ContextCompactionService({ model: retry.model }).compact(compactionInput(messages))).sourceMessageIds)
+      .toEqual(messages.map((message) => message.id));
+  }
 });
 
 test("three consecutive compactions consume the prior summary and each new message exactly once", async () => {
@@ -414,4 +515,16 @@ function conversationSource(request: ModelStreamInput): string {
 
 function isVerification(request: ModelStreamInput): boolean {
   return requestText(request).includes("<draft_summary>");
+}
+
+function sourceFragment(request: ModelStreamInput): {
+  messageIds: string[]; toolCalls: { callId: string; toolName: string }[];
+  startChar: number; endChar: number; totalChars: number; text: string;
+} {
+  const source = conversationSource(request);
+  const prefix = "[source_fragment ";
+  const start = source.indexOf(prefix);
+  const end = source.indexOf("]\n", start);
+  if (start < 0 || end < start) throw new Error("missing source fragment provenance");
+  return { ...JSON.parse(source.slice(start + prefix.length, end)), text: source.slice(end + 2) };
 }

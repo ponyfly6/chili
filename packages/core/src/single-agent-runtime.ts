@@ -124,6 +124,12 @@ interface AssistantStreamResult {
   usage?: ModelUsage;
 }
 
+interface PreparedStreamContinuation {
+  assistantMessageId: MessageId;
+  modelInput: ModelStreamInput;
+  request: PreparedModelRequest;
+}
+
 interface CompactionAttemptResult {
   completed: boolean;
   usage?: ModelUsage;
@@ -415,9 +421,54 @@ export class SingleAgentRuntime implements AgentRunner {
       if (input.signal) modelInput.signal = input.signal;
 
       let request = await this.prepareRequest(modelInput, contextSurface, contextUsage, "turn", advertisedCatalogRevision);
+      const prepareStreamContinuation = async (): Promise<PreparedStreamContinuation> => {
+        throwIfTurnAborted(input.signal);
+        input.beforeModelRequest?.(turnId);
+        let history = await messagesForContext(this.options.store, input.sessionId);
+        const recoverySurface: ContextRequestSurface = {
+          ...contextSurface,
+          contextualUser: [
+            ...(contextSurface.contextualUser ?? []),
+            "The previous model response was interrupted by a transient connection failure. Continue the current task using the saved history. Its partial response is not a completed answer. Tool calls marked failed before execution did not run; issue fresh complete arguments if still needed. Do not repeat actions that already have completed tool results.",
+          ],
+        };
+        let recovered = this.contextBuilder().build(history, recoverySurface);
+        if (recovered.compactionBoundary) {
+          const compacted = await this.tryCompactMessages(input, turnId, history, recovered.compactionBoundary, recoverySurface);
+          turnUsage = addModelUsage(turnUsage, compacted.usage);
+          if (compacted.completed) {
+            history = await messagesForContext(this.options.store, input.sessionId);
+            recovered = this.contextBuilder().build(history, recoverySurface);
+          }
+        }
+        throwIfTurnAborted(input.signal);
+        // A queued supplement can arrive while the recovery summary is running.
+        if (input.beforeModelRequest?.(turnId)) {
+          history = await messagesForContext(this.options.store, input.sessionId);
+          recovered = this.contextBuilder().build(history, recoverySurface);
+        }
+        assertCompleteContext(history, recovered);
+        contextUsage = recovered.usage;
+        modelInput = {
+          ...modelInput,
+          messages: recovered.messages,
+          tools: recovered.surface.tools,
+          system: recovered.surface.system,
+          developer: recovered.surface.developer,
+          contextualUser: recovered.surface.contextualUser,
+        };
+        // Keep every failed attempt as its own durable message. New streamed
+        // blocks must not overwrite or append to a previously completed block.
+        this.assistantPartOrdinals.delete(assistantMessageId!);
+        assistantMessageId = this.id<MessageId>("msg");
+        this.assistantPartOrdinals.set(assistantMessageId, 0);
+        await this.append(input, "message.created", { messageId: assistantMessageId, role: "assistant", turnId });
+        request = await this.prepareRequest(modelInput, recoverySurface, contextUsage, "turn", advertisedCatalogRevision);
+        return { assistantMessageId, modelInput, request };
+      };
       let streamResult: AssistantStreamResult;
       try {
-        streamResult = await this.consumeModelStream(input, turnId, assistantMessageId, modelInput, guard, request);
+        streamResult = await this.consumeModelStream(input, turnId, assistantMessageId, modelInput, guard, request, prepareStreamContinuation);
       } catch (error) {
         const err = toError(error);
         if (!this.canRecoverWithCompaction(err)) throw err;
@@ -462,7 +513,7 @@ export class SingleAgentRuntime implements AgentRunner {
           await this.append(input, "message.created", { messageId: assistantMessageId, role: "assistant", turnId });
         }
         request = await this.prepareRequest(modelInput, contextSurface, contextUsage, "turn", advertisedCatalogRevision);
-        streamResult = await this.consumeModelStream(input, turnId, assistantMessageId, modelInput, guard, request);
+        streamResult = await this.consumeModelStream(input, turnId, assistantMessageId, modelInput, guard, request, prepareStreamContinuation);
       }
       turnUsage = addModelUsage(turnUsage, streamResult.usage);
       for (const toolCall of streamResult.toolCalls) pendingToolCalls.add(toolCall);
@@ -630,6 +681,7 @@ export class SingleAgentRuntime implements AgentRunner {
     modelInput: ModelStreamInput,
     guard: DoomLoopGuard,
     request: PreparedModelRequest,
+    prepareContinuation: () => Promise<PreparedStreamContinuation>,
   ): Promise<AssistantStreamResult> {
     const retryPolicy = normalizeRetryPolicy(this.options.retryPolicy);
     let attempt = 1;
@@ -638,6 +690,8 @@ export class SingleAgentRuntime implements AgentRunner {
 
     while (true) {
       let assistantMutated = false;
+      let providerFailure: { error: unknown } | undefined;
+      let identityCallbackFailed = false;
       let latestUsage: ModelUsage | undefined;
       const state: AssistantStreamState = {
         textParts: new Map(),
@@ -655,10 +709,17 @@ export class SingleAgentRuntime implements AgentRunner {
           ...modelInput,
           onRequestIdentity: async (identity) => {
             throwIfTurnAborted(input.signal);
-            await this.append(input, "model.request_identity", { turnId, requestId, attempt, identity });
+            try {
+              await this.append(input, "model.request_identity", { turnId, requestId, attempt, identity });
+            } catch (error) {
+              // This callback runs inside provider.next(), but its failure is
+              // an audit failure, never a reason to repeat a model request.
+              identityCallbackFailed = true;
+              throw error;
+            }
           },
         };
-        for await (const event of this.options.model.stream(executionInput)) {
+        for await (const event of observeProviderFailures(this.options.model, executionInput, (error) => { providerFailure = { error }; })) {
           if (input.signal?.aborted) throw abortError("Turn aborted");
           if (event.type === "text_delta") {
             assistantMutated = true;
@@ -819,10 +880,16 @@ export class SingleAgentRuntime implements AgentRunner {
           if (event.responseId || event.usage) {
             await this.appendModelMetadata(input, turnId, event);
           }
-          throw toError(event.error);
+          const providerError = toError(event.error);
+          providerFailure = { error: providerError };
+          throw providerError;
         }
         throwIfTurnAborted(input.signal);
-        throw incompleteModelStreamError("Model stream ended before an explicit finish event");
+        // A clean iterator close without the terminal event is still a
+        // truncated provider response, unlike a stream-consumer failure.
+        const providerError = incompleteModelStreamError("Model stream ended before an explicit finish event", true);
+        providerFailure = { error: providerError };
+        throw providerError;
       } catch (error) {
         const err = toError(error);
         const persistedError = normalizePersistedError(err);
@@ -840,7 +907,7 @@ export class SingleAgentRuntime implements AgentRunner {
         }
         await this.finishUnfinishedStreamingToolCalls(input, turnId, state, "failed", persistedError);
         await this.finishPendingToolCalls(input, turnId, assistantMessageId, state.toolCalls.splice(0), "failed", persistedError);
-        if (!assistantMutated && attempt < retryPolicy.maxAttempts && retryPolicy.retryable(err)) {
+        if (!identityCallbackFailed && providerFailure?.error === error && attempt < retryPolicy.maxAttempts && retryPolicy.retryable(err)) {
           const delayMs = retryDelay(retryPolicy, attempt, err);
           await this.append(input, "turn.retry_scheduled", {
             turnId,
@@ -848,8 +915,20 @@ export class SingleAgentRuntime implements AgentRunner {
             delayMs,
             reason: persistedError.message,
           });
-          await sleep(delayMs, input.signal);
-          attempt++;
+          try {
+            await sleep(delayMs, input.signal);
+            attempt++;
+            if (assistantMutated) {
+              const continuation = await prepareContinuation();
+              assistantMessageId = continuation.assistantMessageId;
+              modelInput = continuation.modelInput;
+              request = continuation.request;
+            }
+          } catch (recoveryError) {
+            const failure = toError(recoveryError);
+            markAssistantMutation(failure, assistantMutated);
+            throw attachModelUsage(failure, previousAttemptUsage);
+          }
           continue;
         }
         throw attachModelUsage(err, previousAttemptUsage);
@@ -1534,6 +1613,20 @@ function defaultCreateId(prefix: string): string {
   return `${prefix}_${globalThis.crypto.randomUUID().replaceAll("-", "")}`;
 }
 
+/** Do not mistake persistence, policy or stream-consumer faults for transport failures. */
+async function* observeProviderFailures(
+  model: ModelRouter,
+  input: ModelStreamInput,
+  failed: (error: unknown) => void,
+): AsyncIterable<ModelStreamEvent> {
+  try {
+    yield* model.stream(input);
+  } catch (error) {
+    failed(error);
+    throw error;
+  }
+}
+
 function toolResultExecutionContext(
   metadata: Record<string, unknown> | undefined,
 ): ToolResultExecutionContext | undefined {
@@ -1887,8 +1980,8 @@ function isOutputLimitFinishReason(reason: string | undefined): boolean {
   return normalized === "length" || normalized === "max_tokens" || normalized === "max_output_tokens";
 }
 
-function incompleteModelStreamError(message: string): Error {
-  return Object.assign(new Error(message), { name: "ModelStreamIncompleteError", retryable: false });
+function incompleteModelStreamError(message: string, retryable = false): Error {
+  return Object.assign(new Error(message), { name: "ModelStreamIncompleteError", retryable });
 }
 
 function isModelMetadataEvent(

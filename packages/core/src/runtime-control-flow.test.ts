@@ -967,7 +967,7 @@ test("finishes live streaming tool rows as failed when the stream ends before to
       yield { type: "tool_call_delta", toolCallId: "tool_eof", name: "bash", delta: "{\"command\"", partialInput: { command: "bun test" } };
     },
   };
-  const runtime = testRuntime(store, registry, model);
+  const runtime = testRuntime(store, registry, model, { maxAttempts: 2, initialDelayMs: 0 });
 
   const result = await runtime.runTurn({
     sessionId: "session_stream_eof" as SessionId,
@@ -976,15 +976,14 @@ test("finishes live streaming tool rows as failed when the stream ends before to
 
   expect(result.status).toBe("failed");
   expect(toolCallParts(store)).toEqual([]);
-  expect(toolFinishedPayloads(store)).toEqual([
-    {
+  expect(toolFinishedPayloads(store)).toEqual(Array.from({ length: 2 }, () => ({
       callId: expect.any(String), providerCallId: "tool_eof",
       status: "failed",
       error: "Model stream ended before an explicit finish event",
       errorDetails: expect.objectContaining({ name: "ModelStreamIncompleteError" }),
       synthetic: true,
-    },
-  ]);
+  })));
+  expect(store.items.filter((event) => event.type === "turn.retry_scheduled")).toHaveLength(1);
 });
 
 test("runtime hides unauthorized tools from model input", async () => {
