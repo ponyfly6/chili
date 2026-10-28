@@ -169,7 +169,7 @@ test("streaming assistant text does not prematurely close unfinished code fences
   expect(occurrences(frame, "```")).toBe(0);
 });
 
-test("hidden thinking masks reasoning text", async () => {
+test("hidden thinking removes finished reasoning without leaving placeholder rows", async () => {
   const frame = await renderMessageList([
     {
       id: "msg_reasoning_hidden" as MessageId,
@@ -183,7 +183,7 @@ test("hidden thinking masks reasoning text", async () => {
     },
   ], { hideThinking: true });
 
-  expect(frame).toContain("🫧");
+  expect(frame).not.toContain("🫧");
   expect(frame).not.toContain("checking a sensitive plan");
   expect(frame).toContain("final answer");
 });
@@ -271,7 +271,7 @@ test("Thinking subjects stay compact and render Markdown details without raw mar
   expect(details).not.toContain("**");
 });
 
-test("hidden thinking masks intermediate assistant text before tool calls", async () => {
+test("hidden thinking preserves progress commentary before tool calls", async () => {
   const callId = "toolcall_hidden_thinking_text" as ToolCallId;
   const frame = await renderMessageList([
     {
@@ -296,14 +296,13 @@ test("hidden thinking masks intermediate assistant text before tool calls", asyn
     chatTool(callId, "read", "completed", "succeeded", { title: "read", path: "apps/tui/src/ChatShellApp.tsx", detail: "apps/tui/src/ChatShellApp.tsx" }),
   ], { hideThinking: true });
 
-  expect(frame).toContain("🫧");
-  expect(occurrences(frame, "🫧")).toBe(1);
+  expect(frame).not.toContain("🫧");
   expect(frame).toContain("Read ChatShellApp.tsx");
   expect(frame).not.toContain("deciding which file");
-  expect(frame).not.toContain("↳ Let me inspect");
+  expect(frame).toContain("Let me inspect the prompt handling.");
 });
 
-test("hidden thinking masks live assistant text before a tool call arrives", async () => {
+test("hidden thinking preserves live commentary before a tool call arrives", async () => {
   const frame = await renderMessageList([
     {
       id: "msg_live_trace_hidden" as MessageId,
@@ -316,8 +315,8 @@ test("hidden thinking masks live assistant text before a tool call arrives", asy
     },
   ], { hideThinking: true, status: "running" });
 
-  expect(frame).toContain("🫧 thinking...");
-  expect(frame).not.toContain("↳ Let me inspect");
+  expect(frame).not.toContain("🫧 thinking...");
+  expect(frame).toContain("Let me inspect the prompt handling.");
 });
 
 test("hidden thinking shows completed assistant text without tool calls", async () => {

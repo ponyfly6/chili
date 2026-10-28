@@ -1706,9 +1706,9 @@ test("/skills browse inserts $ and opens the skill picker", async () => {
   }
 });
 
-test("/thinking traces hide and show toggle reasoning visibility", async () => {
+test("Ctrl+T shows thinking details, preserves commentary and restores the draft", async () => {
   const callId = "call_reasoning_toggle" as ToolCallId;
-  const app = await mountShell(runtimeFixture(), {
+  const shellOptions = {
     runtime: {
       chatView: {
         status: "idle",
@@ -1752,26 +1752,80 @@ test("/thinking traces hide and show toggle reasoning visibility", async () => {
         generatedAt: "1970-01-01T00:00:00.000Z",
       },
     },
-  });
+  } satisfies Parameters<typeof mountShell>[1];
+  const app = await mountShell(runtimeFixture(), shellOptions);
 
   try {
-    expect(app.captureCharFrame()).toContain("Thinking: checking private chain");
+    expect(app.captureCharFrame()).not.toContain("checking private chain");
     expect(app.captureCharFrame()).toContain("Let me inspect private chain.");
     expect(app.captureCharFrame()).toContain("done");
-
-    await typeText(app, "/thinking traces hide");
-    await press(app, () => app.mockInput.pressEnter());
-    expect(app.captureCharFrame()).toContain("Thinking traces hidden.");
-    expect(app.captureCharFrame()).toContain("🫧");
-    expect(app.captureCharFrame()).not.toContain("Thinking: checking private chain");
-    expect(app.captureCharFrame()).not.toContain("Let me inspect private chain.");
+    await typeText(app, "keep this draft");
+    await press(app, () => app.mockInput.pressKey("t", { ctrl: true }));
+    expect(app.captureCharFrame()).toContain("Transcript · thinking & tools");
+    expect(app.captureCharFrame()).toContain("checking private chain");
+    expect(app.captureCharFrame()).toContain("Let me inspect private chain.");
     expect(app.captureCharFrame()).toContain("done");
-
+    expect(app.captureCharFrame()).not.toContain("part reasoning");
+    await press(app, () => app.mockInput.pressEscape());
+    expect(app.captureCharFrame()).not.toContain("checking private chain");
+    expect(app.captureCharFrame()).toContain("> keep this draft");
+    await backspace(app, "keep this draft".length);
     await typeText(app, "/thinking traces show");
     await press(app, () => app.mockInput.pressEnter());
-    expect(app.captureCharFrame()).toContain("Thinking traces shown.");
-    expect(app.captureCharFrame()).toContain("Thinking: checking private chain");
+    expect(app.captureCharFrame()).toContain("checking private chain");
+    await press(app, () => app.mockInput.pressKey("t", { ctrl: true }));
+    await typeText(app, "/thinking traces hide");
+    await press(app, () => app.mockInput.pressEnter());
+    expect(app.captureCharFrame()).not.toContain("checking private chain");
     expect(app.captureCharFrame()).toContain("Let me inspect private chain.");
+  } finally {
+    app.renderer.destroy();
+  }
+});
+
+test("live progress replaces one row and Esc closes thinking details before interrupting", async () => {
+  let interrupts = 0;
+  const items = (heading: string, body = "Internal reasoning body."): ChatTranscriptItem[] => [{
+    kind: "message", id: "msg_live_activity" as MessageId, role: "assistant", createdAt: 1,
+    parts: [
+      { type: "reasoning", id: "part_live_activity" as PartId, text: `**${heading}**\n${body}` },
+      { type: "text", id: "part_progress" as PartId, text: "Found the cause, checking the fix.", phase: "commentary" },
+    ],
+  }];
+  const app = await mountStatefulShell(runtimeFixture(), { runtime: {
+    canSubmit: false,
+    interruptActiveSession: async () => { interrupts += 1; },
+    chatView: { status: "running", items: items("Inspecting files"), pendingApprovals: [], activeTools: [], generatedAt: "now" },
+  } });
+  try {
+    const first = app.captureCharFrame();
+    const progressRow = first.split("\n").findIndex((line) => line.includes("Inspecting files"));
+    expect(progressRow).toBeGreaterThan(0);
+    expect(first).toContain("Found the cause, checking the fix.");
+    expect(first).not.toContain("Internal reasoning body.");
+    expect(first).toContain("Esc stop · Ctrl+T details");
+    await act(async () => {
+      app.setRuntime((current) => ({ ...current, chatView: { ...current.chatView, items: items("Checking tests") } }));
+    });
+    await app.renderOnce();
+    const updated = app.captureCharFrame();
+    expect(updated.split("\n").findIndex((line) => line.includes("Checking tests"))).toBe(progressRow);
+    expect(updated.match(/Checking tests/g)).toHaveLength(1);
+    expect(updated).not.toContain("Inspecting files");
+    await press(app, () => app.mockInput.pressKey("t", { ctrl: true }));
+    expect(app.captureCharFrame()).toContain("Internal reasoning body.");
+    expect(app.captureCharFrame()).toContain("Ctrl+T/Esc back");
+    await act(async () => {
+      app.setRuntime((current) => ({ ...current, chatView: { ...current.chatView, items: items("Checking tests", "New streamed reasoning.") } }));
+    });
+    await app.renderOnce();
+    expect(app.captureCharFrame()).toContain("New streamed reasoning.");
+    await press(app, () => app.mockInput.pressEscape());
+    expect(interrupts).toBe(0);
+    expect(app.captureCharFrame()).not.toContain("New streamed reasoning.");
+    expect(app.captureCharFrame()).toContain("Found the cause, checking the fix.");
+    await press(app, () => app.mockInput.pressEscape());
+    expect(interrupts).toBe(1);
   } finally {
     app.renderer.destroy();
   }
@@ -1805,13 +1859,13 @@ test("legacy /hide-thinking and /show-thinking aliases are rejected", async () =
     await typeText(app, "/hide-thinking");
     await press(app, () => app.mockInput.pressEnter());
     expect(app.captureCharFrame()).toContain("Unknown command token: hide-thinking");
-    expect(app.captureCharFrame()).toContain("Thinking: checking command visibility");
+    expect(app.captureCharFrame()).not.toContain("checking command visibility");
 
     await backspace(app, "/hide-thinking".length);
     await typeText(app, "/show-thinking");
     await press(app, () => app.mockInput.pressEnter());
     expect(app.captureCharFrame()).toContain("Unknown command token: show-thinking");
-    expect(app.captureCharFrame()).toContain("Thinking: checking command visibility");
+    expect(app.captureCharFrame()).not.toContain("checking command visibility");
   } finally {
     app.renderer.destroy();
   }
@@ -2422,8 +2476,8 @@ test("Ctrl+Shift+C copies the transcript when transcript view is active", async 
     await press(app, () => app.mockInput.pressKey("c", { ctrl: true, shift: true }));
 
     expect(copied).toHaveLength(1);
-    expect(copied[0]).toContain("message assistant msg_copy_transcript");
-    expect(copied[0]).toContain("tool bash succeeded tool_copy_transcript");
+    expect(copied[0]).toContain("Assistant");
+    expect(copied[0]).toContain("Tool · bash · succeeded");
     expect(copied[0]).toContain("RAW_COPY_OUTPUT");
     expect(app.captureCharFrame()).toContain("Copied transcript.");
   } finally {

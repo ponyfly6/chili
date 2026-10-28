@@ -50,7 +50,7 @@ export function MessageList(props: {
       verticalScrollbarOptions={{ visible: false, width: 0 }}
       horizontalScrollbarOptions={{ visible: false, height: 0 }}
     >
-      {allCells.length === 0 ? (
+      {allCells.length === 0 && props.chatView.items.length === 0 && props.chatView.status === "idle" ? (
         <text fg={props.theme.colors.text.disabled} wrapMode="none" truncate>{"Start a conversation from the prompt below."}</text>
       ) : (
         allCells.map((cell) => (

@@ -7,6 +7,7 @@ export interface TranscriptSourceLine {
   key: string;
   text: string;
   tone: TranscriptLineTone;
+  markdown?: boolean;
 }
 
 export function buildTranscriptLines(items: readonly ChatTranscriptItem[]): TranscriptSourceLine[] {

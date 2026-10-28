@@ -231,7 +231,8 @@ test("accepted feedback is bound to the next per-session status event", async ()
 
   expect(staleFailure).toContain("accepted: prompt queued");
   expect(staleFailure).not.toContain("old failure must not replace");
-  expect(running).toContain("pending: session running");
+  expect(running).toContain("Thinking…");
+  expect(running).not.toContain("pending: session running");
   expect(running).not.toContain("prompt queued");
   expect(newFailure).toContain("Model request failed with HTTP 502 Bad Gateway");
   expect(newFailure).not.toContain("prompt queued");
@@ -260,7 +261,7 @@ test("retry feedback exposes timing without rendering the unsafe provider reason
     }),
   });
 
-  expect(frame).toContain("retrying request · attempt 2 · 2s");
+  expect(frame).toContain("Retrying request · attempt 2 · 2s delay");
   expect(frame).not.toContain("private provider page");
 });
 
@@ -329,7 +330,7 @@ test("scrolls a long single assistant message by rendered lines", async () => {
   }
 });
 
-test("renders reasoning separately from assistant text", async () => {
+test("defaults to the assistant answer without finished thinking rows", async () => {
   const frame = await renderShellFrame(runtimeFixture(), {
     width: 120,
     height: 24,
@@ -355,8 +356,9 @@ test("renders reasoning separately from assistant text", async () => {
     }),
   });
 
-  expect(frame).toContain("Thinking");
-  expect(frame).toContain("Thinking: checking the plan");
+  expect(frame).not.toContain("Thinking");
+  expect(frame).not.toContain("checking the plan");
+  expect(frame).not.toContain("🫧");
   expect(frame).toContain("final answer");
   expect(frame).not.toContain("🌶️: checking the plan final answer");
 });
@@ -433,7 +435,7 @@ test("ctrl+o toggles tool details and footer status", async () => {
   }
 });
 
-test("ctrl+t opens transcript view with raw tool and approval details, and escape returns to chat", async () => {
+test("ctrl+t opens readable tool and approval details, and escape returns to chat", async () => {
   const items = rawTranscriptItems();
   const app = await renderShell(runtimeFixture("streaming"), {
     width: 120,
@@ -462,12 +464,12 @@ test("ctrl+t opens transcript view with raw tool and approval details, and escap
 
     expect(app.captureCharFrame()).toContain("Transcript");
     expect(app.captureCharFrame()).toContain("Transcript on");
-    expect(app.captureCharFrame()).toContain("tool bash failed tool_raw");
+    expect(app.captureCharFrame()).toContain("Tool · bash · failed");
     expect(app.captureCharFrame()).toContain("\"command\": \"bun test\"");
     expect(app.captureCharFrame()).toContain("RAW_TOOL_OUTPUT_LINE_1");
     expect(app.captureCharFrame()).toContain("RAW_TOOL_ERROR_LINE_1");
-    expect(app.captureCharFrame()).toContain("approval approval_transcript pending");
-    expect(app.captureCharFrame()).toContain("permission: tool.bash");
+    expect(app.captureCharFrame()).toContain("Approval · bash · pending");
+    expect(app.captureCharFrame()).not.toContain("approval_transcript");
 
     act(() => {
       app.mockInput.pressKey("y", { ctrl: true });
@@ -475,9 +477,9 @@ test("ctrl+t opens transcript view with raw tool and approval details, and escap
     await Bun.sleep(60);
     await app.renderOnce();
 
-    expect(app.captureCharFrame()).toContain("part tool_call");
-    expect(app.captureCharFrame()).toContain("part tool_result");
-    expect(app.captureCharFrame()).toContain("RAW_MESSAGE_RESULT_LINE_1");
+    expect(app.captureCharFrame()).toContain("I ran the command.");
+    expect(app.captureCharFrame()).not.toContain("part tool_call");
+    expect(app.captureCharFrame()).not.toContain("RAW_MESSAGE_RESULT_LINE_1");
 
     act(() => {
       app.mockInput.pressEscape();
@@ -539,6 +541,58 @@ test("transcript scroll offset is independent from chat scroll offset", async ()
   } finally {
     app.renderer.destroy();
   }
+});
+
+test("Ctrl+T restores a scrolled chat position after scrolling details", async () => {
+  const app = await renderShell(runtimeFixture(), {
+    width: 100, height: 24, useMouse: true,
+    runtime: fakeChatRuntime({ chatView: {
+      status: "idle", items: chatMessages(50), pendingApprovals: [], activeTools: [], generatedAt: "now",
+    } }),
+  });
+  try {
+    act(() => { app.mockInput.pressKey("y", { ctrl: true }); });
+    await Bun.sleep(60);
+    await app.renderOnce();
+    const before = app.captureCharFrame().split("\n").filter((line) => /message \d/.test(line));
+    expect(before.join("\n")).not.toContain("message 50");
+    act(() => { app.mockInput.pressKey("t", { ctrl: true }); });
+    await Bun.sleep(60);
+    await app.renderOnce();
+    const detailsBefore = app.captureCharFrame();
+    await act(async () => {
+      for (let index = 0; index < 12; index += 1) await app.mockMouse.scroll(10, 3, "up");
+    });
+    await Bun.sleep(60);
+    await app.renderOnce();
+    expect(app.captureCharFrame()).toContain("Transcript");
+    expect(app.captureCharFrame()).not.toBe(detailsBefore);
+    act(() => { app.mockInput.pressKey("t", { ctrl: true }); });
+    await Bun.sleep(60);
+    await app.renderOnce();
+    expect(app.captureCharFrame().split("\n").filter((line) => /message \d/.test(line))).toEqual(before);
+  } finally {
+    app.renderer.destroy();
+  }
+});
+
+test.each([48, 80, 120])("progress remains one line in a %i-column terminal", async (width) => {
+  const frame = await renderShellFrame(runtimeFixture(), {
+    width, height: 24,
+    runtime: fakeChatRuntime({ chatView: {
+      status: "running", items: [{
+        kind: "message", id: "long_activity" as MessageId, role: "assistant", createdAt: 1,
+        parts: [{ type: "reasoning", id: "long_thought" as PartId, text: `**Inspecting ${"报表与查询逻辑".repeat(20)}**\nInternal body.` }],
+      }], pendingApprovals: [], activeTools: [], generatedAt: "now",
+    } }),
+  });
+  expect(frame.split("\n").filter((line) => line.includes("Inspecting"))).toHaveLength(1);
+  expect(frame.split("\n").filter((line) => line.includes("报表"))).toHaveLength(1);
+  expect(frame).toContain("Ctrl+T");
+  expect(frame).not.toContain("Internal body.");
+  expect(frame).not.toContain("Start a conversation");
+  expect(frame).toContain("┌");
+  expect(frame).toContain("Session running");
 });
 
 test("transcript view scrolls through long raw tool output", async () => {

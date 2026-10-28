@@ -320,7 +320,7 @@ test("reasoning-only messages mark unfinished blocks active", () => {
   expect(display[1]).toMatchObject({ kind: "reasoning", active: true });
 });
 
-test("hidden thinking retains incomplete status from later blocks without showing them as active", () => {
+test("hidden thinking preserves incomplete progress commentary", () => {
   const display = buildChatDisplayItems([{
     id: "msg_hidden_completion" as MessageId,
     kind: "message",
@@ -333,16 +333,32 @@ test("hidden thinking retains incomplete status from later blocks without showin
   }], { sessionStatus: "running", hideThinking: true });
 
   expect(display).toEqual([{
-    kind: "reasoning",
-    id: "msg_hidden_completion:hidden-thinking",
-    text: "",
-    collapsed: true,
+    kind: "assistant_text",
+    id: "msg_hidden_completion:part_hidden_failed:1",
+    text: "Partial progress.",
+    phase: "commentary",
     time: 1,
     completion: "failed",
   }]);
 });
 
-test("hideThinking hides commentary but keeps the final answer beside tool calls", () => {
+test("hidden thinking leaves all live and saved thinking out of the chat scrollback", () => {
+  const items: ChatTranscriptItem[] = Array.from({ length: 50 }, (_, index) => ({
+    id: `msg_thinking_${index}` as MessageId,
+    kind: "message",
+    role: "assistant",
+    createdAt: index,
+    ...(index < 49 ? { completedAt: index + 1 } : {}),
+    parts: [{ type: "reasoning", id: `part_thinking_${index}` as PartId, text: "Working through the task." }],
+  }));
+
+  expect(buildChatDisplayItems(items, { hideThinking: true, sessionStatus: "idle" })).toEqual([]);
+  const running = buildChatDisplayItems(items, { hideThinking: true, sessionStatus: "running" });
+  expect(running).toEqual([]);
+  expect(buildChatDisplayItems(items, { hideThinking: false, sessionStatus: "idle" })).toHaveLength(50);
+});
+
+test("hideThinking keeps commentary and the final answer beside tool calls", () => {
   const callId = "tool_phase_visibility" as ToolCallId;
   const display = buildChatDisplayItems([{
     id: "msg_phase_visibility" as MessageId,
@@ -368,11 +384,11 @@ test("hideThinking hides commentary but keeps the final answer beside tool calls
 
   expect(display).toEqual([
     {
-      kind: "reasoning",
-      id: "msg_phase_visibility:hidden-thinking",
-      text: "",
-      collapsed: true,
-      active: true,
+      kind: "assistant_text",
+      id: "msg_phase_visibility:part_phase_commentary:0",
+      text: "Checking.",
+      phase: "commentary",
+      streaming: true,
       time: 1,
     },
     {
@@ -402,13 +418,7 @@ test("hideThinking never classifies phase-less assistant text as thinking", () =
   }], { hideThinking: true });
 
   expect(display).toEqual([
-    {
-      kind: "reasoning",
-      id: "msg_unclassified_visibility:hidden-thinking",
-      text: "",
-      collapsed: true,
-      time: 1,
-    },
+    { kind: "assistant_text", id: "msg_unclassified_visibility:part_hidden_commentary:1", text: "Checking.", phase: "commentary", time: 1 },
     {
       kind: "assistant_text",
       id: "msg_unclassified_visibility:part_visible_unclassified:2",

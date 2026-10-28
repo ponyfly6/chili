@@ -343,6 +343,8 @@ OPENAI_CODEX_MODEL        -> CODEX_API_MODEL
 
 `/status` 会同时显示当前 `model`、`connection`、`auth` 和脱敏后的 `endpoint`，可用来确认请求实际走的厂商、连接和身份。
 
+TUI 在输入框上方固定一行显示当前进度、耗时和停止提示；思考过程不插入聊天正文，正常的进度说明和最终回答保留。按 `Ctrl+T` 查看完整思考与工具记录，再按 `Ctrl+T` 或 `Esc` 返回聊天并保留原来的输入和滚动位置；详情页中的 `Esc` 不会中断执行，`Ctrl+X` 可显式中断。`/thinking traces show|hide` 也可打开详情或返回聊天。显示方式不改变模型的思考强度。
+
 ---
 
 ## 开发

@@ -32,7 +32,7 @@ export type TuiCommandResult =
   | { type: "open_reasoning_picker" }
   | { type: "set_reasoning"; level: ReasoningLevel }
   | { type: "set_service_tier"; serviceTier: ServiceTier }
-  | { type: "set_hide_thinking"; hidden: boolean }
+  | { type: "set_thinking_details"; open: boolean }
   | { type: "delegation_action"; action: "status" | "set"; policy?: DelegationPolicy }
   | { type: "skills_action"; action: "enable" | "disable"; name: string; scope?: SkillSettingsScope }
   | McpTuiCommandResult

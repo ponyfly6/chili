@@ -233,21 +233,18 @@ function messageDisplayItems(
   const hideAssistantThinking = hideThinking && message.role === "assistant";
   let hiddenTrace: Extract<ChatDisplayItem, { kind: "reasoning" }> | undefined;
   const showHiddenTrace = (completion: Extract<ChatMessagePart, { type: "text" }>["completion"]) => {
+    const incomplete = completion === "cancelled" || completion === "failed";
+    if (!incomplete) return;
     if (!hiddenTrace) {
       hiddenTrace = { kind: "reasoning", id: `${message.id}:hidden-thinking`, text: "", collapsed: true, time: message.createdAt };
       output.push(hiddenTrace);
     }
-    if (streaming && completion === undefined) hiddenTrace.active = true;
-    if (completion === "cancelled" || completion === "failed") hiddenTrace.completion = completion;
+    hiddenTrace.completion = completion;
   };
 
   for (const [index, part] of message.parts.entries()) {
     const id = `${message.id}:${part.id}:${index}`;
     if (part.type === "text") {
-      if (hideAssistantThinking && part.phase === "commentary") {
-        if (part.text.trim()) showHiddenTrace(part.completion);
-        continue;
-      }
       if (message.role === "assistant") {
         output.push({
           kind: "assistant_text",

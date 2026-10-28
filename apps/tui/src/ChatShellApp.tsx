@@ -53,7 +53,6 @@ import {
 } from "./model-state.js";
 import { AgentsView, agentsViewModel, type AgentsViewModel } from "./chat/AgentsView.js";
 import { BrandMark } from "./chat/BrandMark.js";
-import { charDisplayWidth } from "./chat/markdown.js";
 import { zedPathWithPosition, type FileLinkTarget } from "./chat/file-links.js";
 import { MessageList } from "./chat/MessageList.js";
 import { commandListHeight } from "./chat/CommandList.js";
@@ -71,8 +70,9 @@ import {
 import { PROMPT_INPUT_HEIGHT, PROMPT_PLACEHOLDER, PromptComposer, promptComposerHeight } from "./chat/PromptComposer.js";
 import { publicStatusReason, publicSyntheticAssistantText } from "./chat/public-error.js";
 import { StatusFooter, statusFooterHeight, type StatusFooterOptions } from "./chat/StatusFooter.js";
-import { buildTranscriptLines, buildTranscriptText } from "./chat/transcript.js";
-import { TranscriptView } from "./chat/TranscriptView.js";
+import { ActivityStatus, activityInProgress } from "./chat/ActivityStatus.js";
+import { buildReadableTranscriptText } from "./chat/readable-transcript.js";
+import { TranscriptView, transcriptViewLineCount } from "./chat/TranscriptView.js";
 import type { LocalTranscriptItem, PromptPart } from "./chat/types.js";
 import { usePromptHistory } from "./chat/usePromptHistory.js";
 import { tuiCommands } from "./commands/catalog.js";
@@ -146,7 +146,7 @@ interface CommandActions {
   setReasoningLevel: (level: ReasoningLevel) => Promise<void>;
   setServiceTier: (serviceTier: ServiceTier) => Promise<void>;
   setPermissionProfile: (profile: RuntimePermissionProfileId) => Promise<void>;
-  setHideThinking: (hidden: boolean) => void;
+  setThinkingDetails: (open: boolean) => void;
   ensureOpenAICodexDefaultModel: () => Promise<void>;
   reloadSkills: () => Promise<void>;
   reloadCommands: () => Promise<void>;
@@ -301,7 +301,6 @@ export function ChatShellSurface(props: {
   const messageScrollBoxRef = useRef<ScrollBoxRenderable | null>(null);
   const [authManualPrompt, setAuthManualPromptState] = useState<AuthManualPrompt | undefined>(undefined);
   const [showToolDetails, setShowToolDetails] = useState(false);
-  const [hideThinking, setHideThinkingState] = useState(false);
   const interruptedPromptCandidateRef = useRef<InterruptedPromptCandidate | undefined>(undefined);
   const [pendingInterrupt, setPendingInterrupt] = useState<PendingInterruptRequest | undefined>(undefined);
   const lastCtrlCPressMsRef = useRef<number | undefined>(undefined);
@@ -409,7 +408,6 @@ export function ChatShellSurface(props: {
     props.runtime.modelConfig,
   ]);
   const scrollEstimateWidth = Math.max(24, dimensions.width - 8);
-  const transcriptLineCount = useMemo(() => estimatedTranscriptLineCount(props.runtime.chatView.items, deferredLocalItems, scrollEstimateWidth), [deferredLocalItems, props.runtime.chatView.items, scrollEstimateWidth]);
   const previousTranscriptLineCount = useRef<number | undefined>(undefined);
   const prompt = promptText(promptParts);
   const expandedPrompt = expandedPromptText(promptParts);
@@ -422,6 +420,7 @@ export function ChatShellSurface(props: {
     refreshMs: props.options?.systemThemeRefreshMs,
   });
   const theme = resolveTuiTheme(themeId, undefined, { systemTheme });
+  const transcriptLineCount = useMemo(() => view === "transcript" ? transcriptViewLineCount(props.runtime.chatView.items, deferredLocalItems, scrollEstimateWidth, theme) : 0, [view, deferredLocalItems, props.runtime.chatView.items, scrollEstimateWidth, theme]);
   const themeOptions = selectableTuiThemeOptions;
   const systemThemeAvailable = Boolean(systemTheme);
   const cwd = props.runtime.chatView.cwd ?? props.options?.cwd ?? process.cwd();
@@ -465,7 +464,6 @@ export function ChatShellSurface(props: {
     options: statusOptions,
     agentExperience,
     showToolDetails,
-    hideThinking,
     transcriptActive: view === "transcript",
   });
   const commands = useMemo(
@@ -883,10 +881,14 @@ export function ChatShellSurface(props: {
     }
     appendLocalItem("info", `Permissions updated to ${item?.label ?? profile}`);
   }, [appendLocalItem, currentSessionUiEpoch, enterSessionLayout, isSessionUiEpochCurrent, props.runtime]);
-  const setHideThinking = useCallback((hidden: boolean) => {
-    setHideThinkingState(hidden);
-    appendLocalItem("info", hidden ? "Thinking traces hidden." : "Thinking traces shown.");
-  }, [appendLocalItem]);
+  const setThinkingDetails = useCallback((open: boolean) => {
+    enterSessionLayout();
+    setView(open ? "transcript" : "chat");
+  }, [enterSessionLayout]);
+
+  useEffect(() => {
+    previousTranscriptLineCount.current = undefined;
+  }, [sessionKey]);
 
   const ensureOpenAICodexDefaultModel = useCallback(async () => {
     const uiEpoch = currentSessionUiEpoch();
@@ -937,7 +939,7 @@ export function ChatShellSurface(props: {
     setReasoningLevel,
     setServiceTier,
     setPermissionProfile,
-    setHideThinking,
+    setThinkingDetails,
     ensureOpenAICodexDefaultModel,
     reloadSkills: async () => {
       await props.onSkillsChanged?.();
@@ -946,7 +948,7 @@ export function ChatShellSurface(props: {
     requestConfirmation: (title, result) => setCommandConfirmation({ title, result, selectedIndex: 0 }),
     openCommandPalette,
     exitApp: () => props.onExit?.(chatShellExitInfo(props.runtime, cwd)),
-  }), [appendLocalItem, appendShellItem, currentSessionUiEpoch, cwd, ensureOpenAICodexDefaultModel, enterSessionLayout, isSessionUiEpochCurrent, openCommandPalette, openMcpManager, openModelPicker, openPermissionsPicker, openReasoningPicker, openRenamePrompt, openResumePicker, openThemePicker, props.onExit, props.onSkillsChanged, props.runtime, reloadCommands, renameChatSession, resumeSessionByTarget, setAuthManualPrompt, setHideThinking, setModelSelection, setPermissionProfile, setPrompt, setReasoningLevel, setServiceTier, startNewChatSession, updateShellItem]);
+  }), [appendLocalItem, appendShellItem, currentSessionUiEpoch, cwd, ensureOpenAICodexDefaultModel, enterSessionLayout, isSessionUiEpochCurrent, openCommandPalette, openMcpManager, openModelPicker, openPermissionsPicker, openReasoningPicker, openRenamePrompt, openResumePicker, openThemePicker, props.onExit, props.onSkillsChanged, props.runtime, reloadCommands, renameChatSession, resumeSessionByTarget, setAuthManualPrompt, setThinkingDetails, setModelSelection, setPermissionProfile, setPrompt, setReasoningLevel, setServiceTier, startNewChatSession, updateShellItem]);
   const runSelectedCommandCompletion = useCallback(() => {
     if (!commandCompletionOpen) return false;
     const completion = commandCompletionItems[selectedCompletionIndex] ?? commandCompletionItems[0];
@@ -1173,6 +1175,8 @@ export function ChatShellSurface(props: {
     ? "Choose a saved chat"
     : renamePrompt
     ? "Rename the current chat"
+    : view === "transcript"
+    ? "Thinking details · Ctrl+T/Esc back"
     : view === "mcp"
     ? "MCP manager open"
     : shellInputActive
@@ -1307,13 +1311,14 @@ export function ChatShellSurface(props: {
   }, [appendLocalItem, pendingInterrupt, props.runtime.chatView.items, props.runtime.chatView.status, restoreInterruptedPrompt]);
 
   useEffect(() => {
+    if (view !== "transcript") return;
     const previous = previousTranscriptLineCount.current;
     previousTranscriptLineCount.current = transcriptLineCount;
     if (previous === undefined) return;
     const delta = transcriptLineCount - previous;
     if (delta <= 0) return;
     setTranscriptScrollOffset((current) => current > 0 ? current + delta : current);
-  }, [transcriptLineCount]);
+  }, [transcriptLineCount, view]);
 
   useEffect(() => {
     const handleSelection = (selection: Selection) => {
@@ -1460,7 +1465,9 @@ export function ChatShellSurface(props: {
       return;
     }
     if (key.ctrl && key.name === "t" && !key.shift) {
-      setView((current) => current === "transcript" ? "chat" : "transcript");
+      key.preventDefault();
+      key.stopPropagation();
+      setThinkingDetails(view !== "transcript");
       return;
     }
     if (view === "mcp") {
@@ -1649,6 +1656,10 @@ export function ChatShellSurface(props: {
       return;
     }
     if (isEscape(key)) {
+      if (view === "transcript") {
+        setThinkingDetails(false);
+        return;
+      }
       // Interrupt the active session if running
       if (isInterruptInFlight(props.runtime.chatView.status)) {
         requestActiveSessionInterrupt();
@@ -1759,6 +1770,7 @@ export function ChatShellSurface(props: {
   }
 
   const home = !sessionLayoutEntered
+    && !activityInProgress(props.runtime.chatView)
     && props.runtime.chatView.items.length === 0
     && localItems.length === 0
     && props.runtime.chatView.pendingApprovals.length === 0
@@ -1861,7 +1873,6 @@ export function ChatShellSurface(props: {
           statusPage={statusPage}
           statusClipboardFeedback={statusClipboardFeedback}
           showToolDetails={showToolDetails}
-          hideThinking={hideThinking}
           transcriptActive={view === "transcript"}
           commands={commands}
           disabledReason={disabledReason}
@@ -2023,7 +2034,6 @@ function SessionScreen(props: {
   statusClipboardFeedback?: StatusPageFeedback | undefined;
   options: StatusFooterOptions;
   showToolDetails: boolean;
-  hideThinking: boolean;
   transcriptActive: boolean;
   commands: readonly TuiCommand[];
   disabledReason?: string | undefined;
@@ -2038,6 +2048,7 @@ function SessionScreen(props: {
   const promptWidth = Math.min(96, Math.max(42, props.width - 8));
   const messageWidth = Math.max(24, props.width - 8);
   const feedback = currentFeedback(props.runtime);
+  const activityHeight = props.themePicker || props.modelPicker || props.reasoningPicker || props.permissionsPicker || props.resumePicker || props.renamePrompt ? 0 : 1;
   const footerHeight = statusFooterHeight(props.width);
   const themePickerHeight = props.themePicker ? pickerHeight(props.themePicker.items.length) : 0;
   const modelPicker = fitModelPickerRows(
@@ -2045,6 +2056,7 @@ function SessionScreen(props: {
     props.height
       - themePickerHeight
       - footerHeight
+      - activityHeight
       - PROMPT_INPUT_HEIGHT
       - (feedback ? 1 : 0)
       - 2
@@ -2052,7 +2064,7 @@ function SessionScreen(props: {
   );
   const selectorHeight = selectorPickerHeight(modelPicker, props.reasoningPicker, props.permissionsPicker, props.resumePicker, props.renamePrompt);
   const maxCommandItems = promptMenuItemLimit({
-    height: props.height,
+    height: props.height - activityHeight,
     footerHeight,
     themePickerHeight,
     selectorHeight,
@@ -2071,9 +2083,9 @@ function SessionScreen(props: {
     prompt: props.prompt.startsWith("!") ? props.prompt.slice(1) : props.prompt,
     width: promptWidth,
   });
-  const messagePaneHeight = Math.max(1, props.height - themePickerHeight - selectorHeight - promptHeight - footerHeight);
+  const messagePaneHeight = Math.max(1, props.height - themePickerHeight - selectorHeight - promptHeight - footerHeight - activityHeight);
   const transcriptChrome = props.height < 16 ? 6 : 3;
-  const transcriptVisibleLimit = Math.max(1, props.height - themePickerHeight - selectorHeight - promptHeight - footerHeight - transcriptChrome);
+  const transcriptVisibleLimit = Math.max(1, props.height - themePickerHeight - selectorHeight - promptHeight - footerHeight - activityHeight - transcriptChrome);
   return (
     <box
       width="100%"
@@ -2084,37 +2096,42 @@ function SessionScreen(props: {
       }}
     >
       <box height={messagePaneHeight} flexDirection="column" paddingX={3} paddingY={1}>
-        {props.view === "help" ? (
-          <HelpView commands={props.commands} theme={props.theme} showToolDetails={props.showToolDetails} />
-        ) : props.view === "status" ? (
-          <StatusView page={props.statusPage} feedback={props.statusClipboardFeedback} theme={props.theme} />
-        ) : props.view === "mcp" ? (
-          <McpManager state={props.mcpManager} runtime={props.runtime} theme={props.theme} />
-        ) : props.view === "agents" ? (
-          <AgentsView model={props.agentExperience} theme={props.theme} />
-        ) : props.view === "transcript" ? (
-          <TranscriptView
-            chatView={props.runtime.chatView}
-            localItems={props.localItems}
-            width={messageWidth}
-            visibleLimit={transcriptVisibleLimit}
-            scrollOffset={props.transcriptScrollOffset}
-            theme={props.theme}
-          />
-        ) : (
-          <MessageList
-            chatView={props.runtime.chatView}
-            localItems={props.localItems}
-            width={messageWidth}
-            scrollRef={props.messageScrollRef}
-            cwd={props.runtime.chatView.cwd ?? props.options.cwd}
-            onOpenFile={props.onOpenFile}
-            theme={props.theme}
-            showToolDetails={props.showToolDetails}
-            hideThinking={props.hideThinking}
-          />
-        )}
+        {/* Keep chat mounted under detail views so its scroll anchor survives Ctrl+T. */}
+        <MessageList
+          chatView={props.runtime.chatView}
+          localItems={props.localItems}
+          width={messageWidth}
+          scrollRef={props.messageScrollRef}
+          cwd={props.runtime.chatView.cwd ?? props.options.cwd}
+          onOpenFile={props.onOpenFile}
+          theme={props.theme}
+          showToolDetails={props.showToolDetails}
+          hideThinking
+        />
+        {props.view !== "chat" ? (
+          <box position="absolute" left={3} top={1} width={Math.max(1, props.width - 6)} height={Math.max(1, messagePaneHeight - 2)} flexDirection="column" backgroundColor={props.theme.colors.background}>
+            {props.view === "help" ? (
+              <HelpView commands={props.commands} theme={props.theme} showToolDetails={props.showToolDetails} />
+            ) : props.view === "status" ? (
+              <StatusView page={props.statusPage} feedback={props.statusClipboardFeedback} theme={props.theme} />
+            ) : props.view === "mcp" ? (
+              <McpManager state={props.mcpManager} runtime={props.runtime} theme={props.theme} />
+            ) : props.view === "agents" ? (
+              <AgentsView model={props.agentExperience} theme={props.theme} />
+            ) : props.view === "transcript" ? (
+              <TranscriptView
+                chatView={props.runtime.chatView}
+                localItems={props.localItems}
+                width={messageWidth}
+                visibleLimit={transcriptVisibleLimit}
+                scrollOffset={props.transcriptScrollOffset}
+                theme={props.theme}
+              />
+            ) : null}
+          </box>
+        ) : null}
       </box>
+      {activityHeight > 0 ? <ActivityStatus runtime={props.runtime} theme={props.theme} width={props.width} detailsOpen={props.view === "transcript"} /> : null}
       <box width="100%" alignItems="center" flexDirection="column">
         {props.themePicker ? <ThemePicker model={props.themePicker} theme={props.theme} /> : null}
         {modelPicker ? <ModelPicker model={modelPicker} theme={props.theme} /> : null}
@@ -2151,30 +2168,6 @@ function SessionScreen(props: {
       <StatusFooter options={props.options} agentExperience={props.agentExperience} chatView={props.runtime.chatView} canSubmit={props.runtime.canSubmit} width={props.width} theme={props.theme} showToolDetails={props.showToolDetails} transcriptActive={props.transcriptActive} />
     </box>
   );
-}
-
-function estimatedTranscriptLineCount(items: readonly ChatTranscriptItem[], localItems: readonly LocalTranscriptItem[], width: number): number {
-  const transcriptLineCount = buildTranscriptLines(items).reduce((count, line) => count + roughTextLineCount(line.text, width), 0);
-  const localLineCount = localItems.reduce((count, item) => count + roughTextLineCount(localTranscriptEstimateText(item), width), 0);
-  return transcriptLineCount + localLineCount;
-}
-
-function localTranscriptEstimateText(item: LocalTranscriptItem): string {
-  if (item.kind === "local") return item.bare ? item.text : `${item.level}: ${item.text}`;
-  const status = item.status === "running"
-    ? `running in ${item.cwd}`
-    : item.exitCode !== undefined
-      ? `exit ${item.exitCode ?? "signal"}`
-      : item.status;
-  return `! ${item.command}\n${item.output || "(no output)"}\n${status}`;
-}
-
-function roughTextLineCount(value: string, width: number): number {
-  const safeWidth = Math.max(8, width);
-  return value.replace(/\r\n/g, "\n").replace(/\r/g, "\n").split("\n").reduce((count, line) => {
-    const lineWidth = [...line].reduce((sum, char) => sum + charDisplayWidth(char), 0);
-    return count + Math.max(1, Math.ceil(lineWidth / safeWidth));
-  }, 0);
 }
 
 interface ThemePickerNavigation {
@@ -2937,7 +2930,7 @@ function HelpView(props: { commands: readonly TuiCommand[]; theme: TuiTheme; sho
       ))}
       <box height={1} />
       <text fg={props.theme.colors.text.muted} wrapMode="none" truncate>{"!cmd runs a local shell command without asking the model."}</text>
-      <text fg={props.theme.colors.text.muted} wrapMode="none" truncate>{`Esc closes views. Ctrl+C clears input; press again quickly to exit. Ctrl+P opens commands. Ctrl+O toggles tool details (${detailsText}). Ctrl+T opens transcript. Ctrl+V pastes. Ctrl+Shift+C copies.`}</text>
+      <text fg={props.theme.colors.text.muted} wrapMode="none" truncate>{`Esc closes views. Ctrl+C clears input; press again quickly to exit. Ctrl+P opens commands. Ctrl+O toggles tool details (${detailsText}). Ctrl+T opens thinking and tool details. Ctrl+V pastes. Ctrl+Shift+C copies.`}</text>
     </box>
   );
 }
@@ -2964,7 +2957,6 @@ interface StatusPageInput {
   options: StatusFooterOptions;
   agentExperience: AgentsViewModel;
   showToolDetails: boolean;
-  hideThinking: boolean;
   transcriptActive: boolean;
 }
 
@@ -3048,7 +3040,7 @@ function statusPageModel(input: StatusPageInput): StatusPageModel {
     { key: "status:endpoint", text: `endpoint: ${endpoint}`, tone: "text" },
     { key: "status:thinking", text: `thinking: ${input.options.reasoningConfigurable === false ? "unsupported" : input.options.reasoningLevel ?? "default"}`, tone: "text" },
     { key: "status:service-tier", text: `service tier: ${input.options.serviceTierConfigurable === false ? "unsupported" : input.options.serviceTier ?? "standard"}`, tone: "text" },
-    { key: "status:thinking-traces", text: `thinking traces: ${input.hideThinking ? "hidden" : "shown"}`, tone: "text" },
+    { key: "status:thinking-traces", text: "thinking traces: transcript (Ctrl+T)", tone: "text" },
     { key: "status:details", text: `details: ${input.showToolDetails ? "on" : "off"}`, tone: "text" },
     { key: "status:transcript", text: `transcript: ${input.transcriptActive ? "on" : "off"}`, tone: "text" },
     { key: "status:workspace", text: `workspace: ${input.runtime.chatView.cwd ?? input.options.cwd}`, tone: "text" },
@@ -3384,8 +3376,8 @@ async function applyCommandResult(
     await actions.setServiceTier(result.serviceTier);
     return;
   }
-  if (result.type === "set_hide_thinking") {
-    actions.setHideThinking(result.hidden);
+  if (result.type === "set_thinking_details") {
+    actions.setThinkingDetails(result.open);
     return;
   }
   if (result.type === "delegation_action") {
@@ -3983,18 +3975,7 @@ function currentFeedback(runtime: ChatRuntimeState): { status: string; message: 
     }
     return runtime.chatFeedback;
   }
-  if (runtime.chatView.status === "cancelling") return { status: "pending", message: "cancelling session" };
-  // The footer already owns this state. Avoid consuming an
-  // extra row (and never let a stale neutral acknowledgement replace the dock).
-  if (runtime.chatView.status === "waiting_for_approval") return undefined;
-  if (runtime.chatView.status === "running") {
-    const retry = runtime.chatView.retry;
-    if (retry) {
-      const delaySeconds = Math.max(1, Math.ceil(retry.delayMs / 1_000));
-      return { status: "pending", message: `retrying request · attempt ${retry.attempt} · ${delaySeconds}s` };
-    }
-    return { status: "pending", message: "session running" };
-  }
+  // Live execution status is rendered once, in the fixed activity row.
   return undefined;
 }
 
@@ -4019,7 +4000,7 @@ function clipboardCopySource(
   }
 
   if (view === "transcript") {
-    const transcript = buildTranscriptText(items).trimEnd();
+    const transcript = buildReadableTranscriptText(items).trimEnd();
     if (transcript.trim()) return { text: transcript, label: "transcript" };
   }
 

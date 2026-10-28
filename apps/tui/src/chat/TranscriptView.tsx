@@ -1,8 +1,9 @@
 import type { ChatSessionView, ChatTranscriptItem } from "@chili/sdk";
 import type { TuiTheme } from "../theme/index.js";
 import { chronologicalTranscriptEntries } from "./local-transcript.js";
-import { wrapTerminalText } from "./markdown.js";
-import { buildTranscriptLines, type TranscriptLineTone, type TranscriptSourceLine } from "./transcript.js";
+import { markdownToTerminalLines, wrapTerminalText } from "./markdown.js";
+import type { TranscriptLineTone, TranscriptSourceLine } from "./transcript.js";
+import { buildReadableTranscriptLines } from "./readable-transcript.js";
 import type { LocalTranscriptItem } from "./types.js";
 
 export function TranscriptView(props: {
@@ -24,8 +25,8 @@ export function TranscriptView(props: {
   const start = Math.max(0, end - bodyLimit);
   const lines = allLines.slice(start, end);
   const title = allLines.length > bodyLimit
-    ? `Transcript ${start + 1}-${end}/${allLines.length} PgUp/PgDn Shift+Up/Down Esc chat`
-    : "Transcript";
+    ? `Transcript · thinking & tools · ${start + 1}-${end}/${allLines.length} · PgUp/PgDn · Ctrl+T/Esc back`
+    : "Transcript · thinking & tools · Ctrl+T/Esc back";
 
   return (
     <box width="100%" height="100%" flexDirection="column">
@@ -39,13 +40,17 @@ export function TranscriptView(props: {
   );
 }
 
+export function transcriptViewLineCount(items: readonly ChatTranscriptItem[], localItems: readonly LocalTranscriptItem[], width: number, theme: TuiTheme): number {
+  return transcriptSourceLines(items, localItems).reduce((count, line) => count + wrapSourceLine(line, width, theme).length, 0);
+}
+
 function transcriptSourceLines(items: readonly ChatTranscriptItem[], localItems: readonly LocalTranscriptItem[]): TranscriptSourceLine[] {
-  if (localItems.length === 0) return buildTranscriptLines(items);
+  if (localItems.length === 0) return buildReadableTranscriptLines(items);
   const output: TranscriptSourceLine[] = [];
   let pendingChatItems: ChatTranscriptItem[] = [];
   const flushChatItems = () => {
     if (pendingChatItems.length === 0) return;
-    output.push(...buildTranscriptLines(pendingChatItems));
+    output.push(...buildReadableTranscriptLines(pendingChatItems));
     pendingChatItems = [];
   };
 
@@ -123,7 +128,8 @@ function TranscriptLine(props: { line: WrappedTranscriptLine }) {
 
 function wrapSourceLine(line: TranscriptSourceLine, width: number, theme: TuiTheme): WrappedTranscriptLine[] {
   const hangingIndent = continuationIndent(line.text);
-  return wrapTerminalText(line.text, {
+  const wrap = line.markdown ? markdownToTerminalLines : wrapTerminalText;
+  return wrap(line.text, {
     key: `transcript:${line.key}`,
     width,
     hangingIndent,

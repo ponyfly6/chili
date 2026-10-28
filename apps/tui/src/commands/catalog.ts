@@ -63,9 +63,9 @@ export function createTuiCommandRegistry(runtimeCatalog?: RuntimeCommandCatalog)
       },
     },
     "thinking.traces": {
-      complete: choiceCompletions("model", [["show", "Show thinking traces"], ["hide", "Hide thinking traces"]]),
+      complete: choiceCompletions("model", [["show", "Open thinking details (Ctrl+T)"], ["hide", "Return to chat"]]),
       run: (_context, input) => input.raw === "show" || input.raw === "hide"
-        ? { type: "set_hide_thinking", hidden: input.raw === "hide" }
+        ? { type: "set_thinking_details", open: input.raw === "show" }
         : localError(`Unknown trace visibility: ${input.raw}`),
     },
     session: { run: () => ({ type: "open_resume_picker" }) },

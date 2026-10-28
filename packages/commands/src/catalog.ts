@@ -117,7 +117,7 @@ const BUILTIN_COMMAND_SPECS: readonly BuiltinCommandSpec[] = [
       argumentHint: "<off|minimal|low|medium|high|xhigh|max|ultra>",
       selectionMode: "complete",
     }),
-    leaf("thinking.traces", "traces", "Thinking traces", "Show or hide reasoning traces", "model", {
+    leaf("thinking.traces", "traces", "Thinking traces", "Open thinking details or return to chat", "model", {
       argumentMode: "required",
       argumentHint: "<show|hide>",
       selectionMode: "complete",
