@@ -205,6 +205,7 @@ try {
 
     logStep("launch 2/4: reload the conversation and exercise automatic review, input, rename, search, archive, and delete");
     currentLaunch = await launchDesktop("conversation-recovery", "fake");
+    assert.equal(await currentLaunch.app.evaluate(({ nativeTheme }) => nativeTheme.themeSource), "light");
     await assertDesktopAppearanceRestored(currentLaunch.page);
     await waitForTaskTitle(currentLaunch.page, CONVERSATION_TITLE);
     await assertConversationAndSettings(currentLaunch.page);

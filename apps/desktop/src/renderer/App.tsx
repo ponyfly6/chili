@@ -119,7 +119,7 @@ type ConversationPanel = "progress" | "files" | "changes";
 
 export function App({ transport: hostTransport }: { transport: ControlTransport }) {
   const buildInfo = getDesktopBuildInfo();
-  const { theme, changeTheme, saveFailed: themeSaveFailed, saving: themeSaving } = useDesktopTheme();
+  const { appearance, changeAppearance, saveFailed: themeSaveFailed, saving: themeSaving } = useDesktopTheme();
   const [settingsPage, setSettingsPage] = useState<SettingsPage>("general");
   const [commandsOpen, setCommandsOpen] = useState(false);
   const [commandIndex, setCommandIndex] = useState(0);
@@ -1506,7 +1506,7 @@ export function App({ transport: hostTransport }: { transport: ControlTransport 
 
       {settingsOpen ? <ModalFrame labelId="desktop-settings-title" className="desktop-settings-dialog" onClose={() => setSettingsOpen(false)} closeDisabled={working || themeSaving || preferencesSaving}>
         <DesktopSettings page={settingsPage} onPage={setSettingsPage} project={projectLabel} session={selectedId} config={sessionConfig}
-          models={models} disabled={runtimeActionsDisabled} busy={working} error={error} theme={theme} onTheme={changeTheme}
+          models={models} disabled={runtimeActionsDisabled} busy={working} error={error} appearance={appearance} onAppearance={changeAppearance}
           themeSaveFailed={themeSaveFailed} themeSaving={themeSaving || preferencesSaving} preferences={preferences} onPreferences={savePreferences} preferenceSaveFailed={preferenceSaveFailed}
           onSave={(values, section) => void saveSessionSettings(values, section)} onReloadMcp={() => void reloadMcp()}
           {...(transport.connectMcp && transport.disconnectMcp ? { onMcpConnection: (server: string, connect: boolean) => void changeMcpConnection(server, connect) } : {})}

@@ -99,10 +99,18 @@ describe("desktop IPC contracts", () => {
   test("validates appearance preferences and rejects arbitrary settings at the IPC boundary", () => {
     expect(parseDesktopRequest({ type: "appearance.get" })).toEqual({ type: "appearance.get" });
     for (const theme of ["system", "dark", "light"] as const) {
+      const appearance = { theme, palette: "mist", font: "system", textSize: "default" } as const;
       expect(parseDesktopRequest({ type: "appearance.set", theme })).toEqual({ type: "appearance.set", theme });
-      expect(parseDesktopResponse({ type: "appearance.get" }, { theme })).toEqual({ theme });
-      expect(parseDesktopResponse({ type: "appearance.set", theme }, { theme })).toEqual({ theme });
+      expect(parseDesktopResponse({ type: "appearance.get" }, appearance)).toEqual(appearance);
+      expect(parseDesktopResponse({ type: "appearance.set", theme }, appearance)).toEqual(appearance);
     }
+    expect(parseDesktopRequest({ type: "appearance.set", palette: "paper", font: "rounded", textSize: "large" }))
+      .toEqual({ type: "appearance.set", palette: "paper", font: "rounded", textSize: "large" });
+    for (const field of ["palette", "font", "textSize"]) {
+      expect(() => parseDesktopRequest({ type: "appearance.set", [field]: "unknown" })).toThrow();
+      expect(() => parseDesktopResponse({ type: "appearance.get" }, { theme: "light", palette: "mist", font: "system", textSize: "default", [field]: "unknown" })).toThrow();
+    }
+    expect(() => parseDesktopRequest({ type: "appearance.set" })).toThrow();
     expect(() => parseDesktopRequest({ type: "appearance.set", theme: "unknown" })).toThrow();
     expect(() => parseDesktopRequest({ type: "appearance.set", theme: "light", path: "/tmp/settings" })).toThrow();
     expect(() => parseDesktopResponse({ type: "appearance.get" }, { theme: "unknown" })).toThrow();

@@ -1,25 +1,33 @@
 import { useLayoutEffect, useRef, useState } from "react";
 import {
-  applyDesktopTheme,
-  parseDesktopTheme,
-  type DesktopTheme,
+  applyDesktopAppearance,
+  parseDesktopAppearance,
+  type DesktopAppearance,
 } from "./theme.js";
 
 export function useDesktopTheme() {
-  const [theme, setTheme] = useState(() => parseDesktopTheme(document.documentElement.getAttribute("data-theme")));
+  const [appearance, setAppearance] = useState(() => parseDesktopAppearance({
+    theme: document.documentElement.dataset.theme,
+    palette: document.documentElement.dataset.palette,
+    font: document.documentElement.dataset.font,
+    textSize: document.documentElement.dataset.textSize,
+  }));
+  const latest = useRef(appearance);
   const [saveFailed, setSaveFailed] = useState(false);
   const [saving, setSaving] = useState(false);
   const revision = useRef(0);
 
-  useLayoutEffect(() => applyDesktopTheme(theme), [theme]);
+  useLayoutEffect(() => applyDesktopAppearance(appearance), [appearance]);
 
-  const changeTheme = async (next: DesktopTheme) => {
+  const changeAppearance = async (patch: Partial<DesktopAppearance>) => {
     const currentRevision = ++revision.current;
-    setTheme(next);
+    const next = { ...latest.current, ...patch };
+    latest.current = next;
+    setAppearance(next);
     setSaving(true);
     setSaveFailed(false);
     try {
-      await window.chiliDesktop.invoke({ type: "appearance.set", theme: next });
+      await window.chiliDesktop.invoke({ type: "appearance.set", ...next });
     } catch {
       if (currentRevision === revision.current) setSaveFailed(true);
     } finally {
@@ -27,5 +35,5 @@ export function useDesktopTheme() {
     }
   };
 
-  return { theme, changeTheme, saveFailed, saving };
+  return { appearance, changeAppearance, saveFailed, saving };
 }

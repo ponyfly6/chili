@@ -1,7 +1,8 @@
 import { useState, type ReactNode } from "react";
 import type { DelegationPolicy, RuntimeModelDescriptor, RuntimePermissionProfileId } from "@chili/protocol";
 import type { DesktopSessionConfig } from "../shared/contracts.js";
-import type { DesktopTheme } from "./theme.js";
+import type { DesktopAppearance } from "./theme.js";
+import { AppearanceControls } from "./AppearanceControls.js";
 import { RemoteControlPanel } from "./RemoteControlPanel.js";
 import { McpConnectionList } from "./McpConnectionList.js";
 import { ModelPicker } from "./ModelPicker.js";
@@ -20,13 +21,13 @@ export interface SessionSettingsValues extends SessionModelSettingsDraft {
 }
 
 export function DesktopSettings({ page, onPage, project, session, config, models, disabled, busy, error,
-  theme, onTheme, themeSaveFailed, themeSaving, preferences, onPreferences, preferenceSaveFailed,
+  appearance, onAppearance, themeSaveFailed, themeSaving, preferences, onPreferences, preferenceSaveFailed,
   onSave, onReloadMcp, onMcpConnection, onPrompt, onClose, onNewSession,
 }: {
   page: SettingsPage; onPage: (page: SettingsPage) => void; project: string; session: string | undefined;
   config: DesktopSessionConfig | undefined; models: readonly RuntimeModelDescriptor[]; disabled: boolean; error: string | undefined;
   busy: boolean;
-  theme: DesktopTheme; onTheme: (theme: DesktopTheme) => void; themeSaveFailed: boolean; themeSaving: boolean;
+  appearance: DesktopAppearance; onAppearance: (patch: Partial<DesktopAppearance>) => void; themeSaveFailed: boolean; themeSaving: boolean;
   preferences: ReadingPreferences; onPreferences: (value: ReadingPreferences) => void; preferenceSaveFailed: boolean;
   onSave: (values: SessionSettingsValues, section: "models" | "permissions") => void; onReloadMcp: () => void;
   onMcpConnection?: (server: string, connect: boolean) => void;
@@ -47,10 +48,8 @@ export function DesktopSettings({ page, onPage, project, session, config, models
         {error ? <p className="field-error" role="alert">{error}</p> : null}
         {page === "general" ? <>
           <SettingsSection title="外观" scope="整个客户端">
-            <label className="settings-row"><span>颜色主题</span><select aria-label="颜色主题" value={theme} onChange={(event) => onTheme(event.target.value as DesktopTheme)}>
-              <option value="system">跟随系统</option><option value="light">浅色</option><option value="dark">深色</option>
-            </select></label>
-            {themeSaveFailed ? <p role="alert" className="field-error">外观已应用，但保存失败。<button className="text-button" onClick={() => onTheme(theme)}>重试</button></p> : null}
+            <AppearanceControls value={appearance} onChange={onAppearance} />
+            {themeSaveFailed ? <p role="alert" className="field-error">外观已应用，但保存失败。<button className="text-button" onClick={() => onAppearance(appearance)}>重试保存</button></p> : null}
           </SettingsSection>
           <SettingsSection title="阅读" scope="整个客户端">
             <label className="settings-row"><span>默认展开工作过程<small>查看 Chili 做了哪些步骤。</small></span><input type="checkbox" checked={preferences.expandWork} onChange={(event) => onPreferences({ ...preferences, expandWork: event.target.checked })} /></label>

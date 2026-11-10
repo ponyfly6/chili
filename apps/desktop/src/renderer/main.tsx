@@ -2,18 +2,18 @@ import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 import { App } from "./App.js";
 import { createElectronTransport } from "./electron-transport.js";
-import { applyDesktopTheme } from "./theme.js";
+import { applyDesktopAppearance } from "./theme.js";
 import "./styles.css";
 import "./conversation-design.css";
 import "./work-presentation.css";
 import "./desktop-workspace.css";
+import "./appearance.css";
 
 const root = document.getElementById("root");
 if (!root) throw new Error("Missing Chili desktop root");
 
 async function start(): Promise<void> {
-  const { theme } = await window.chiliDesktop.invoke({ type: "appearance.get" });
-  applyDesktopTheme(theme);
+  applyDesktopAppearance(await window.chiliDesktop.invoke({ type: "appearance.get" }));
 }
 
 void start().catch(() => undefined).finally(() => {

@@ -103,7 +103,7 @@ async function bootstrap(): Promise<void> {
   if (!bootstrapLifecycle.canContinue()) return;
 
   const appearanceSettings = new DesktopAppearanceSettings(resolve(app.getPath("userData"), "appearance-settings.json"));
-  nativeTheme.themeSource = await appearanceSettings.initialize();
+  nativeTheme.themeSource = (await appearanceSettings.initialize()).theme;
   const readingSettings = new DesktopReadingSettings(resolve(app.getPath("userData"), "reading-settings.json"));
   await readingSettings.initialize();
   if (!bootstrapLifecycle.canContinue()) return;
@@ -189,11 +189,11 @@ async function bootstrap(): Promise<void> {
     async invoke(request) {
       if (request.type === "reading.get") return parseDesktopResponse(request, await readingSettings.get());
       if (request.type === "reading.set") return parseDesktopResponse(request, await readingSettings.set({ expandWork: request.expandWork, autoOpenResults: request.autoOpenResults }));
-      if (request.type === "appearance.get") return parseDesktopResponse(request, { theme: await appearanceSettings.getTheme() });
+      if (request.type === "appearance.get") return parseDesktopResponse(request, await appearanceSettings.get());
       if (request.type === "appearance.set") {
-        const theme = await appearanceSettings.setTheme(request.theme);
-        nativeTheme.themeSource = theme;
-        return parseDesktopResponse(request, { theme });
+        const appearance = await appearanceSettings.set(request);
+        nativeTheme.themeSource = appearance.theme;
+        return parseDesktopResponse(request, appearance);
       }
       return desktopProjects.invoke(request);
     },

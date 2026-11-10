@@ -1,5 +1,5 @@
 import type { ReadingPreferences } from "./reading-preferences.js";
-import type { DesktopTheme } from "./appearance.js";
+import { DESKTOP_FONTS, DESKTOP_PALETTES, DESKTOP_TEXT_SIZES, type DesktopAppearance } from "./appearance.js";
 import { isResultPreviewUrl, MAX_RESULT_IMAGE_BYTES, MAX_RESULT_TEXT_BYTES, resultFileType, type DesktopResultRead } from "./result-preview.js";
 import {
   parseRuntimeAgentProgress, parseConversationPage, parseHistoryMessage, parseHistoryContent, parseHistoryToolPage,
@@ -186,7 +186,7 @@ type DesktopOperation =
   | { type: "reading.get" }
   | ({ type: "reading.set" } & ReadingPreferences)
   | { type: "appearance.get" }
-  | { type: "appearance.set"; theme: DesktopTheme }
+  | ({ type: "appearance.set" } & Partial<DesktopAppearance>)
   | { type: "app.state" }
   | { type: "workspace.select" }
   | { type: "workspace.activate"; id: string }
@@ -232,8 +232,8 @@ export interface DesktopResponseMap {
   "conversation.tools": HistoryToolPage;
   "reading.get": ReadingPreferences;
   "reading.set": ReadingPreferences;
-  "appearance.get": { theme: DesktopTheme };
-  "appearance.set": { theme: DesktopTheme };
+  "appearance.get": DesktopAppearance;
+  "appearance.set": DesktopAppearance;
   "app.state": DesktopState;
   "workspace.select": DesktopState;
   "workspace.activate": DesktopState;
@@ -324,7 +324,13 @@ function parseDesktopOperation(value: unknown): DesktopOperation {
   }
   if (type === "appearance.get") return { type };
   if (type === "appearance.set") {
-    return { type, theme: requireEnum(record.theme, ["system", "dark", "light"], "theme") as DesktopTheme };
+    const patch: Partial<DesktopAppearance> = {};
+    if (record.theme !== undefined) patch.theme = requireEnum(record.theme, ["system", "dark", "light"], "theme") as DesktopAppearance["theme"];
+    if (record.palette !== undefined) patch.palette = requireEnum(record.palette, DESKTOP_PALETTES, "palette") as DesktopAppearance["palette"];
+    if (record.font !== undefined) patch.font = requireEnum(record.font, DESKTOP_FONTS, "font") as DesktopAppearance["font"];
+    if (record.textSize !== undefined) patch.textSize = requireEnum(record.textSize, DESKTOP_TEXT_SIZES, "textSize") as DesktopAppearance["textSize"];
+    if (!Object.keys(patch).length) throw new TypeError("Appearance update must include a preference");
+    return { type, ...patch };
   }
   if (type === "app.state" || type === "workspace.select" || type === "permissions.get") {
     return { type };
@@ -623,8 +629,13 @@ export function parseDesktopResponse<Request extends DesktopRequest>(
     response = { expandWork: requireBoolean(record.expandWork, "expandWork"), autoOpenResults: requireBoolean(record.autoOpenResults, "autoOpenResults") };
   } else if (request.type === "appearance.get" || request.type === "appearance.set") {
     const record = requireRecord(value, "appearance response");
-    assertOnlyKeys(record, ["theme"]);
-    response = { theme: requireEnum(record.theme, ["system", "dark", "light"], "theme") };
+    assertOnlyKeys(record, ["theme", "palette", "font", "textSize"]);
+    response = {
+      theme: requireEnum(record.theme, ["system", "dark", "light"], "theme"),
+      palette: requireEnum(record.palette, DESKTOP_PALETTES, "palette"),
+      font: requireEnum(record.font, DESKTOP_FONTS, "font"),
+      textSize: requireEnum(record.textSize, DESKTOP_TEXT_SIZES, "textSize"),
+    };
   } else if (request.type === "app.state" || request.type === "workspace.select" || request.type === "workspace.activate") {
     response = parseDesktopState(value);
   } else if (request.type === "sessions.list") {
@@ -1172,7 +1183,7 @@ function requestKeys(type: string): readonly string[] {
   if (type === "reading.set") return ["type", "expandWork", "autoOpenResults"];
   if (type === "result.read") return ["type", "path"];
   if (type === "appearance.get") return ["type"];
-  if (type === "appearance.set") return ["type", "theme"];
+  if (type === "appearance.set") return ["type", "theme", "palette", "font", "textSize"];
   if (type === "app.state" || type === "workspace.select" || type === "permissions.get") return ["type"];
   if (type === "sessions.list") return ["type", "query", "status"];
   if (type === "sessions.create") {

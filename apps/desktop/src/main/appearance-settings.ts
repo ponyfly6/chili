@@ -1,43 +1,43 @@
 import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
 import { randomUUID } from "node:crypto";
-import { parseDesktopTheme, type DesktopTheme } from "../shared/appearance.js";
+import { DEFAULT_DESKTOP_APPEARANCE, parseDesktopAppearance, type DesktopAppearance } from "../shared/appearance.js";
 
 export class DesktopAppearanceSettings {
-  private theme: DesktopTheme = "system";
+  private appearance: DesktopAppearance = { ...DEFAULT_DESKTOP_APPEARANCE };
   private pending: Promise<void> = Promise.resolve();
 
   constructor(private readonly settingsPath: string) {}
 
-  async initialize(): Promise<DesktopTheme> {
+  async initialize(): Promise<DesktopAppearance> {
     try {
       const saved: unknown = JSON.parse(await readFile(this.settingsPath, "utf8"));
-      this.theme = saved && typeof saved === "object" && "theme" in saved
-        ? parseDesktopTheme(saved.theme)
-        : "system";
+      this.appearance = parseDesktopAppearance(saved);
     } catch {
-      this.theme = "system";
+      this.appearance = { ...DEFAULT_DESKTOP_APPEARANCE };
     }
-    return this.theme;
+    return { ...this.appearance };
   }
 
-  async getTheme(): Promise<DesktopTheme> {
+  async get(): Promise<DesktopAppearance> {
     await this.pending;
-    return this.theme;
+    return { ...this.appearance };
   }
 
-  setTheme(theme: DesktopTheme): Promise<DesktopTheme> {
+  set(patch: Partial<DesktopAppearance>): Promise<DesktopAppearance> {
+    const captured = { ...patch };
     const operation = this.pending.then(async () => {
+      const appearance = parseDesktopAppearance({ ...this.appearance, ...captured });
       const temporary = `${this.settingsPath}.${randomUUID()}.tmp`;
       await mkdir(dirname(this.settingsPath), { recursive: true });
       try {
-        await writeFile(temporary, `${JSON.stringify({ theme })}\n`, { mode: 0o600 });
+        await writeFile(temporary, `${JSON.stringify(appearance)}\n`, { mode: 0o600 });
         await rename(temporary, this.settingsPath);
-        this.theme = theme;
+        this.appearance = appearance;
       } finally {
         await rm(temporary, { force: true });
       }
-      return theme;
+      return { ...appearance };
     });
     this.pending = operation.then(() => undefined, () => undefined);
     return operation;
