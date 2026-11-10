@@ -1,4 +1,5 @@
 import { openAdvancedTaskDialog, openPhoneSettings } from "./conversation-design.js";
+import { chooseDesktopModel, deepseekFixtureModel } from "./model-picker.js";
 import assert from "node:assert/strict";
 import { cp, mkdir, readFile, stat, writeFile } from "node:fs/promises";
 import { createHash, X509Certificate } from "node:crypto";
@@ -559,13 +560,7 @@ async function createDesktopTask(page: Page, title: string, text: string): Promi
   const dialog = await openAdvancedTaskDialog(page);
   await dialog.getByLabel("Task title", { exact: true }).fill(title);
   await dialog.getByLabel("What should Chili accomplish?", { exact: true }).fill(text);
-  const model = dialog.getByLabel("Model", { exact: true });
-  const options = await model.locator("option").evaluateAll((nodes) => nodes.map((node) => ({
-    label: node.textContent ?? "", value: (node as HTMLOptionElement).value,
-  })));
-  const selected = options.find((option) => /^DeepSeek V4 Pro\b/iu.test(option.label));
-  assert.ok(selected);
-  await model.selectOption(selected.value);
+  await chooseDesktopModel(dialog.getByLabel("Model", { exact: true }), deepseekFixtureModel);
   await dialog.getByRole("button", { name: "Create & run", exact: true }).click();
   await dialog.waitFor({ state: "hidden" });
   await page.getByRole("heading", { name: title, exact: true }).waitFor();

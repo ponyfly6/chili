@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import { openAdvancedTaskDialog, openDesktopSettings, assertConversationDesign } from "./conversation-design.js";
+import { assertCompositionEscape, assertModelPicker, chooseDesktopModel, deepseekFixtureModel } from "./model-picker.js";
 import type { ChiliDesktopApi } from "../src/shared/contracts.js";
 import assert from "node:assert/strict";
 import { spawn, type ChildProcess } from "node:child_process";
@@ -227,7 +228,7 @@ try {
     await waitForProviderAbort(SLOW_STEER_PROMPT, 1);
 
     logStep("launch 4/4: recover the input, supplement without interruption, stop/resume and native widths");
-    currentLaunch = await launchDesktop("stream-recovery", "deepseek");
+    currentLaunch = await launchDesktop("stream-recovery", "deepseek", true);
     await recoverSlowInputThroughUi(currentLaunch.page, interruptedInputId);
     await steerSlowTurnThroughUi(currentLaunch.page);
     await submitSlowInputThroughUi(currentLaunch.page);
@@ -235,6 +236,9 @@ try {
     await resumeStoppedTaskThroughUi(currentLaunch.page);
     await stopSlowTurnThroughUi(currentLaunch.page);
     await sendRecoveryFollowUpThroughUi(currentLaunch.page);
+    const modelSettings = await openDesktopSettings(currentLaunch.page);
+    await modelSettings.getByRole("button", { name: "模型与账号", exact: true }).click();
+    await assertModelPicker(currentLaunch.page, modelSettings, artifacts);
     await assertProjectsRestored(currentLaunch.page);
     await assertNativeResponsiveWidths(currentLaunch);
     await assertTimelineFollowStream(currentLaunch.page, provider.timeline, artifacts);
@@ -338,6 +342,7 @@ interface FixtureProvider {
 async function launchDesktop(
   name: string,
   model: "fake" | "deepseek",
+  enableSameNameProviders = false,
 ): Promise<DesktopLaunch> {
   const env = desktopLaunchEnvironment({
     rendererUrl: new URL("renderer/index.html", provider.url).href,
@@ -353,7 +358,11 @@ async function launchDesktop(
   const app = await electron.launch({
     args: [desktopRoot],
     cwd: repositoryRoot,
-    env,
+    env: enableSameNameProviders ? {
+      ...env,
+      OPENAI_API_KEY: LOCAL_API_KEY, OPENAI_BASE_URL: provider.url.href,
+      CODEX_API_KEY: LOCAL_API_KEY, CODEX_API_BASE_URL: provider.url.href,
+    } : env,
     timeout: ACTION_TIMEOUT_MS,
     tracesDir: artifacts,
   });
@@ -609,6 +618,7 @@ async function assertConversationAndSettings(page: Page): Promise<void> {
   const defaultReviewInstructions = await reviewInstructions.inputValue();
   assert.ok(defaultReviewInstructions.trim().length > 0, "Automatic review starts with default instructions");
   const customReviewInstructions = "Allow project changes and reject unrelated destructive actions.";
+  await assertCompositionEscape(reviewInstructions);
   await reviewInstructions.fill(customReviewInstructions);
   await settings.getByRole("button", { name: "保存设置", exact: true }).click();
   await settings.waitFor({ state: "hidden" });
@@ -750,10 +760,11 @@ async function renameSearchAndArchiveThroughUi(page: Page): Promise<void> {
 
 async function createSlowProviderTaskThroughUi(page: Page): Promise<string> {
   const dialog = await openNewTaskDialog(page);
+  await assertCompositionEscape(dialog.getByLabel("Task title", { exact: true }));
   await dialog.getByLabel("Task title", { exact: true }).fill(SLOW_TITLE);
   await dialog.getByLabel("What should Chili accomplish?", { exact: true }).fill(SLOW_STEER_PROMPT);
   await assertTaskConfigurationControls(dialog);
-  await chooseOption(dialog.getByLabel("Model", { exact: true }), /^DeepSeek V4 Pro\b/iu);
+  await chooseDesktopModel(dialog.getByLabel("Model", { exact: true }), deepseekFixtureModel);
   await chooseOption(dialog.getByLabel("Reasoning", { exact: true }), /^low$/iu);
   await chooseOption(dialog.getByLabel("Reasoning", { exact: true }), /^high\b/iu);
   await assertProviderDefaultServiceTier(dialog);
@@ -1022,7 +1033,7 @@ async function assertMultipleProjects(launch: DesktopLaunch): Promise<void> {
   const dialog = await openNewTaskDialog(page);
   await dialog.getByLabel("Task title", { exact: true }).fill(PROJECT_B_TITLE);
   await dialog.getByLabel("What should Chili accomplish?", { exact: true }).fill(PROJECT_B_PROMPT);
-  await chooseOption(dialog.getByLabel("Model", { exact: true }), /^DeepSeek V4 Pro\b/iu);
+  await chooseDesktopModel(dialog.getByLabel("Model", { exact: true }), deepseekFixtureModel);
   await dialog.getByRole("button", { name: "Create & run", exact: true }).click();
   await dialog.waitFor({ state: "hidden" });
   await waitForTaskTitle(page, PROJECT_B_TITLE);

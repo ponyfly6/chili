@@ -1,5 +1,10 @@
 export type MenuNavigationKey = "ArrowDown" | "ArrowUp" | "Home" | "End";
 
+// Chromium can report keyCode 229 on the keystroke that ends an IME composition.
+export function isCompositionKey(event: Pick<KeyboardEvent, "isComposing" | "keyCode">): boolean {
+  return event.isComposing || event.keyCode === 229;
+}
+
 export function trappedTabTarget(
   currentIndex: number,
   itemCount: number,

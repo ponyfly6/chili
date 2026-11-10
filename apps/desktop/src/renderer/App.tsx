@@ -2,6 +2,7 @@ import { useReadingPreferences } from "./useReadingPreferences.js";
 import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { DesktopSettings, type SessionSettingsValues } from "./DesktopSettings.js";
+import { ModelPicker } from "./ModelPicker.js";
 import { conversationTitle, matchingDesktopCommands,
   type DesktopCommand, type SettingsPage } from "./conversation-design.js";
 import { ProjectSidebar } from "./ProjectSidebar.js";
@@ -62,7 +63,7 @@ import {
   type SequencedProjectionFrame,
 } from "./resync-coordinator.js";
 import { createLatestRequestGate } from "./latest-request.js";
-import { isMenuNavigationKey, menuNavigationTarget, trappedTabTarget } from "./keyboard-navigation.js";
+import { isCompositionKey, isMenuNavigationKey, menuNavigationTarget, trappedTabTarget } from "./keyboard-navigation.js";
 import {
   sessionConfigAfterSelectionChange,
   sessionConfigResponseForSelection,
@@ -421,7 +422,7 @@ export function App({ transport: hostTransport }: { transport: ControlTransport 
 
   useEffect(() => {
     const dismiss = (event: KeyboardEvent) => {
-      if (event.key === "Escape" && settingsOpen && !working && !themeSaving && !preferencesSaving) { event.preventDefault(); setSettingsOpen(false); }
+      if (event.key === "Escape" && !isCompositionKey(event) && settingsOpen && !working && !themeSaving && !preferencesSaving) { event.preventDefault(); setSettingsOpen(false); }
     };
     window.addEventListener("keydown", dismiss);
     return () => window.removeEventListener("keydown", dismiss);
@@ -1395,7 +1396,7 @@ export function App({ transport: hostTransport }: { transport: ControlTransport 
                   event.target.style.height = `${Math.min(event.target.scrollHeight, 190)}px`;
                 }}
                 onKeyDown={(event) => {
-                  if (event.nativeEvent.isComposing || event.keyCode === 229) return;
+                  if (isCompositionKey(event.nativeEvent)) return;
                   if (commands.length && (event.key === "ArrowDown" || event.key === "ArrowUp")) {
                     event.preventDefault(); setCommandIndex((index) => (index + (event.key === "ArrowDown" ? 1 : -1) + commands.length) % commands.length); return;
                   }
@@ -1587,24 +1588,19 @@ function NewTaskDialog({
           <section className="form-section">
             <div className="form-section-heading"><span>2</span><div><h3>Runtime</h3><p>Choose how this task thinks, acts, and delegates.</p></div></div>
             <div className="form-grid">
-              <label className="field-label field-wide">
+              <div className="field-label field-wide">
                 <span>Model</span>
-                <select
-                  aria-label="Model"
+                <ModelPicker
+                  label="Model"
+                  models={models}
                   value={draft.modelKey}
                   disabled={disabled || choicesLoading || models.length === 0}
-                  onChange={(event) => onChange(reconcileNewTaskModel(draft, models, event.target.value))}
-                >
-                  {models.length === 0 ? <option value="">Runtime default</option> : null}
-                  {models.length > 0 && !models.some((model) => model.available !== false) ? <option value="">No available models</option> : null}
-                  {models.map((model) => (
-                    <option key={modelKey(model)} value={modelKey(model)} disabled={model.available === false}>
-                      {model.displayName ?? model.model} · {model.providerDisplayName ?? model.provider}{model.available === false ? " (unavailable)" : ""}
-                    </option>
-                  ))}
-                </select>
+                  placeholder={models.length ? "暂无可用模型" : "当前默认模型"}
+                  invalid={Boolean(validation.errors.model)}
+                  onChange={(key) => onChange(reconcileNewTaskModel(draft, models, key))}
+                />
                 {validation.errors.model ? <small className="field-error">{validation.errors.model}</small> : null}
-              </label>
+              </div>
               <label className="field-label">
                 <span>Reasoning</span>
                 <select aria-label="Reasoning" value={draft.reasoningLevel} disabled={disabled || choicesLoading || reasoningLevels.length === 0} onChange={(event) => onChange({ ...draft, reasoningLevel: event.target.value as ReasoningSelection })}>
@@ -1841,7 +1837,7 @@ function canRestoreFocus(element: HTMLElement): boolean {
 function useDialogEscape(close: () => void, disabled: boolean): void {
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent): void => {
-      if (event.key !== "Escape" || disabled) return;
+      if (event.key !== "Escape" || isCompositionKey(event) || disabled) return;
       event.preventDefault();
       close();
     };

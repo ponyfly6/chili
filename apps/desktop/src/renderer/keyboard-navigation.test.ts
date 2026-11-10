@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { isMenuNavigationKey, menuNavigationTarget, trappedTabTarget } from "./keyboard-navigation.js";
+import { isCompositionKey, isMenuNavigationKey, menuNavigationTarget, trappedTabTarget } from "./keyboard-navigation.js";
 
 describe("dialog focus wrapping", () => {
   test("wraps only at the focus boundary and recovers focus that escaped", () => {
@@ -30,4 +30,10 @@ describe("task menu keyboard navigation", () => {
     expect(isMenuNavigationKey("Escape")).toBe(false);
     expect(isMenuNavigationKey("Tab")).toBe(false);
   });
+});
+
+test("composition keys include the Chromium keyCode 229 fallback", () => {
+  expect(isCompositionKey({ isComposing: true, keyCode: 27 })).toBe(true);
+  expect(isCompositionKey({ isComposing: false, keyCode: 229 })).toBe(true);
+  expect(isCompositionKey({ isComposing: false, keyCode: 27 })).toBe(false);
 });

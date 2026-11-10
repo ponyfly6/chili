@@ -4,6 +4,7 @@ import type { DesktopSessionConfig } from "../shared/contracts.js";
 import type { DesktopTheme } from "./theme.js";
 import { RemoteControlPanel } from "./RemoteControlPanel.js";
 import { McpConnectionList } from "./McpConnectionList.js";
+import { ModelPicker } from "./ModelPicker.js";
 import { settingsPages, type ReadingPreferences, type SettingsPage } from "./conversation-design.js";
 import {
   availableReasoningLevels, availableServiceTiers, canSelectProviderDefault, createSessionModelSettingsDraft,
@@ -128,11 +129,10 @@ function SessionPreferencesForm({ section, config, models, disabled, onSave }: {
   const levelLabels: Record<string, string> = { none: "关闭", minimal: "最少", low: "较少", medium: "标准", high: "深入", xhigh: "更深入", max: "最高" };
   return <form onSubmit={(event) => { event.preventDefault(); if (valid && !disabled) onSave(values, section); }}>
     {section === "models" ? <SettingsSection title="当前会话" scope="从下一次回复开始生效">
-      <label className="settings-row"><span>模型</span><select aria-label="Task model" value={values.modelKey} disabled={disabled || !catalog.length} onChange={(event) => setValues((current) => ({ ...current, ...reconcileSessionModelSettingsModel(current, catalog, event.target.value) }))}>
-        {!catalog.length && !missingLocalModel ? <option value="">当前默认模型</option> : null}
-        {missingLocalModel ? <option value={modelKey(currentLocalModel)}>{currentLocalModel.model} · {currentLocalModel.provider}（本地配置）</option> : null}
-        {catalog.map((model) => <option key={modelKey(model)} value={modelKey(model)} disabled={model.available === false}>{model.displayName ?? model.model} · {model.providerDisplayName ?? model.provider}</option>)}
-      </select></label>
+      <div className="settings-row"><span>模型</span><ModelPicker label="Task model" models={catalog} value={values.modelKey}
+        disabled={disabled || !catalog.length} placeholder="当前默认模型"
+        fallback={missingLocalModel ? { key: modelKey(currentLocalModel), label: `${currentLocalModel.model} · ${currentLocalModel.provider}` } : undefined}
+        onChange={(key) => setValues((current) => ({ ...current, ...reconcileSessionModelSettingsModel(current, catalog, key) }))} /></div>
       <label className="settings-row"><span>思考深度<small>更深入的思考可能需要更多时间。</small></span><select aria-label="Task reasoning" value={values.reasoningLevel} disabled={disabled || !levels.length} onChange={(event) => setValues({ ...values, reasoningLevel: event.target.value as ReasoningSelection })}>
         <option value="" disabled={!canSelectProviderDefault(config.model.reasoningLevel)}>模型默认</option>{levels.map((level) => <option key={level} value={level}>{levelLabels[level] ?? level}</option>)}
       </select></label>
@@ -147,11 +147,10 @@ function SessionPreferencesForm({ section, config, models, disabled, onSave }: {
         <p className="settings-note">{values.permissionProfile === "full-access" ? "直接执行工具，不进行自动审查。" : "每次执行工具前，由独立模型根据当前任务和审查说明决定是否执行。"}</p>
         <p className="settings-note">保存为个人默认，并立即用于此目录的所有会话。其他已打开的目录在重启 Chili 后应用。</p>
         {values.permissionProfile === "auto-review" ? <>
-          <label className="settings-row"><span>审查模型<small>独立判断即将执行的操作。</small></span><select aria-label="审查模型" value={values.reviewerModelKey} disabled={disabled} onChange={(event) => setValues({ ...values, reviewerModelKey: event.target.value })}>
-            <option value="">使用默认模型</option>
-            {missingReviewerModel ? <option value={modelKey(reviewerModel)}>{reviewerModel.model} · {reviewerModel.provider}（本地配置）</option> : null}
-            {catalog.map((model) => <option key={modelKey(model)} value={modelKey(model)} disabled={model.available === false}>{model.displayName ?? model.model} · {model.providerDisplayName ?? model.provider}</option>)}
-          </select></label>
+          <div className="settings-row"><span>审查模型<small>独立判断即将执行的操作。</small></span><ModelPicker label="审查模型" models={catalog}
+            value={values.reviewerModelKey} disabled={disabled} defaultLabel="使用默认模型"
+            fallback={missingReviewerModel ? { key: modelKey(reviewerModel), label: `${reviewerModel.model} · ${reviewerModel.provider}` } : undefined}
+            onChange={(key) => setValues({ ...values, reviewerModelKey: key })} /></div>
           <label className="settings-review-instructions"><span>审查说明</span><textarea aria-label="审查说明" value={values.reviewInstructions} maxLength={32_000} rows={10} disabled={disabled} onChange={(event) => setValues({ ...values, reviewInstructions: event.target.value })} /></label>
           <div className="settings-row"><p className="settings-note">描述你希望放行或阻止的操作。每次审查都会参考这份说明。</p><button type="button" className="secondary" disabled={disabled} onClick={() => setValues({ ...values, reviewInstructions: config.permission.defaultReviewInstructions })}>恢复默认说明</button></div>
           {!values.reviewInstructions.trim() ? <p className="field-error">请填写审查说明，或恢复默认说明。</p> : null}

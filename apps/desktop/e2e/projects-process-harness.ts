@@ -1,4 +1,5 @@
 import { openAdvancedTaskDialog } from "./conversation-design.js";
+import { chooseDesktopModel, deepseekFixtureModel } from "./model-picker.js";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
@@ -242,7 +243,7 @@ async function createTask(page: Page, prompt: string): Promise<void> {
   await dialog.getByLabel("Task title", { exact: true }).fill(prompt);
   await dialog.getByLabel("What should Chili accomplish?", { exact: true }).fill(prompt);
   // This fixture serves one configured model; do not depend on dialog defaults.
-  await dialog.getByLabel("Model", { exact: true }).selectOption(JSON.stringify(["deepseek", "deepseek-v4-pro"]));
+  await chooseDesktopModel(dialog.getByLabel("Model", { exact: true }), deepseekFixtureModel);
   const permissions = dialog.getByLabel("Permission profile", { exact: true });
   const option = await permissions.locator("option").evaluateAll((options) => options.map((option) => ({ value: (option as HTMLOptionElement).value, text: option.textContent ?? "" })).find((option) => /^full access\b/iu.test(option.text))?.value);
   assert.ok(option);

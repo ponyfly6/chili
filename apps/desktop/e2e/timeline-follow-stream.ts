@@ -1,4 +1,5 @@
 import { openAdvancedTaskDialog } from "./conversation-design.js";
+import { chooseDesktopModel, deepseekFixtureModel } from "./model-picker.js";
 import assert from "node:assert/strict";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { join } from "node:path";
@@ -86,12 +87,7 @@ export async function assertTimelineFollowStream(page: Page, fixture: TimelineFo
   await dialog.waitFor();
   await dialog.getByLabel("Task title", { exact: true }).fill(TITLE);
   await dialog.getByLabel("What should Chili accomplish?", { exact: true }).fill(TIMELINE_FOLLOW_PROMPT);
-  const model = dialog.getByLabel("Model", { exact: true });
-  const deepseek = await model.locator("option").evaluateAll((nodes) => nodes
-    .map((node) => ({ value: (node as HTMLOptionElement).value, text: node.textContent ?? "" }))
-    .find((option) => /deepseek.*v4.*pro/iu.test(option.text)));
-  assert.ok(deepseek, "The local fixture must use the configured DeepSeek model");
-  await model.selectOption(deepseek.value);
+  await chooseDesktopModel(dialog.getByLabel("Model", { exact: true }), deepseekFixtureModel);
   await dialog.getByLabel("Permission profile", { exact: true }).selectOption("full-access");
   await dialog.getByLabel("Delegation", { exact: true }).selectOption("proactive");
   await dialog.getByRole("button", { name: "Create & run", exact: true }).click();

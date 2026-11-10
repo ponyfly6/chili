@@ -6,6 +6,7 @@ import { createServer as createPortProbe } from "node:net";
 import { isAbsolute, join } from "node:path";
 import { _electron as electron, firefox, type BrowserContext, type ElectronApplication, type Page } from "playwright-core";
 import { openAdvancedTaskDialog, openPhoneSettings } from "./conversation-design.js";
+import { chooseDesktopModel, deepseekFixtureModel } from "./model-picker.js";
 import { runCommand, trustTestAuthorityInProfile, waitUntil } from "./remote-control-fixtures.js";
 import { responsesFixtureReviewAction, responsesFixtureUserText, writeResponsesFixtureText, writeResponsesFixtureTool } from "./responses-fixture.js";
 import { refreshPhoneTask, selectPhoneTask } from "./phone-navigation.js";
@@ -243,10 +244,7 @@ async function createTask(): Promise<void> {
   const dialog = await openAdvancedTaskDialog(desktop!);
   await dialog.getByLabel("Task title", { exact: true }).fill(taskTitle);
   await dialog.getByLabel("What should Chili accomplish?", { exact: true }).fill(inputPrompt);
-  const model = dialog.getByLabel("Model", { exact: true });
-  const options = await model.locator("option").evaluateAll((nodes) => nodes.map((node) => ({ text: node.textContent, value: (node as HTMLOptionElement).value })));
-  const selected = options.find((option) => /^DeepSeek V4 Pro\b/iu.test(option.text ?? "")); assert.ok(selected);
-  await model.selectOption(selected.value);
+  await chooseDesktopModel(dialog.getByLabel("Model", { exact: true }), deepseekFixtureModel);
   await dialog.getByRole("button", { name: "Create & run", exact: true }).click();
   await dialog.waitFor({ state: "hidden" });
 }
