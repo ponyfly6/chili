@@ -5,5 +5,5 @@
 .delivery-card-content { min-width: 0; flex: 1; }
 .delivery-card-content strong { display: block; font-size: 13px; font-weight: 500; overflow-wrap: anywhere; }
 .delivery-card-description { display: block; margin-top: 5px; color: var(--text-secondary); font-size: 12px; line-height: 1.6; overflow-wrap: anywhere; }
-.delivery-card-type { display: block; margin-top: 7px; color: var(--muted); font-size: 10px; }
+.delivery-card-type { display: block; margin-top: 7px; color: var(--muted); font-size: 12px; }
 .delivery-card-open { flex: none; color: var(--muted); font-size: 16px; }

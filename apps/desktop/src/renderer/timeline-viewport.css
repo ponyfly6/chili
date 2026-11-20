@@ -37,7 +37,7 @@
   box-shadow: var(--shadow-panel);
   color: var(--text-secondary);
   font: inherit;
-  font-size: 11px;
+  font-size: 12px;
   cursor: pointer;
 }
 

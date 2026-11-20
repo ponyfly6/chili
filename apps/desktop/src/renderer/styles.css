@@ -122,7 +122,7 @@
   display: block;
   margin-top: 5px;
   color: var(--muted);
-  font-size: 10px;
+  font-size: 12px;
 }
 
 .theme-preview {
@@ -417,7 +417,7 @@ input:disabled {
   border-radius: 999px;
   color: var(--muted);
   background: light-dark(rgb(255 253 249 / 72%), rgb(24 24 22 / 72%));
-  font-size: 10px;
+  font-size: 12px;
   letter-spacing: 0.02em;
 }
 
@@ -647,7 +647,7 @@ input:disabled {
 kbd {
   color: var(--faint);
   font-family: ui-monospace, "SFMono-Regular", Menlo, monospace;
-  font-size: 9px;
+  font-size: 12px;
   font-weight: 500;
 }
 
@@ -691,14 +691,14 @@ kbd {
 .project-folder { color: var(--muted); font-size: 12px; }
 .project-name { display: grid; flex: 1; min-width: 0; gap: 4px; }
 .project-name strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; }
-.project-name small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); font-size: 9px; }
-.project-badge { min-width: 18px; padding: 2px 5px; border-radius: 5px; text-align: center; font-size: 10px; }
+.project-name small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); font-size: 12px; }
+.project-badge { min-width: 18px; padding: 2px 5px; border-radius: 5px; text-align: center; font-size: 12px; }
 .project-badge.running { color: var(--green); background: color-mix(in srgb, var(--green) 12%, transparent); }
 .project-badge.attention { color: var(--yellow); background: color-mix(in srgb, var(--yellow) 14%, transparent); }
 .project-task-preview { display: grid; gap: 2px; padding: 4px 6px 0 22px; }
-.project-task-preview button { overflow: hidden; padding: 7px 5px; border-radius: 5px; color: var(--text-secondary); background: transparent; font-size: 11px; text-align: left; text-overflow: ellipsis; white-space: nowrap; cursor: pointer; }
+.project-task-preview button { overflow: hidden; padding: 7px 5px; border-radius: 5px; color: var(--text-secondary); background: transparent; font-size: 12px; text-align: left; text-overflow: ellipsis; white-space: nowrap; cursor: pointer; }
 .project-task-preview button:hover { color: var(--text); background: var(--panel-hover); }
-.project-task-preview > span { padding: 5px; color: var(--muted); font-size: 10px; }
+.project-task-preview > span { padding: 5px; color: var(--muted); font-size: 12px; }
 
 .section-heading {
   display: flex;
@@ -710,7 +710,7 @@ kbd {
 
 .section-heading span {
   color: var(--faint);
-  font-size: 10px;
+  font-size: 12px;
 }
 
 .section-heading.compact {
@@ -720,7 +720,7 @@ kbd {
 .eyebrow {
   margin: 0;
   color: var(--muted);
-  font-size: 10px;
+  font-size: 12px;
   font-weight: 650;
   letter-spacing: 0.08em;
   text-transform: uppercase;
@@ -802,7 +802,7 @@ kbd {
 
 .session-meta {
   color: var(--faint);
-  font-size: 10px;
+  font-size: 12px;
 }
 
 .session-active-mark {
@@ -887,7 +887,7 @@ kbd {
 
 .workspace-copy span {
   color: var(--faint);
-  font-size: 9px;
+  font-size: 12px;
 }
 
 .workspace-card > .icon {
@@ -901,7 +901,7 @@ kbd {
   align-items: center;
   margin: 4px 8px 1px;
   color: var(--faint);
-  font-size: 9px;
+  font-size: 12px;
 }
 
 .mini-status {
@@ -949,7 +949,7 @@ kbd {
   overflow: hidden;
   margin: 5px 0 0;
   color: var(--faint);
-  font-size: 10px;
+  font-size: 12px;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
@@ -960,7 +960,7 @@ kbd {
   gap: 7px;
   align-items: center;
   color: var(--muted);
-  font-size: 9px;
+  font-size: 12px;
   font-weight: 580;
   letter-spacing: 0.06em;
   text-transform: uppercase;
@@ -1034,13 +1034,13 @@ kbd {
 
 .message > .message-content > header strong {
   color: var(--text-secondary);
-  font-size: 11px;
+  font-size: 12px;
   font-weight: 620;
 }
 
 .message time {
   color: var(--faint);
-  font-size: 9px;
+  font-size: 12px;
 }
 
 .message-assistant .message-content {
@@ -1181,7 +1181,7 @@ kbd {
   right: 10px;
   color: var(--faint);
   font-family: ui-monospace, "SFMono-Regular", Menlo, monospace;
-  font-size: 9px;
+  font-size: 12px;
   text-transform: lowercase;
 }
 
@@ -1232,7 +1232,7 @@ kbd {
 }
 
 .markdown-compact {
-  font-size: 11px;
+  font-size: 12px;
   line-height: 1.55;
 }
 
@@ -1257,7 +1257,7 @@ kbd {
 
 .message-body details summary {
   cursor: pointer;
-  font-size: 11px;
+  font-size: 12px;
 }
 
 pre {
@@ -1270,7 +1270,7 @@ pre {
   color: light-dark(var(--text-secondary), #c9c4ba);
   background: light-dark(#f4f0e9, #0e0e0d);
   font-family: ui-monospace, "SFMono-Regular", Menlo, monospace;
-  font-size: 11px;
+  font-size: 12px;
   line-height: 1.58;
   white-space: pre;
 }
@@ -1284,7 +1284,7 @@ pre {
 .summary-part {
   color: var(--muted);
   font-family: ui-monospace, "SFMono-Regular", Menlo, monospace;
-  font-size: 11px;
+  font-size: 12px;
 }
 
 .work-summary {
@@ -1301,7 +1301,7 @@ pre {
   border-radius: 6px;
   color: var(--faint);
   cursor: pointer;
-  font-size: 11px;
+  font-size: 12px;
   font-weight: 520;
   line-height: 1.4;
   list-style: none;
@@ -1363,7 +1363,7 @@ pre {
 
 .work-failure {
   color: color-mix(in srgb, var(--red) 72%, var(--faint));
-  font-size: 9px;
+  font-size: 12px;
 }
 
 .work-details {
@@ -1376,7 +1376,7 @@ pre {
 .work-note {
   margin: 6px 0;
   color: var(--muted);
-  font-size: 11px;
+  font-size: 12px;
   line-height: 1.55;
 }
 
@@ -1427,7 +1427,7 @@ pre {
   flex: 0 1 auto;
   overflow: hidden;
   color: var(--text-secondary);
-  font-size: 11px;
+  font-size: 12px;
   font-weight: 540;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -1438,7 +1438,7 @@ pre {
   overflow: hidden;
   color: var(--faint);
   font-family: ui-monospace, "SFMono-Regular", Menlo, monospace;
-  font-size: 9px;
+  font-size: 12px;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
@@ -1446,7 +1446,7 @@ pre {
 .work-tool-status {
   flex: none;
   color: var(--faint);
-  font-size: 9px;
+  font-size: 12px;
   font-weight: 560;
   letter-spacing: 0.025em;
 }
@@ -1479,7 +1479,7 @@ pre {
   align-items: center;
   color: var(--faint);
   cursor: pointer;
-  font-size: 10px;
+  font-size: 12px;
   list-style: none;
   transition: color 120ms ease;
 }
@@ -1582,7 +1582,7 @@ pre {
 .welcome-actions > span {
   max-width: 430px;
   color: var(--faint);
-  font-size: 9px;
+  font-size: 12px;
   line-height: 1.5;
 }
 
@@ -1611,7 +1611,7 @@ button.danger {
   padding: 6px 12px;
   border: 1px solid transparent;
   border-radius: 8px;
-  font-size: 11px;
+  font-size: 12px;
   font-weight: 600;
   cursor: pointer;
   transition: border-color 120ms ease, background 120ms ease, transform 120ms ease;
@@ -1690,7 +1690,7 @@ button.danger:hover:not(:disabled) {
   margin: 0;
   color: light-dark(var(--text-secondary), #aca392);
   font-family: ui-monospace, "SFMono-Regular", Menlo, monospace;
-  font-size: 10px;
+  font-size: 12px;
   line-height: 1.5;
 }
 
@@ -1717,7 +1717,7 @@ button.danger:hover:not(:disabled) {
 
 .input-card legend span {
   color: var(--yellow);
-  font-size: 9px;
+  font-size: 12px;
   letter-spacing: 0.07em;
   text-transform: uppercase;
 }
@@ -1751,7 +1751,7 @@ button.danger:hover:not(:disabled) {
 
 .choice span {
   color: var(--muted);
-  font-size: 10px;
+  font-size: 12px;
 }
 
 .input-card input {
@@ -1825,7 +1825,7 @@ button.danger:hover:not(:disabled) {
   min-width: 0;
   gap: 10px;
   color: var(--faint);
-  font-size: 9px;
+  font-size: 12px;
 }
 
 .composer-local {
@@ -1877,7 +1877,7 @@ button.danger:hover:not(:disabled) {
   padding: 0 10px;
   color: light-dark(#a04e35, #d79b89);
   background: var(--accent-soft);
-  font-size: 10px;
+  font-size: 12px;
   font-weight: 600;
 }
 
@@ -1949,7 +1949,7 @@ button.danger:hover:not(:disabled) {
   border-radius: 8px;
   color: light-dark(var(--yellow), #d4bc8c);
   background: color-mix(in srgb, var(--yellow) 5%, transparent);
-  font-size: 10px;
+  font-size: 12px;
   line-height: 1.5;
 }
 
@@ -1998,7 +1998,7 @@ button.danger:hover:not(:disabled) {
 
 .root-agent-card div span {
   color: var(--muted);
-  font-size: 10px;
+  font-size: 12px;
   text-transform: capitalize;
 }
 
@@ -2048,7 +2048,7 @@ button.danger:hover:not(:disabled) {
 .task-row strong {
   overflow: hidden;
   color: var(--text-secondary);
-  font-size: 11px;
+  font-size: 12px;
   font-weight: 570;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -2059,7 +2059,7 @@ button.danger:hover:not(:disabled) {
   overflow: hidden;
   color: var(--faint);
   font-family: ui-monospace, "SFMono-Regular", Menlo, monospace;
-  font-size: 9px;
+  font-size: 12px;
   line-height: 1.45;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -2069,7 +2069,7 @@ button.danger:hover:not(:disabled) {
   flex: 0 0 auto;
   color: light-dark(#a14a32, #b4644d);
   font-family: ui-monospace, "SFMono-Regular", Menlo, monospace;
-  font-size: 9px;
+  font-size: 12px;
 }
 
 .task-state {
@@ -2134,7 +2134,7 @@ button.danger:hover:not(:disabled) {
 .diff-toolbar span {
   overflow: hidden;
   color: var(--faint);
-  font-size: 9px;
+  font-size: 12px;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
@@ -2155,7 +2155,7 @@ button.danger:hover:not(:disabled) {
   color: var(--faint);
   background: transparent;
   cursor: pointer;
-  font-size: 9px;
+  font-size: 12px;
 }
 
 .segmented button.active {
@@ -2172,7 +2172,7 @@ button.danger:hover:not(:disabled) {
   border-radius: 9px;
   color: light-dark(var(--text-secondary), #bdb7ad);
   background: light-dark(#f4f0e9, #0d0d0c);
-  font-size: 10px;
+  font-size: 12px;
   line-height: 1.58;
   white-space: pre;
 }
@@ -2224,7 +2224,7 @@ button.danger:hover:not(:disabled) {
   outline: 0;
   color: var(--text-secondary);
   background: transparent;
-  font-size: 11px;
+  font-size: 12px;
 }
 
 .session-search input::placeholder {
@@ -2251,7 +2251,7 @@ button.danger:hover:not(:disabled) {
   color: var(--faint);
   background: transparent;
   cursor: pointer;
-  font-size: 9px;
+  font-size: 12px;
   white-space: nowrap;
 }
 
@@ -2330,7 +2330,7 @@ button.danger:hover:not(:disabled) {
   background: transparent;
   cursor: pointer;
   text-align: left;
-  font-size: 11px;
+  font-size: 12px;
 }
 
 .session-menu button:hover {
@@ -2344,7 +2344,7 @@ button.danger:hover:not(:disabled) {
 .session-menu p {
   margin: 3px 5px;
   color: var(--faint);
-  font-size: 9px;
+  font-size: 12px;
   line-height: 1.45;
 }
 
@@ -2394,7 +2394,7 @@ button.danger:hover:not(:disabled) {
   border-radius: 999px;
   color: var(--muted);
   background: light-dark(rgb(55 40 24 / 2%), rgb(255 255 255 / 2%));
-  font-size: 8px;
+  font-size: 12px;
   line-height: 1.35;
   text-transform: capitalize;
 }
@@ -2414,7 +2414,7 @@ button.danger:hover:not(:disabled) {
   border-bottom: 1px solid color-mix(in srgb, var(--blue) 15%, transparent);
   color: light-dark(var(--blue), #9bb7d0);
   background: color-mix(in srgb, var(--blue) 6%, transparent);
-  font-size: 10px;
+  font-size: 12px;
 }
 
 .read-only-banner .icon {
@@ -2427,7 +2427,7 @@ button.danger:hover:not(:disabled) {
   color: light-dark(#a04e35, #c88673);
   background: transparent;
   cursor: pointer;
-  font-size: 9px;
+  font-size: 12px;
   font-weight: 600;
 }
 
@@ -2443,7 +2443,7 @@ button.danger:hover:not(:disabled) {
 
 .compact-empty-action .empty-copy {
   margin: 0;
-  font-size: 10px;
+  font-size: 12px;
 }
 
 .compact-empty-action button {
@@ -2478,19 +2478,19 @@ button.danger:hover:not(:disabled) {
 
 .config-list dt {
   color: var(--faint);
-  font-size: 9px;
+  font-size: 12px;
 }
 
 .config-list dd {
   color: var(--text-secondary);
-  font-size: 9px;
+  font-size: 12px;
   text-align: right;
   text-transform: capitalize;
 }
 
 .config-list dd em {
   color: var(--yellow);
-  font-size: 7px;
+  font-size: 12px;
   font-style: normal;
   text-transform: uppercase;
 }
@@ -2501,7 +2501,7 @@ button.danger:hover:not(:disabled) {
   gap: 5px 8px;
   margin: 0 0 6px;
   color: var(--muted);
-  font-size: 9px;
+  font-size: 12px;
 }
 
 .mcp-summary strong {
@@ -2528,7 +2528,7 @@ button.danger:hover:not(:disabled) {
 .mcp-server strong {
   overflow: hidden;
   color: var(--text-secondary);
-  font-size: 9px;
+  font-size: 12px;
   font-weight: 560;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -2536,7 +2536,7 @@ button.danger:hover:not(:disabled) {
 
 .mcp-server > span:last-child {
   color: var(--faint);
-  font-size: 8px;
+  font-size: 12px;
   text-transform: capitalize;
 }
 
@@ -2600,7 +2600,7 @@ button.danger:hover:not(:disabled) {
 .modal-heading > div > p:last-child {
   margin: 7px 0 0;
   color: var(--muted);
-  font-size: 11px;
+  font-size: 12px;
   line-height: 1.5;
 }
 
@@ -2619,7 +2619,7 @@ button.danger:hover:not(:disabled) {
   align-items: center;
   gap: 6px;
   color: var(--faint);
-  font-size: 9px;
+  font-size: 12px;
 }
 
 .setup-flow b,
@@ -2632,7 +2632,7 @@ button.danger:hover:not(:disabled) {
   border-radius: 50%;
   color: light-dark(#a04e35, #d58f7a);
   background: var(--accent-soft);
-  font-size: 8px;
+  font-size: 12px;
 }
 
 .modal-scroll {
@@ -2667,7 +2667,7 @@ button.danger:hover:not(:disabled) {
 .form-section-heading p {
   margin: 4px 0 0;
   color: var(--faint);
-  font-size: 10px;
+  font-size: 12px;
 }
 
 .field-label {
@@ -2675,7 +2675,7 @@ button.danger:hover:not(:disabled) {
   min-width: 0;
   gap: 7px;
   color: var(--text-secondary);
-  font-size: 10px;
+  font-size: 12px;
   font-weight: 590;
 }
 
@@ -2692,7 +2692,7 @@ button.danger:hover:not(:disabled) {
 
 .field-label em {
   color: var(--faint);
-  font-size: 8px;
+  font-size: 12px;
   font-style: normal;
   font-weight: 500;
   text-transform: uppercase;
@@ -2740,7 +2740,7 @@ button.danger:hover:not(:disabled) {
 
 .field-label small {
   color: var(--faint);
-  font-size: 8px;
+  font-size: 12px;
   font-weight: 450;
   line-height: 1.5;
 }
@@ -2791,7 +2791,7 @@ button.danger:hover:not(:disabled) {
 
 .modal-actions > span {
   color: var(--faint);
-  font-size: 9px;
+  font-size: 12px;
 }
 
 .modal-actions > div {
@@ -2831,14 +2831,14 @@ button.danger:hover:not(:disabled) {
 .archive-warning p {
   margin: 0;
   color: var(--text-secondary);
-  font-size: 11px;
+  font-size: 12px;
   line-height: 1.55;
 }
 
 .archive-warning small {
   grid-column: 2;
   color: light-dark(var(--red), #df9a8d);
-  font-size: 9px;
+  font-size: 12px;
 }
 
 ::-webkit-scrollbar {

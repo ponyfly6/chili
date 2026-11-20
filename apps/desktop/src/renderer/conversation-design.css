@@ -45,7 +45,7 @@ button { cursor: pointer; }
 .new-task-button .icon { color: inherit; }
 .session-search { background: transparent; }
 .session-search input { font-size: 12px; }
-.directory-heading { display: flex; align-items: center; justify-content: space-between; margin: 22px 0 7px; padding-left: 9px; font-size: 11px; color: var(--muted); }
+.directory-heading { display: flex; align-items: center; justify-content: space-between; margin: 22px 0 7px; padding-left: 9px; font-size: 12px; color: var(--muted); }
 .directory-heading > div { display: flex; }
 .directory-heading .icon-button { width: 26px; height: 26px; }
 .directory-heading .icon { width: 14px; height: 14px; }
@@ -55,7 +55,7 @@ button { cursor: pointer; }
 .project-heading { flex: 1; min-width: 0; padding: 8px 6px; background: none; border: 0; }
 .project-heading:hover { background: var(--panel-hover); }
 .project-name strong { font-size: 12px; font-weight: 500; }
-.project-disclosure { display: flex; flex: none; align-items: center; justify-content: center; width: 22px; height: 28px; padding: 0; border-radius: 5px; background: none; color: var(--muted); font-size: 11px; }
+.project-disclosure { display: flex; flex: none; align-items: center; justify-content: center; width: 22px; height: 28px; padding: 0; border-radius: 5px; background: none; color: var(--muted); font-size: 12px; }
 .project-disclosure:hover { background: var(--panel-hover); color: var(--text); }
 .directory-new { width: 26px; height: 26px; font-size: 18px; }
 .project-task-preview { padding: 3px 5px 3px 23px; }
@@ -64,7 +64,7 @@ button { cursor: pointer; }
 .session-section > .section-heading { display: none; }
 .session-list { gap: 2px; }
 .session-list-controls { display: flex; flex-wrap: wrap; gap: 2px 8px; padding: 4px 0; }
-.session-list-more, .session-list-less { display: flex; align-items: center; gap: 7px; padding: 7px 9px; border-radius: 5px; background: none; color: var(--muted); font-size: 11px; text-align: left; }
+.session-list-more, .session-list-less { display: flex; align-items: center; gap: 7px; padding: 7px 9px; border-radius: 5px; background: none; color: var(--muted); font-size: 12px; text-align: left; }
 .session-list-more:hover, .session-list-less:hover { background: var(--panel-hover); color: var(--text); }
 .session-list-more span { font-size: 12px; }
 .session-entry .session-row { min-height: 34px; padding: 7px 10px; gap: 8px; border: 0; border-radius: 7px; background: transparent; }
@@ -84,7 +84,7 @@ button { cursor: pointer; }
 .sidebar-settings { display: flex; align-items: center; width: 100%; min-width: 0; min-height: 36px; gap: 8px; padding: 9px 8px; border-radius: 7px; color: var(--muted); background: none; font-size: 12px; white-space: nowrap; }
 .sidebar-settings:hover { color: var(--text); background: var(--panel-hover); }
 .sidebar-settings > svg { flex: none; }
-.sidebar-runtime-status { display: flex; align-items: center; min-width: 0; gap: 6px; margin-left: auto; color: var(--muted); font-size: 10px; }
+.sidebar-runtime-status { display: flex; align-items: center; min-width: 0; gap: 6px; margin-left: auto; color: var(--muted); font-size: 12px; }
 .sidebar-runtime-status > span:nth-child(2) { overflow: hidden; text-overflow: ellipsis; }
 .sidebar-runtime-status .mini-status { flex: none; }
 .workspace-picker .mini-status { width: 5px; height: 5px; box-shadow: none; }
@@ -117,9 +117,9 @@ button { cursor: pointer; }
 .conversation-examples button { padding: 8px 15px; border: 1px solid var(--line); border-radius: 999px; background: var(--panel-raised); color: var(--text-secondary); font-size: 13px; }
 .conversation-examples button:hover:not(:disabled) { border-color: var(--line-strong); color: var(--text); }
 .composer-command-menu { position: absolute; z-index: 8; left: 0; right: 0; bottom: calc(100% + 8px); max-height: min(330px, 45vh); overflow: auto; background: var(--panel-raised); padding: 8px; border: 1px solid var(--line); border-radius: 12px; box-shadow: var(--shadow-float); }
-.composer-command-menu p { margin: 4px 8px 8px; color: var(--muted); font-size: 11px; }
+.composer-command-menu p { margin: 4px 8px 8px; color: var(--muted); font-size: 12px; }
 .composer-command-menu button { display: flex; justify-content: space-between; align-items: center; width: 100%; gap: 16px; padding: 9px 10px; background: none; border-radius: 6px; font-size: 12px; text-align: left; }
-.composer-command-menu small { color: var(--muted); font-size: 11px; }
+.composer-command-menu small { color: var(--muted); font-size: 12px; }
 .composer-command-menu button[aria-selected="true"], .composer-command-menu button:hover { background: var(--panel-hover); }
 .primary { color: var(--on-strong); background: var(--strong); border: 1px solid transparent; box-shadow: none; }
 .primary:hover:not(:disabled) { background: var(--strong); opacity: .9; }
@@ -130,8 +130,8 @@ button { cursor: pointer; }
 .settings-nav > button { display: flex; align-items: center; gap: 10px; flex: none; padding: 10px 12px; border-radius: 7px; background: none; color: var(--muted); text-align: left; font-size: 12px; }
 .settings-nav > button > span { width: 17px; text-align: center; font-size: 17px; }
 .settings-nav > button[aria-pressed="true"] { background: var(--panel-active); color: var(--text); }
-.settings-directory { margin: auto 12px 0; padding-top: 25px; color: var(--muted); font-size: 10px; line-height: 1.8; }
-.settings-directory span { display: block; font-size: 11px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.settings-directory { margin: auto 12px 0; padding-top: 25px; color: var(--muted); font-size: 12px; line-height: 1.8; }
+.settings-directory span { display: block; font-size: 12px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .settings-main { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
 .settings-heading { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; flex: none; padding: 28px 28px 20px; }
 .settings-heading h3 { font-size: 19px; font-weight: 550; margin: 0 0 7px; }
@@ -141,20 +141,20 @@ button { cursor: pointer; }
 .settings-section { margin: 0 0 25px; }
 .settings-section > header { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; margin-bottom: 9px; padding-top: 8px; }
 .settings-section h4 { font-size: 12px; font-weight: 550; margin: 0; }
-.settings-section > header > span { color: var(--muted); font-size: 10px; text-align: right; }
+.settings-section > header > span { color: var(--muted); font-size: 12px; text-align: right; }
 .settings-row { display: flex; justify-content: space-between; align-items: center; gap: 18px; padding: 14px 0; border-bottom: 1px solid var(--line); font-size: 12px; }
 .settings-row > span:first-child { min-width: 0; }
-.settings-row small { display: block; color: var(--muted); line-height: 1.7; margin-top: 5px; font-size: 11px; overflow-wrap: anywhere; }
-.settings-row select { min-width: 100px; max-width: 58%; border: 1px solid var(--line); padding: 7px 9px; border-radius: 6px; font: inherit; font-size: 11px; color: var(--text); background: var(--panel-raised); }
+.settings-row small { display: block; color: var(--muted); line-height: 1.7; margin-top: 5px; font-size: 12px; overflow-wrap: anywhere; }
+.settings-row select { min-width: 100px; max-width: 58%; border: 1px solid var(--line); padding: 7px 9px; border-radius: 6px; font: inherit; font-size: 12px; color: var(--text); background: var(--panel-raised); }
 .settings-row input[type="checkbox"] { accent-color: var(--strong); width: 16px; height: 16px; flex: none; }
 .settings-row button { flex: none; }
 .settings-note, .settings-empty { font-size: 12px; line-height: 1.8; color: var(--muted); margin: 13px 0; }
 .settings-note + button { margin-top: 4px; }
-.settings-saved { color: var(--muted); font-size: 11px; margin-top: 26px; }
+.settings-saved { color: var(--muted); font-size: 12px; margin-top: 26px; }
 .settings-save { display: flex; justify-content: flex-end; margin: -8px 0 28px; }
 .settings-save button { padding: 8px 15px; font-size: 12px; border-radius: 7px; }
 .desktop-settings-dialog .primary { background: var(--strong); color: var(--on-strong); box-shadow: none; }
-.connection-label { flex: none; font-size: 11px; color: var(--muted); }
+.connection-label { flex: none; font-size: 12px; color: var(--muted); }
 .connection-label.available { color: var(--green); }
 .remote-panel.remote-panel-embedded { position: static; width: 100%; max-height: none; border: 0; border-radius: 0; box-shadow: none; background: none; }
 .remote-panel-embedded .remote-panel-scroll { padding: 0; overflow: visible; }
@@ -176,7 +176,7 @@ button { cursor: pointer; }
   .timeline { padding: 22px 20px; }
   .composer-wrap { width: calc(100% - 32px); }
   .conversation-examples { gap: 10px; }
-  .conversation-examples button { font-size: 11px; }
+  .conversation-examples button { font-size: 12px; }
   .desktop-settings-dialog { width: calc(100vw - 24px); height: calc(100dvh - 40px); max-height: calc(100dvh - 40px); grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr); }
   .settings-nav { flex-direction: row; overflow: auto; gap: 5px; padding: 12px; }
   .settings-nav h2, .settings-directory, .settings-nav > button > span { display: none; }
