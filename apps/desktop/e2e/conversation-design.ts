@@ -50,6 +50,7 @@ export async function assertConversationDesign(page: Page, artifacts: string): P
   assert.equal(await page.locator(".inspector").count(), 0);
   assert.equal(await page.getByRole("button", { name: /workbench/i }).count(), 0);
   await page.screenshot({ path: join(artifacts, "conversation-new.png") });
+  await page.locator(".workspace-picker").screenshot({ path: join(artifacts, "sidebar-settings.png") });
   const composer = page.getByLabel("Message composer", { exact: true });
   await composer.fill("hello conversation redesign");
   await composer.press("Shift+Enter");

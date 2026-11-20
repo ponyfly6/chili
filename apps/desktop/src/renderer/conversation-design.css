@@ -74,11 +74,13 @@ button { cursor: pointer; }
 .session-row.selected .session-title { color: var(--text); }
 .session-menu-button { right: 4px; width: 24px; height: 25px; }
 .session-menu { background: var(--panel-raised); }
-.workspace-picker { padding: 16px 7px 18px; border: 0; margin-top: auto; }
-.sidebar-settings { display: flex; align-items: center; width: 100%; gap: 9px; padding: 8px 0; color: var(--muted); background: none; font-size: 12px; }
-.sidebar-settings:hover { color: var(--text); }
-.sidebar-settings kbd { margin-left: auto; font: inherit; font-size: 10px; }
-.workspace-picker p { justify-content: flex-start; margin-top: 11px; gap: 7px; color: var(--muted); font-size: 11px; }
+.workspace-picker { padding: 8px 0 10px; border: 0; margin-top: auto; }
+.sidebar-settings { display: flex; align-items: center; width: 100%; min-width: 0; min-height: 36px; gap: 8px; padding: 9px 8px; border-radius: 7px; color: var(--muted); background: none; font-size: 12px; white-space: nowrap; }
+.sidebar-settings:hover { color: var(--text); background: var(--panel-hover); }
+.sidebar-settings > svg { flex: none; }
+.sidebar-runtime-status { display: flex; align-items: center; min-width: 0; gap: 6px; margin-left: auto; color: var(--muted); font-size: 10px; }
+.sidebar-runtime-status > span:nth-child(2) { overflow: hidden; text-overflow: ellipsis; }
+.sidebar-runtime-status .mini-status { flex: none; }
 .workspace-picker .mini-status { width: 5px; height: 5px; box-shadow: none; }
 .conversation { background: var(--canvas); }
 .conversation-heading { min-height: 46px; padding: 7px 28px; border: 0; background: none; }

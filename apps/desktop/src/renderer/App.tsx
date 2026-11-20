@@ -1297,8 +1297,10 @@ export function App({ transport: hostTransport }: { transport: ControlTransport 
           </section>}
           </ProjectSidebar>
           <footer className="workspace-picker">
-            <button className="sidebar-settings" aria-label="打开设置" onClick={() => openSettings()}><Icon name="settings" /><span>设置</span><kbd>⌘ ,</kbd></button>
-            <p title="Local runtime status"><span className={`mini-status phase-${desktop.sidecar.phase}`} /><span>{healthy ? "本机工作空间" : desktop.sidecar.phase === "starting" || desktop.sidecar.phase === "recovering" ? "正在连接…" : "等待打开目录"}</span><span className="sr-only">{desktop.sidecar.phase}</span></p>
+            <button className="sidebar-settings" aria-label="打开设置" title="设置（⌘ ,）" onClick={() => openSettings()}>
+              <Icon name="settings" /><span>设置</span>
+              <span className="sidebar-runtime-status" title="Local runtime status"><span className={`mini-status phase-${desktop.sidecar.phase}`} /><span>{healthy ? "本机工作空间" : desktop.sidecar.phase === "starting" || desktop.sidecar.phase === "recovering" ? "正在连接…" : "等待打开目录"}</span><span className="sr-only">{desktop.sidecar.phase}</span></span>
+            </button>
           </footer>
         </aside>
 
