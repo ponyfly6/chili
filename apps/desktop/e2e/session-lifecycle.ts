@@ -3,7 +3,7 @@ import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { Page } from "playwright-core";
 import type { ChiliDesktopApi } from "../src/shared/contracts.js";
-import { openAdvancedTaskDialog, waitForConversationIdle } from "./conversation-design.js";
+import { closeSessionSearch, openAdvancedTaskDialog, openSessionSearch, waitForConversationIdle } from "./conversation-design.js";
 
 export const DELETED_CONVERSATION_TITLES = ["Delete active conversation E2E", "Delete archived conversation E2E"] as const;
 const OUTPUT_PATH = "retained-conversation-output.md";
@@ -12,8 +12,7 @@ const OUTPUT_CONTENT = "# Conversation output\nThis workspace file survives dele
 /** Exercise deletion through the real menus and confirmation dialog, including archived history. */
 export async function assertConversationDeletion(page: Page, workspace: string, artifacts: string): Promise<void> {
   await writeFile(join(workspace, OUTPUT_PATH), OUTPUT_CONTENT, "utf8");
-  const searchToggle = page.getByRole("button", { name: "搜索会话", exact: true });
-  if (await searchToggle.getAttribute("aria-expanded") === "true") await searchToggle.click();
+  await closeSessionSearch(page);
 
   for (const [index, title] of DELETED_CONVERSATION_TITLES.entries()) {
     const taskDialog = await openAdvancedTaskDialog(page);
@@ -39,7 +38,7 @@ export async function assertConversationDeletion(page: Page, workspace: string, 
       await archiveDialog.waitFor({ state: "hidden" });
       await row.waitFor({ state: "hidden" });
       await heading.waitFor({ state: "hidden" });
-      if (await searchToggle.getAttribute("aria-expanded") !== "true") await searchToggle.click();
+      await openSessionSearch(page);
       await page.getByRole("tablist", { name: "Task status", exact: true }).getByRole("tab", { name: /^已归档/u }).click();
       await row.click();
       await heading.waitFor();
@@ -74,12 +73,11 @@ export async function assertConversationDeletion(page: Page, workspace: string, 
       "Deleting a conversation preserves files delivered into the workspace");
   }
 
-  if (await searchToggle.getAttribute("aria-expanded") === "true") await searchToggle.click();
+  await closeSessionSearch(page);
   await page.reload();
   await page.getByRole("button", { name: "New task", exact: true }).waitFor();
   await assertDeletedConversationsStayRemoved(page, workspace);
-  await searchToggle.click();
-  const search = page.getByLabel("Search tasks", { exact: true });
+  const search = await openSessionSearch(page);
   await search.fill("Delete ");
   const tabs = page.getByRole("tablist", { name: "Task status", exact: true });
   for (const tabName of [/^会话/u, /^已归档/u]) {
@@ -88,7 +86,7 @@ export async function assertConversationDeletion(page: Page, workspace: string, 
     assert.equal(await page.locator(".project-active .session-row").count(), 0,
       "Deleted conversations do not return in active or archived search after reload");
   }
-  await searchToggle.click();
+  await closeSessionSearch(page);
 }
 
 export async function assertDeletedConversationsStayRemoved(page: Page, workspace: string): Promise<void> {

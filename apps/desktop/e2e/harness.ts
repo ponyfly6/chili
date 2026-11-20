@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { openAdvancedTaskDialog, openDesktopSettings, assertConversationDesign } from "./conversation-design.js";
+import { openAdvancedTaskDialog, openDesktopSettings, openSessionSearch, assertConversationDesign } from "./conversation-design.js";
 import { assertCompositionEscape, assertModelPicker, chooseDesktopModel, deepseekFixtureModel } from "./model-picker.js";
 import type { ChiliDesktopApi } from "../src/shared/contracts.js";
 import assert from "node:assert/strict";
@@ -512,7 +512,7 @@ async function proveCloseAbortRetryInvariant(launch: DesktopLaunch): Promise<voi
   assert.equal(request.aborted, false);
   await expectVisible(launch.page.locator(".timeline")
     .getByText(`Fixture stream opened: ${SLOW_STEER_PROMPT}`, { exact: true }));
-  await expectVisible(launch.page.locator(".conversation-activity")
+  await expectVisible(launch.page.locator(".composer-buttons")
     .getByRole("button", { name: "Stop current turn", exact: true }));
   let closeAttempts = 0;
   launch.closeOverride = async () => {
@@ -720,8 +720,7 @@ async function renameSearchAndArchiveThroughUi(page: Page): Promise<void> {
   await renameDialog.waitFor({ state: "hidden" });
   await waitForTaskTitle(page, RENAMED_REVIEW_TITLE);
 
-  await page.getByRole("button", { name: "搜索会话", exact: true }).click();
-  const search = page.getByLabel("Search tasks", { exact: true });
+  const search = await openSessionSearch(page);
   await search.fill("renamed review");
   const renamedTaskRow = page.getByRole("button", { name: /^Renamed review E2E\b/iu });
   await expectVisible(renamedTaskRow);
@@ -801,16 +800,16 @@ async function assertProgressDismissalDuringWork(page: Page): Promise<void> {
     assert.notEqual(animation.name, "none", "The running spinner has a CSS animation");
     assert.equal(animation.playState, "running", "The running spinner animation is active");
   }
-  const headerStatus = page.locator(".conversation-heading .conversation-state.state-running");
-  await headerStatus.locator(".activity-spinner").waitFor();
-  assert.equal((await headerStatus.innerText()).trim(), "", "The conversation header also uses the running spinner without processing text");
+  assert.equal(await page.locator(".titlebar .activity-spinner").count(), 0, "The titlebar does not repeat the running indicator");
+  await page.locator(".composer-buttons .send-button.is-stop").waitFor();
+  await page.getByText("Esc 停止", { exact: true }).waitFor();
   await page.screenshot({ path: join(artifacts, "conversation-running-spinner.png") });
   const panel = page.getByRole("complementary", { name: "会话侧栏", exact: true });
   await page.getByRole("button", { name: "进展", exact: true }).click();
   await panel.waitFor();
   await page.getByRole("button", { name: "关闭侧栏", exact: true }).click();
   await panel.waitFor({ state: "hidden" });
-  await page.locator(".conversation-activity").getByRole("button", { name: "Stop current turn", exact: true }).waitFor();
+  await page.locator(".composer-buttons").getByRole("button", { name: "Stop current turn", exact: true }).waitFor();
   assert.equal(request.aborted, false, "Closing progress must not abort the active provider request");
 }
 
@@ -848,7 +847,7 @@ async function submitSlowInputThroughUi(page: Page): Promise<void> {
 
 async function steerSlowTurnThroughUi(page: Page): Promise<void> {
   const controls = page.locator(".composer-buttons");
-  await expectVisible(page.locator(".conversation-activity").getByRole("button", { name: "Stop current turn", exact: true }));
+  await expectVisible(page.locator(".composer-buttons").getByRole("button", { name: "Stop current turn", exact: true }));
   const slowRequestsBefore = provider.requests.filter((request) => request.text.includes(SLOW_STEER_PROMPT)).length;
   const slowAbortsBefore = provider.requests.filter((request) => (
     request.text.includes(SLOW_STEER_PROMPT) && request.aborted
@@ -883,20 +882,20 @@ async function stopSlowTurnThroughUi(page: Page): Promise<void> {
   const slowAbortsBefore = provider.requests.filter((request) => (
     request.text.includes(SLOW_STEER_PROMPT) && request.aborted
   )).length;
-  const stop = page.locator(".conversation-activity")
+  const stop = page.locator(".composer-buttons")
     .getByRole("button", { name: "Stop current turn", exact: true });
   await expectVisible(stop);
   await stop.click();
   await stop.waitFor({ state: "hidden" });
   await waitForProviderAbort(SLOW_STEER_PROMPT, slowAbortsBefore + 1);
-  await expectVisible(page.locator(".conversation-activity")
+  await expectVisible(page.locator(".composer-buttons")
     .getByRole("button", { name: "继续处理", exact: true }));
 }
 
 async function resumeStoppedTaskThroughUi(page: Page): Promise<void> {
   const inputBeforeResume = await latestSlowInput();
   const slowRequestsBefore = provider.requests.filter((request) => request.text.includes(SLOW_STEER_PROMPT)).length;
-  const resume = page.locator(".conversation-activity")
+  const resume = page.locator(".composer-buttons")
     .getByRole("button", { name: "继续处理", exact: true });
   await expectVisible(resume);
   await resume.click();
@@ -905,7 +904,7 @@ async function resumeStoppedTaskThroughUi(page: Page): Promise<void> {
   const resumed = await latestSlowInput();
   assert.equal(resumed.input_id, inputBeforeResume.input_id, "Resume must retain the stopped input identity");
   assert.equal(resumed.resumed, 1);
-  await expectVisible(page.locator(".conversation-activity")
+  await expectVisible(page.locator(".composer-buttons")
     .getByRole("button", { name: "Stop current turn", exact: true }));
 }
 

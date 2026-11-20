@@ -13,11 +13,26 @@ export async function startEmptyConversation(page: Page): Promise<void> {
   const showSidebar = page.getByRole("button", { name: "Show sidebar", exact: true });
   if (await showSidebar.isVisible()) await showSidebar.click();
   await page.getByRole("button", { name: "New task", exact: true }).click();
-  await page.getByRole("heading", { name: "你想做点什么？", exact: true }).waitFor();
+  await page.getByRole("heading", { name: EMPTY_CONVERSATION_HEADING }).waitFor();
   await page.waitForFunction(() => {
     const composer = document.querySelector<HTMLTextAreaElement>('[aria-label="Message composer"]');
     return Boolean(composer && !composer.disabled);
   });
+}
+
+export const EMPTY_CONVERSATION_HEADING = /想做点什么？$/u;
+
+/** The sidebar search is always visible; focusing it reveals the active/archived filter. */
+export async function openSessionSearch(page: Page) {
+  const search = page.getByRole("searchbox", { name: "Search tasks", exact: true });
+  await search.click();
+  return search;
+}
+
+export async function closeSessionSearch(page: Page): Promise<void> {
+  const search = page.getByRole("searchbox", { name: "Search tasks", exact: true });
+  await search.click();
+  await search.press("Escape");
 }
 
 /** Wait after observing this turn's response, not immediately after submission. */
@@ -26,7 +41,8 @@ export async function waitForConversationIdle(page: Page): Promise<void> {
     const composer = document.querySelector<HTMLTextAreaElement>('[aria-label="Message composer"]');
     const settings = document.querySelector<HTMLButtonElement>('[aria-label="Task runtime settings"]');
     return Boolean(composer && !composer.disabled && composer.value === "" && settings && !settings.disabled
-      && !document.querySelector(".conversation-activity") && !document.querySelector(".work-summary.active"));
+      && !document.querySelector(".send-button.is-stop") && !document.querySelector(".composer-status")
+      && !document.querySelector(".conversation-process.process-running") && !document.querySelector(".work-summary.active"));
   });
 }
 
@@ -44,9 +60,16 @@ export async function openAdvancedTaskDialog(page: Page) {
   return dialog;
 }
 
+let artifactsDirectory = "";
+
 export async function assertConversationDesign(page: Page, artifacts: string): Promise<void> {
-  await page.getByRole("heading", { name: "你想做点什么？", exact: true }).waitFor();
+  artifactsDirectory = artifacts;
+  await page.getByRole("heading", { name: EMPTY_CONVERSATION_HEADING }).waitFor();
   assert.equal(await page.getByRole("dialog").count(), 0, "A fresh workspace must offer the composer directly");
+  assert.equal(await page.locator(".conversation-heading").count(), 0, "The title lives only in the single titlebar row");
+  await page.locator(".titlebar").getByRole("heading", { name: "新会话", exact: true }).waitFor();
+  await page.getByRole("button", { name: "Composer model", exact: true }).waitFor();
+  await page.getByRole("button", { name: "Permission mode", exact: true }).waitFor();
   assert.equal(await page.locator(".inspector").count(), 0);
   assert.equal(await page.getByRole("button", { name: /workbench/i }).count(), 0);
   await page.screenshot({ path: join(artifacts, "conversation-new.png") });
@@ -70,11 +93,11 @@ export async function assertConversationDesign(page: Page, artifacts: string): P
   assert.equal(await page.getByRole("region", { name: "成果", exact: true }).count(), 0);
   assert.equal(await page.getByRole("button", { name: /^(成果|并排查看)$/ }).count(), 0);
   await page.screenshot({ path: join(artifacts, "conversation-chat.png") });
+  await composer.fill("/");
+  await page.getByRole("listbox", { name: "斜杠命令", exact: true }).waitFor();
+  await composer.press("Escape");
   await composer.fill("保留这条未发送的想法");
-  await page.getByRole("button", { name: "更多命令", exact: true }).click();
-  await page.getByRole("option", { name: "/settings 打开设置", exact: true }).click();
-  const settings = page.getByRole("dialog", { name: "设置", exact: true });
-  await settings.waitFor();
+  const settings = await openDesktopSettings(page);
   for (const name of ["模型与账号", "权限与协作", "工具与技能", "偏好与记忆", "手机连接", "通用"]) {
     await settings.getByRole("button", { name, exact: true }).click();
     await settings.getByRole("heading", { name, exact: true }).waitFor();
@@ -107,10 +130,15 @@ export async function assertConversationDesign(page: Page, artifacts: string): P
   await settings.getByRole("heading", { name: "模型与账号", exact: true }).waitFor();
   await page.keyboard.press("Escape");
   await settings.waitFor({ state: "hidden" });
+  const sessionsBeforeDraft = await page.locator(".project-active .session-row").count();
   await page.keyboard.press("Meta+n");
-  await page.getByRole("heading", { name: "你想做点什么？", exact: true }).waitFor();
+  await page.getByRole("heading", { name: EMPTY_CONVERSATION_HEADING }).waitFor();
   assert.equal(await page.getByRole("dialog").count(), 0, "New conversation must never open the advanced configuration form");
   assert.equal(await composer.inputValue(), "");
+  await page.waitForTimeout(400);
+  assert.equal(await page.locator(".project-active .session-row").count(), sessionsBeforeDraft,
+    "A new conversation is a draft until its first message, so it never adds an empty sidebar row");
+  await assertComposerChoices(page);
   await assertProjectSessionList(page, artifacts);
 }
 
@@ -161,19 +189,43 @@ async function assertProjectSessionList(page: Page, artifacts: string): Promise<
   await page.screenshot({ path: join(artifacts, "sidebar-compact.png") });
   await project.getByRole("button", { name: "Open project workspace", exact: true }).click();
   assert.equal(await rows.count(), 0, "The active directory name can also collapse the list");
-  await page.getByRole("button", { name: "搜索会话", exact: true }).click();
-  const search = page.getByRole("searchbox", { name: "Search tasks", exact: true });
+  const search = await openSessionSearch(page);
   await search.fill("Sidebar conversation 1");
+  await rows.nth(2).waitFor();
   assert.equal(await rows.count(), 3, "Search reaches conversations outside the initial page and reveals the directory");
   await search.fill("no matching conversation");
   assert.equal(await rows.count(), 0);
   await project.getByText("没有找到匹配的会话。", { exact: true }).waitFor();
-  await page.getByRole("button", { name: "搜索会话", exact: true }).click();
+  await closeSessionSearch(page);
+  await rows.nth(4).waitFor();
   assert.equal(await rows.count(), 5);
   await project.getByRole("button", { name: "收起 workspace 的会话", exact: true }).click();
   await startEmptyConversation(page);
   await project.getByRole("button", { name: "收起 workspace 的会话", exact: true }).waitFor();
+  await rows.nth(4).waitFor();
   assert.equal(await rows.count(), 5, "A new conversation is revealed even if the directory was collapsed");
+}
+
+/** The composer exposes model, thinking depth, and permission without opening settings. */
+async function assertComposerChoices(page: Page): Promise<void> {
+  const model = page.getByRole("button", { name: "Composer model", exact: true });
+  assert.ok((await model.innerText()).trim(), "The model chip names the model that will answer");
+  // Fixture runtimes without a model catalog keep the chip as a disabled default label.
+  if (await model.isEnabled()) {
+    await model.click();
+    await page.getByRole("combobox", { name: "搜索模型", exact: true }).waitFor();
+    await page.screenshot({ path: join(artifactsDirectory, "composer-model-picker.png") });
+    await page.keyboard.press("Escape");
+    await page.getByRole("combobox", { name: "搜索模型", exact: true }).waitFor({ state: "hidden" });
+  }
+  const permission = page.getByRole("button", { name: "Permission mode", exact: true });
+  await permission.click();
+  const menu = page.getByRole("menu", { name: "权限模式", exact: true });
+  await menu.waitFor();
+  await menu.getByRole("menuitemradio", { checked: true }).waitFor();
+  await page.screenshot({ path: join(artifactsDirectory, "composer-permission-menu.png") });
+  await page.keyboard.press("Escape");
+  await menu.waitFor({ state: "hidden" });
 }
 
 export async function openPhoneSettings(page: Page) {

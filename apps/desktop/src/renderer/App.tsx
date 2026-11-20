@@ -11,7 +11,8 @@ import { SessionActivityBadge, SessionList } from "./SessionList.js";
 import { SidebarActivityMemory } from "./sidebar-activity-memory.js";
 import { UserInputCard } from "./UserInputCard.js";
 import { createUserInputDraft, type UserInputDraft } from "./user-input-drafts.js";
-import { ConversationActivityBar } from "./ConversationActivity.js";
+import { ComposerModelChip, ComposerPermissionChip, ComposerSubmitButton } from "./ComposerControls.js";
+import { composerSubmitMode } from "./composer-controls-model.js";
 import { conversationActivity } from "./conversation-activity.js";
 import { ResultsPanel } from "./ResultsPanel.js";
 import { DeliveryCard } from "./DeliveryCard.js";
@@ -19,9 +20,11 @@ import { agentProgressSummary } from "./progress-model.js";
 import { ProgressPanel } from "./ProgressPanel.js";
 import { ChangesPanel } from "./ChangesPanel.js";
 import { latestFileChange } from "./latest-file-change.js";
+import { useTurnChanges } from "./useTurnChanges.js";
+import { ChangeSummaryCard } from "./ChangeSummaryCard.js";
 import { discoverDesktopResults } from "./result-model.js";
 import { TimelineViewport } from "./TimelineViewport.js";
-import { ConversationTimeline } from "./ConversationTimeline.js";
+import { ConversationTimeline, type LiveToolState } from "./ConversationTimeline.js";
 import { conversationStatusNote } from "./conversation-timeline-model.js";
 import { HistoryNavigation, type HistoryNavigationState } from "./history-navigation.js";
 import { sessionDescendantAgents } from "./agent-details-model.js";
@@ -95,6 +98,7 @@ import {
   canExposeTaskActions,
   canResumeTask,
   createNewTaskDraft,
+  createSessionModelSettingsDraft,
   filterSessions,
   hydrateNewTaskChoices,
   isSessionReadOnly,
@@ -125,7 +129,6 @@ export function App({ transport: hostTransport }: { transport: ControlTransport 
   const [settingsPage, setSettingsPage] = useState<SettingsPage>("general");
   const [commandsOpen, setCommandsOpen] = useState(false);
   const [commandIndex, setCommandIndex] = useState(0);
-  const [searchOpen, setSearchOpen] = useState(false);
   const { preferences, saving: preferencesSaving, saveFailed: preferenceSaveFailed, savePreferences } = useReadingPreferences();
   const [projection, setProjection] = useState<DesktopProjection>({
     epoch: 0,
@@ -165,6 +168,10 @@ export function App({ transport: hostTransport }: { transport: ControlTransport 
   const [newTaskChoicesLoading, setNewTaskChoicesLoading] = useState(false);
   const [newTaskChoicesReady, setNewTaskChoicesReady] = useState(false);
   const [newTaskDraft, setNewTaskDraft] = useState<NewTaskDraft>(() => createNewTaskDraft());
+  /** A new conversation is only a draft until its first message creates the session. */
+  const draftingNewRef = useRef(false);
+  /** Explicit composer choices for the next new conversation; unset means the runtime default. */
+  const [newChatChoice, setNewChatChoice] = useState<{ modelKey: string; reasoningLevel: ReasoningSelection }>();
   const [models, setModels] = useState<RuntimeModelDescriptor[]>([]);
   const [newTaskPermissionConfig, setNewTaskPermissionConfig] = useState<RuntimePermissionConfig>();
   const [sessionConfigState, setSessionConfig] = useState<DesktopSessionConfig>();
@@ -282,7 +289,10 @@ export function App({ transport: hostTransport }: { transport: ControlTransport 
       sidecarPhaseRef.current = published.state.sidecar.phase;
       const previousSelectedId = selectedRef.current;
       selectedRef.current = published.selectedId;
-      if (published.selectedId) requestedProjectSession.current.consume(published.state.projectId, published.selectedId);
+      if (published.selectedId) {
+        draftingNewRef.current = false;
+        requestedProjectSession.current.consume(published.state.projectId, published.selectedId);
+      }
       setSessionConfig((current) => projectChanged ? undefined : sessionConfigAfterSelectionChange(
         previousSelectedId,
         published.selectedId,
@@ -344,6 +354,14 @@ export function App({ transport: hostTransport }: { transport: ControlTransport 
   const changeTarget = useMemo(() => snapshot?.sessionId === selectedId
     ? latestFileChange(snapshot, presentation?.runtime) : undefined, [snapshot, selectedId, presentation]);
   const hasResults = results.length > 0 && Boolean(transport.readResult);
+  const turnChanges = useTurnChanges(transport, changeTarget, String(projection.diffRevision), !sessionBusy);
+  const liveTool = useCallback((callId: string): LiveToolState | undefined => {
+    const call = presentation?.runtime.toolCalls[callId];
+    if (!call) return undefined;
+    const output = visibleToolLiveOutput(call.output, call.liveOutput);
+    const finished = call.status === "completed" || call.status === "failed" || call.status === "cancelled";
+    return { ...(output ? { output } : {}), ...(finished && call.startedAt ? { durationMs: Math.max(0, call.updatedAt - call.startedAt) } : {}) };
+  }, [presentation]);
   const activePanel = sidePanel?.scope === conversationScope ? sidePanel : undefined;
   const narrowPanel = viewportWidth <= 1000;
   const workItems = useMemo(() => timelineItems.filter((item): item is DesktopWorkItem => item.kind === "work"), [timelineItems]);
@@ -458,6 +476,18 @@ export function App({ transport: hostTransport }: { transport: ControlTransport 
     return () => configRequestGate.current.invalidate();
   }, [healthy, reloadSessionConfig, resyncing, selectedId]);
 
+  // A new conversation has no session config yet; its composer choices come from the runtime catalog.
+  useEffect(() => {
+    if (selectedId || !healthy || resyncing) return;
+    let current = true;
+    void Promise.all([transport.listModels(), transport.permissionConfig()]).then(([catalog, permission]) => {
+      if (!current) return;
+      setModels(catalog);
+      setNewTaskPermissionConfig(permission);
+    }).catch(() => undefined);
+    return () => { current = false; };
+  }, [healthy, resyncing, selectedId, transport]);
+
   const openSession = useCallback(async (
     sessionId: string,
     options: { background?: boolean } = {},
@@ -472,6 +502,7 @@ export function App({ transport: hostTransport }: { transport: ControlTransport 
     )) {
       setComposer(projectViews.current.readDraft(workspaceRef.current, sessionId) ?? "");
     }
+    draftingNewRef.current = false;
     setSelectedId(sessionId);
     if (!options.background) {
       setSnapshot(undefined);
@@ -510,7 +541,10 @@ export function App({ transport: hostTransport }: { transport: ControlTransport 
       const projectId = projectionRef.current.state.projectId;
       const requested = requestedProjectSession.current.read(projectId);
       preferredId = requested ?? (!current ? projectViews.current.read(workspaceRef.current)?.sessionId : undefined);
-      const target = sessionAfterListRefresh(next, current, preferredId, sessionListStatusRef.current);
+      // Background list refreshes must not pull the user out of an unsent new conversation.
+      const target = draftingNewRef.current && !current && !requested
+        ? undefined
+        : sessionAfterListRefresh(next, current, preferredId, sessionListStatusRef.current);
       if (requested) requestedProjectSession.current.consume(projectId, requested);
       if (!target) {
         setComposer(projectViews.current.readDraft(workspaceRef.current, undefined) ?? "");
@@ -672,6 +706,7 @@ export function App({ transport: hostTransport }: { transport: ControlTransport 
           setArchiveTarget(undefined);
           setDeleteTarget(undefined);
           setTaskMenuId(undefined);
+          draftingNewRef.current = false;
           workspaceRef.current = event.state.workspace;
           coordinator.invalidateRequests("sessions", "snapshot", "diff");
           const previousSelectedId = selectedRef.current;
@@ -768,6 +803,7 @@ export function App({ transport: hostTransport }: { transport: ControlTransport 
   }, [coordinator, projectionRefreshes, refreshSessions, reloadSelected, reloadSessionConfig, setDesktop, setSnapshot, hostTransport]);
 
   const chooseWorkspace = async (projectId?: string, sessionId?: string) => runAction(async () => {
+    draftingNewRef.current = false;
     if (projectId && sessionId) requestedProjectSession.current.request(projectId, sessionId);
     else requestedProjectSession.current.clear();
     coordinator.invalidateRequests();
@@ -858,18 +894,23 @@ export function App({ transport: hostTransport }: { transport: ControlTransport 
 
   const openNewTask = useCallback(() => {
     if (!healthy || actionsDisabled) return;
-    void runAction(async () => {
-      const created = await transport.createSession({ title: "新会话" });
-      setSessionListStatus("active");
-      setSessionQuery("");
-      setTaskMenuId(undefined);
-      await refreshSessions(created.sessionId);
-      setComposer("");
-      if (window.innerWidth <= 640) closeSidebar();
-      requestAnimationFrame(() => composerRef.current?.focus());
-      if (created.failure) throw new Error(createFailureMessage(created));
-    });
-  }, [healthy, actionsDisabled, transport, refreshSessions, closeSidebar]);
+    // The first message creates the session, so abandoned drafts never pile up in the sidebar.
+    draftingNewRef.current = true;
+    requestedProjectSession.current.clear();
+    configRequestGate.current.invalidate();
+    history.live();
+    setSessionListStatus("active");
+    setSessionQuery("");
+    setTaskMenuId(undefined);
+    setSidePanel(undefined);
+    setCommandsOpen(false);
+    setSelectedId(undefined);
+    setSnapshot(undefined);
+    setLoadingSession(false);
+    setComposer(projectViews.current.readDraft(workspaceRef.current, undefined) ?? "");
+    if (window.innerWidth <= 640) closeSidebar();
+    requestAnimationFrame(() => composerRef.current?.focus());
+  }, [healthy, actionsDisabled, history, setSelectedId, setSnapshot, closeSidebar]);
 
   useEffect(() => {
     const handleShortcut = (event: KeyboardEvent): void => {
@@ -1053,8 +1094,13 @@ export function App({ transport: hostTransport }: { transport: ControlTransport 
     history.live();
     await runAction(async () => {
       if (!selectedId) {
-        const created = await transport.createSession({ title: conversationTitle(text), prompt: text });
+        const chosen = newChatChoice ? modelFromKey(models, newChatChoice.modelKey) : undefined;
+        const workspace = desktop.workspace;
+        const created = await transport.createSession({ title: conversationTitle(text), prompt: text,
+          ...(chosen ? { modelSelection: { provider: chosen.provider, model: chosen.model } } : {}),
+          ...(chosen && newChatChoice?.reasoningLevel ? { reasoningLevel: newChatChoice.reasoningLevel } : {}) });
         setSessionListStatus("active");
+        if (created.startState !== "not_started") projectViews.current.remember(workspace, undefined, "");
         await refreshSessions(created.sessionId);
         // Never offer a one-click retry when the runtime may already have accepted the prompt.
         setComposer(created.startState === "not_started" ? text : "");
@@ -1081,6 +1127,54 @@ export function App({ transport: hostTransport }: { transport: ControlTransport 
     if (!selectedId || selectedReadOnly) return;
     await runAction(async () => {
       await transport.stop(selectedId);
+    });
+  };
+
+  const permissionConfig = sessionConfig?.permission ?? newTaskPermissionConfig;
+  const composerCatalog = models.length ? models : sessionConfig?.model.models ?? [];
+  const localModel = sessionConfig?.model.modelSelection;
+  const missingLocalModel = localModel && !composerCatalog.some((model) => modelKey(model) === modelKey(localModel)) ? localModel : undefined;
+  const composerModelKey = selectedId
+    ? sessionConfig ? createSessionModelSettingsDraft(composerCatalog, sessionConfig.model).modelKey : ""
+    : newChatChoice?.modelKey ?? createNewTaskDraft(composerCatalog).modelKey;
+  const composerReasoning = selectedId ? sessionConfig?.model.reasoningLevel ?? "" : newChatChoice?.reasoningLevel ?? "";
+  const composerReasoningLevels = missingLocalModel && composerModelKey === modelKey(missingLocalModel)
+    ? sessionConfig?.model.availableReasoningLevels ?? []
+    : composerModelKey ? availableReasoningLevels(composerCatalog, composerModelKey) : [];
+  const composerChoicesDisabled = runtimeActionsDisabled || (selectedId ? !sessionConfig : !healthy);
+
+  const changeComposerModel = (key: string) => {
+    if (!selectedId) {
+      const levels = availableReasoningLevels(composerCatalog, key);
+      setNewChatChoice((current) => ({ modelKey: key,
+        reasoningLevel: current?.reasoningLevel && levels.includes(current.reasoningLevel) ? current.reasoningLevel : "" }));
+      return;
+    }
+    const model = modelFromKey(composerCatalog, key);
+    if (!model || selectedReadOnly) return;
+    void runAction(async () => {
+      await transport.setModel(selectedId, { provider: model.provider, model: model.model });
+      await reloadSessionConfig(selectedId);
+    });
+  };
+
+  const changeComposerReasoning = (level: ReasoningLevel) => {
+    if (!selectedId) {
+      setNewChatChoice((current) => ({ modelKey: current?.modelKey ?? composerModelKey, reasoningLevel: level }));
+      return;
+    }
+    if (selectedReadOnly || level === sessionConfig?.model.reasoningLevel) return;
+    void runAction(async () => {
+      await transport.setReasoning(selectedId, level);
+      await reloadSessionConfig(selectedId);
+    });
+  };
+
+  const changeComposerPermission = (profile: RuntimePermissionProfileId) => {
+    void runAction(async () => {
+      await transport.setPermission(profile);
+      if (selectedId) await reloadSessionConfig(selectedId);
+      else setNewTaskPermissionConfig(await transport.permissionConfig());
     });
   };
 
@@ -1134,10 +1228,16 @@ export function App({ transport: hostTransport }: { transport: ControlTransport 
             <Icon name="sidebar" />
           </button>
           <div className="title-context">
-            <strong>{projectLabel}</strong>
-            <span>/</span>
-            <span>{selectedId ? selectedTitle : "新会话"}</span>
+            <span className="title-project">{projectLabel}</span>
+            <span aria-hidden="true">/</span>
+            <h1>{selectedId ? selectedTitle : "新会话"}</h1>
           </div>
+        </div>
+        <div className="titlebar-actions">
+          {selectedId ? <button type="button" className="conversation-panel-trigger" aria-pressed={activePanel?.view === "progress"} onClick={() => activePanel?.view === "progress" ? closePanel() : openPanel("progress")}><Icon name="activity" />进展</button> : null}
+          {hasResults ? <button type="button" className="conversation-panel-trigger" aria-pressed={activePanel?.view === "files"} onClick={() => activePanel?.view === "files" ? closePanel() : openPanel("files")}>交付文件</button> : null}
+          {changeTarget ? <button type="button" className="conversation-panel-trigger" aria-pressed={activePanel?.view === "changes"} onClick={() => activePanel?.view === "changes" ? closePanel() : openPanel("changes")}>改动{turnChanges?.files.length ? ` ${turnChanges.files.length}` : ""}</button> : null}
+          {selectedId && !selectedReadOnly ? <button className="icon-button" aria-label="Task runtime settings" title="会话设置" disabled={runtimeActionsDisabled || !sessionConfig} onClick={() => openSettings("models")}><Icon name="more" /></button> : null}
         </div>
       </header>
 
@@ -1164,44 +1264,46 @@ export function App({ transport: hostTransport }: { transport: ControlTransport 
           </div>
           <div className="sidebar-actions">
             <button className="new-task-button" aria-label="New task" disabled={!healthy || actionsDisabled} onClick={openNewTask}>
-              <span><Icon name="plus" />新会话</span>
-              <kbd aria-hidden="true">⌘ N</kbd>
+              <span><Icon name="plus" />新建会话</span>
+              <kbd aria-hidden="true">⌘N</kbd>
             </button>
-            {searchOpen ? <><label className="session-search">
-              <span className="sr-only">Search tasks</span>
-              <Icon name="search" />
-              <input
-                type="search"
-                aria-label="Search tasks"
-                value={sessionQuery}
-                onChange={(event) => { setTaskMenuId(undefined); setSessionQuery(event.target.value); }}
-                placeholder="搜索此目录的会话"
-              />
-            </label>
-            <div className="session-filters" role="tablist" aria-label="Task status">
-              <button
-                type="button"
-                role="tab"
-                aria-selected={sessionListStatus === "active"}
-                className={sessionListStatus === "active" ? "active" : ""}
-                onClick={() => { setTaskMenuId(undefined); setSessionListStatus("active"); }}
-              >
-                会话 <span>{sessions.filter((session) => session.status === "active").length}</span>
-              </button>
-              <button
-                type="button"
-                role="tab"
-                aria-selected={sessionListStatus === "archived"}
-                className={sessionListStatus === "archived" ? "active" : ""}
-                onClick={() => { setTaskMenuId(undefined); setSessionListStatus("archived"); }}
-              >
-                已归档 <span>{sessions.filter((session) => session.status === "archived").length}</span>
-              </button>
-            </div></> : null}
+            <div className="sidebar-search" data-pinned={Boolean(sessionQuery) || sessionListStatus === "archived"}>
+              <label className="session-search">
+                <Icon name="search" />
+                <input
+                  type="search"
+                  aria-label="Search tasks"
+                  value={sessionQuery}
+                  onChange={(event) => { setTaskMenuId(undefined); setSessionQuery(event.target.value); }}
+                  onKeyDown={(event) => { if (event.key === "Escape" && !isCompositionKey(event.nativeEvent)) { setSessionQuery(""); setSessionListStatus("active"); event.currentTarget.blur(); } }}
+                  placeholder="搜索会话"
+                />
+              </label>
+              <div className="session-filters" role="tablist" aria-label="Task status">
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={sessionListStatus === "active"}
+                  className={sessionListStatus === "active" ? "active" : ""}
+                  onClick={() => { setTaskMenuId(undefined); setSessionListStatus("active"); }}
+                >
+                  会话 <span>{sessions.filter((session) => session.status === "active").length}</span>
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={sessionListStatus === "archived"}
+                  className={sessionListStatus === "archived" ? "active" : ""}
+                  onClick={() => { setTaskMenuId(undefined); setSessionListStatus("archived"); }}
+                >
+                  已归档 <span>{sessions.filter((session) => session.status === "archived").length}</span>
+                </button>
+              </div>
+            </div>
           </div>
-          <div className="directory-heading"><span>目录</span><div><button className="icon-button" aria-label="搜索会话" aria-expanded={searchOpen} onClick={() => { setSearchOpen(!searchOpen); if (searchOpen) { setSessionQuery(""); setSessionListStatus("active"); } }}><Icon name="search" /></button><button className="icon-button" aria-label="Add project" title="打开目录" disabled={!workspaceSwitchEnabled} onClick={() => void chooseWorkspace()}><Icon name="plus" /></button></div></div>
+          <div className="directory-heading"><span>目录</span><div><button className="icon-button" aria-label="Add project" title="打开目录" disabled={!workspaceSwitchEnabled} onClick={() => void chooseWorkspace()}><Icon name="plus" /></button></div></div>
           <ProjectSidebar projects={desktop.projects ?? []} activeId={desktop.projectId} disabled={!workspaceSwitchEnabled}
-            selectedSessionId={selectedId} revealKey={JSON.stringify([searchOpen, sessionQuery, sessionListStatus])}
+            selectedSessionId={selectedId} revealKey={JSON.stringify([sessionQuery, sessionListStatus])}
             onActivate={(id, sessionId) => void chooseWorkspace(id, sessionId)}
             onNewSession={openNewTask}>
           {(initialLimit) => <section className="session-section">
@@ -1305,19 +1407,6 @@ export function App({ transport: hostTransport }: { transport: ControlTransport 
         </aside>
 
         <section className={`conversation panel ${emptyConversation ? "is-empty" : ""}`}>
-          <div className="conversation-heading">
-            <div className="conversation-title"><h1>{selectedId ? selectedTitle : "新会话"}</h1></div>
-            <div className="conversation-heading-actions">
-              {activity.kind !== "idle" && !selectedReadOnly ? <span className={`conversation-state state-${activity.kind}`}
-                {...(activity.kind === "running" ? { role: "img", "aria-label": activity.label } : {})}>
-                {activity.kind === "running" ? <span className="activity-spinner" aria-hidden="true" /> : <><span />{activity.label}</>}
-              </span> : null}
-              {selectedId ? <button type="button" className="conversation-panel-trigger" aria-pressed={activePanel?.view === "progress"} onClick={() => activePanel?.view === "progress" ? closePanel() : openPanel("progress")}><Icon name="activity" />进展</button> : null}
-              {hasResults ? <button type="button" className="conversation-panel-trigger" aria-pressed={activePanel?.view === "files"} onClick={() => activePanel?.view === "files" ? closePanel() : openPanel("files")}>交付文件</button> : null}
-              {changeTarget ? <button type="button" className="conversation-panel-trigger" aria-pressed={activePanel?.view === "changes"} onClick={() => activePanel?.view === "changes" ? closePanel() : openPanel("changes")}>改动</button> : null}
-              {selectedId && !selectedReadOnly ? <button className="icon-button" aria-label="Task runtime settings" title="会话设置" disabled={runtimeActionsDisabled || !sessionConfig} onClick={() => openSettings("models")}><Icon name="more" /></button> : null}
-            </div>
-          </div>
           {selectedReadOnly ? (
             <div className="read-only-banner" role="status">
               <Icon name="archive" />
@@ -1332,7 +1421,9 @@ export function App({ transport: hostTransport }: { transport: ControlTransport 
           {transport.conversationPage && selectedId && !emptyConversation ? <ConversationTimeline key={conversationScope} transport={projectTransport(desktop)} sessionId={selectedId} revision={snapshot} workspace={desktop.workspace} projectId={desktop.projectId}
             inputQueue={snapshot?.inputQueue} statusNote={conversationStatusNote(snapshot?.events ?? [], selectedId, presentation?.chat.status, presentation?.chat.statusReason)}
             agentSummary={agentProgressSummary(descendantAgents)} onOpenAgents={() => openPanel("progress")}
-            onOpenResult={(path) => openPanel("files", path)} /> : <>
+            running={sessionBusy} liveTool={liveTool} onOpenResult={(path) => openPanel("files", path)}
+            changeCard={changeTarget && turnChanges?.files.length ? { turnId: changeTarget.turnId,
+              node: <ChangeSummaryCard summary={turnChanges} onOpen={() => openPanel("changes")} /> } : undefined} /> : <>
             {historyPage ? <div className="conversation-history" role="navigation" aria-label="会话历史">
               <span>正在查看主会话历史。</span>
               <button className="secondary" disabled={historyState.loading || !historyPage.nextBeforeEventId} onClick={() => void history.older()}>更早的记录</button>
@@ -1353,8 +1444,7 @@ export function App({ transport: hostTransport }: { transport: ControlTransport 
               {transport.readResult && (deliveriesByItem.get(item.id) ?? []).map((result) => <DeliveryCard key={result.id} result={result} onOpen={(path) => openPanel("files", path)} />)}
             </Fragment>)}
             {emptyConversation ? <div className="welcome-card">
-              <div className="welcome-mark"><ChiliMark /></div>
-              <h2>你想做点什么？</h2><p>从一个想法开始。</p>
+              <h2>{desktop.workspace ? `在 ${projectLabel} 里想做点什么？` : "你想做点什么？"}</h2>
               {!desktop.workspace ? <button className="secondary" disabled={!workspaceSwitchEnabled} onClick={() => void chooseWorkspace()}><Icon name="folder" />打开一个目录</button> : null}
             </div> : null}
           </TimelineViewport>
@@ -1407,39 +1497,52 @@ export function App({ transport: hostTransport }: { transport: ControlTransport 
                   if (commands.length && (event.key === "ArrowDown" || event.key === "ArrowUp")) {
                     event.preventDefault(); setCommandIndex((index) => (index + (event.key === "ArrowDown" ? 1 : -1) + commands.length) % commands.length); return;
                   }
-                  if (event.key === "Escape") { setCommandsOpen(false); return; }
+                  if (event.key === "Escape") {
+                    if (commandsOpen) setCommandsOpen(false);
+                    else if (activity.canStop && selectedId && !runtimeActionsDisabled) { event.preventDefault(); void stop(); }
+                    return;
+                  }
                   if (event.key === "Enter" && !event.shiftKey) {
                     event.preventDefault();
                     if (commands.length) chooseCommand(commands[commandIndex % commands.length]!);
                     else if (composerEditable) void submit();
                   }
                 }}
-                placeholder={selectedReadOnly ? "已归档的会话仅供查看" : resultTarget ? "想怎么修改这个文件？" : emptyConversation ? "说说你想做什么…" : "继续说，随时补充…"}
+                placeholder={selectedReadOnly ? "已归档的会话仅供查看" : resultTarget ? "想怎么修改这个文件？" : emptyConversation ? "描述你的编码任务…"
+                  : activity.canStop ? "补充说明，会在下一步读取…" : "继续对话…"}
                 aria-expanded={commandsOpen && commands.length > 0}
                 aria-controls={commandsOpen && commands.length > 0 ? "composer-commands" : undefined}
                 aria-activedescendant={commandsOpen && commands.length > 0 ? `command-${commands[commandIndex % commands.length]!.id}` : undefined}
                 disabled={!composerEditable}
                 rows={2}
               />
-              <ConversationActivityBar activity={activity} disabled={!selectedId || runtimeActionsDisabled} canResume={canResumeSession}
-                onStop={() => void stop()} onResume={() => void resumeSession()} />
               <div className="composer-actions">
                 <div className="composer-context">
-                  <button className="slash-trigger" aria-label="更多命令" disabled={!composerEditable} onClick={() => { setCommandsOpen((open) => !open); setCommandIndex(0); composerRef.current?.focus(); }}>/ <span>更多</span></button>
+                  {!selectedReadOnly ? <ComposerModelChip models={composerCatalog} modelKey={composerModelKey} reasoning={composerReasoning}
+                    reasoningLevels={composerReasoningLevels} disabled={composerChoicesDisabled || !composerCatalog.length}
+                    fallback={missingLocalModel ? { key: modelKey(missingLocalModel), label: `${missingLocalModel.model} · ${missingLocalModel.provider}` } : undefined}
+                    onModel={changeComposerModel} onReasoning={changeComposerReasoning} /> : null}
+                  {permissionConfig && !selectedReadOnly ? <ComposerPermissionChip profiles={permissionConfig.profiles} value={permissionConfig.profile}
+                    disabled={composerChoicesDisabled} onChange={changeComposerPermission} /> : null}
                 </div>
                 <div className="composer-buttons">
-                  <button className="send-button" title="发送" aria-label="Send message" disabled={!composer.trim() || runtimeActionsDisabled} onClick={() => void submit()}>
-                    <Icon name="send" />
-                  </button>
+                  {activity.kind === "running" || activity.kind === "reviewing" ? <span className="sr-only" role="status">{activity.label}</span>
+                    : activity.kind !== "idle" ? <span className={`composer-status state-${activity.kind}`} role="status">{activity.label}</span> : null}
+                  {canResumeSession ? <button type="button" className="composer-resume" disabled={!selectedId || runtimeActionsDisabled}
+                    onClick={() => void resumeSession()}>继续处理</button> : null}
+                  {composerSubmitMode({ canStop: activity.canStop && Boolean(selectedId), hasDraft: Boolean(composer.trim()) }) === "stop"
+                    ? <><kbd className="composer-stop-hint" aria-hidden="true">Esc 停止</kbd>
+                      <ComposerSubmitButton mode="stop" disabled={runtimeActionsDisabled} onSend={() => void submit()} onStop={() => void stop()} /></>
+                    : <ComposerSubmitButton mode="send" disabled={!composer.trim() || runtimeActionsDisabled} onSend={() => void submit()} onStop={() => void stop()} />}
                 </div>
               </div>
             </div>
             {!emptyConversation ? <p className="composer-key-hint">{activity.hint}</p> : null}
             {emptyConversation ? <div className="conversation-examples">{[
-              ["做一个网站", "帮我做一个简洁自然的网站，先了解这个目录，再和我确认具体内容。"],
-              ["整理文件", "查看这个目录，给我一个整理文件的建议，先不要移动或删除文件。"],
-              ["修改已有作品", "看看这个目录里的作品，告诉我有哪些值得改进的地方。"],
-            ].map(([label, prompt]) => <button key={label} disabled={!composerEditable} onClick={() => { setComposer(prompt!); composerRef.current?.focus(); }}>{label}<span aria-hidden="true">↗</span></button>)}</div> : null}
+              ["解释这个项目的结构", "先通读这个目录，解释项目的整体结构、主要模块和它们之间的关系。"],
+              ["找出并修复一个失败的测试", "运行这个项目的测试，找出一个失败的测试，定位原因并修复，最后再跑一遍确认通过。"],
+              ["审查我未提交的改动", "审查我当前未提交的改动，指出可能的问题和可以改进的地方，先不要修改文件。"],
+            ].map(([label, prompt]) => <button key={label} disabled={!composerEditable} onClick={() => { setComposer(prompt!); composerRef.current?.focus(); }}>{label}</button>)}</div> : null}
           </div>
           </div>
           {activePanel && selectedId ? <ConversationSidePanel key={conversationScope} title={activePanel.view === "progress" ? "进展" : activePanel.view === "files" ? "交付文件" : "改动"}
@@ -2255,13 +2358,18 @@ function workspaceLabel(value: string | undefined): string {
   return value.split(/[\\/]/).filter(Boolean).at(-1) ?? value;
 }
 
-function formatRelativeTime(value: number): string {
-  const elapsed = Math.max(0, Date.now() - value);
-  if (elapsed < 60_000) return "now";
-  if (elapsed < 3_600_000) return `${Math.floor(elapsed / 60_000)}m`;
-  if (elapsed < 86_400_000) return `${Math.floor(elapsed / 3_600_000)}h`;
-  if (elapsed < 604_800_000) return `${Math.floor(elapsed / 86_400_000)}d`;
-  return new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric" }).format(new Date(value));
+function formatRelativeTime(value: number, now = Date.now()): string {
+  const elapsed = Math.max(0, now - value);
+  if (elapsed < 60_000) return "刚刚";
+  if (elapsed < 3_600_000) return `${Math.floor(elapsed / 60_000)} 分钟`;
+  const date = new Date(value);
+  const today = new Date(now);
+  today.setHours(0, 0, 0, 0);
+  const days = Math.ceil((today.getTime() - date.getTime()) / 86_400_000);
+  if (days <= 0) return `${Math.floor(elapsed / 3_600_000)} 小时`;
+  if (days === 1) return "昨天";
+  if (days < 7) return ["周日", "周一", "周二", "周三", "周四", "周五", "周六"][date.getDay()]!;
+  return `${date.getMonth() + 1}月${date.getDate()}日`;
 }
 
 function reasoningLabel(level: ReasoningLevel): string {

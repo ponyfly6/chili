@@ -1,10 +1,11 @@
-import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import type { RuntimeModelDescriptor } from "@chili/protocol";
 import { modelPickerGroups, modelPickerOptions, type ModelPickerOption } from "./model-picker.js";
 import { isCompositionKey, menuNavigationTarget } from "./keyboard-navigation.js";
 import "./model-picker.css";
 
-export function ModelPicker({ label, models, value, onChange, disabled = false, fallback, defaultLabel, placeholder = "选择模型", invalid = false }: {
+export function ModelPicker({ label, models, value, onChange, disabled = false, fallback, defaultLabel, placeholder = "选择模型", invalid = false,
+  variant = "field", triggerText, children }: {
   label: string;
   models: readonly RuntimeModelDescriptor[];
   value: string;
@@ -14,6 +15,11 @@ export function ModelPicker({ label, models, value, onChange, disabled = false, 
   defaultLabel?: string | undefined;
   placeholder?: string;
   invalid?: boolean;
+  /** A compact composer chip opens upward from its leading edge. */
+  variant?: "field" | "chip";
+  triggerText?: string | undefined;
+  /** Extra controls shown between the list and footer, such as thinking depth. */
+  children?: ReactNode;
 }) {
   const id = useId();
   const rootRef = useRef<HTMLDivElement>(null);
@@ -67,7 +73,8 @@ export function ModelPicker({ label, models, value, onChange, disabled = false, 
       const down = below >= Math.min(420, above);
       panel.style.width = `${width}px`;
       panel.style.maxHeight = `${Math.max(0, Math.min(420, down ? below : above))}px`;
-      panel.style.left = `${Math.max(12, Math.min(rect.right - width, window.innerWidth - width - 12))}px`;
+      const left = variant === "chip" ? rect.left : rect.right - width;
+      panel.style.left = `${Math.max(12, Math.min(left, window.innerWidth - width - 12))}px`;
       panel.style.top = down ? `${rect.bottom + 6}px` : "auto";
       panel.style.bottom = down ? "auto" : `${window.innerHeight - rect.top + 6}px`;
     };
@@ -88,14 +95,14 @@ export function ModelPicker({ label, models, value, onChange, disabled = false, 
       document.removeEventListener("scroll", onScroll, true);
       document.removeEventListener("pointerdown", onPointerDown);
     };
-  }, [expanded]);
+  }, [expanded, variant]);
 
   const activeId = active ? optionId(active) : undefined;
   useEffect(() => {
     if (expanded && activeId) document.getElementById(activeId)?.scrollIntoView({ block: "nearest" });
   }, [expanded, activeId, active?.key]);
 
-  return <div className="model-picker" ref={rootRef}
+  return <div className={`model-picker${variant === "chip" ? " model-picker-chip" : ""}`} ref={rootRef}
     onBlur={(event) => { if (!event.currentTarget.contains(event.relatedTarget)) close(); }}
     onKeyDown={(event) => {
       if (isCompositionKey(event.nativeEvent)) return;
@@ -110,8 +117,8 @@ export function ModelPicker({ label, models, value, onChange, disabled = false, 
         if (isCompositionKey(event.nativeEvent)) return;
         if (event.key === "ArrowDown" || event.key === "ArrowUp") { event.preventDefault(); show(); }
       }}>
-      <span className="model-picker-value" id={`${id}-value`}><span>{selected?.label ?? placeholder}</span>
-        {selected?.detail ? <span className="model-picker-source">{selected.detail}</span> : null}</span>
+      <span className="model-picker-value" id={`${id}-value`}><span>{triggerText ?? selected?.label ?? placeholder}</span>
+        {selected?.detail && !triggerText ? <span className="model-picker-source">{selected.detail}</span> : null}</span>
       <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="m4 6 4 4 4-4" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round" /></svg>
     </button>
     {expanded ? <div ref={panelRef} popover="manual" className="model-picker-panel">
@@ -152,6 +159,7 @@ export function ModelPicker({ label, models, value, onChange, disabled = false, 
         </div>)}
         {!visible.length ? <p className="model-picker-empty" role="status">{query.trim() ? (showUnavailable ? "没有匹配的模型" : "没有匹配的可用模型") : "暂无可用模型"}{unavailableCount && !showUnavailable ? <span>可展开下方不可用模型查看。</span> : null}</p> : null}
       </div>
+      {children ? <div className="model-picker-extra">{children}</div> : null}
       <div className="model-picker-footer">
         {unavailableCount ? <button type="button" aria-pressed={showUnavailable} onClick={() => { setShowUnavailable(!showUnavailable); searchRef.current?.focus(); }}>
           {showUnavailable ? "收起" : "显示"}不可用模型 <span>{unavailableCount}</span>

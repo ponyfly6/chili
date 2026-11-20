@@ -297,3 +297,17 @@ export function visiblePatchLines(file: DiffFile): DiffLine[] {
 export function isDiffSectionMarker(text: string): boolean {
   return /^# (?:staged|unstaged|untracked) changes\b/u.test(text);
 }
+
+export interface DiffSummary {
+  files: { path: string; added: number; removed: number }[];
+  added: number;
+  removed: number;
+}
+
+export function summarizeDiff(document: DiffDocument): DiffSummary {
+  return {
+    files: document.files.map(({ path, added, removed }) => ({ path, added, removed })),
+    added: document.added,
+    removed: document.removed,
+  };
+}

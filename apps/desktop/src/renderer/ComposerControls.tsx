@@ -1,0 +1,95 @@
+import { useEffect, useRef, useState } from "react";
+import type { ReasoningLevel, RuntimeModelDescriptor, RuntimePermissionProfileDescriptor, RuntimePermissionProfileId } from "@chili/protocol";
+import { ModelPicker } from "./ModelPicker.js";
+import { modelChipLabel, permissionProfileDescription, permissionProfileLabel, reasoningShortLabel } from "./composer-controls-model.js";
+import { isCompositionKey, isMenuNavigationKey, menuNavigationTarget } from "./keyboard-navigation.js";
+import "./composer-controls.css";
+
+export function ComposerModelChip({ models, modelKey, reasoning, reasoningLevels, fallback, disabled, onModel, onReasoning }: {
+  models: readonly RuntimeModelDescriptor[];
+  modelKey: string;
+  reasoning: ReasoningLevel | "";
+  reasoningLevels: readonly ReasoningLevel[];
+  fallback?: { key: string; label: string } | undefined;
+  disabled: boolean;
+  onModel: (key: string) => void;
+  onReasoning: (level: ReasoningLevel) => void;
+}) {
+  return <ModelPicker label="Composer model" variant="chip" models={models} value={modelKey} disabled={disabled}
+    fallback={fallback} placeholder="默认模型" triggerText={modelChipLabel(models, modelKey, reasoning)} onChange={onModel}>
+    {reasoningLevels.length ? <div className="reasoning-segments">
+      <span id="composer-reasoning-label">思考深度</span>
+      <div role="radiogroup" aria-labelledby="composer-reasoning-label">
+        {reasoningLevels.map((level) => <button key={level} type="button" role="radio" aria-checked={level === reasoning}
+          onMouseDown={(event) => event.preventDefault()} onClick={() => onReasoning(level)}>{reasoningShortLabel(level)}</button>)}
+      </div>
+    </div> : null}
+  </ModelPicker>;
+}
+
+export function ComposerPermissionChip({ profiles, value, disabled, onChange }: {
+  profiles: readonly RuntimePermissionProfileDescriptor[];
+  value: RuntimePermissionProfileId;
+  disabled: boolean;
+  onChange: (profile: RuntimePermissionProfileId) => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const rootRef = useRef<HTMLDivElement>(null);
+  const triggerRef = useRef<HTMLButtonElement>(null);
+  const menuRef = useRef<HTMLDivElement>(null);
+  const expanded = open && !disabled;
+  useEffect(() => {
+    if (!expanded) return;
+    const items = Array.from(menuRef.current?.querySelectorAll<HTMLButtonElement>("button:not(:disabled)") ?? []);
+    (items.find((item) => item.getAttribute("aria-checked") === "true") ?? items[0])?.focus();
+    const onPointerDown = (event: PointerEvent) => {
+      if (event.target instanceof Node && !rootRef.current?.contains(event.target)) setOpen(false);
+    };
+    document.addEventListener("pointerdown", onPointerDown);
+    return () => document.removeEventListener("pointerdown", onPointerDown);
+  }, [expanded]);
+  const close = () => { setOpen(false); triggerRef.current?.focus({ preventScroll: true }); };
+  return <div className="composer-menu-root" ref={rootRef}
+    onBlur={(event) => { if (!event.currentTarget.contains(event.relatedTarget)) setOpen(false); }}
+    onKeyDown={(event) => {
+      if (!expanded || isCompositionKey(event.nativeEvent)) return;
+      if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); close(); return; }
+      if (!isMenuNavigationKey(event.key)) return;
+      const items = Array.from(menuRef.current?.querySelectorAll<HTMLButtonElement>("button:not(:disabled)") ?? []);
+      const next = menuNavigationTarget(event.key, items.indexOf(document.activeElement as HTMLButtonElement), items.length);
+      if (next === undefined) return;
+      event.preventDefault();
+      items[next]?.focus();
+    }}>
+    <button ref={triggerRef} type="button" className="composer-chip" aria-label="Permission mode" aria-haspopup="menu" aria-expanded={expanded}
+      title={`${permissionProfileLabel(value)} · 适用于此目录的所有会话`} disabled={disabled} onClick={() => setOpen(!expanded)}>
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3.5 5 6.2v5.4c0 4.3 2.9 7.7 7 8.9 4.1-1.2 7-4.6 7-8.9V6.2l-7-2.7Z" /></svg>
+      <span>{permissionProfileLabel(value)}</span>
+      <svg className="composer-chip-caret" viewBox="0 0 16 16" aria-hidden="true"><path d="m4 6 4 4 4-4" /></svg>
+    </button>
+    {expanded ? <div ref={menuRef} className="composer-chip-menu" role="menu" aria-label="权限模式">
+      {profiles.map((profile) => <button key={profile.id} type="button" role="menuitemradio" aria-checked={profile.id === value}
+        disabled={Boolean(profile.disabledReason)} title={profile.disabledReason}
+        onClick={() => { if (profile.id !== value) onChange(profile.id); close(); }}>
+        <span><strong>{permissionProfileLabel(profile.id)}</strong><small>{permissionProfileDescription(profile.id)}</small></span>
+        {profile.id === value ? <span className="composer-chip-check" aria-hidden="true">✓</span> : null}
+      </button>)}
+      <p>适用于此目录的所有会话</p>
+    </div> : null}
+  </div>;
+}
+
+export function ComposerSubmitButton({ mode, disabled, onSend, onStop }: {
+  mode: "send" | "stop";
+  disabled: boolean;
+  onSend: () => void;
+  onStop: () => void;
+}) {
+  return mode === "stop"
+    ? <button type="button" className="send-button is-stop" aria-label="Stop current turn" title="停止（Esc）" disabled={disabled} onClick={onStop}>
+      <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="7" y="7" width="10" height="10" rx="2" /></svg>
+    </button>
+    : <button type="button" className="send-button" aria-label="Send message" title="发送（Enter）" disabled={disabled} onClick={onSend}>
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 19V5m0 0-6 6m6-6 6 6" /></svg>
+    </button>;
+}

@@ -1,6 +1,6 @@
 /* Keep activity beside the title even when the compact layout hides session metadata. */
 .sidebar .session-entry .session-row {
-  grid-template-columns: 4px minmax(0, 1fr) auto;
+  grid-template-columns: minmax(0, 1fr) auto;
 }
 
 .sidebar .session-row > .session-activity {
@@ -42,11 +42,6 @@
   color: var(--accent);
 }
 
-.sidebar .session-row:has(.session-activity[data-tone="working"]) .session-glyph,
-.sidebar .session-row:has(.session-activity[data-tone="attention"]) .session-glyph {
-  background: var(--accent);
-  opacity: 1;
-}
 
 .sidebar .project-heading-row .project-heading {
   min-height: 32px;

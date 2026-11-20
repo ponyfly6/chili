@@ -3,7 +3,7 @@ import type { Page } from "playwright-core";
 
 /** Run after the harness sets the native window width; leave the sidebar closed. */
 export async function assertResponsiveNavigation(page: Page): Promise<void> {
-  const taskTitle = await page.locator(".conversation-heading h1").textContent();
+  const taskTitle = await page.locator(".titlebar h1").textContent();
   const dialog = page.getByRole("dialog", { name: "设置", exact: true });
   const sidebar = page.locator(".sidebar");
 
@@ -30,7 +30,7 @@ export async function assertResponsiveNavigation(page: Page): Promise<void> {
 
     assert.equal(await page.locator(".inspector").count(), 0);
     assert.equal(await page.getByRole("button", { name: /workbench/i }).count(), 0);
-    assert.equal(await page.locator(".conversation-heading h1").textContent(), taskTitle,
+    assert.equal(await page.locator(".titlebar h1").textContent(), taskTitle,
       "Navigation and a closed settings dialog must preserve the current task");
   } finally {
     if (await dialog.isVisible()) {

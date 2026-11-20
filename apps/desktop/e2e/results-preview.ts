@@ -38,10 +38,10 @@ export async function assertDesktopResults(page: Page, workspace: string, artifa
     await waitForConversationIdle(page);
     // The session list title arrives in a separate refresh from the reply.
     // Do not capture its temporary "新会话" label as a session identifier.
-    await page.locator(".conversation-heading").getByRole("heading", { name: /^仅引用 \[花间首页\]/u }).waitFor();
+    await page.locator(".titlebar").getByRole("heading", { name: /^仅引用 \[花间首页\]/u }).waitFor();
     assert.equal(await page.locator(".delivery-card").count(), 0, "A local reference is not a delivered file");
     assert.equal(await page.getByRole("button", { name: "交付文件", exact: true }).count(), 0);
-    const deliverySessionTitle = await page.locator(".conversation-heading h1").innerText();
+    const deliverySessionTitle = await page.locator(".titlebar h1").innerText();
 
     await submitDelivery(page, RESULT_LABEL);
     const results = page.getByRole("region", { name: "交付文件", exact: true });
@@ -125,7 +125,7 @@ export async function assertDesktopResults(page: Page, workspace: string, artifa
     await composer.press("Enter");
     await page.getByText("Echo: 独立的交付隔离检查", { exact: true }).waitFor();
     await waitForConversationIdle(page);
-    await page.locator(".conversation-heading").getByRole("heading", { name: "独立的交付隔离检查", exact: true }).waitFor();
+    await page.locator(".titlebar").getByRole("heading", { name: "独立的交付隔离检查", exact: true }).waitFor();
     await page.locator(".session-row").filter({ has: page.getByText(deliverySessionTitle, { exact: true }) }).click();
     await page.getByRole("heading", { name: deliverySessionTitle, exact: true }).waitFor();
     await page.locator(".composer-result-target").getByText(`正在修改：${RESULT_PATH}`, { exact: true }).waitFor();
