@@ -178,6 +178,9 @@ try {
     mkdir(artifacts, { recursive: true }),
   ]);
   await writeFile(join(workspace, "README.md"), "# Chili Electron E2E workspace\n", "utf8");
+  await writeFile(join(chiliHome, "mcp.json"), JSON.stringify({
+    servers: { "unavailable-fixture": { command: join(temporaryRoot, "missing-mcp-command") } },
+  }));
   await runChecked(["/usr/bin/git", "init", "--quiet", workspace], repositoryRoot, 10_000);
 
   if (process.env.CHILI_DESKTOP_E2E_SKIP_BUILD !== "1") {

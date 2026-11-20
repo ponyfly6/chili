@@ -473,7 +473,6 @@ input:disabled {
   display: none;
 }
 
-.error-banner,
 .runtime-guidance {
   display: flex;
   min-height: 38px;
@@ -483,37 +482,84 @@ input:disabled {
   padding: 7px 14px;
   border-bottom: 1px solid;
   font-size: 12px;
-}
-
-.error-banner {
-  border-color: color-mix(in srgb, var(--red) 28%, transparent);
-  color: light-dark(#963626, #f4b7ad);
-  background: light-dark(#fceae4, #2a1714);
-}
-
-.runtime-guidance {
   border-color: color-mix(in srgb, var(--yellow) 28%, transparent);
   color: light-dark(#79550f, #e8cc96);
   background: light-dark(#fff3d7, #251f14);
 }
 
-.error-banner > span,
 .runtime-guidance > span {
   min-width: 0;
   overflow-wrap: anywhere;
 }
 
-.banner-actions {
+.floating-alert {
+  position: fixed;
+  z-index: 31;
+  inset: auto 18px 18px auto;
   display: flex;
-  flex: none;
-  gap: 8px;
+  align-items: flex-start;
+  gap: 10px;
+  width: max-content;
+  max-width: min(410px, calc(100vw - 36px));
+  padding: 11px 12px;
+  border: 1px solid light-dark(#eec4bc, #75423e);
+  border-radius: 12px;
+  background: light-dark(#fcece8, #32201d);
+  color: light-dark(#8d3125, #ffc0b5);
+  box-shadow: var(--shadow-float);
+  font-size: 13px;
+  line-height: 1.5;
+  -webkit-app-region: no-drag;
 }
 
-.error-banner button:not(.secondary) {
-  padding: 6px 8px;
-  color: light-dark(#963626, #f5b7ac);
+.app-shell[inert] > .floating-alert {
+  display: none;
+}
+
+.floating-alert > svg,
+.floating-alert-close > svg {
+  width: 17px;
+  height: 17px;
+}
+
+.floating-alert > svg {
+  flex: none;
+  margin-top: 2px;
+}
+
+.floating-alert-content {
+  min-width: 0;
+}
+
+.floating-alert-content p {
+  max-height: 30vh;
+  margin: 0;
+  overflow: auto;
+  overflow-wrap: anywhere;
+}
+
+.floating-alert-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 8px;
+}
+
+.floating-alert-close {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 24px;
+  height: 24px;
+  margin: -2px -3px -2px 0;
+  padding: 0;
+  border-radius: 5px;
+  color: inherit;
   background: transparent;
-  cursor: pointer;
+}
+
+.floating-alert-close:hover {
+  background: color-mix(in srgb, currentColor 10%, transparent);
 }
 
 .workspace-grid {

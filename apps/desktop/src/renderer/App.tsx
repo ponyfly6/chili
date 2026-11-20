@@ -1,5 +1,5 @@
 import { useReadingPreferences } from "./useReadingPreferences.js";
-import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react";
+import { createContext, Fragment, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { DesktopSettings, type SessionSettingsValues } from "./DesktopSettings.js";
 import { ModelPicker } from "./ModelPicker.js";
@@ -116,6 +116,8 @@ type DesktopProjection = CoordinatedProjection<DesktopState, RuntimeSessionSumma
 const MAX_OUTER_RESYNC_RETRIES = 4;
 const OUTER_RESYNC_RETRY_DELAY_MS = 500;
 type ConversationPanel = "progress" | "files" | "changes";
+
+const ActionNoticeContext = createContext<ReactNode>(null);
 
 export function App({ transport: hostTransport }: { transport: ControlTransport }) {
   const buildInfo = getDesktopBuildInfo();
@@ -1013,8 +1015,11 @@ export function App({ transport: hostTransport }: { transport: ControlTransport 
     await runAction(async () => {
       let result;
       try { result = await operation(server, selectedId); }
-      catch {
+      catch (cause) {
         await reloadSessionConfig(selectedId).catch(() => undefined);
+        if (messageFor(cause).includes("Session is already running:")) {
+          throw new Error("当前会话正在运行，结束后即可更改工具连接。");
+        }
         throw new Error(connect ? "连接失败，请检查本机配置后重试。" : "暂时无法断开连接，请重试。");
       }
       await reloadSessionConfig(selectedId);
@@ -1094,7 +1099,24 @@ export function App({ transport: hostTransport }: { transport: ControlTransport 
     }
   }
 
+  const actionNotice = error || resyncRetryAvailable ? (
+    <aside className="floating-alert">
+      <Icon name="warning" />
+      <div className="floating-alert-content">
+        <p role="alert">{error ?? "同步已暂停，运行时就绪后可重试。"}</p>
+        {resyncRetryAvailable && resyncing ? (
+          <div className="floating-alert-actions">
+            <button type="button" className="secondary" onClick={() => manualResyncRetry.current()}>重试同步</button>
+            <button type="button" className="secondary" disabled={!workspaceSwitchEnabled} onClick={() => void chooseWorkspace()}>切换目录…</button>
+          </div>
+        ) : null}
+      </div>
+      {error ? <button type="button" className="floating-alert-close" aria-label="关闭错误提示" onClick={() => setError(undefined)}><Icon name="close" /></button> : null}
+    </aside>
+  ) : null;
+
   return (
+    <ActionNoticeContext.Provider value={actionNotice}>
     <div className="app-shell">
       <header className="titlebar">
         <div className="titlebar-leading">
@@ -1120,23 +1142,6 @@ export function App({ transport: hostTransport }: { transport: ControlTransport 
       </header>
 
       <div className="status-stack">
-        {error || resyncRetryAvailable ? (
-          <div className="error-banner" role="alert">
-            <span>{error ?? "Projection sync is paused. Retry when the runtime is ready."}</span>
-            <div className="banner-actions">
-              {resyncRetryAvailable && resyncing ? (
-                <>
-                  <button onClick={() => manualResyncRetry.current()}>Retry sync</button>
-                  <button className="secondary" disabled={!workspaceSwitchEnabled} onClick={() => void chooseWorkspace()}>
-                    Switch workspace…
-                  </button>
-                </>
-              ) : null}
-              {error ? <button onClick={() => setError(undefined)}>Dismiss</button> : null}
-            </div>
-          </div>
-        ) : null}
-
         {sidecarGuidance ? (
           <div className="runtime-guidance" role={desktop.sidecar.phase === "error" ? "alert" : "status"}>
             <span>{sidecarGuidance.message}</span>
@@ -1506,14 +1511,16 @@ export function App({ transport: hostTransport }: { transport: ControlTransport 
 
       {settingsOpen ? <ModalFrame labelId="desktop-settings-title" className="desktop-settings-dialog" onClose={() => setSettingsOpen(false)} closeDisabled={working || themeSaving || preferencesSaving}>
         <DesktopSettings page={settingsPage} onPage={setSettingsPage} project={projectLabel} session={selectedId} config={sessionConfig}
-          models={models} disabled={runtimeActionsDisabled} busy={working} error={error} appearance={appearance} onAppearance={changeAppearance}
+          models={models} disabled={runtimeActionsDisabled} busy={working} sessionBusy={sessionBusy} appearance={appearance} onAppearance={changeAppearance}
           themeSaveFailed={themeSaveFailed} themeSaving={themeSaving || preferencesSaving} preferences={preferences} onPreferences={savePreferences} preferenceSaveFailed={preferenceSaveFailed}
           onSave={(values, section) => void saveSessionSettings(values, section)} onReloadMcp={() => void reloadMcp()}
           {...(transport.connectMcp && transport.disconnectMcp ? { onMcpConnection: (server: string, connect: boolean) => void changeMcpConnection(server, connect) } : {})}
           onPrompt={(text) => { if (selectedReadOnly) return; setSettingsOpen(false); setComposer(text); requestAnimationFrame(() => composerRef.current?.focus()); }}
           onNewSession={() => { setSettingsOpen(false); openNewTask(); }} onClose={() => setSettingsOpen(false)} />
       </ModalFrame> : null}
+      {actionNotice}
     </div>
+    </ActionNoticeContext.Provider>
   );
 }
 
@@ -1744,6 +1751,7 @@ function ModalFrame({
   returnFocus?: HTMLElement | null;
   children: ReactNode;
 }) {
+  const actionNotice = useContext(ActionNoticeContext);
   const dialogRef = useRef<HTMLElement | null>(null);
   const returnFocusRef = useRef<HTMLElement | null>(
     returnFocus ?? (typeof document !== "undefined" && document.activeElement instanceof HTMLElement
@@ -1802,7 +1810,7 @@ function ModalFrame({
           event.preventDefault();
           (focusables[targetIndex] ?? dialog).focus();
         }}
-      >{children}</section>
+      >{children}{actionNotice}</section>
     </div>
   );
   return createPortal(modal, document.body);
@@ -2192,7 +2200,7 @@ function inlineMarkdown(text: string, keyPrefix: string): ReactNode[] {
 
 type IconName = "activity" | "archive" | "trash" | "chevron" | "close" | "folder" | "message" | "more"
   | "appearance" | "pause" | "plus" | "queue" | "resume" | "search" | "send" | "settings" | "shield" | "sidebar"
-  | "steer" | "stop" | "terminal";
+  | "steer" | "stop" | "terminal" | "warning";
 
 function ChiliMark() {
   return (
@@ -2218,6 +2226,7 @@ function Icon({ name }: { name: IconName }) {
       case "folder": return <path d="M3.5 7.5h7l2-2h8v13h-17v-11Z" />;
       case "chevron": return <path d="m9 6 6 6-6 6" />;
       case "close": return <path d="m7 7 10 10M17 7 7 17" />;
+      case "warning": return <path d="M10.3 4.7a2 2 0 0 1 3.4 0l7.1 12.5a2 2 0 0 1-1.7 3H4.9a2 2 0 0 1-1.7-3L10.3 4.7ZM12 9v4m0 3h.01" />;
       case "stop": return <rect x="7" y="7" width="10" height="10" rx="2" />;
       case "pause": return <><path d="M9 7v10M15 7v10" /></>;
       case "resume": return <><path d="M7 5v14l11-7-11-7Z" /></>;

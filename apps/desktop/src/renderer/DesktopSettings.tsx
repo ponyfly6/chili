@@ -20,13 +20,13 @@ export interface SessionSettingsValues extends SessionModelSettingsDraft {
   delegationPolicy: DelegationPolicy;
 }
 
-export function DesktopSettings({ page, onPage, project, session, config, models, disabled, busy, error,
+export function DesktopSettings({ page, onPage, project, session, config, models, disabled, busy, sessionBusy,
   appearance, onAppearance, themeSaveFailed, themeSaving, preferences, onPreferences, preferenceSaveFailed,
   onSave, onReloadMcp, onMcpConnection, onPrompt, onClose, onNewSession,
 }: {
   page: SettingsPage; onPage: (page: SettingsPage) => void; project: string; session: string | undefined;
-  config: DesktopSessionConfig | undefined; models: readonly RuntimeModelDescriptor[]; disabled: boolean; error: string | undefined;
-  busy: boolean;
+  config: DesktopSessionConfig | undefined; models: readonly RuntimeModelDescriptor[]; disabled: boolean;
+  busy: boolean; sessionBusy: boolean;
   appearance: DesktopAppearance; onAppearance: (patch: Partial<DesktopAppearance>) => void; themeSaveFailed: boolean; themeSaving: boolean;
   preferences: ReadingPreferences; onPreferences: (value: ReadingPreferences) => void; preferenceSaveFailed: boolean;
   onSave: (values: SessionSettingsValues, section: "models" | "permissions") => void; onReloadMcp: () => void;
@@ -45,7 +45,6 @@ export function DesktopSettings({ page, onPage, project, session, config, models
       <header className="settings-heading"><div><h3>{selected.label}</h3><p>{selected.description}</p></div>
         <button className="icon-button" aria-label="关闭设置" disabled={busy || themeSaving} onClick={onClose}>×</button></header>
       <div className="settings-content">
-        {error ? <p className="field-error" role="alert">{error}</p> : null}
         {page === "general" ? <>
           <SettingsSection title="外观" scope="整个客户端">
             <AppearanceControls value={appearance} onChange={onAppearance} />
@@ -73,8 +72,9 @@ export function DesktopSettings({ page, onPage, project, session, config, models
         </> : null}
         {page === "tools" ? <>
           <SettingsSection title="工具连接 · MCP" scope="当前目录与会话">
-            <div className="settings-row"><span>连接状态<small>{config ? `${config.mcp.summary.running} / ${config.mcp.summary.total} 个连接正在运行` : "选择会话后查看连接状态"}</small></span><button className="secondary" disabled={disabled || !config} onClick={onReloadMcp}>重新读取配置</button></div>
-            {config ? <McpConnectionList servers={config.mcp.servers} disabled={disabled} {...(onMcpConnection ? { onConnection: onMcpConnection } : {})} /> : null}
+            <div className="settings-row"><span>连接状态<small>{config ? `${config.mcp.summary.running} / ${config.mcp.summary.total} 个连接正在运行` : "选择会话后查看连接状态"}</small></span><button className="secondary" disabled={disabled || sessionBusy || !config} onClick={onReloadMcp}>重新读取配置</button></div>
+            {sessionBusy && config ? <p className="settings-note">当前会话正在运行，结束后即可更改工具连接。</p> : null}
+            {config ? <McpConnectionList servers={config.mcp.servers} disabled={disabled || sessionBusy} {...(onMcpConnection ? { onConnection: onMcpConnection } : {})} /> : null}
             {config?.mcp.servers.length === 0 ? <p className="settings-note">当前没有配置工具连接。</p> : null}
             <p className="settings-note">连接来自已有的个人和目录配置，供此目录内的会话使用。重新读取配置会断开已有连接，随后可逐个连接需要的工具。</p>
           </SettingsSection>
