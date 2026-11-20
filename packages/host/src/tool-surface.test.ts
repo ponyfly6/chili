@@ -25,6 +25,50 @@ async function workspace(limits = "max_children = 4\nmax_depth = 2\nmax_concurre
   return {cwd,chiliHome:join(cwd,"profile"),permissionProfile:"full-access" as const,model:"fake" as const,mcpConnectMode:"manual" as const,staleTurnRecoveryIntervalMs:false as const};
 }
 
+test("an MCP inventory request can query the session's servers directly", async () => {
+  const options = await workspace();
+  await mkdir(options.chiliHome);
+  await writeFile(join(options.chiliHome, "mcp.json"), JSON.stringify({
+    servers: { docs: { type: "http", url: "https://fixture.invalid/private" } },
+  }));
+  await writeFile(join(options.cwd, ".chili", "mcp.json"), JSON.stringify({
+    servers: { project_docs: { command: "fixture", args: ["private-launch-argument"], enabled: false } },
+  }));
+  let modelCalls = 0;
+  const model: ModelRouter = {
+    async *stream(input) {
+      if (++modelCalls === 1) {
+        expect(input.tools.some((tool) => tool.name === "mcp_status")).toBe(true);
+        expect(input.system?.join("\n")).toContain("call mcp_status directly");
+        yield { type: "tool_call", name: "mcp_status", input: {} };
+        yield { type: "finish", reason: "tool_use" };
+        return;
+      }
+      const results = input.messages.flatMap((message) => message.parts).filter((part) => part.type === "tool_result");
+      expect(results).toHaveLength(1);
+      expect(results[0]?.error).toBeUndefined();
+      const output = results[0]!.output;
+      expect(JSON.parse(output).servers).toEqual(expect.arrayContaining([
+        expect.objectContaining({ name: "docs", status: "stopped", transport: "http" }),
+        expect.objectContaining({ name: "project_docs", status: "disabled", transport: "stdio" }),
+      ]));
+      expect(output).not.toContain("fixture.invalid");
+      expect(output).not.toContain("private-launch-argument");
+      yield { type: "text_delta", text: "MCP inventory checked." };
+      yield { type: "finish", reason: "stop" };
+    },
+  };
+  const host = await createChiliHost({ ...options, modelRouter: model });
+  try {
+    const { sessionId } = await host.service.createSession();
+    expect((await host.service.submitPrompt({ sessionId, text: "你有什么mcp" })).status).toBe("completed");
+    expect(modelCalls).toBe(2);
+  } finally {
+    await host.close();
+    await rm(options.cwd, { recursive: true, force: true });
+  }
+});
+
 test("Host recovers six Agent controls from durable session identities without Team tools", async () => {
   const options=await workspace();
   const captured:ModelStreamInput[]=[];

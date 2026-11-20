@@ -52,6 +52,7 @@ import {
   createGrepTool,
   createMcpResourceReadTool,
   createMcpResourcesListTool,
+  createMcpStatusTool,
   createReadFileTool,
   createPresentFileTool,
   createReadImageTool,
@@ -596,8 +597,11 @@ export async function createChiliHost(options: ChiliHostOptions): Promise<ChiliH
       connectMode: options.mcpConnectMode ?? (options.deferMcpConnect === true ? "background" : "eager"),
     }, baseCommands);
     commands = mcpRuntime.commands;
-    registerMcpResourceTools(registry, mcpRuntime);
-    registerMcpResourceTools(childRegistry, mcpRuntime);
+    for (const toolRegistry of [registry, childRegistry]) {
+      toolRegistry.register(createMcpStatusTool(mcpRuntime.control));
+      toolRegistry.register(createMcpResourcesListTool(mcpRuntime.resources));
+      toolRegistry.register(createMcpResourceReadTool(mcpRuntime.resources));
+    }
     scheduleStaleTurnRecovery();
 
     let closePromise: Promise<void> | undefined;
@@ -748,11 +752,6 @@ async function readPersistedUserModelSelection(chiliHome: string): Promise<Model
   } catch {
     return undefined;
   }
-}
-
-function registerMcpResourceTools(registry: InMemoryToolRegistry, runtime: HostMcpRuntime): void {
-  registry.register(createMcpResourcesListTool(runtime.resources));
-  registry.register(createMcpResourceReadTool(runtime.resources));
 }
 
 function createSessionToolPolicyResolver(store: ObservableEventStore): ToolAccessPolicyResolver {

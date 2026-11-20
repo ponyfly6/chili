@@ -1,3 +1,4 @@
+import type { RuntimeMcpControlService } from "@chili/protocol";
 import type { ChiliToolDefinition, ChiliToolExecutionContext, ToolRegistryContext, ValidationResult } from "../types.js";
 
 export interface McpResourcesListInput {
@@ -41,6 +42,33 @@ export interface McpResourcesController {
   prepareRead?(input: McpResourceReadInput, context: ToolRegistryContext): Promise<{ resourceIdentity: string; revision: string }>;
   listResources(input: McpResourcesListInput, context: McpToolControllerContext): Promise<readonly McpResourceSummary[]> | readonly McpResourceSummary[];
   readResource(input: McpResourceReadInput, context: McpToolControllerContext): Promise<McpResourceReadResult> | McpResourceReadResult;
+}
+
+export function createMcpStatusTool(control: Pick<RuntimeMcpControlService, "list">): ChiliToolDefinition {
+  return {
+    name: "mcp_status",
+    description: "List the MCP servers configured for this session's workspace and their current connection status. Call this directly when asked which MCP servers are available.",
+    risk: "read",
+    isReadOnly: true,
+    isConcurrencySafe: true,
+    inputSchema: { type: "object", properties: {}, additionalProperties: false },
+    resources: () => false,
+    async execute(_input, { cwd }) {
+      const { servers } = await control.list({ cwd });
+      const inventory = servers.map(({ name, status, enabled, transport, toolCount }) => ({
+        name,
+        status,
+        enabled,
+        ...(transport !== undefined ? { transport } : {}),
+        ...(toolCount !== undefined ? { toolCount } : {}),
+      }));
+      return {
+        title: "MCP server status",
+        output: inventory.length ? JSON.stringify({ servers: inventory }) : "No MCP servers configured for this workspace.",
+        structuredData: { servers: inventory },
+      };
+    },
+  };
 }
 
 export function createMcpResourcesListTool(controller: McpResourcesController): ChiliToolDefinition<McpResourcesListInput> {

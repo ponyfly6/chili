@@ -27,7 +27,7 @@ export function historyToolTitle(name: string): string {
   const labels: Record<string, string> = { read: "读取文件", read_file: "读取文件", glob: "查找文件", grep: "搜索内容", search: "搜索内容",
     write: "写入文件", write_file: "写入文件", edit: "修改文件", apply_patch: "修改文件", bash: "运行命令", exec_command: "运行命令",
     write_stdin: "查看命令进展", code_mode: "执行操作", present_file: "展示文件", web_search: "搜索资料", web_fetch: "读取网页",
-    request_user_input: "等待你的回复", agent_spawn: "安排子任务", agent_send: "补充子任务", agent_wait: "等待子任务", agent_list: "查看子任务" };
+    mcp_status: "查看 MCP 服务状态", request_user_input: "等待你的回复", agent_spawn: "安排子任务", agent_send: "补充子任务", agent_wait: "等待子任务", agent_list: "查看子任务" };
   return labels[name] ?? name;
 }
 

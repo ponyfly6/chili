@@ -38,6 +38,7 @@ const EXPLICIT_READ_ONLY_TOOLS = new Set([
   "grep",
   "mcp_resource_read",
   "mcp_resources_list",
+  "mcp_status",
   "read",
   "read_image",
   "request_user_input",
