@@ -1,4 +1,4 @@
-import { useEffect, useState, useRef, useSyncExternalStore } from "react";
+import { useEffect, useState, useRef, useSyncExternalStore, type ReactNode } from "react";
 import type { HistoryContent, HistoryMessage, HistoryPart, HistoryTool, RuntimeInputQueue, RuntimeSessionInput } from "@chili/protocol";
 import type { ControlTransport } from "./transport.js";
 import { MessageHistory, type MessageHistoryState } from "./message-history.js";
@@ -6,12 +6,20 @@ import { TimelineViewport } from "./TimelineViewport.js";
 import { MarkdownText } from "./App.js";
 import { DeliveryCard } from "./DeliveryCard.js";
 import { localResultPath } from "./result-model.js";
-import { mergeHistoryParts, conversationTasks, historyToolStatus, historyToolTitle, isProcessPart, partTool, processSummary, type ConversationTask } from "./conversation-timeline-model.js";
+import { mergeHistoryParts, conversationTasks, formatElapsed, formatStepDuration, historyToolStatus, historyToolTitle, isProcessPart, outputTail, partTool,
+  processOverview, type ConversationTask } from "./conversation-timeline-model.js";
 import "./conversation-timeline.css";
 import { submissionOutbox } from "./submission-outbox.js";
 
+/** Live runtime detail for a tool call that the stored history does not carry. */
+export interface LiveToolState { output?: string; durationMs?: number }
+
 interface HistoryProps { transport: ControlTransport; sessionId: string; targetSessionId?: string; revision?: unknown; workspace?: string | undefined; onOpenResult?: ((path: string) => void) | undefined; deliveryOwners?: ReadonlyMap<string, string>;
-  inputQueue?: RuntimeInputQueue | undefined; statusNote?: string | undefined; onOpenAgents?: (() => void) | undefined; agentSummary?: string | undefined; projectId?: string | undefined; }
+  inputQueue?: RuntimeInputQueue | undefined; statusNote?: string | undefined; onOpenAgents?: (() => void) | undefined; agentSummary?: string | undefined; projectId?: string | undefined;
+  /** The session is working, so its latest task is still in progress. */
+  running?: boolean | undefined; liveTool?: ((callId: string) => LiveToolState | undefined) | undefined;
+  /** A summary card shown at the end of the task that produced the given turn. */
+  changeCard?: { turnId: string; node: ReactNode } | undefined; }
 
 /** The parent remounts this component on project/session changes. */
 export function ConversationTimeline(props: HistoryProps) {
@@ -57,7 +65,8 @@ export function ConversationTimeline(props: HistoryProps) {
     {state.before ? <button className="secondary history-load" disabled={state.loading} onClick={() => void historyRef.current?.older()}>加载更早的消息</button> : null}
     {state.loading && !state.messages.length ? <p role="status">正在读取消息…</p> : null}
     {state.error ? <p role="alert">{state.error} <button onClick={() => void historyRef.current?.refresh()}>重试</button></p> : null}
-    {tasks.map((task) => <TaskHistory key={task.id} task={task} {...props} deliveryOwners={deliveryOwners} loadParts={loadParts} partLoads={partLoads} />)}
+    {tasks.map((task, index) => <TaskHistory key={task.id} task={task} {...props} active={Boolean(props.running) && index === tasks.length - 1}
+      deliveryOwners={deliveryOwners} loadParts={loadParts} partLoads={partLoads} />)}
     {props.statusNote ? <p className="conversation-status-note" role="status">{props.statusNote}</p> : null}
     {props.agentSummary && props.onOpenAgents ? <button className="conversation-agent-link" onClick={props.onOpenAgents}>{props.agentSummary} <span aria-hidden="true">›</span></button> : null}
     {(props.inputQueue?.items ?? []).filter((input) => !input.readAt && input.state !== "settled" && !visibleMessages.some((message) => message.inputId === input.inputId))
@@ -85,21 +94,16 @@ function UnconfirmedMessages({ messages, ...props }: HistoryProps & { messages: 
     </div></article>)}{error ? <p role="alert">{error}</p> : null}</>;
 }
 
-function TaskHistory({ task, loadParts, partLoads, ...props }: HistoryProps & { task: ConversationTask;
+function TaskHistory({ task, active, loadParts, partLoads, ...props }: HistoryProps & { task: ConversationTask; active: boolean;
   loadParts: (message: HistoryMessage) => Promise<void>; partLoads: Record<string, { loading?: boolean; error?: string }> }) {
-  const process = task.messages.flatMap((message) => message.parts.filter(isProcessPart));
   const firstProcess = task.messages.find((message) => message.parts.some(isProcessPart))?.id;
+  const awaitingFirstStep = active && !firstProcess && task.messages.at(-1)?.role === "user";
   return <section className="conversation-task" data-work-id={task.id}>
     {task.messages.flatMap((message) => {
       const publicParts = message.parts.filter((part) => !isProcessPart(part));
       return [
         publicParts.length || (!message.parts.length && message.nextPartOffset !== undefined) ? <HistoryMessageView key={`public:${message.id}`} message={{ ...message, parts: publicParts }} {...props} /> : null,
-        message.id === firstProcess ? <details key="process" className="conversation-process">
-          <summary>{processSummary(process)}</summary>
-          <div>{task.messages.filter((item) => item.parts.some(isProcessPart)).map((item) => <HistoryMessageView key={item.id}
-            message={{ ...item, parts: item.parts.filter(isProcessPart) }}
-            processOnly={item.parts.some((part) => !isProcessPart(part))} {...props} />)}</div>
-        </details> : null,
+        message.id === firstProcess ? <ProcessSteps key="process" task={task} active={active} {...props} /> : null,
         message.nextPartOffset !== undefined ? <button key={`more:${message.id}`} className="secondary history-load" disabled={partLoads[message.id]?.loading} onClick={() => void loadParts(message)}>加载消息中的更多内容</button> : null,
         partLoads[message.id]?.error ? <p key={`error:${message.id}`} role="alert">{partLoads[message.id]?.error}</p> : null,
         ...message.parts.flatMap((part) => {
@@ -109,7 +113,45 @@ function TaskHistory({ task, loadParts, partLoads, ...props }: HistoryProps & { 
         }),
       ];
     })}
+    {awaitingFirstStep ? <p className="process-pending" role="status"><span className="step-icon" aria-hidden="true" />正在思考…</p> : null}
+    {!active && props.changeCard && task.messages.some((message) => message.turnId === props.changeCard!.turnId) ? props.changeCard.node : null}
   </section>;
+}
+
+/** Tool steps stay open while the task works, then fold into a one-line outcome the user can reopen. */
+function ProcessSteps({ task, active, ...props }: HistoryProps & { task: ConversationTask; active: boolean }) {
+  const items = task.messages.filter((message) => message.parts.some(isProcessPart));
+  const overview = processOverview(items.flatMap((message) => message.parts.filter(isProcessPart)), active);
+  const live = overview.state === "running";
+  const [toggled, setToggled] = useState<boolean>();
+  const open = toggled ?? live;
+  const startedAt = task.messages[0]?.createdAt;
+  const elapsed = useElapsed(live ? startedAt : undefined);
+  const finishedAt = task.messages.at(-1)?.createdAt;
+  const duration = live ? elapsed : startedAt && finishedAt && finishedAt > startedAt ? finishedAt - startedAt : undefined;
+  return <details className={`conversation-process process-${overview.state}`} open={open}
+    onToggle={(event) => { if (event.currentTarget.open !== open) setToggled(event.currentTarget.open); }}>
+    <summary>
+      <span className="process-icon" aria-hidden="true" />
+      <span className="process-label">{overview.label}</span>
+      {duration ? <span className="process-duration">{live ? `已用 ${formatElapsed(duration)}` : formatElapsed(duration)}</span> : null}
+      <span className="process-toggle" aria-hidden="true">{open ? "收起" : "展开"}</span>
+    </summary>
+    <div className="process-steps">{items.map((item) => <HistoryMessageView key={item.id}
+      message={{ ...item, parts: item.parts.filter(isProcessPart) }}
+      processOnly={item.parts.some((part) => !isProcessPart(part))} {...props} />)}</div>
+  </details>;
+}
+
+function useElapsed(since: number | undefined): number | undefined {
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    if (since === undefined) return;
+    setNow(Date.now());
+    const timer = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(timer);
+  }, [since]);
+  return since === undefined ? undefined : Math.max(0, now - since);
 }
 
 function PendingMessage({ input, onChange, ...props }: HistoryProps & { input: RuntimeSessionInput; onChange: () => void }) {
@@ -164,14 +206,34 @@ function partDelivery(part: HistoryPart, workspace?: string): { path: string; ti
 
 function ToolHistory({ tool, ...props }: HistoryProps & { tool: HistoryTool }) {
   const [open, setOpen] = useState(false);
-  return <details className="tool-details" onToggle={(event) => setOpen(event.currentTarget.open)}>
-    <summary><span>{historyToolTitle(tool.name)}</span>{tool.subject ? <span className="history-tool-subject">{tool.subject}</span> : null}<small>{historyToolStatus(tool.status)}</small></summary>
-    {tool.errorSummary ? <p className="history-tool-error">{tool.errorSummary}</p> : null}
-    {open ? <>
-      {(["input", "output", "error"] as const).map((field) => <details key={field}><summary>{{ input: "调用参数", output: "执行结果", error: "错误详情" }[field]}</summary><ContentOnOpen {...props} revision={tool.status} kind="tool" id={tool.id} field={field} /></details>)}
-      <ToolChildren {...props} parentCallId={tool.id} />
-    </> : null}
-  </details>;
+  const live = props.liveTool?.(tool.id);
+  const tone = stepTone(tool.status);
+  const tail = tone === "running" && live?.output ? outputTail(live.output) : undefined;
+  return <div className={`process-step step-${tone}`}>
+    <details className="tool-details" data-status={tool.status} onToggle={(event) => setOpen(event.currentTarget.open)}>
+      <summary>
+        <span className="step-icon" aria-hidden="true" />
+        <span className="step-title">{historyToolTitle(tool.name)}</span>
+        {tool.subject ? <code className="history-tool-subject" title={tool.subject}>{tool.subject}</code> : <span className="history-tool-subject" />}
+        {tone !== "done" ? <small className="step-status">{historyToolStatus(tool.status)}</small>
+          : live?.durationMs !== undefined ? <small className="step-duration">{formatStepDuration(live.durationMs)}</small> : null}
+      </summary>
+      {tool.errorSummary ? <p className="history-tool-error">{tool.errorSummary}</p> : null}
+      {open ? <>
+        {(["input", "output", "error"] as const).map((field) => <details key={field}><summary>{{ input: "调用参数", output: "执行结果", error: "错误详情" }[field]}</summary><ContentOnOpen {...props} revision={tool.status} kind="tool" id={tool.id} field={field} /></details>)}
+        <ToolChildren {...props} parentCallId={tool.id} />
+      </> : null}
+    </details>
+    {tail ? <pre className="step-live-output" aria-label="实时输出">{tail}</pre> : null}
+  </div>;
+}
+
+function stepTone(status: string): "done" | "running" | "review" | "failed" | "stopped" {
+  if (status === "completed") return "done";
+  if (status === "waiting_for_approval") return "review";
+  if (status === "failed" || status === "rejected") return "failed";
+  if (status === "cancelled") return "stopped";
+  return "running";
 }
 
 /** Only the enclosing disclosure opening starts I/O; collapsed rows fetch nothing. */

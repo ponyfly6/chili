@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import type { HistoryMessage } from "@chili/protocol";
-import { mergeHistoryParts, conversationTasks, isProcessPart, processSummary } from "./conversation-timeline-model.js";
+import type { HistoryPart } from "@chili/protocol";
+import { mergeHistoryParts, conversationTasks, formatElapsed, formatStepDuration, isProcessPart, outputTail, processOverview } from "./conversation-timeline-model.js";
 
 const message = (id: string, workId: string, role: HistoryMessage["role"] = "assistant"): HistoryMessage => ({ id, workId, sessionId: "s", role, createdAt: 1, parts: [{ id: `${id}_text`, type: "text", text: id, hasMore: false }] });
 test("loading an earlier page extends the same task without reordering supplements or requiring the whole task", () => {
@@ -14,7 +15,24 @@ test("progress and final answers stay readable while tools and reasoning form on
   expect(isProcessPart({ id: "p", type: "text", text: "progress", phase: "commentary", hasMore: false })).toBe(false);
   expect(isProcessPart({ id: "p", type: "text", text: "answer", phase: "final_answer", hasMore: false })).toBe(false);
   expect(isProcessPart({ id: "p", type: "reasoning", text: "thinking", hasMore: false })).toBe(true);
-  expect(processSummary([{ id: "p", type: "tool_call", callId: "call", toolName: "bash", status: "running", subject: "运行测试", text: "", hasMore: true }])).toBe("运行命令 · 运行测试");
+});
+const tool = (id: string, status: string, extra: Partial<HistoryPart> = {}): HistoryPart => ({ id, type: "tool_call", callId: id, toolName: "bash", status, text: "", hasMore: true, ...extra });
+test("the process overview stays live while working and collapses to an outcome afterwards", () => {
+  expect(processOverview([tool("a", "completed"), tool("b", "running", { subject: "bun test" })], false))
+    .toEqual({ state: "running", steps: 2, label: "工作中 · 2 步 · 运行命令 bun test" });
+  expect(processOverview([], true).label).toBe("正在思考…");
+  expect(processOverview([tool("a", "completed"), tool("b", "completed")], false)).toEqual({ state: "completed", steps: 2, label: "已完成 · 2 步" });
+  expect(processOverview([tool("a", "completed"), tool("b", "cancelled")], false).state).toBe("stopped");
+  expect(processOverview([tool("a", "failed", { errorSummary: "exit 1" }), tool("b", "completed")], false).label).toBe("已完成 · 2 步 · 1 次未成功：exit 1");
+  expect(processOverview([{ id: "r", type: "reasoning", text: "thinking", hasMore: false }], false).label).toBe("思考过程");
+});
+test("durations and live output are compact enough for one step row", () => {
+  expect(formatStepDuration(420)).toBe("0.4s");
+  expect(formatStepDuration(42_000)).toBe("42s");
+  expect(formatStepDuration(83_000)).toBe("1m 23s");
+  expect(formatElapsed(18_200)).toBe("18 秒");
+  expect(formatElapsed(125_000)).toBe("2 分 5 秒");
+  expect(outputTail("a\n\nb\nc\nd\ne\n", 3)).toBe("c\nd\ne");
 });
 test("tool call and result share one display entry across page boundaries", () => {
   const first = message("first", "task");

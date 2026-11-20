@@ -35,13 +35,43 @@ export function historyToolStatus(status: string): string {
   return ({ pending: "准备中", running: "执行中", waiting_for_approval: "等待审查", completed: "已完成", failed: "未成功", cancelled: "已停止", rejected: "已拒绝" } as Record<string, string>)[status] ?? status;
 }
 
-export function processSummary(parts: readonly HistoryPart[]): string {
+export type ProcessState = "running" | "completed" | "warning" | "stopped";
+export interface ProcessOverview { state: ProcessState; steps: number; label: string }
+
+/** One line describing a task's tool work: live while active, then a compact outcome. */
+export function processOverview(parts: readonly HistoryPart[], active: boolean): ProcessOverview {
   const tools = parts.filter((part) => part.callId);
-  const active = tools.findLast((part) => part.status === "running" || part.status === "waiting_for_approval");
-  if (active) return `${historyToolTitle(active.toolName ?? "tool")} · ${visibleToolSubject(active.subject) ?? historyToolStatus(active.status!)}`;
-  const failures = tools.filter((part) => part.status === "failed" || part.status === "rejected").length;
-  const failure = tools.findLast((part) => (part.status === "failed" || part.status === "rejected") && part.errorSummary)?.errorSummary;
-  return tools.length ? `处理过程 · ${tools.length} 次操作${failures ? ` · ${failures} 次未成功${failure ? `：${failure.slice(0, 100)}` : ""}` : ""}` : parts.some((part) => part.type === "compaction") ? "整理上下文" : "思考过程";
+  const steps = tools.length;
+  const current = tools.findLast((part) => part.status === "running" || part.status === "waiting_for_approval" || part.status === "pending");
+  if (active || current) {
+    const subject = visibleToolSubject(current?.subject);
+    const detail = current ? ` · ${historyToolTitle(current.toolName ?? "tool")}${subject ? ` ${subject}` : ""}` : "";
+    return { state: "running", steps, label: steps ? `工作中 · ${steps} 步${detail}` : "正在思考…" };
+  }
+  if (!steps) return { state: "completed", steps, label: parts.some((part) => part.type === "compaction") ? "整理上下文" : "思考过程" };
+  if (tools.at(-1)?.status === "cancelled") return { state: "stopped", steps, label: `已停止 · ${steps} 步` };
+  const failed = tools.filter((part) => part.status === "failed" || part.status === "rejected");
+  if (failed.length) {
+    const failure = failed.findLast((part) => part.errorSummary)?.errorSummary;
+    return { state: "warning", steps, label: `已完成 · ${steps} 步 · ${failed.length} 次未成功${failure ? `：${failure.slice(0, 100)}` : ""}` };
+  }
+  return { state: "completed", steps, label: `已完成 · ${steps} 步` };
+}
+
+export function formatElapsed(ms: number): string {
+  const seconds = Math.max(1, Math.round(ms / 1000));
+  return seconds < 60 ? `${seconds} 秒` : `${Math.floor(seconds / 60)} 分 ${seconds % 60} 秒`;
+}
+
+export function formatStepDuration(ms: number): string {
+  if (ms < 10_000) return `${Math.max(0.1, ms / 1000).toFixed(1)}s`;
+  const seconds = Math.round(ms / 1000);
+  return seconds < 60 ? `${seconds}s` : `${Math.floor(seconds / 60)}m ${seconds % 60}s`;
+}
+
+/** The last few non-empty lines of live command output, as shown under a running step. */
+export function outputTail(text: string, lines = 4): string {
+  return text.split(/\r?\n/u).filter((line) => line.trim()).slice(-lines).join("\n");
 }
 
 export function partTool(part: HistoryPart): HistoryTool {
