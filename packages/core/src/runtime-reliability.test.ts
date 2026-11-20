@@ -281,6 +281,37 @@ test("partial stream retries exhaust the existing attempt budget", async () => {
   expect((await parts(f.store, f.sessionId)).filter((part) => part.type === "text" && part.completion === "failed")).toHaveLength(2);
 });
 
+test("a finish with an open tool call retries before executing any calls in the batch", async () => {
+  let requests = 0;
+  let executed = 0;
+  const f = await fixture({
+    async *stream(input): AsyncIterable<ModelStreamEvent> {
+      if (++requests === 1) {
+        yield { type: "tool_call", name: "lookup", input: {} };
+        yield { type: "tool_call_start", toolCallId: "open_call", name: "lookup" };
+        yield { type: "finish", reason: "tool_use" };
+      } else {
+        const history = input.messages.flatMap((message) => message.parts);
+        expect(history.filter((part) => part.type === "tool_call")).toHaveLength(1);
+        expect(history.filter((part) => part.type === "tool_result")).toMatchObject([
+          { synthetic: true, error: expect.stringContaining("before tool_call_end") },
+        ]);
+        yield { type: "text_delta", text: "Recovered after an incomplete tool stream." };
+        yield { type: "finish", reason: "stop" };
+      }
+    },
+  });
+  f.registry.register({
+    name: "lookup", description: "Look up an item", risk: "read", inputSchema: { type: "object" }, resources: () => false,
+    execute: async () => { executed++; return { title: "lookup", output: "done" }; },
+  });
+
+  expect((await f.service.submitPrompt({ sessionId: f.sessionId, text: "Check availability" })).status).toBe("completed");
+  expect(requests).toBe(2);
+  expect(executed).toBe(0);
+  expect(await f.store.events({ sessionId: f.sessionId, type: "turn.retry_scheduled" })).toHaveLength(1);
+});
+
 test("cancelling a scheduled partial-stream retry stops before another provider request", async () => {
   const controller = new AbortController();
   let requests = 0;

@@ -160,7 +160,7 @@ test("rejects an empty finish reason", async () => {
   expect(fixture.executed).toEqual([]);
 });
 
-test("fails all queued tools if another tool is unfinished at explicit finish", async () => {
+test("fails every queued tool on each retry if another tool is unfinished at explicit finish", async () => {
   const fixture = harness({
     async *stream(): AsyncIterable<ModelStreamEvent> {
       yield { type: "tool_call", name: "inspect", input: {} };
@@ -171,12 +171,12 @@ test("fails all queued tools if another tool is unfinished at explicit finish", 
   const sessionId = await fixture.runtime.createSession({ cwd: tmpdir() });
   const result = await fixture.runtime.runTurn({ sessionId, cwd: tmpdir() });
   expect(result.status).toBe("failed");
-  expect(result.usage).toEqual(usage);
+  expect(result.usage).toEqual({ inputTokens: 30, outputTokens: 12, totalTokens: 42 });
   expect(fixture.executed).toEqual([]);
-  expect(await fixture.store.events({ sessionId, type: "tool.call_finished" })).toMatchObject([
-    { payload: { status: "failed" } },
-    { payload: { status: "failed" } },
-  ]);
+  expect(await fixture.store.events({ sessionId, type: "turn.retry_scheduled" })).toHaveLength(2);
+  const finished = await fixture.store.events({ sessionId, type: "tool.call_finished" });
+  expect(finished).toHaveLength(6);
+  for (const event of finished) expect(event.payload).toMatchObject({ status: "failed" });
 });
 
 test("preserves a provider error and terminalizes its complete pending tools", async () => {

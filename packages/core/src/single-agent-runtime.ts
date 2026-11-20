@@ -859,7 +859,11 @@ export class SingleAgentRuntime implements AgentRunner {
               );
             }
             if (state.streamingToolCalls.size > 0) {
-              throw incompleteModelStreamError("Tool call stream ended before tool_call_end");
+              // A provider can publish a terminal event before closing its
+              // tool calls. Nothing from this attempt has executed yet.
+              const providerError = incompleteModelStreamError("Tool call stream ended before tool_call_end", true);
+              providerFailure = { error: providerError };
+              throw providerError;
             }
             await this.commitPendingContent(input, assistantMessageId, state, "completed");
             const usage = addModelUsage(previousAttemptUsage, latestUsage);

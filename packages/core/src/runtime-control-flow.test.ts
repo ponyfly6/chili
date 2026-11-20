@@ -937,7 +937,7 @@ test("finishes live streaming tool rows as failed when finish arrives before too
       yield { type: "finish", reason: "end_turn" };
     },
   };
-  const runtime = testRuntime(store, registry, model);
+  const runtime = testRuntime(store, registry, model, { maxAttempts: 1 });
 
   const result = await runtime.runTurn({
     sessionId: "session_stream_finish" as SessionId,
