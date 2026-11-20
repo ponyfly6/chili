@@ -216,3 +216,9 @@
   .diff-review-kind { margin-left: 16px; }
   .diff-review-code .diff-review-number { min-width: 27px; padding-inline: 5px; }
 }
+
+.diff-review-files { max-height: 184px; margin: 0; padding: 0 10px 10px; overflow: auto; list-style: none; }
+.diff-review-files button { display: flex; align-items: center; gap: 10px; width: 100%; min-width: 0; padding: 8px 10px; border: 0; border-radius: 8px; background: transparent; color: var(--text-secondary); font: 12px/1.5 ui-monospace, "SFMono-Regular", Menlo, monospace; text-align: left; }
+.diff-review-files button:hover { background: var(--panel-hover); color: var(--text); }
+.diff-review-files button[aria-current="true"] { background: var(--accent-soft); color: var(--text); }
+.diff-review-files-path { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

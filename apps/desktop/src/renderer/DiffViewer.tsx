@@ -1,5 +1,5 @@
 import { useId, useMemo, useState } from "react";
-import { parseDiff, type DiffFile, type DiffLine } from "./diff-model.js";
+import { isDiffSectionMarker, parseDiff, visiblePatchLines, type DiffFile, type DiffLine } from "./diff-model.js";
 import { splitRawDiff } from "./diff-pagination.js";
 import "./diff-viewer.css";
 
@@ -26,16 +26,14 @@ function DiffViewerContent({ text, truncated = false, loading = false }: Omit<Di
   const [rawPage, setRawPage] = useState(0);
   const [collapsedFiles, setCollapsedFiles] = useState<ReadonlySet<string>>(new Set());
   const [filePages, setFilePages] = useState<Record<string, number>>({});
-  const selectId = useId();
-  const selectedIndex = Math.max(0, document.files.findIndex((file) => file.id === selectedId));
-  const selected = document.files[selectedIndex];
+  const selected = document.files.find((file) => file.id === selectedId) ?? document.files[0];
   const selectedRawPage = Math.min(rawPage, rawPages.length - 1);
   const notes = useMemo(() => [...new Set([
     ...document.preamble,
     ...document.files.flatMap((file) => file.lines
       .filter((line) => line.kind === "metadata" && line.text.startsWith("#"))
       .map((line) => line.text)),
-  ])].join("\n").trim(), [document]);
+  ])].filter((line) => !isDiffSectionMarker(line)).join("\n").trim(), [document]);
 
   const toggleFile = (id: string) => setCollapsedFiles((previous) => {
     const next = new Set(previous);
@@ -75,16 +73,14 @@ function DiffViewerContent({ text, truncated = false, loading = false }: Omit<Di
           {notes ? <pre className={document.files.length ? "diff-review-notes" : "diff-review-empty"}>{notes}</pre> : null}
           {selected ? (
             <>
-              <div className="diff-review-navigation">
-                <button type="button" className="diff-review-arrow" aria-label="Previous changed file" disabled={selectedIndex === 0} onClick={() => setSelectedId(document.files[selectedIndex - 1]?.id)}>‹</button>
-                <div className="diff-review-file-select">
-                  <label className="diff-review-sr-only" htmlFor={selectId}>Changed file</label>
-                  <select id={selectId} value={selected.id} onChange={(event) => setSelectedId(event.target.value)}>
-                    {document.files.map((file, index) => <option key={file.id} value={file.id}>{index + 1}. {file.path} · +{file.added} −{file.removed}</option>)}
-                  </select>
-                </div>
-                <button type="button" className="diff-review-arrow" aria-label="Next changed file" disabled={selectedIndex >= document.files.length - 1} onClick={() => setSelectedId(document.files[selectedIndex + 1]?.id)}>›</button>
-              </div>
+              {document.files.length > 1 ? <ul className="diff-review-files" aria-label="Changed files">
+                {document.files.map((file) => <li key={file.id}>
+                  <button type="button" aria-current={file.id === selected.id ? "true" : undefined} title={file.path} onClick={() => setSelectedId(file.id)}>
+                    <span className="diff-review-files-path">{file.path}</span>
+                    <ChangeCounts added={file.added} removed={file.removed} />
+                  </button>
+                </li>)}
+              </ul> : null}
               <FilePatch
                 key={selected.id}
                 file={selected}
@@ -109,10 +105,11 @@ function FilePatch({ file, collapsed, onToggle, page, onPageChange }: {
   onPageChange: (page: number) => void;
 }) {
   const contentId = useId();
-  const pageCount = Math.max(1, Math.ceil(file.lines.length / PATCH_PAGE_LINES));
+  const visible = useMemo(() => visiblePatchLines(file), [file]);
+  const pageCount = Math.max(1, Math.ceil(visible.length / PATCH_PAGE_LINES));
   const currentPage = Math.min(page, pageCount - 1);
   const start = currentPage * PATCH_PAGE_LINES;
-  const lines = file.lines.slice(start, start + PATCH_PAGE_LINES);
+  const lines = visible.slice(start, start + PATCH_PAGE_LINES);
 
   return (
     <article className="diff-review-file">
@@ -127,14 +124,14 @@ function FilePatch({ file, collapsed, onToggle, page, onPageChange }: {
       </button>
       {!collapsed ? (
         <div id={contentId}>
-          {pageCount > 1 ? <PageNavigation current={currentPage} total={pageCount} label="Patch" onChange={onPageChange} detail={`Rows ${start + 1}–${start + lines.length} of ${file.lines.length}`} /> : null}
+          {pageCount > 1 ? <PageNavigation current={currentPage} total={pageCount} label="Patch" onChange={onPageChange} detail={`Rows ${start + 1}–${start + lines.length} of ${visible.length}`} /> : null}
           <div className="diff-review-code-scroll" tabIndex={0} role="region" aria-label={`Patch for ${file.path}`}>
             <table className="diff-review-code" aria-label={`Changes in ${file.path}`}>
               <thead className="diff-review-sr-only"><tr><th scope="col">Old line</th><th scope="col">New line</th><th scope="col">Change</th><th scope="col">Content</th></tr></thead>
               <tbody>{lines.map((line, index) => <PatchLine key={start + index} line={line} />)}</tbody>
             </table>
           </div>
-          {pageCount > 1 ? <PageNavigation current={currentPage} total={pageCount} label="Patch" onChange={onPageChange} detail={`Rows ${start + 1}–${start + lines.length} of ${file.lines.length}`} /> : null}
+          {pageCount > 1 ? <PageNavigation current={currentPage} total={pageCount} label="Patch" onChange={onPageChange} detail={`Rows ${start + 1}–${start + lines.length} of ${visible.length}`} /> : null}
         </div>
       ) : null}
     </article>

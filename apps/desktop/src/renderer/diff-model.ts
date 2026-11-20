@@ -286,3 +286,14 @@ function displayPath(path: string): string {
     return code > 0xffff ? `\\u{${code.toString(16)}}` : `\\u${code.toString(16).padStart(4, "0")}`;
   });
 }
+
+/** Git headers before the first hunk restate the file row; metadata-only files keep them as their content. */
+export function visiblePatchLines(file: DiffFile): DiffLine[] {
+  const firstHunk = file.lines.findIndex((line) => line.kind === "hunk");
+  return firstHunk > 0 ? file.lines.slice(firstHunk) : file.lines;
+}
+
+/** Section markers name which git comparison produced the patch; they are not review notes. */
+export function isDiffSectionMarker(text: string): boolean {
+  return /^# (?:staged|unstaged|untracked) changes\b/u.test(text);
+}

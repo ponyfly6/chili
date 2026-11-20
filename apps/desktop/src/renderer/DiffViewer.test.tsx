@@ -21,7 +21,8 @@ test("review shows file navigation, totals, original notes and semantic line num
   expect(html).toContain("2 files");
   expect(html).toContain('aria-label="2 added lines"');
   expect(html).toContain('aria-label="1 removed lines"');
-  expect(html).toContain('aria-label="Next changed file"');
+  expect(html).toContain('aria-label="Changed files"');
+  expect(html).not.toContain("diff --git");
   expect(html).toContain("assets/icon.png");
   expect(html).toContain("# turn diff incomplete: 1 tool call(s) had no snapshot baseline");
   expect(html).toContain('class="diff-review-number">10</td>');
@@ -73,4 +74,13 @@ test("empty, unknown and loading output remains reviewable", () => {
   expect(loading).toContain('aria-busy="true"');
   expect(loading).toContain("Loading changes…");
   expect(loading).not.toContain("No changes to review.");
+});
+
+test("patches start at the first hunk and omit git comparison section markers", () => {
+  const html = renderToStaticMarkup(<DiffViewer text={["# unstaged changes (index -> working tree)", "diff --git a/new.md b/new.md", "new file mode 100644",
+    "--- /dev/null", "+++ b/new.md", "@@ -0,0 +1 @@", "+hello"].join("\n")} />);
+  expect(html).toContain("hello");
+  expect(html).not.toContain("new file mode");
+  expect(html).not.toContain("+++ b/new.md");
+  expect(html).not.toContain("unstaged changes");
 });
