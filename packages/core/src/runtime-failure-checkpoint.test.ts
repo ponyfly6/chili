@@ -135,6 +135,7 @@ test("persists a projected failure checkpoint from prior progress without anothe
       .find(isFailureCheckpointPart);
 
     expect(checkpoint).toBeDefined();
+    expect(checkpoint?.text).toContain("Failure reason: HTTP 502 Bad Gateway");
     expect(checkpoint?.text).toContain("Confirmed the authoritative workspace");
     expect(checkpoint?.text).toContain(
       "inspect_file: completed (packages/core/src/runtime-service.ts)",

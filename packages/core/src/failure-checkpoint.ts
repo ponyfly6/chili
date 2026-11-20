@@ -1,8 +1,10 @@
-import type {
-  Message,
-  ToolCallPart,
-  ToolResultPart,
-  TurnId,
+import {
+  FAILURE_CHECKPOINT_HEADER,
+  normalizePersistedError,
+  type Message,
+  type ToolCallPart,
+  type ToolResultPart,
+  type TurnId,
 } from "@chili/protocol";
 
 export const FAILURE_CHECKPOINT_MAX_CHARS = 4_000;
@@ -12,11 +14,8 @@ const MAX_PROGRESS_ITEM_CHARS = 1_200;
 const MAX_TOOL_ACTIVITY_ITEMS = 12;
 const MAX_TOOL_NAME_CHARS = 80;
 const MAX_TOOL_TARGET_CHARS = 160;
+const MAX_FAILURE_REASON_CHARS = 600;
 
-const CHECKPOINT_HEADER =
-  "Incomplete partial result saved before the model request failed. This is not a complete answer.";
-const CHECKPOINT_FOOTER =
-  "The task remains incomplete. Continue after the model service recovers.";
 
 const TOOL_TARGET_KEYS = [
   "filePath",
@@ -32,6 +31,7 @@ export interface FailureCheckpointInput {
   messages: readonly Message[];
   completedTurnIds: readonly TurnId[];
   failedTurnId: TurnId;
+  failureReason?: string;
 }
 
 /**
@@ -69,7 +69,7 @@ export function buildFailureCheckpoint(input: FailureCheckpointInput): string | 
     ].join("\n"));
   }
 
-  return frameCheckpoint(sections.join("\n\n"));
+  return frameCheckpoint(sections.join("\n\n"), input.failureReason);
 }
 
 function failedTurnHasAssistantText(messages: readonly Message[], failedTurnId: TurnId): boolean {
@@ -177,11 +177,22 @@ function toolTarget(input: unknown): string | undefined {
   return undefined;
 }
 
-function frameCheckpoint(body: string): string {
+function frameCheckpoint(body: string, failureReason: string | undefined): string {
   const separator = "\n\n";
-  const fixedChars = CHECKPOINT_HEADER.length + CHECKPOINT_FOOTER.length + separator.length * 2;
-  const boundedBody = truncateText(body, FAILURE_CHECKPOINT_MAX_CHARS - fixedChars);
-  return `${CHECKPOINT_HEADER}${separator}${boundedBody}${separator}${CHECKPOINT_FOOTER}`;
+  const reason = failureReason === undefined ? undefined : checkpointReason(failureReason);
+  const heading = reason ? `${FAILURE_CHECKPOINT_HEADER}${separator}Failure reason: ${reason}` : FAILURE_CHECKPOINT_HEADER;
+  const boundedBody = truncateText(body, FAILURE_CHECKPOINT_MAX_CHARS - heading.length - separator.length);
+  return `${heading}${separator}${boundedBody}`;
+}
+
+function checkpointReason(value: string): string | undefined {
+  const normalized = normalizePersistedError(value).message;
+  // Provider failures can contain a response body. Preserve the diagnostic
+  // prefix (e.g. HTTP 502) without putting the body in the transcript.
+  const markup = /<!doctype\b|<!--|<\/?[a-z][^>]*>/iu.exec(normalized);
+  const prefix = normalized.slice(0, markup?.index ?? normalized.length).replace(/\s+/gu, " ").trim();
+  const summary = prefix || (markup ? "An upstream response contained unsafe markup." : undefined);
+  return summary && truncateText(summary, MAX_FAILURE_REASON_CHARS);
 }
 
 function sanitizeInline(value: string, maxChars: number): string | undefined {

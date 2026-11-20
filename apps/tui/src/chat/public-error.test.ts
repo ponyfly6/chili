@@ -63,7 +63,7 @@ test("replaces synthetic provider markup before rendering", () => {
   expect(text).not.toContain("DOCTYPE");
 });
 
-test("preserves complete multiline failure checkpoints beyond the status-reason bound", () => {
+test("preserves a legacy checkpoint's multiline body and replaces the outage wording", () => {
   const checkpoint = [
     "Incomplete partial result saved before the model request failed. This is not a complete answer.",
     "",
@@ -78,10 +78,11 @@ test("preserves complete multiline failure checkpoints beyond the status-reason 
 
   const text = publicSyntheticAssistantText(checkpoint, true);
 
-  expect(text).toBe(checkpoint);
+  expect(text).toStartWith("The task remains incomplete. Partial progress was saved.\n\n");
   expect(text.length).toBeGreaterThan(600);
   expect(text).toContain("\n\nTool activity completed before the failure:\n");
-  expect(text).toEndWith("The task remains incomplete. Continue after the model service recovers.");
+  expect(text).toEndWith("- read: completed (/repo/src/runtime.ts)");
+  expect(text).not.toContain("model service recovers");
 });
 
 test("redacts credentials and whole unsafe markup items inside failure checkpoints", () => {
@@ -103,7 +104,7 @@ test("redacts credentials and whole unsafe markup items inside failure checkpoin
   expect(text).toContain("token=[redacted-credential]");
   expect(text).toContain("[redacted-ip]");
   expect(text).toContain("- [unsafe markup hidden]");
-  expect(text).toEndWith("The task remains incomplete. Continue after the model service recovers.");
+  expect(text).toEndWith("- [unsafe markup hidden]");
   expect(text).not.toContain("my-private-token");
   expect(text).not.toContain("2001:db8::1");
   expect(text).not.toContain("private provider payload");

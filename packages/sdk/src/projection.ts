@@ -420,7 +420,8 @@ export function applyRuntimeEvent(view: ChiliRuntimeView, inputEvent: EventEnvel
         const session = upsertSession(view, event.sessionId, event.time);
         const isCurrentTurn = session.currentTurnId === undefined || session.currentTurnId === event.payload.turnId;
         if (!session.hasExplicitStatus) {
-          setSessionStatus(session, event.payload.status === "completed" ? "idle" : event.payload.status);
+          if (event.payload.status === "completed") setSessionStatus(session, "idle");
+          else setSessionStatus(session, event.payload.status, event.payload.reason);
           session.statusEventId = event.id;
         } else if (
           isCurrentTurn
@@ -430,7 +431,7 @@ export function applyRuntimeEvent(view: ChiliRuntimeView, inputEvent: EventEnvel
           // A turn terminal event is persisted before the matching session
           // terminal event. Preserve the session event as the normal source of
           // truth, but fail closed if a crash leaves only the turn terminal.
-          setSessionStatus(session, event.payload.status);
+          setSessionStatus(session, event.payload.status, event.payload.reason);
           session.statusEventId = event.id;
         }
         clearSessionRetry(view, event.sessionId, event.payload.turnId);

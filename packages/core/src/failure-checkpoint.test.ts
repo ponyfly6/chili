@@ -44,10 +44,13 @@ test("builds a bounded checkpoint from prior assistant progress and tool metadat
     messages,
     completedTurnIds: [completedTurnId],
     failedTurnId,
+    failureReason: "Path must stay inside the workspace: /tmp/mcp_list.py",
   });
 
   expect(checkpoint).toBeDefined();
-  expect(checkpoint).toContain("Incomplete partial result");
+  expect(checkpoint).toContain("The task remains incomplete.");
+  expect(checkpoint).toContain("Failure reason: Path must stay inside the workspace: /tmp/mcp_list.py");
+  expect(checkpoint).not.toContain("model service recovers");
   expect(checkpoint).toContain("Confirmed that runtime cwd is explicit");
   expect(checkpoint).toContain("read: completed (packages/core/src/runner.ts)");
   expect(checkpoint).not.toContain("USER PROMPT SECRET");

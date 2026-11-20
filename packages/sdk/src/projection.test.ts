@@ -331,12 +331,14 @@ test("keeps explicit session status canonical and applies only matching terminal
     type: "turn.completed",
     time: 10 as TimestampMs,
     sessionId,
-    payload: { turnId: secondTurnId, status: "failed" },
+    payload: { turnId: secondTurnId, status: "failed", reason: "Path must stay inside the workspace: /tmp/mcp_list.py" },
   }], view);
-  const failedBeforeReason = chatSessionView(view, { sessionId });
-  expect(failedBeforeReason.status).toBe("failed");
-  expect(failedBeforeReason.statusReason).toBeUndefined();
-  expect(failedBeforeReason.statusEventId).toBe("event_status_reason_transition_current_turn_failed");
+  const failedBeforeSessionStatus = chatSessionView(view, { sessionId });
+  expect(failedBeforeSessionStatus).toMatchObject({
+    status: "failed",
+    statusReason: "Path must stay inside the workspace: /tmp/mcp_list.py",
+    statusEventId: "event_status_reason_transition_current_turn_failed",
+  });
 
   reduceRuntimeEvents([{
     id: "event_status_reason_transition_failed_reason",

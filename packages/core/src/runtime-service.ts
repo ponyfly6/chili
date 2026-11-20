@@ -1462,7 +1462,7 @@ export class RuntimeService {
         await this.materializeFailureCheckpoint(input, turns, result);
       } catch {
         // The checkpoint is a best-effort recovery artifact. Never replace the
-        // original model failure if projecting or persisting it also fails.
+        // original failure if projecting or persisting it also fails.
       }
     }
     const error = toError(result.error);
@@ -1490,6 +1490,7 @@ export class RuntimeService {
       messages,
       completedTurnIds,
       failedTurnId: failedResult.turnId,
+      failureReason: toError(failedResult.error).message,
     });
     if (!text) return;
 

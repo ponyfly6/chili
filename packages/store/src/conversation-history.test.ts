@@ -10,10 +10,21 @@ async function fixture(run: (store: SqliteEventStore) => Promise<void>) {
   try { await store.append(event("created", "session.created", { sessionId: sid, cwd: "/repo" })); await run(store); }
   finally { store.close(); }
 }
-async function message(store: SqliteEventStore, id: string, text: string) {
+async function message(store: SqliteEventStore, id: string, text: string, synthetic = false) {
   await store.append(event(`m_${id}`, "message.created", { messageId: id, role: "assistant" }));
-  await store.append(event(`p_${id}`, "message.part_added", { messageId: id, part: { id: `part_${id}`, messageId: id, sessionId: sid, type: "text", text } }));
+  await store.append(event(`p_${id}`, "message.part_added", { messageId: id, part: { id: `part_${id}`, messageId: id, sessionId: sid, type: "text", text, ...(synthetic ? { synthetic } : {}) } }));
 }
+
+test("history replaces obsolete outage wording only on synthetic checkpoints", async () => fixture(async (store) => {
+  const text = "Incomplete partial result saved before the model request failed. This is not a complete answer.\n\n- tool_search: completed\n\nThe task remains incomplete. Continue after the model service recovers.";
+  await message(store, "legacy_checkpoint", text, true);
+  await message(store, "ordinary_message", text);
+  const page = await store.conversationPage({ sessionId: sid });
+  expect(page.messages.map((entry) => entry.parts[0]?.text)).toEqual([
+    "The task remains incomplete. Partial progress was saved.\n\n- tool_search: completed",
+    text,
+  ]);
+}));
 
 test("message pagination crosses oversized content and equal timestamps without losing a message", async () => fixture(async (store) => {
   for (let i = 0; i < 53; i++) await message(store, `message_${53 - i}`, i === 26 ? "大🙂".repeat(700_000) : `text ${i}`);

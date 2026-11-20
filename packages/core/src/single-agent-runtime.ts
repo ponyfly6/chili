@@ -429,7 +429,7 @@ export class SingleAgentRuntime implements AgentRunner {
           ...contextSurface,
           contextualUser: [
             ...(contextSurface.contextualUser ?? []),
-            "The previous model response was interrupted by a transient connection failure. Continue the current task using the saved history. Its partial response is not a completed answer. Tool calls marked failed before execution did not run; issue fresh complete arguments if still needed. Do not repeat actions that already have completed tool results.",
+            "The previous model response was interrupted before completion. Continue the current task using the saved history. Its partial response is not a completed answer. Tool calls marked failed before execution did not run; issue fresh complete arguments if still needed. Do not repeat actions that already have completed tool results.",
           ],
         };
         let recovered = this.contextBuilder().build(history, recoverySurface);

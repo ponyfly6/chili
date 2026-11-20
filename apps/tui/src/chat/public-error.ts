@@ -1,9 +1,7 @@
+import { FAILURE_CHECKPOINT_HEADER, modernizeFailureCheckpointText } from "@chili/protocol";
+
 const MAX_PUBLIC_ERROR_CHARS = 600;
 const MAX_FAILURE_CHECKPOINT_CHARS = 4_000;
-const FAILURE_CHECKPOINT_HEADER =
-  "Incomplete partial result saved before the model request failed. This is not a complete answer.";
-const FAILURE_CHECKPOINT_FOOTER =
-  "The task remains incomplete. Continue after the model service recovers.";
 
 export function publicStatusReason(value: string | undefined): string | undefined {
   if (!value) return undefined;
@@ -38,14 +36,8 @@ export function publicSyntheticAssistantText(value: string, synthetic: boolean |
 }
 
 function publicFailureCheckpointText(value: string): string | undefined {
-  const normalized = value.replace(/\r\n?/g, "\n");
-  if (
-    normalized.length > MAX_FAILURE_CHECKPOINT_CHARS
-    || !normalized.startsWith(`${FAILURE_CHECKPOINT_HEADER}\n\n`)
-    || !normalized.endsWith(`\n\n${FAILURE_CHECKPOINT_FOOTER}`)
-  ) {
-    return undefined;
-  }
+  const normalized = modernizeFailureCheckpointText(value.replace(/\r\n?/g, "\n"));
+  if (normalized.length > MAX_FAILURE_CHECKPOINT_CHARS || !normalized.startsWith(`${FAILURE_CHECKPOINT_HEADER}\n\n`)) return undefined;
 
   const lines = normalized.split("\n");
   const safeLines: string[] = [];

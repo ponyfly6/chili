@@ -1,4 +1,5 @@
 import type { Database } from "bun:sqlite";
+import { modernizeFailureCheckpointText } from "@chili/protocol";
 import type { ConversationPage, HistoryMessage, HistoryContent, HistoryToolPage, HistoryPart, MessageRole } from "@chili/protocol";
 import type { StoredContentCodec } from "./content-store.js";
 
@@ -127,7 +128,7 @@ export class ConversationHistoryReader {
     // must not be transferred or JSON-decoded merely to list a message.
     const fields = ["text", "displayText", "summary"].map((field) => `'${field}', case when json_type(data_json, '$.${field}') = 'text'
       then substr(json_extract(data_json, '$.${field}'), 1, 8004) else json_extract(data_json, '$.${field}') end`);
-    fields.push(...["callId", "toolName", "status", "completion", "filename", "mimeType", "phase"].map((field) => `'${field}', json_extract(data_json, '$.${field}')`));
+    fields.push(...["callId", "toolName", "status", "completion", "filename", "mimeType", "phase", "synthetic"].map((field) => `'${field}', json_extract(data_json, '$.${field}')`));
     const rows = this.db.query<PartRow, [string, number]>(`select id, type,
       json_patch('{}', json_object(${fields.join(",")})) as data_json, content_version, delta_event_seq
       from message_parts where message_id = ? order by ordinal, id limit 33 offset ?`).all(row.id, offset);
@@ -154,7 +155,8 @@ export class ConversationHistoryReader {
       }
       const chunk = this.partChunk(row.session_id, part, 0, remaining);
       remaining -= Buffer.byteLength(chunk.text);
-      return { id: part.id, type: part.type, ...(contextSummary ? { process: true } : {}), text: chunk.text, hasMore: chunk.nextOffset !== undefined,
+      const text = stored.synthetic === 1 && part.type === "text" ? modernizeFailureCheckpointText(chunk.text) : chunk.text;
+      return { id: part.id, type: part.type, ...(contextSummary ? { process: true } : {}), text, hasMore: chunk.nextOffset !== undefined,
         ...(stored.phase === "commentary" || stored.phase === "final_answer" ? { phase: stored.phase } : {}),
         ...(["completed", "cancelled", "failed"].includes(String(stored.completion)) ? { completion: stored.completion as NonNullable<HistoryPart["completion"]> } : {}),
         ...(typeof stored.filename === "string" && stored.filename ? { filename: stored.filename.slice(0, 512) } : {}),

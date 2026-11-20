@@ -136,6 +136,17 @@ export function normalizePersistedError(value: unknown): NormalizedPersistedErro
   return error;
 }
 
+export const FAILURE_CHECKPOINT_HEADER = "The task remains incomplete. Partial progress was saved.";
+
+/** Replace the obsolete model-outage wording in previously saved synthetic checkpoints. */
+export function modernizeFailureCheckpointText(text: string): string {
+  const legacyHeader = "Incomplete partial result saved before the model request failed. This is not a complete answer.\n\n";
+  if (!text.startsWith(legacyHeader)) return text;
+  const legacyFooter = "\n\nThe task remains incomplete. Continue after the model service recovers.";
+  const end = text.endsWith(legacyFooter) ? -legacyFooter.length : undefined;
+  return `${FAILURE_CHECKPOINT_HEADER}\n\n${text.slice(legacyHeader.length, end)}`;
+}
+
 function boundRedactedPersistedErrorMessage(value: string, rawMessageBytes: number): {
   text: string;
   bytes: number;

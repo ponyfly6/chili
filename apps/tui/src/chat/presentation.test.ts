@@ -49,15 +49,15 @@ test("synthetic provider errors are sanitized before chat presentation", () => {
 
 test("synthetic failure checkpoints retain their multiline body in chat presentation", () => {
   const checkpoint = [
-    "Incomplete partial result saved before the model request failed. This is not a complete answer.",
+    "The task remains incomplete. Partial progress was saved.",
+    "",
+    "Failure reason: Path must stay inside the workspace: /tmp/mcp_list.py",
     "",
     "Previously saved assistant progress:",
     `- ${"retained progress ".repeat(50)}`,
     "",
     "Tool activity completed before the failure:",
     "- read: completed (/repo/src/runtime.ts)",
-    "",
-    "The task remains incomplete. Continue after the model service recovers.",
   ].join("\n");
   const display = buildChatDisplayItems([{
     id: "msg_failure_checkpoint" as MessageId,
