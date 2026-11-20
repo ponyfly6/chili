@@ -15,6 +15,7 @@ export interface ApiKeyResponsesModelOptions {
   backpressureCoordinator?: ProviderBackpressureCoordinator;
   /** Where reasoning_text events appear in the finalized reasoning item. */
   reasoningTextField?: "content" | "summary";
+  preferTerminalToolArguments?: boolean;
   /** Restrict continuation to the resolved request model as well as its connection. */
   scopeReasoningToModel?: boolean;
   resolveRequestOptions: (input: ModelStreamInput) => ResponsesRequestBuildOptions;
@@ -38,6 +39,7 @@ export function createApiKeyResponsesModel(options: ApiKeyResponsesModelOptions)
     fetch: options.fetch ?? fetch,
     ...(options.backpressureCoordinator === undefined ? {} : { backpressureCoordinator: options.backpressureCoordinator }),
     ...(options.reasoningTextField === undefined ? {} : { reasoningTextField: options.reasoningTextField }),
+    ...(options.preferTerminalToolArguments === undefined ? {} : { preferTerminalToolArguments: options.preferTerminalToolArguments }),
     ...(options.scopeReasoningToModel === undefined ? {} : { scopeReasoningToModel: options.scopeReasoningToModel }),
     requireAssistantPhase: false,
     replayPlainReasoning: true,

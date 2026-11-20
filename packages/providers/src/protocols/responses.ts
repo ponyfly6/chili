@@ -147,6 +147,8 @@ export interface ResponsesModelRuntimeOptions {
   scopeReasoningToModel?: boolean;
   /** Some compatible APIs return reasoning_text in the final summary field. */
   reasoningTextField?: "content" | "summary";
+  /** The provider can finish an item's arguments only in the terminal response.output. */
+  preferTerminalToolArguments?: boolean;
   /** Public reasoning content is required for stateless continuation by some APIs. */
   replayPlainReasoning?: boolean;
   normalizeToolCallId?: (id: string) => string;
@@ -165,7 +167,7 @@ interface ToolStreamState {
   partialJson: string;
   index?: number;
   started: boolean;
-  ended: boolean;
+  itemDone: boolean;
 }
 
 interface FinalToolInput {
@@ -309,6 +311,7 @@ export class ResponsesModel implements ChiliModel {
     const requireAssistantPhase = this.options.requireAssistantPhase ?? true;
     const replayPlainReasoning = this.options.replayPlainReasoning ?? false;
     const normalizeToolCallId = this.options.normalizeToolCallId ?? normalizeResponsesId;
+    const preferTerminalToolArguments = this.options.preferTerminalToolArguments === true;
     const completedReasoningItems = new Set<string>();
     let activeToolKey: string | undefined;
 
@@ -353,7 +356,7 @@ export class ResponsesModel implements ChiliModel {
       yield { type: "reasoning_end", index };
     };
 
-    const finishOutputItem = function* (payload: CodexStreamPayload & { item: CodexOutputItem }): Generator<ModelStreamEvent> {
+    const finishOutputItem = function* (payload: CodexStreamPayload & { item: CodexOutputItem }, fromTerminalOutput = false): Generator<ModelStreamEvent> {
       if (payload.item.type === "reasoning") {
         const key = reasoningItemKey(payload);
         if (completedReasoningItems.has(key)) return;
@@ -425,15 +428,16 @@ export class ResponsesModel implements ChiliModel {
       if (payload.item.type === "function_call") {
         sawToolCall = true;
         const state = findToolState(toolCalls, payload, activeToolKey, normalizeToolCallId) ?? createToolState(payload.item, payload.output_index, normalizeToolCallId);
+        if (state.itemDone && !(preferTerminalToolArguments && fromTerminalOutput)) return;
         toolCalls.set(toolStateKey(state), state);
         if (payload.item.name) state.name = payload.item.name;
-        if (payload.item.arguments !== undefined) state.partialJson = payload.item.arguments;
-        if (!state.started && state.name) yield startToolEvent(state);
-        if (!state.ended) {
-          throwIfStreamAborted(signal);
-          state.ended = true;
-          yield finishToolEvent(state);
+        if (payload.item.arguments !== undefined && (payload.item.arguments !== "" || !preferTerminalToolArguments)) {
+          state.partialJson = payload.item.arguments;
         }
+        if (!state.started && state.name) yield startToolEvent(state);
+        throwIfStreamAborted(signal);
+        state.itemDone = true;
+        if (!preferTerminalToolArguments) yield finishToolEvent(state);
       }
     };
 
@@ -468,6 +472,11 @@ export class ResponsesModel implements ChiliModel {
           sawToolCall = true;
           const state = createToolState(payload.item, payload.output_index, normalizeToolCallId);
           const key = toolStateKey(state);
+          const existing = toolCalls.get(key) ?? findToolState(toolCalls, { item: payload.item }, undefined, normalizeToolCallId);
+          if (existing) {
+            activeToolKey = toolStateKey(existing);
+            continue;
+          }
           toolCalls.set(key, state);
           activeToolKey = key;
           if (state.name) yield startToolEvent(state);
@@ -521,7 +530,7 @@ export class ResponsesModel implements ChiliModel {
 
       if (payload.type === "response.function_call_arguments.delta" && payload.delta) {
         const state = findToolState(toolCalls, payload, activeToolKey, normalizeToolCallId);
-        if (!state) continue;
+        if (!state || state.itemDone) continue;
         state.partialJson += payload.delta;
         const parsed = parseJson<unknown>(state.partialJson, undefined);
         yield toolDeltaEvent(state, payload.delta, parsed);
@@ -530,7 +539,7 @@ export class ResponsesModel implements ChiliModel {
 
       if (payload.type === "response.function_call_arguments.done" && payload.arguments !== undefined) {
         const state = findToolState(toolCalls, payload, activeToolKey, normalizeToolCallId);
-        if (!state) continue;
+        if (!state || state.itemDone) continue;
         const delta = payload.arguments.startsWith(state.partialJson)
           ? payload.arguments.slice(state.partialJson.length)
           : "";
@@ -558,7 +567,7 @@ export class ResponsesModel implements ChiliModel {
           throw providerStreamProtocolError(this.provider, this.protocolMessage("stream has an invalid terminal status"), response, "invalid_stream");
         }
         for (const [outputIndex, item] of (payload.response?.output ?? []).entries()) {
-          yield* finishOutputItem({ type: "response.output_item.done", output_index: outputIndex, item });
+          yield* finishOutputItem({ type: "response.output_item.done", output_index: outputIndex, item }, true);
         }
         finished = true;
         responseId = payload.response?.id ?? responseId;
@@ -578,7 +587,7 @@ export class ResponsesModel implements ChiliModel {
     }
     for (const state of toolCalls.values()) {
       throwIfStreamAborted(signal);
-      if (!state.ended) yield finishToolEvent(state);
+      if (!state.itemDone || preferTerminalToolArguments) yield finishToolEvent(state);
     }
     throwIfStreamAborted(signal);
     yield finishEvent(finishReason, responseId, usage);
@@ -848,7 +857,7 @@ function createToolState(item: CodexOutputItem, index: number | undefined, norma
     name: item.name ?? "",
     partialJson: item.arguments ?? "",
     started: false,
-    ended: false,
+    itemDone: false,
   };
   if (item.id) state.itemId = item.id;
   if (index !== undefined) state.index = index;

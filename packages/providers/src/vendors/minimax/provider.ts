@@ -110,6 +110,8 @@ export function createMiniMaxM3Model(options: MiniMaxModelOptions = {}): Respons
     providerLabel: "MiniMax",
     model,
     endpoint: resolveMiniMaxResponsesUrl(baseUrl),
+    // MiniMax can emit a truncated output_item.done followed by complete terminal arguments.
+    preferTerminalToolArguments: true,
     apiKey: options.apiKey ?? env.apiKey ?? "",
     ...(options.fetch ? { fetch: options.fetch } : {}),
     ...(options.headers ? { headers: options.headers } : {}),

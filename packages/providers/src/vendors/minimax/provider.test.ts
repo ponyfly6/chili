@@ -328,6 +328,78 @@ test("MiniMax Responses default endpoint stays domestic and old endpoint setting
   expect(url).toBe("https://api.minimax.cn/v1/responses");
 });
 
+test("MiniMax Responses does not reopen a finished tool call when events are repeated", async () => {
+  const first = { type: "function_call", id: "fc_first", call_id: "call_first", name: "lookup", arguments: '{"station":"A"}' };
+  const second = { ...first, id: "fc_second", call_id: "call_second", arguments: '{"station":"B"}' };
+  const model = createMiniMaxM3Model({
+    apiKey: "test", env: {},
+    fetch: (async (_input) => sseResponse([
+      { type: "response.output_item.added", output_index: 0, item: { ...first, arguments: "" } },
+      { type: "response.output_item.done", output_index: 0, item: first },
+      { type: "response.function_call_arguments.delta", output_index: 0, item_id: first.id, delta: first.arguments },
+      { type: "response.function_call_arguments.done", output_index: 0, item_id: first.id, arguments: first.arguments.repeat(2) },
+      { type: "response.output_item.added", output_index: 0, item: { ...first, arguments: "" } },
+      { type: "response.output_item.added", output_index: 1, item: { ...second, arguments: "" } },
+      { type: "response.function_call_arguments.delta", output_index: 1, item_id: second.id, delta: second.arguments },
+      { type: "response.completed", response: { status: "completed", output: [first, second] } },
+    ])) as typeof fetch,
+  });
+
+  const events = await collect(model.stream({ messages: [] }));
+  expect(events.filter((event) => event.type.startsWith("tool_call"))).toEqual([
+    { type: "tool_call_start", toolCallId: "call_first", name: "lookup", index: 0 },
+    { type: "tool_call_start", toolCallId: "call_second", name: "lookup", index: 1 },
+    { type: "tool_call_delta", toolCallId: "call_second", name: "lookup", delta: second.arguments, partialInput: { station: "B" }, index: 1 },
+    { type: "tool_call_end", toolCallId: "call_first", name: "lookup", input: { station: "A" }, index: 0 },
+    { type: "tool_call_end", toolCallId: "call_second", name: "lookup", input: { station: "B" }, index: 1 },
+  ]);
+  expect(events.at(-1)).toMatchObject({ type: "finish", reason: "tool_use" });
+});
+
+test("MiniMax uses the terminal arguments for each call when item.done contains only a prefix", async () => {
+  const first = { type: "function_call", id: "fc_1", call_id: "call_1", name: "query_tickets", arguments: '{"station":"天津西"}' };
+  const second = { ...first, id: "fc_2", call_id: "call_2", arguments: '{"station":"天津"}' };
+  const frames = [first, second].flatMap((item, index) => {
+    const prefix = item.arguments.slice(0, index === 0 ? -1 : -2);
+    return [
+      { type: "response.output_item.added", output_index: index, item: { ...item, arguments: "" } },
+      { type: "response.function_call_arguments.delta", output_index: index, item_id: item.id, delta: prefix },
+      { type: "response.function_call_arguments.done", output_index: index, item_id: item.id, arguments: prefix },
+      { type: "response.output_item.done", output_index: index, item: { ...item, arguments: prefix } },
+    ];
+  });
+  const model = createMiniMaxM3Model({
+    apiKey: "test", env: {},
+    fetch: (async (_input) => sseResponse([
+      ...frames,
+      { type: "response.completed", response: { status: "completed", output: [first, second] } },
+    ])) as typeof fetch,
+  });
+  const events = await collect(model.stream({ messages: [] }));
+  expect(events.filter((event) => event.type === "tool_call_end")).toEqual([
+    { type: "tool_call_end", toolCallId: first.call_id, name: first.name, input: { station: "天津西" }, index: 0 },
+    { type: "tool_call_end", toolCallId: second.call_id, name: second.name, input: { station: "天津" }, index: 1 },
+  ]);
+});
+
+test("MiniMax keeps invalid arguments failed when the terminal output cannot complete them", async () => {
+  const item = { type: "function_call", id: "fc_partial", call_id: "call_partial", name: "lookup", arguments: '{"station":"天津' };
+  for (const output of [[], [item], [{ ...item, arguments: "" }]]) {
+    const model = createMiniMaxM3Model({
+      apiKey: "test", env: {},
+      fetch: (async (_input) => sseResponse([
+        { type: "response.output_item.done", output_index: 0, item },
+        { type: "response.function_call_arguments.delta", item_id: item.id, delta: '"}' },
+        { type: "response.completed", response: { status: "completed", output } },
+      ])) as typeof fetch,
+    });
+    const events = await collect(model.stream({ messages: [] }));
+    expect(events.filter((event) => event.type === "tool_call_end")).toEqual([
+      expect.objectContaining({ toolCallId: item.call_id, inputParseError: expect.stringContaining("not valid JSON") }),
+    ]);
+  }
+});
+
 test("MiniMax Responses cancellation closes stream and pre-abort avoids dispatch", async () => {
   let requests = 0;
   let cancelled = false;
