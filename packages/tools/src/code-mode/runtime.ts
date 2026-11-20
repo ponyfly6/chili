@@ -96,8 +96,19 @@ export async function executeCodeMode(options: CodeModeOptions): Promise<CodeMod
   const names = new Set(tools.map((tool) => tool.name));
   if (names.size !== tools.length) return failure("sandbox", "Duplicate code mode tool names");
 
+  let interrupt: Int32Array;
+  try {
+    // The entitlement-free macOS sidecar hides the JS constructor, but Bun
+    // still exposes shared WebAssembly memory that the worker can share.
+    const buffer = typeof SharedArrayBuffer === "function"
+      ? new SharedArrayBuffer(4)
+      : new WebAssembly.Memory({ initial: 1, maximum: 1, shared: true }).buffer;
+    interrupt = new Int32Array(buffer, 0, 1);
+  } catch (error) {
+    return failure("sandbox", `Cannot initialize Code Mode's shared interrupt: ${errorMessage(error)}`);
+  }
+
   return new Promise<CodeModeResult>((resolve) => {
-    const interrupt = new SharedArrayBuffer(4);
     const output: string[] = [];
     const calls: CodeModeCall[] = [];
     const pending = new Map<number, PendingCall>();
@@ -114,7 +125,7 @@ export async function executeCodeMode(options: CodeModeOptions): Promise<CodeMod
       finished = true;
       clearTimeout(timer);
       options.signal?.removeEventListener("abort", abort);
-      Atomics.store(new Int32Array(interrupt), 0, 1);
+      Atomics.store(interrupt, 0, 1);
       for (const call of pending.values()) {
         call.record.status = call.record.status === "queued" ? "cancelled" : "cancellation_requested";
         call.controller.abort(new Error("Code mode execution ended"));

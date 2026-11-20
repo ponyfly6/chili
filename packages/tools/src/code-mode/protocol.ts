@@ -22,7 +22,7 @@ export interface CodeModeWorkerData {
   code: string;
   tools: CodeModeToolInfo[];
   wasm: WebAssembly.Module;
-  interrupt: SharedArrayBuffer;
+  interrupt: Int32Array;
 }
 
 export type CodeModeWorkerMessage =

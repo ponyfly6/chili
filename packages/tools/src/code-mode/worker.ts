@@ -14,7 +14,7 @@ function errorText(error: unknown): string {
 }
 
 async function run(data: CodeModeWorkerData): Promise<void> {
-  const interrupt = new Int32Array(data.interrupt);
+  const { interrupt } = data;
   const encoder = new TextEncoder();
   let outputBytes = 0;
   let outputItems = 0;
