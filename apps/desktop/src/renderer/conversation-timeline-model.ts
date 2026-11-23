@@ -27,12 +27,13 @@ export function historyToolTitle(name: string): string {
   const labels: Record<string, string> = { read: "读取文件", read_file: "读取文件", glob: "查找文件", grep: "搜索内容", search: "搜索内容",
     write: "写入文件", write_file: "写入文件", edit: "修改文件", apply_patch: "修改文件", bash: "运行命令", exec_command: "运行命令",
     write_stdin: "查看命令进展", code_mode: "执行操作", present_file: "展示文件", web_search: "搜索资料", web_fetch: "读取网页",
-    mcp_status: "查看 MCP 服务状态", request_user_input: "等待你的回复", agent_spawn: "安排子任务", agent_send: "补充子任务", agent_wait: "等待子任务", agent_list: "查看子任务" };
+    mcp_status: "查看 MCP 服务状态", request_user_input: "等待你的回复", agent_spawn: "安排子任务", agent_send: "补充子任务", agent_wait: "等待子任务", agent_list: "查看子任务",
+    agent_stop: "停止子任务", agent_resume: "继续子任务", tool_search: "查找工具", process: "查看进程", activate_skill: "启用技能" };
   return labels[name] ?? name;
 }
 
 export function historyToolStatus(status: string): string {
-  return ({ pending: "准备中", running: "执行中", waiting_for_approval: "等待审查", completed: "已完成", failed: "未成功", cancelled: "已停止", rejected: "已拒绝" } as Record<string, string>)[status] ?? status;
+  return ({ pending: "准备中", validating: "检查中", running: "执行中", waiting_for_approval: "等待审查", completed: "已完成", failed: "未成功", cancelled: "已停止", rejected: "已拒绝" } as Record<string, string>)[status] ?? status;
 }
 
 export type ProcessState = "running" | "completed" | "warning" | "stopped";
@@ -42,7 +43,7 @@ export interface ProcessOverview { state: ProcessState; steps: number; label: st
 export function processOverview(parts: readonly HistoryPart[], active: boolean): ProcessOverview {
   const tools = parts.filter((part) => part.callId);
   const steps = tools.length;
-  const current = tools.findLast((part) => part.status === "running" || part.status === "waiting_for_approval" || part.status === "pending");
+  const current = tools.findLast((part) => part.status === "running" || part.status === "waiting_for_approval" || part.status === "pending" || part.status === "validating");
   if (active || current) {
     const subject = visibleToolSubject(current?.subject);
     const detail = current ? ` · ${historyToolTitle(current.toolName ?? "tool")}${subject ? ` ${subject}` : ""}` : "";

@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import type { HistoryMessage } from "@chili/protocol";
 import type { HistoryPart } from "@chili/protocol";
-import { mergeHistoryParts, conversationTasks, formatElapsed, formatStepDuration, isProcessPart, outputTail, processOverview } from "./conversation-timeline-model.js";
+import { mergeHistoryParts, conversationTasks, formatElapsed, formatStepDuration, historyToolStatus, historyToolTitle, isProcessPart, outputTail, processOverview } from "./conversation-timeline-model.js";
 
 const message = (id: string, workId: string, role: HistoryMessage["role"] = "assistant"): HistoryMessage => ({ id, workId, sessionId: "s", role, createdAt: 1, parts: [{ id: `${id}_text`, type: "text", text: id, hasMore: false }] });
 test("loading an earlier page extends the same task without reordering supplements or requiring the whole task", () => {
@@ -53,4 +53,11 @@ test("loaded mixed parts stay in their task process after refresh, without losin
   const { nextPartOffset: _, ...complete } = extra;
   expect(mergeHistoryParts(base, complete).nextPartOffset).toBeUndefined();
   expect(mergeHistoryParts({ ...base, partCount: 3 }, complete).nextPartOffset).toBe(2);
+});
+
+test("validating tools read as checking in Chinese and keep the process live", () => {
+  expect(historyToolStatus("validating")).toBe("检查中");
+  expect(historyToolTitle("tool_search")).toBe("查找工具");
+  expect(processOverview([tool("a", "validating", { subject: "bun test" })], false))
+    .toEqual({ state: "running", steps: 1, label: "工作中 · 1 步 · 运行命令 bun test" });
 });
