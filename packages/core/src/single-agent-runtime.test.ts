@@ -1,9 +1,11 @@
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, describe, expect, spyOn, test } from "bun:test";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
+import { join } from "node:path";
 import type { MessagePart, ModelUsage, RuntimeEvent, SessionId } from "@chili/protocol";
-import { CodexApiResponsesModel, ProviderBackpressureCoordinator } from "@chili/providers";
+import { CodexApiResponsesModel, createMiniMaxM3Model, ProviderBackpressureCoordinator } from "@chili/providers";
 import { SqliteEventStore } from "@chili/store";
-import { InMemoryToolRegistry, ToolExecutor } from "@chili/tools";
+import { createReadFileTool, InMemoryToolRegistry, ToolExecutor } from "@chili/tools";
 import type { DoomLoopGuardOptions } from "./doom-loop-guard.js";
 import type { ModelRouter, ModelStreamEvent } from "./runtime.js";
 import { RuntimeService } from "./runtime-service.js";
@@ -649,6 +651,61 @@ for (const fragments of [1, 200]) {
   });
 }
 
+
+describe("MiniMax repeated read calls", () => {
+  const input = { filePath: "trajectory.txt", offset: 2, limit: 1 };
+  const args = JSON.stringify(input);
+  const item = { type: "function_call", id: "fc_read", call_id: "call_read", name: "read", arguments: args };
+  const start = { type: "response.output_item.added", output_index: 0, item: { ...item, arguments: "" } };
+  const delta = { type: "response.function_call_arguments.delta", output_index: 0, item_id: item.id, delta: args };
+  const done = { type: "response.output_item.done", output_index: 0, item };
+  const finish = { type: "response.completed", response: { status: "completed", output: [item] } };
+  const prefix = args.slice(0, -1);
+
+  test.each([
+    { name: "late arguments after item.done", frames: [start, done, delta, finish] },
+    { name: "the whole call repeated", frames: [start, delta, done, start, delta, done, finish] },
+    { name: "duplicate start with arguments completed in the terminal response", frames: [
+      start, start, { ...delta, delta: prefix }, { ...done, item: { ...item, arguments: prefix } }, delta, finish,
+    ] },
+  ])("$name executes read once and continues the session", async ({ frames }) => {
+    const finalText = "Finished reading.";
+    const answer = { type: "message", role: "assistant", content: [{ type: "output_text", text: finalText }] };
+    const requests: Array<{ input: Array<{ type?: string; call_id?: string; output?: string }> }> = [];
+    const model = createMiniMaxM3Model({
+      apiKey: "test", env: {}, model: "MiniMax-M3.1-Flash",
+      fetch: (async (_url, init) => {
+        requests.push(JSON.parse(String(init?.body)));
+        const events = requests.length === 1 ? frames : [
+          { type: "response.completed", response: { status: "completed", output: [answer] } },
+        ];
+        const body = events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join("");
+        return new Response(body, { headers: { "content-type": "text/event-stream" } });
+      }) as typeof fetch,
+    });
+    const fixture = harness(model);
+    const read = createReadFileTool();
+    const execute = spyOn(read, "execute");
+    fixture.registry.register(read);
+    const cwd = await mkdtemp(join(tmpdir(), "chili-read-replay-"));
+    try {
+      await writeFile(join(cwd, input.filePath), "first line\nselected line\nlast line\n");
+      const { sessionId } = await fixture.service.createSession({ cwd });
+      const result = await fixture.service.submitPrompt({ sessionId, text: "Read the second line." });
+
+      expect(result.status).toBe("completed");
+      expect(execute).toHaveBeenCalledTimes(1);
+      expect(requests).toHaveLength(2);
+      expect(requests[1]!.input.filter((part) => part.type === "function_call_output")).toEqual([
+        expect.objectContaining({ call_id: item.call_id, output: expect.stringContaining("selected line") }),
+      ]);
+      const parts = (await fixture.store.messages(sessionId)).flatMap((message) => message.parts);
+      expect(parts).toContainEqual(expect.objectContaining({ type: "text", text: finalText, completion: "completed" }));
+    } finally {
+      await rm(cwd, { recursive: true, force: true });
+    }
+  });
+});
 
 test("persists incomplete Codex reasoning as failed after its SSE summary done event", async () => {
   const body = [
