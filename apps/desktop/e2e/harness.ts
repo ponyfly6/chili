@@ -224,7 +224,7 @@ try {
     logStep("launch 3/4: persist an in-flight streamed input for explicit recovery");
     currentLaunch = await launchDesktop("stream-controls", "deepseek");
     await assertDeletedConversationsStayRemoved(currentLaunch.page, workspace);
-    await assertComposerImages(currentLaunch.page);
+    await assertComposerImages(currentLaunch.page, currentLaunch.app);
     const interruptedInputId = await createSlowProviderTaskThroughUi(currentLaunch.page);
     await assertProgressDismissalDuringWork(currentLaunch.page);
     await assertMultipleProjects(currentLaunch);
@@ -1266,21 +1266,56 @@ async function startFixtureProvider(): Promise<FixtureProvider> {
   };
 }
 
-async function assertComposerImages(page: Page): Promise<void> {
+async function assertComposerImages(page: Page, app: ElectronApplication): Promise<void> {
   await startEmptyConversation(page);
   const composer = page.getByLabel("Message composer", { exact: true });
   const trigger = page.getByRole("button", { name: "Composer model", exact: true });
   await chooseDesktopModel(trigger, { provider: "deepseek", model: "deepseek-flash" });
   const png = await readFile(join(repositoryRoot, "assets/brand/chili-icon-tile-512.png"));
+  // Opt in with a known image already copied on this Mac. Never replace the user's clipboard.
+  const clipboardImage = process.env.CHILI_DESKTOP_E2E_CLIPBOARD_IMAGE;
+  if (clipboardImage) {
+    const matches = await app.evaluate(({ clipboard, nativeImage }, path) => {
+      const expected = nativeImage.createFromPath(path);
+      return !expected.isEmpty() && expected.toBitmap().equals(clipboard.readImage().toBitmap());
+    }, clipboardImage);
+    assert.ok(matches, "The clipboard must contain the specified test image");
+    await composer.press("Meta+v");
+    const thumbnail = page.locator(".composer-thumbnail");
+    await thumbnail.waitFor();
+    assert.ok(await composer.evaluate((node) => node === document.activeElement));
+    await page.locator(".composer").screenshot({ path: join(artifacts, "composer-native-paste.png") });
+    await page.keyboard.press("Meta+v");
+    await page.keyboard.type("two screenshots");
+    await thumbnail.nth(1).waitFor();
+    assert.equal(await composer.inputValue(), "two screenshots");
+    for (let remaining = 2; remaining > 0; remaining--) {
+      await thumbnail.last().hover();
+      await thumbnail.last().getByRole("button").click();
+    }
+    await thumbnail.waitFor({ state: "detached" });
+    await composer.fill("");
+  }
+  const add = page.getByRole("button", { name: "添加", exact: true });
+  await add.click();
+  const menu = page.getByRole("menu", { name: "添加", exact: true });
+  const menuBox = await menu.boundingBox();
+  const composerBox = await page.locator(".composer").boundingBox();
+  assert.ok(menuBox && composerBox && menuBox.y + menuBox.height <= composerBox.y
+    && Math.abs(menuBox.width - composerBox.width) < 2, "Add menu opens directly above the composer");
+  await page.screenshot({ path: join(artifacts, "composer-add-menu.png") });
+  await page.keyboard.press("Escape");
+  await menu.waitFor({ state: "hidden" });
+  await add.press("Enter");
   const chooser = page.waitForEvent("filechooser");
-  await page.getByRole("button", { name: "添加图片", exact: true }).click();
+  await menu.getByRole("menuitem", { name: "选择图片…" }).click();
   await (await chooser).setFiles({ name: "chili.png", mimeType: "image/png", buffer: png });
   await page.getByRole("button", { name: "移除 chili.png" }).waitFor();
   await page.screenshot({ path: join(artifacts, "composer-image-upload.png") });
   await page.getByRole("button", { name: "Send message", exact: true }).click();
   await page.getByText("Fixture response: image only", { exact: true }).waitFor();
   await waitForConversationIdle(page);
-  await composer.fill("inspect pasted screenshot");
+  await composer.fill("inspect pasted ");
   await composer.evaluate(async (node) => {
     // A noisy screen capture exceeds the runtime image budget even as PNG.
     const canvas = document.createElement("canvas");
@@ -1293,11 +1328,17 @@ async function assertComposerImages(page: Page): Promise<void> {
     context.putImageData(pixels, 0, 0);
     const screenshot = await new Promise<Blob>((resolve) => canvas.toBlob((blob) => resolve(blob!), "image/png"));
     if (screenshot.size <= 750_000) throw new Error("PNG fixture must require compression");
-    const clipboard = new DataTransfer();
-    clipboard.items.add(new File([screenshot], "pasted.png", { type: "image/png" }));
-    node.dispatchEvent(new ClipboardEvent("paste", { bubbles: true, cancelable: true, clipboardData: clipboard }));
+    for (const name of ["first.png", "second.png"]) {
+      const clipboard = new DataTransfer();
+      clipboard.items.add(new File([screenshot], name, { type: "image/png" }));
+      node.dispatchEvent(new ClipboardEvent("paste", { bubbles: true, cancelable: true, clipboardData: clipboard }));
+    }
   });
-  await page.getByRole("button", { name: "移除 pasted.webp" }).waitFor();
+  await page.keyboard.type("screenshot");
+  await page.getByRole("button", { name: "移除 second.webp" }).waitFor();
+  assert.deepEqual(await page.locator(".composer-thumbnail img").evaluateAll((images) =>
+    images.map((image) => image.getAttribute("alt"))), ["first.webp", "second.webp"]);
+  assert.equal(await composer.inputValue(), "inspect pasted screenshot");
   await composer.press("Enter");
   await page.getByText("Fixture response: inspect pasted screenshot", { exact: true }).waitFor();
   await waitForConversationIdle(page);

@@ -1,5 +1,5 @@
 import { MAX_PROMPT_IMAGES, PROMPT_IMAGE_TYPES, type DesktopPromptImage } from "../shared/prompt-images.js";
-import { readComposerImage } from "./composer-images.js";
+import { clipboardImages, readComposerImage } from "./composer-images.js";
 import { useReadingPreferences } from "./useReadingPreferences.js";
 import { createContext, Fragment, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import { createPortal } from "react-dom";
@@ -13,7 +13,7 @@ import { SessionActivityBadge, SessionList } from "./SessionList.js";
 import { SidebarActivityMemory } from "./sidebar-activity-memory.js";
 import { UserInputCard } from "./UserInputCard.js";
 import { createUserInputDraft, type UserInputDraft } from "./user-input-drafts.js";
-import { ComposerModelChip, ComposerPermissionChip, ComposerSubmitButton } from "./ComposerControls.js";
+import { ComposerAddMenu, ComposerModelChip, ComposerPermissionChip, ComposerSubmitButton } from "./ComposerControls.js";
 import { composerSubmitMode } from "./composer-controls-model.js";
 import { conversationActivity } from "./conversation-activity.js";
 import { ResultsPanel } from "./ResultsPanel.js";
@@ -141,6 +141,8 @@ export function App({ transport: hostTransport }: { transport: ControlTransport 
     },
     sessions: [],
   });
+  const imageQueue = useRef<File[][]>([]);
+  const [readingImages, setReadingImages] = useState(false);
   const imagePicker = useRef<HTMLInputElement>(null);
   const [imageDrafts, setImageDrafts] = useState<Record<string, DesktopPromptImage[]>>({});
   const [composer, setComposer] = useState("");
@@ -338,7 +340,7 @@ export function App({ transport: hostTransport }: { transport: ControlTransport 
   const healthy = desktop.sidecar.phase === "healthy";
   const actionsDisabled = working || resyncing || loadingSession;
   const runtimeActionsDisabled = actionsDisabled || !healthy || selectedReadOnly;
-  const composerEditable = canEditComposer({ selectedId: selectedId ?? (healthy ? "new" : undefined), healthy, resyncing, loadingSession, working, readOnly: selectedReadOnly });
+  const composerEditable = canEditComposer({ selectedId: selectedId ?? (healthy ? "new" : undefined), healthy, resyncing, loadingSession, working: working && !readingImages, readOnly: selectedReadOnly });
   const workspaceSwitchEnabled = canSwitchWorkspace({ working, loadingSession, resyncing, resyncRetryAvailable });
   const sidecarGuidance = sidecarRecoveryGuidance(desktop.sidecar);
   const selectedTitle = selectedSession?.title || selectedSession?.preview || "新会话";
@@ -1092,13 +1094,33 @@ export function App({ transport: hostTransport }: { transport: ControlTransport 
 
   const attachImages = (files: File[]) => {
     if (!composerEditable || !files.length) return;
+    const queue = imageQueue.current;
+    if (actionInFlightRef.current && !queue.length) return;
+    composerRef.current?.focus();
+    queue.push(files);
+    if (queue.length > 1) return;
     void runAction(async () => {
-      if (files.length + images.length > MAX_PROMPT_IMAGES) throw new Error(`每条消息最多可添加 ${MAX_PROMPT_IMAGES} 张图片。`);
-      const added: DesktopPromptImage[] = [];
-      for (const file of files) added.push(await readComposerImage(file));
-      setImageDrafts((current) => ({ ...current, [conversationScope]: [...(current[conversationScope] ?? []), ...added] }));
+      setReadingImages(true);
       setCommandsOpen(false);
-      requestAnimationFrame(() => composerRef.current?.focus());
+      let count = images.length;
+      try {
+        while (queue.length) {
+          const batch = queue[0]!;
+          try {
+            if (count + batch.length > MAX_PROMPT_IMAGES) throw new Error(`每条消息最多可添加 ${MAX_PROMPT_IMAGES} 张图片。`);
+            const added: DesktopPromptImage[] = [];
+            for (const file of batch) added.push(await readComposerImage(file));
+            setImageDrafts((current) => ({ ...current, [conversationScope]: [...(current[conversationScope] ?? []), ...added] }));
+            count += added.length;
+          } catch (cause) {
+            setError(messageFor(cause));
+          }
+          queue.shift();
+        }
+      } finally {
+        queue.length = 0;
+        setReadingImages(false);
+      }
     });
   };
 
@@ -1520,16 +1542,19 @@ export function App({ transport: hostTransport }: { transport: ControlTransport 
                   onMouseDown={(event) => event.preventDefault()} onClick={() => chooseCommand(command)}><span>/{command.id}</span><small>{command.label}</small></button>)}
               </div> : null}
               {images.length > 0 ? <div className="composer-images" aria-label="待发送图片">
-                {images.map((image, index) => <button key={index} type="button" disabled={!composerEditable}
-                  title={`移除 ${image.filename}`} aria-label={`移除 ${image.filename}`}
-                  onClick={() => setImageDrafts((current) => ({ ...current, [conversationScope]: images.filter((_, i) => i !== index) }))}>
-                  <img src={`data:${image.mimeType};base64,${image.data}`} alt={image.filename} /><Icon name="close" />
-                </button>)}
+                {images.map((image, index) => <div className="composer-thumbnail" key={index}>
+                  <img src={`data:${image.mimeType};base64,${image.data}`} alt={image.filename} />
+                  <button type="button" disabled={!composerEditable || readingImages} aria-label={`移除 ${image.filename}`}
+                    onClick={() => {
+                      setImageDrafts((current) => ({ ...current, [conversationScope]: images.filter((_, i) => i !== index) }));
+                      composerRef.current?.focus();
+                    }}><Icon name="close" /></button>
+                </div>)}
               </div> : null}
               <textarea
                 ref={composerRef}
                 onPaste={(event) => {
-                  const files = Array.from(event.clipboardData.files).filter((file) => file.type.startsWith("image/"));
+                  const files = clipboardImages(event.clipboardData.files, event.clipboardData.items);
                   if (!files.length) return;
                   event.preventDefault();
                   attachImages(files);
@@ -1570,19 +1595,19 @@ export function App({ transport: hostTransport }: { transport: ControlTransport 
               <div className="composer-actions">
                 <div className="composer-context">
                   {!selectedReadOnly ? <>
-                    <button type="button" className="composer-chip" aria-label="添加图片" title="添加图片（也可直接粘贴）"
-                      disabled={!composerEditable} onClick={() => imagePicker.current?.click()}><Icon name="image" /><span>图片</span></button>
+                    <ComposerAddMenu key={conversationScope} disabled={!composerEditable}
+                      onChooseImage={() => imagePicker.current?.click()} onOpenTools={() => openSettings("tools")} />
                     <input ref={imagePicker} type="file" hidden multiple accept={PROMPT_IMAGE_TYPES.join(",")}
                       onChange={(event) => { const files = Array.from(event.target.files ?? []); event.target.value = ""; attachImages(files); }} />
                   </> : null}
-                  {!selectedReadOnly ? <ComposerModelChip models={composerCatalog} modelKey={composerModelKey} reasoning={composerReasoning}
-                    reasoningLevels={composerReasoningLevels} disabled={composerChoicesDisabled || !composerCatalog.length}
-                    fallback={missingLocalModel && !isRetiredModel(missingLocalModel.provider, missingLocalModel.model) ? { key: modelKey(missingLocalModel), label: `${missingLocalModel.model} · ${missingLocalModel.provider}` } : undefined}
-                    onModel={changeComposerModel} onReasoning={changeComposerReasoning} /> : null}
                   {permissionConfig && !selectedReadOnly ? <ComposerPermissionChip profiles={permissionConfig.profiles} value={permissionConfig.profile}
                     disabled={composerChoicesDisabled} onChange={changeComposerPermission} /> : null}
                 </div>
                 <div className="composer-buttons">
+                  {!selectedReadOnly ? <ComposerModelChip models={composerCatalog} modelKey={composerModelKey} reasoning={composerReasoning}
+                    reasoningLevels={composerReasoningLevels} disabled={composerChoicesDisabled || !composerCatalog.length}
+                    fallback={missingLocalModel && !isRetiredModel(missingLocalModel.provider, missingLocalModel.model) ? { key: modelKey(missingLocalModel), label: `${missingLocalModel.model} · ${missingLocalModel.provider}` } : undefined}
+                    onModel={changeComposerModel} onReasoning={changeComposerReasoning} /> : null}
                   {activity.kind === "running" || activity.kind === "reviewing" ? <span className="sr-only" role="status">{activity.label}</span>
                     : activity.kind !== "idle" ? <span className={`composer-status state-${activity.kind}`} role="status">{activity.label}</span> : null}
                   {canResumeSession ? <button type="button" className="composer-resume" disabled={!selectedId || runtimeActionsDisabled}
@@ -2358,7 +2383,7 @@ function inlineMarkdown(text: string, keyPrefix: string): ReactNode[] {
   return nodes;
 }
 
-type IconName = "image" | "activity" | "archive" | "trash" | "chevron" | "close" | "folder" | "message" | "more"
+type IconName = "activity" | "archive" | "trash" | "chevron" | "close" | "folder" | "message" | "more"
   | "appearance" | "pause" | "plus" | "queue" | "resume" | "search" | "send" | "settings" | "shield" | "sidebar"
   | "steer" | "stop" | "terminal" | "warning";
 
@@ -2380,7 +2405,6 @@ function Icon({ name }: { name: IconName }) {
       case "activity": return <><path d="M4 12h3l2-5 4 10 2-5h5" /><path d="M4 4v16h16" /></>;
       case "archive": return <><path d="M4 7h16v13H4V7Zm-1-3h18v4H3V4Z" /><path d="M9 12h6" /></>;
       case "trash": return <><path d="M3 6h18M9 6V3h6v3M5 6l1 15h12l1-15M10 10v7M14 10v7" /></>;
-      case "image": return <><rect x="3" y="3" width="18" height="18" rx="3" /><circle cx="9" cy="9" r="1.5" /><path d="m4 18 5-5 3 3 4-6 5 7" /></>;
       case "plus": return <path d="M12 5v14M5 12h14" />;
       case "message": return <path d="M5 5h14v10H9l-4 4V5Z" />;
       case "more": return <><circle cx="6" cy="12" r="1" fill="currentColor" stroke="none" /><circle cx="12" cy="12" r="1" fill="currentColor" stroke="none" /><circle cx="18" cy="12" r="1" fill="currentColor" stroke="none" /></>;

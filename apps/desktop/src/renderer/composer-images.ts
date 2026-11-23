@@ -2,6 +2,15 @@ import { MAX_PROMPT_IMAGE_CHARS, PROMPT_IMAGE_TYPES, type DesktopPromptImage } f
 
 const maxBytes = MAX_PROMPT_IMAGE_CHARS * 3 / 4;
 
+export function clipboardImages(files: ArrayLike<File>, items: ArrayLike<DataTransferItem>): File[] {
+  const images = Array.from(files).filter((file) => file.type.startsWith("image/"));
+  if (images.length) return images;
+  return Array.from(items)
+    .filter((item) => item.kind === "file" && item.type.startsWith("image/"))
+    .map((item) => item.getAsFile())
+    .filter((file): file is File => file !== null);
+}
+
 export async function readComposerImage(file: File): Promise<DesktopPromptImage> {
   if (!PROMPT_IMAGE_TYPES.includes(file.type)) throw new Error("请选择 PNG、JPEG、WebP 或 GIF 图片。");
   if (!file.size) throw new Error("图片文件为空。");

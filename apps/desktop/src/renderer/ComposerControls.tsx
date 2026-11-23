@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import type { ReasoningLevel, RuntimeModelDescriptor, RuntimePermissionProfileDescriptor, RuntimePermissionProfileId } from "@chili/protocol";
 import { ModelPicker } from "./ModelPicker.js";
 import { modelChipLabel, permissionProfileDescription, permissionProfileLabel, reasoningShortLabel } from "./composer-controls-model.js";
@@ -25,6 +25,47 @@ export function ComposerModelChip({ models, modelKey, reasoning, reasoningLevels
       </div>
     </div> : null}
   </ModelPicker>;
+}
+
+export function ComposerAddMenu({ disabled, onChooseImage, onOpenTools }: {
+  disabled: boolean;
+  onChooseImage: () => void;
+  onOpenTools: () => void;
+}) {
+  const id = useId();
+  const panel = useRef<HTMLDivElement>(null);
+  const trigger = useRef<HTMLButtonElement>(null);
+  useEffect(() => { if (disabled) panel.current?.hidePopover(); }, [disabled]);
+  function choose(action: () => void) {
+    panel.current?.hidePopover();
+    action();
+  }
+  return <>
+    <button ref={trigger} type="button" className="composer-add" aria-label="添加" title="添加"
+      aria-haspopup="menu" popoverTarget={id} disabled={disabled}>
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14" /></svg>
+    </button>
+    <div ref={panel} id={id} popover="auto" role="menu" aria-label="添加" className="composer-add-menu"
+      onToggle={(event) => { if (event.newState === "open") panel.current?.querySelector("button")?.focus(); }}
+      onKeyDown={(event) => {
+        if (isCompositionKey(event.nativeEvent)) return;
+        if (event.key === "Escape") {
+          event.preventDefault(); event.stopPropagation(); panel.current?.hidePopover(); trigger.current?.focus();
+        } else if (isMenuNavigationKey(event.key)) {
+          const items = Array.from(event.currentTarget.querySelectorAll("button"));
+          const next = menuNavigationTarget(event.key, items.indexOf(document.activeElement as HTMLButtonElement), items.length);
+          if (next !== undefined) { event.preventDefault(); items[next]?.focus(); }
+        }
+      }}>
+      <div className="composer-add-title">添加</div>
+      <button type="button" role="menuitem" onClick={() => choose(onChooseImage)}>
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 13V7a4 4 0 0 1 8 0v9a6 6 0 0 1-12 0V8m8-1v9a2 2 0 1 1-4 0v-3" /></svg>选择图片…
+      </button>
+      <button type="button" role="menuitem" onClick={() => choose(onOpenTools)}>
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m5 5 6 6-6 6m8 0h6" /></svg>工具与技能
+      </button>
+    </div>
+  </>;
 }
 
 export function ComposerPermissionChip({ profiles, value, disabled, onChange }: {
