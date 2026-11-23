@@ -39,6 +39,7 @@ test("Host catalog isolates credentials for vendors sharing a protocol or model 
 });
 
 test("bare GPT references keep their ChatGPT routing while explicit OpenAI selects the official API", () => {
+  expect(resolveHostRuntimeModelSelection({ model: "gpt-6.2-astra" })).toEqual({ provider: "openai-codex", model: "gpt-6.2-astra" });
   expect(resolveHostRuntimeModelSelection({ model: "gpt-6.1-sol" })).toEqual({ provider: "openai-codex", model: "gpt-6.1-sol" });
   expect(resolveHostRuntimeModelSelection({ model: "openai/gpt-6.1-sol" })).toEqual({ provider: "openai", model: "gpt-6.1-sol" });
   expect(resolveHostRuntimeModelSelection({ provider: "openai", model: "gpt-6-sol" })).toEqual({ provider: "openai", model: "gpt-6-sol" });
@@ -69,7 +70,7 @@ test("switching to official APIs uses their own endpoint and credentials and kee
   const selections = [
     undefined,
     { provider: "anthropic", model: "claude-opus-5-5" },
-    { provider: "openai", model: "gpt-6.1-sol" },
+    { provider: "openai", model: "gpt-6.2-sol" },
     undefined,
   ];
   for (const modelSelection of selections) {
@@ -79,6 +80,7 @@ test("switching to official APIs uses their own endpoint and credentials and kee
     "https://minimax.invalid/v1/responses", "https://anthropic.invalid/v1/messages",
     "https://openai.invalid/v1/responses", "https://minimax.invalid/v1/responses",
   ]);
+  expect(requests[2]?.body.model).toBe("gpt-6.2-sol");
   expect(requests.map((request) => request.headers.get("x-api-key"))).toEqual([null, "anthropic-fake-key", null, null]);
   expect(requests.map((request) => request.headers.get("authorization"))).toEqual(["Bearer minimax-fake-key", null, "Bearer openai-fake-key", "Bearer minimax-fake-key"]);
   expect(requests.map((request) => request.headers.get("x-private-connection"))).toEqual(["minimax-only", null, null, "minimax-only"]);

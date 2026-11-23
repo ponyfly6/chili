@@ -1,6 +1,6 @@
 import { isRetiredModel } from "@chili/protocol";
 import { useState, type ReactNode } from "react";
-import type { DelegationPolicy, RuntimeModelDescriptor, RuntimePermissionProfileId } from "@chili/protocol";
+import type { DelegationPolicy, ModelSelection, RuntimeModelDescriptor, RuntimePermissionProfileId } from "@chili/protocol";
 import type { DesktopSessionConfig } from "../shared/contracts.js";
 import type { DesktopAppearance } from "./theme.js";
 import { AppearanceControls } from "./AppearanceControls.js";
@@ -105,6 +105,22 @@ function SettingsSection({ title, scope, children }: { title: string; scope: str
   return <section className="settings-section"><header><h4>{title}</h4><span>{scope}</span></header>{children}</section>;
 }
 
+function ModelConnectionSelect({ catalog, value, fallback, disabled, label, onChange }: {
+  catalog: readonly RuntimeModelDescriptor[]; value: string; fallback?: ModelSelection | undefined;
+  disabled: boolean; label: string; onChange: (key: string) => void;
+}) {
+  const routes: readonly RuntimeModelDescriptor[] = fallback ? [...catalog, fallback] : catalog;
+  const selected = routes.find((route) => modelKey(route) === value);
+  const choices = routes.filter((route) => route.model === selected?.model);
+  if (choices.length < 2) return null;
+  return <label className="settings-row"><span>{label}</span><select value={value} disabled={disabled}
+    onChange={(event) => onChange(event.target.value)}>
+    {choices.map((route) => <option key={route.provider} value={modelKey(route)} disabled={route.available === false}>
+      {route.connectionLabel ?? route.providerDisplayName ?? route.provider}
+    </option>)}
+  </select></label>;
+}
+
 function SessionPreferencesForm({ section, config, models, disabled, onSave }: {
   section: "models" | "permissions"; config: DesktopSessionConfig; models: readonly RuntimeModelDescriptor[];
   disabled: boolean; onSave: (values: SessionSettingsValues, section: "models" | "permissions") => void;
@@ -125,14 +141,18 @@ function SessionPreferencesForm({ section, config, models, disabled, onSave }: {
   const validation = validateSessionModelSettingsDraft(values, catalog, config.model);
   const reviewerModel = config.permission.reviewerModel;
   const missingReviewerModel = reviewerModel && !catalog.some((model) => modelKey(model) === modelKey(reviewerModel));
+  const setModel = (key: string) => setValues((current) => ({ ...current, ...reconcileSessionModelSettingsModel(current, catalog, key) }));
+  const setReviewer = (key: string) => setValues((current) => ({ ...current, reviewerModelKey: key }));
+  const localFallback = missingLocalModel && !isRetiredModel(currentLocalModel.provider, currentLocalModel.model) ? currentLocalModel : undefined;
+  const reviewerFallback = missingReviewerModel && !isRetiredModel(reviewerModel.provider, reviewerModel.model) ? reviewerModel : undefined;
   const valid = section === "permissions" ? values.permissionProfile === "full-access" || values.reviewInstructions.trim().length > 0 : validation.valid;
   const levelLabels: Record<string, string> = { none: "关闭", minimal: "最少", low: "较少", medium: "标准", high: "深入", xhigh: "更深入", max: "最高" };
   return <form onSubmit={(event) => { event.preventDefault(); if (valid && !disabled) onSave(values, section); }}>
     {section === "models" ? <SettingsSection title="当前会话" scope="从下一次回复开始生效">
       <div className="settings-row"><span>模型</span><ModelPicker label="Task model" models={catalog} value={values.modelKey}
         disabled={disabled || !catalog.length} placeholder="当前默认模型"
-        fallback={missingLocalModel && !isRetiredModel(currentLocalModel.provider, currentLocalModel.model) ? { key: modelKey(currentLocalModel), label: `${currentLocalModel.model} · ${currentLocalModel.provider}` } : undefined}
-        onChange={(key) => setValues((current) => ({ ...current, ...reconcileSessionModelSettingsModel(current, catalog, key) }))} /></div>
+        fallback={localFallback} onChange={setModel} /></div>
+      <ModelConnectionSelect catalog={catalog} value={values.modelKey} fallback={localFallback} disabled={disabled} label="模型连接" onChange={setModel} />
       <label className="settings-row"><span>思考深度<small>更深入的思考可能需要更多时间。</small></span><select aria-label="Task reasoning" value={values.reasoningLevel} disabled={disabled || !levels.length} onChange={(event) => setValues({ ...values, reasoningLevel: event.target.value as ReasoningSelection })}>
         <option value="" disabled={!canSelectProviderDefault(config.model.reasoningLevel)}>模型默认</option>{levels.map((level) => <option key={level} value={level}>{levelLabels[level] ?? level}</option>)}
       </select></label>
@@ -149,8 +169,8 @@ function SessionPreferencesForm({ section, config, models, disabled, onSave }: {
         {values.permissionProfile === "auto-review" ? <>
           <div className="settings-row"><span>审查模型<small>独立判断即将执行的操作。</small></span><ModelPicker label="审查模型" models={catalog}
             value={values.reviewerModelKey} disabled={disabled} defaultLabel="使用默认模型"
-            fallback={missingReviewerModel && !isRetiredModel(reviewerModel.provider, reviewerModel.model) ? { key: modelKey(reviewerModel), label: `${reviewerModel.model} · ${reviewerModel.provider}` } : undefined}
-            onChange={(key) => setValues({ ...values, reviewerModelKey: key })} /></div>
+            fallback={reviewerFallback} onChange={setReviewer} /></div>
+          <ModelConnectionSelect catalog={catalog} value={values.reviewerModelKey} fallback={reviewerFallback} disabled={disabled} label="审查模型连接" onChange={setReviewer} />
           <label className="settings-review-instructions"><span>审查说明</span><textarea aria-label="审查说明" value={values.reviewInstructions} maxLength={32_000} rows={10} disabled={disabled} onChange={(event) => setValues({ ...values, reviewInstructions: event.target.value })} /></label>
           <div className="settings-row"><p className="settings-note">描述你希望放行或阻止的操作。每次审查都会参考这份说明。</p><button type="button" className="secondary" disabled={disabled} onClick={() => setValues({ ...values, reviewInstructions: config.permission.defaultReviewInstructions })}>恢复默认说明</button></div>
           {!values.reviewInstructions.trim() ? <p className="field-error">请填写审查说明，或恢复默认说明。</p> : null}

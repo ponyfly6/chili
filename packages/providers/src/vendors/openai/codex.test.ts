@@ -41,8 +41,8 @@ test("new Codex sessions default to GPT-6.1 Sol in both authentication modes", (
 });
 
 test("GPT-6 requests respect each model's reasoning and sampling limits", () => {
-  for (const model of ["gpt-6.1-sol", "gpt-6-astra", "gpt-6-sol", "gpt-6-luna"]) {
-    const requiresReasoning = model === "gpt-6.1-sol" || model === "gpt-6-astra";
+  for (const model of OPENAI_CODEX_MODELS) {
+    const requiresReasoning = model.startsWith("gpt-6.2-") || model === "gpt-6.1-sol" || model === "gpt-6-astra";
     const offBody = buildOpenAICodexResponsesRequestBody({ messages: [] }, {
       model,
       reasoningEffort: "off",

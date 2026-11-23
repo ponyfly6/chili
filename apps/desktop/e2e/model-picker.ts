@@ -66,32 +66,35 @@ export async function assertModelPicker(page: Page, settings: Locator, artifacts
   assert.equal(await trigger.innerText(), initial);
   assert.equal(await panel.isVisible(), true, "Unavailable models cannot be selected");
   await picker.getByRole("button", { name: /^收起不可用模型/ }).click();
-  await search.fill("gpt-6.1-sol");
-  const sources = [
-    { group: "Api", detail: "Third-party API", provider: "codex-api" },
-    { group: "OpenAI", detail: "OpenAI API", provider: "openai" },
-  ];
-  for (const { group, detail } of sources) {
-    const options = picker.getByRole("group", { name: group, exact: true });
-    await options.getByRole("option", { name: `GPT-6.1 Sol ${detail}`, exact: true, disabled: false }).waitFor();
-  }
+  await search.fill("gpt-6.2");
+  const sol = picker.getByRole("option", { name: "GPT-6.2 Sol", exact: true });
+  await sol.waitFor();
+  assert.equal(await picker.getByRole("option").count(), 2);
+  await picker.getByRole("option", { name: "GPT-6.2 Astra", exact: true }).waitFor();
   await page.screenshot({ path: join(artifacts, "model-picker.png") });
   await settings.getByRole("heading", { name: "模型与账号", exact: true }).click();
   assert.equal(await panel.count(), 0, "Clicking outside dismisses the picker");
 
-  for (const { group, detail, provider } of sources) {
-    await trigger.click();
-    await search.fill("gpt-6.1-sol");
-    await picker.getByRole("group", { name: group, exact: true })
-      .getByRole("option", { name: `GPT-6.1 Sol ${detail}`, exact: true }).click();
+  await trigger.click();
+  await sol.click();
+  const connection = settings.getByRole("combobox", { name: "模型连接", exact: true });
+  for (const provider of ["codex-api", "openai"]) {
+    const key = modelKey({ provider, model: "gpt-6.2-sol" });
+    await connection.selectOption(key);
     await settings.getByRole("button", { name: "保存设置", exact: true }).click();
     await settings.waitFor({ state: "hidden" });
+    const chip = page.getByRole("button", { name: "Composer model", exact: true });
+    await chip.click();
+    const menu = chip.locator("..");
+    await menu.getByRole("combobox").fill("gpt-6.2");
+    assert.equal(await menu.getByRole("option").count(), 2);
+    const astra = menu.getByRole("option", { name: "GPT-6.2 Astra", exact: true });
+    assert.equal(await astra.getAttribute("data-model-key"), modelKey({ provider, model: "gpt-6.2-astra" }));
+    await menu.locator(".model-picker-panel").screenshot({ path: join(artifacts, "composer-model-picker.png") });
+    await menu.getByRole("combobox").press("Escape");
     await openDesktopSettings(page);
     await settings.getByRole("button", { name: "模型与账号", exact: true }).click();
-    await trigger.click();
-    const saved = current.getByRole("option", { selected: true, name: `GPT-6.1 Sol ${detail}`, exact: true });
-    assert.equal(await saved.getAttribute("data-model-key"), modelKey({ provider, model: "gpt-6.1-sol" }));
-    await search.press("Escape");
+    assert.equal(await connection.inputValue(), key);
   }
   await chooseDesktopModel(trigger, deepseekFixtureModel);
   await settings.getByRole("button", { name: "保存设置", exact: true }).click();

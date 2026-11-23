@@ -711,12 +711,16 @@ test("CLI model catalog exposes only GPT-6 models for both Codex providers", asy
 
   expect(models.filter((model) => model.provider === "openai-codex").map((model) => model.model)).toEqual([
     "gpt-6.1-sol",
+    "gpt-6.2-sol",
+    "gpt-6.2-astra",
     "gpt-6-astra",
     "gpt-6-luna",
     "gpt-6-sol",
   ]);
   expect(models.filter((model) => model.provider === "codex-api").map((model) => model.model)).toEqual([
     "gpt-6.1-sol",
+    "gpt-6.2-sol",
+    "gpt-6.2-astra",
     "gpt-6-astra",
     "gpt-6-luna",
     "gpt-6-sol",

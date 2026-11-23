@@ -81,8 +81,8 @@ test("built-in picker exposes only current model generations", () => {
     .filter(({ provider }) => provider === "openai-codex" || provider === "codex-api")
     .map(({ model }) => model);
 
-  expect(openAIModels).toEqual(["gpt-6.1-sol", "gpt-6-astra", "gpt-6-luna", "gpt-6-sol",
-    "gpt-6.1-sol", "gpt-6-astra", "gpt-6-luna", "gpt-6-sol"]);
+  expect(openAIModels).toEqual(["gpt-6.1-sol", "gpt-6-astra", "gpt-6-luna", "gpt-6-sol", "gpt-6.2-astra", "gpt-6.2-sol",
+    "gpt-6.1-sol", "gpt-6-astra", "gpt-6-luna", "gpt-6-sol", "gpt-6.2-astra", "gpt-6.2-sol"]);
   expect(models).toContain("minimax/MiniMax-M3.1-Flash-Preview");
   expect(models).toContain("kimi/kimi-k3");
   expect(models).toContain("zai/glm-5.3");

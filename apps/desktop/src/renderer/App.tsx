@@ -1606,7 +1606,7 @@ export function App({ transport: hostTransport }: { transport: ControlTransport 
                 <div className="composer-buttons">
                   {!selectedReadOnly ? <ComposerModelChip models={composerCatalog} modelKey={composerModelKey} reasoning={composerReasoning}
                     reasoningLevels={composerReasoningLevels} disabled={composerChoicesDisabled || !composerCatalog.length}
-                    fallback={missingLocalModel && !isRetiredModel(missingLocalModel.provider, missingLocalModel.model) ? { key: modelKey(missingLocalModel), label: `${missingLocalModel.model} · ${missingLocalModel.provider}` } : undefined}
+                    fallback={missingLocalModel && !isRetiredModel(missingLocalModel.provider, missingLocalModel.model) ? missingLocalModel : undefined}
                     onModel={changeComposerModel} onReasoning={changeComposerReasoning} /> : null}
                   {activity.kind === "running" || activity.kind === "reviewing" ? <span className="sr-only" role="status">{activity.label}</span>
                     : activity.kind !== "idle" ? <span className={`composer-status state-${activity.kind}`} role="status">{activity.label}</span> : null}

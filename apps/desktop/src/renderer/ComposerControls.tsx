@@ -1,5 +1,5 @@
 import { useEffect, useId, useRef, useState } from "react";
-import type { ReasoningLevel, RuntimeModelDescriptor, RuntimePermissionProfileDescriptor, RuntimePermissionProfileId } from "@chili/protocol";
+import type { ModelSelection, ReasoningLevel, RuntimeModelDescriptor, RuntimePermissionProfileDescriptor, RuntimePermissionProfileId } from "@chili/protocol";
 import { ModelPicker } from "./ModelPicker.js";
 import { modelChipLabel, permissionProfileDescription, permissionProfileLabel, reasoningShortLabel } from "./composer-controls-model.js";
 import { isCompositionKey, isMenuNavigationKey, menuNavigationTarget } from "./keyboard-navigation.js";
@@ -10,7 +10,7 @@ export function ComposerModelChip({ models, modelKey, reasoning, reasoningLevels
   modelKey: string;
   reasoning: ReasoningLevel | "";
   reasoningLevels: readonly ReasoningLevel[];
-  fallback?: { key: string; label: string } | undefined;
+  fallback?: ModelSelection | undefined;
   disabled: boolean;
   onModel: (key: string) => void;
   onReasoning: (level: ReasoningLevel) => void;

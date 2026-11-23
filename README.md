@@ -296,7 +296,7 @@ bun run tui
 bun run chili -- --model openai-codex/gpt-6.1-sol "总结这个仓库"
 ```
 
-ChatGPT 与 Codex API 的默认模型为 `gpt-6.1-sol`，目录还提供 `gpt-6-astra`、`gpt-6-luna`、`gpt-6-sol`。以上模型均为 1,050,000 context、128,000 最大输出。
+ChatGPT 与 Codex API 的默认模型为 `gpt-6.1-sol`，目录还提供 `gpt-6-astra`、`gpt-6-luna`、`gpt-6-sol`。这四款的上下文为 1,050,000，最大输出为 128,000。GPT-6.2 系列可选 `gpt-6.2-sol` 和 `gpt-6.2-astra`，默认上下文分别为 500,000 和 272,000。
 
 GPT-6.1 Sol 和 GPT-6 Astra 的推理档位从 `low` 开始，旧配置中的 `off` / `minimal` 会转换为 `low`；GPT-6 Sol 和 GPT-6 Luna 支持 `off`（发送 `reasoning.effort=none`）。Luna 最高支持 `max`，其余型号保留 Chili 的 `ultra` 选项（请求转换为 `max`）。GPT-6 开启推理时不发送 `temperature`。实际模型访问权限取决于 ChatGPT 账号或 API 服务商。型号与参数核对于 2026-10-01，参见 [OpenAI 模型说明](https://learn.chatgpt.com/docs/models)和 [GPT-6 接入指南](https://developers.openai.com/api/docs/guides/latest-model)。
 

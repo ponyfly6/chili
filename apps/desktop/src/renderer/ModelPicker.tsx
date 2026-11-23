@@ -1,5 +1,5 @@
 import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import type { RuntimeModelDescriptor } from "@chili/protocol";
+import type { ModelSelection, RuntimeModelDescriptor } from "@chili/protocol";
 import { modelPickerGroups, modelPickerOptions, type ModelPickerOption } from "./model-picker.js";
 import { isCompositionKey, menuNavigationTarget } from "./keyboard-navigation.js";
 import "./model-picker.css";
@@ -11,7 +11,7 @@ export function ModelPicker({ label, models, value, onChange, disabled = false, 
   value: string;
   onChange: (key: string) => void;
   disabled?: boolean;
-  fallback?: { key: string; label: string } | undefined;
+  fallback?: ModelSelection | undefined;
   defaultLabel?: string | undefined;
   placeholder?: string;
   invalid?: boolean;
@@ -30,12 +30,12 @@ export function ModelPicker({ label, models, value, onChange, disabled = false, 
   const [query, setQuery] = useState("");
   const [showUnavailable, setShowUnavailable] = useState(false);
   const [activeKey, setActiveKey] = useState<string | undefined>();
-  const options = useMemo(() => modelPickerOptions(models, fallback, defaultLabel), [models, fallback, defaultLabel]);
-  const groups = modelPickerGroups(options, value, query, showUnavailable);
+  const options = useMemo(() => modelPickerOptions(models, value, fallback, defaultLabel), [models, value, fallback, defaultLabel]);
+  const groups = modelPickerGroups(options, query, showUnavailable);
   const visible = groups.flatMap((group) => group.options);
   const selectable = visible.filter((option) => option.available);
   const active = selectable.find((option) => option.key === activeKey) ?? selectable[0];
-  const selected = options.find((option) => option.key === value);
+  const selected = options.find((option) => option.selected);
   const unavailableCount = options.filter((option) => !option.available).length;
   const expanded = open && !disabled;
   const optionId = (option: ModelPickerOption) => `${id}-option-${visible.indexOf(option)}`;
@@ -54,7 +54,7 @@ export function ModelPicker({ label, models, value, onChange, disabled = false, 
   function show(): void {
     setQuery("");
     setShowUnavailable(false);
-    setActiveKey(value);
+    setActiveKey(selected?.key);
     setOpen(true);
   }
 
@@ -111,14 +111,14 @@ export function ModelPicker({ label, models, value, onChange, disabled = false, 
     <button ref={triggerRef} type="button" className="model-picker-trigger" aria-label={label}
       aria-haspopup="listbox" aria-describedby={`${id}-value`} aria-expanded={expanded} aria-controls={expanded ? `${id}-list` : undefined}
       aria-invalid={invalid || undefined} disabled={disabled}
-      title={selected ? `${selected.label}${selected.detail ? ` · ${selected.detail}` : ""}` : placeholder}
+      title={selected?.label ?? placeholder}
       onClick={() => expanded ? close() : show()}
       onKeyDown={(event) => {
         if (isCompositionKey(event.nativeEvent)) return;
         if (event.key === "ArrowDown" || event.key === "ArrowUp") { event.preventDefault(); show(); }
       }}>
       <span className="model-picker-value" id={`${id}-value`}><span>{triggerText ?? selected?.label ?? placeholder}</span>
-        {selected?.detail && !triggerText ? <span className="model-picker-source">{selected.detail}</span> : null}</span>
+      </span>
       <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="m4 6 4 4 4-4" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round" /></svg>
     </button>
     {expanded ? <div ref={panelRef} popover="manual" className="model-picker-panel">
@@ -126,7 +126,7 @@ export function ModelPicker({ label, models, value, onChange, disabled = false, 
         <svg width="16" height="16" viewBox="0 0 20 20" fill="none" aria-hidden="true"><circle cx="8.5" cy="8.5" r="5.5" stroke="currentColor" strokeWidth="1.5" /><path d="m13 13 4 4" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" /></svg>
         <input ref={searchRef} role="combobox" aria-label="搜索模型" aria-expanded="true" aria-autocomplete="list"
           aria-controls={`${id}-list`} aria-activedescendant={activeId} autoComplete="off" spellCheck={false}
-          placeholder="搜索模型或来源…" value={query}
+          placeholder="搜索模型…" value={query}
           onChange={(event) => { setQuery(event.target.value); setActiveKey(undefined); }}
           onKeyDown={(event) => {
             if (isCompositionKey(event.nativeEvent)) return;
@@ -147,14 +147,13 @@ export function ModelPicker({ label, models, value, onChange, disabled = false, 
         {groups.map((group) => <div key={group.key} role="group" aria-label={group.label} className="model-picker-group">
           <div className="model-picker-group-label" aria-hidden="true">{group.label}</div>
           {group.options.map((option) => <div key={option.key} id={optionId(option)} role="option"
-            aria-selected={option.key === value} aria-disabled={!option.available || undefined}
+            aria-selected={option.selected} aria-disabled={!option.available || undefined}
             className={`model-picker-option${active?.key === option.key ? " is-active" : ""}`}
             data-model-key={option.key} onPointerMove={() => { if (option.available) setActiveKey(option.key); }}
             onMouseDown={(event) => event.preventDefault()} onClick={() => choose(option)}>
-            <span className="model-picker-option-copy"><span>{option.label}</span>
-              {group.key === "current" || option.detail !== group.label ? <span className="model-picker-source">{option.detail}</span> : null}</span>
+            <span className="model-picker-option-copy">{option.label}</span>
             {!option.available ? <span className="model-picker-unavailable">不可用</span> : null}
-            {option.key === value ? <span className="model-picker-check" aria-hidden="true">✓</span> : null}
+            {option.selected ? <span className="model-picker-check" aria-hidden="true">✓</span> : null}
           </div>)}
         </div>)}
         {!visible.length ? <p className="model-picker-empty" role="status">{query.trim() ? (showUnavailable ? "没有匹配的模型" : "没有匹配的可用模型") : "暂无可用模型"}{unavailableCount && !showUnavailable ? <span>可展开下方不可用模型查看。</span> : null}</p> : null}

@@ -1,14 +1,12 @@
-import type { RuntimeModelDescriptor } from "@chili/protocol";
+import type { ModelSelection, RuntimeModelDescriptor } from "@chili/protocol";
 import { modelKey } from "./task-console-model.js";
 
 export interface ModelPickerOption {
   key: string;
   label: string;
-  detail: string;
   available: boolean;
+  selected: boolean;
   searchText: string;
-  group: string;
-  groupLabel: string;
 }
 
 export interface ModelPickerGroup {
@@ -18,45 +16,43 @@ export interface ModelPickerGroup {
 }
 
 export function modelPickerOptions(
-  models: readonly RuntimeModelDescriptor[],
-  fallback?: { key: string; label: string },
-  defaultLabel?: string,
+  models: readonly RuntimeModelDescriptor[], value: string, fallback?: ModelSelection, defaultLabel?: string,
 ): ModelPickerOption[] {
-  const options = models.map((model) => ({
-    key: modelKey(model),
-    label: model.displayName ?? model.model,
-    detail: model.connectionLabel || model.providerDisplayName || model.provider,
-    available: model.available !== false,
-    searchText: [model.model, model.displayName, model.provider, model.providerDisplayName, model.connectionLabel].filter(Boolean).join(" ").toLocaleLowerCase(),
-    group: model.provider,
-    groupLabel: model.providerDisplayName ?? model.provider,
-  }));
-  if (fallback && !options.some((option) => option.key === fallback.key)) {
-    options.unshift({ key: fallback.key, label: fallback.label, detail: "本地配置", available: true,
-      searchText: fallback.label.toLocaleLowerCase(), group: "local-config", groupLabel: "本地配置" });
+  const catalog = fallback && !models.some((model) => modelKey(model) === modelKey(fallback))
+    ? [...models, fallback] : models;
+  const current = catalog.find((model) => modelKey(model) === value);
+  const byModel = new Map<string, RuntimeModelDescriptor[]>();
+  for (const route of catalog) {
+    const routes = byModel.get(route.model);
+    if (routes) routes.push(route);
+    else byModel.set(route.model, [route]);
   }
-  if (defaultLabel) options.unshift({ key: "", label: defaultLabel, detail: "", available: true,
-    searchText: defaultLabel.toLocaleLowerCase(), group: "default", groupLabel: "默认" });
+
+  const options: ModelPickerOption[] = [];
+  for (const routes of byModel.values()) {
+    const available = routes.filter((route) => route.available !== false);
+    const route = available.find((route) => route.provider === current?.provider)
+      ?? available.find((route) => route.provider === "openai-codex")
+      ?? available[0] ?? routes.find((route) => route === current) ?? routes[0]!;
+    const label = route.displayName ?? routes.find((route) => route.displayName)?.displayName ?? route.model;
+    options.push({
+      key: modelKey(route), label, available: available.length > 0, selected: current?.model === route.model,
+      searchText: [route.model, ...routes.map((item) => item.displayName)].join(" ").toLocaleLowerCase(),
+    });
+  }
+  if (defaultLabel) options.unshift({ key: "", label: defaultLabel, available: true, selected: value === "",
+    searchText: defaultLabel.toLocaleLowerCase() });
   return options;
 }
 
 export function modelPickerGroups(
-  options: readonly ModelPickerOption[], value: string, query: string, showUnavailable: boolean,
+  options: readonly ModelPickerOption[], query: string, showUnavailable: boolean,
 ): ModelPickerGroup[] {
   const terms = query.trim().toLocaleLowerCase().split(/\s+/u).filter(Boolean);
-  const groups = new Map<string, ModelPickerGroup>();
-  const current = options.find((option) => option.key === value);
-  const matches = (option: ModelPickerOption) => terms.every((term) => option.searchText.includes(term));
-  if (current && matches(current)) groups.set("current", { key: "current", label: "当前选择", options: [current] });
-  for (const option of options) {
-    if (option === current || (!showUnavailable && !option.available) || !matches(option)) continue;
-    const key = `provider:${option.group}`;
-    let group = groups.get(key);
-    if (!group) {
-      group = { key, label: option.groupLabel, options: [] };
-      groups.set(key, group);
-    }
-    group.options.push(option);
-  }
-  return [...groups.values()];
+  const visible = options.filter((option) => (option.selected || option.available || showUnavailable)
+    && terms.every((term) => option.searchText.includes(term)));
+  return [
+    { key: "current", label: "当前选择", options: visible.filter((option) => option.selected) },
+    { key: "models", label: "模型", options: visible.filter((option) => !option.selected) },
+  ].filter((group) => group.options.length);
 }

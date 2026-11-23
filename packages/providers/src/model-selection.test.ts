@@ -250,6 +250,8 @@ test("catalog exposes ChatGPT auth state and current GPT-6.1 metadata", () => {
   });
   expect(catalog.map((model) => model.model)).toEqual([
     "gpt-6.1-sol",
+    "gpt-6.2-sol",
+    "gpt-6.2-astra",
     "gpt-6-astra",
     "gpt-6-luna",
     "gpt-6-sol",

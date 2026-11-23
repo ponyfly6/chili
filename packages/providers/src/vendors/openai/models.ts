@@ -9,6 +9,8 @@ export const OPENAI_CODEX_BASE_URL = "https://chatgpt.com/backend-api";
 export const OPENAI_CODEX_DEFAULT_MODEL = "gpt-6.1-sol";
 export const OPENAI_CODEX_MODELS = [
   OPENAI_CODEX_DEFAULT_MODEL,
+  "gpt-6.2-sol",
+  "gpt-6.2-astra",
   "gpt-6-astra",
   "gpt-6-luna",
   "gpt-6-sol",
@@ -56,12 +58,12 @@ export function canonicalizeOpenAIModel(model: string): OpenAIModel {
   throw new Error(`Unsupported OpenAI model "${model}". Supported models: ${OPENAI_MODELS.join(", ")}`);
 }
 
-const OPENAI_CODEX_MODEL_COSTS = {
+const OPENAI_CODEX_MODEL_COSTS: Partial<Record<OpenAICodexModel, ModelCost>> = {
   "gpt-6.1-sol": { input: 2, output: 10, cacheRead: 0.1, cacheWrite: 2.5 },
   "gpt-6-astra": { input: 10, output: 50, cacheRead: 1, cacheWrite: 12.5 },
   "gpt-6-luna": { input: 0.1, output: 0.5, cacheRead: 0.01, cacheWrite: 0.125 },
   "gpt-6-sol": { input: 2, output: 10, cacheRead: 0.2, cacheWrite: 2.5 },
-} satisfies Record<(typeof OPENAI_CODEX_MODELS)[number], ModelCost>;
+};
 
 export const OPENAI_MODEL_DESCRIPTORS = [
   ...OPENAI_MODELS.map((model) => codexModelDescriptor(OPENAI_PROVIDER_ID, model, OPENAI_BASE_URL)),
@@ -84,7 +86,9 @@ function codexModelDescriptor(
   model: (typeof OPENAI_CODEX_MODELS)[number],
   baseUrl?: string,
 ): ModelDescriptor {
-  const reasoningLevels = model === "gpt-6.1-sol" || model === "gpt-6-astra"
+  const isGpt62 = model === "gpt-6.2-sol" || model === "gpt-6.2-astra";
+  const cost = OPENAI_CODEX_MODEL_COSTS[model];
+  const reasoningLevels = isGpt62 || model === "gpt-6.1-sol" || model === "gpt-6-astra"
     ? ["low", "medium", "high", "xhigh", "max", "ultra"] as const
     : model.endsWith("-luna")
       ? ["off", "low", "medium", "high", "xhigh", "max"] as const
@@ -97,11 +101,11 @@ function codexModelDescriptor(
     ...(baseUrl ? { baseUrl } : {}),
     default: model === OPENAI_CODEX_DEFAULT_MODEL,
     inputCapabilities: ["text", "image"],
-    contextWindowTokens: 1050000,
-    maxOutputTokens: 128000,
+    contextWindowTokens: model === "gpt-6.2-sol" ? 500_000 : model === "gpt-6.2-astra" ? 272_000 : 1_050_000,
+    ...(!isGpt62 ? { maxOutputTokens: 128_000 } : {}),
     reasoningLevels,
     serviceTiers: ["standard", "fast"],
-    cost: OPENAI_CODEX_MODEL_COSTS[model],
+    ...(cost ? { cost } : {}),
     capabilities: {
       streaming: true,
       reasoning: true,

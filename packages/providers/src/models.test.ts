@@ -238,6 +238,8 @@ test("catalog lookups deep-clone nested compatibility maps", () => {
 test("ChatGPT and Codex API catalogs offer GPT-6 models", () => {
   const expectedModels: Array<(typeof OPENAI_CODEX_MODELS)[number]> = [
     "gpt-6.1-sol",
+    "gpt-6.2-sol",
+    "gpt-6.2-astra",
     "gpt-6-astra",
     "gpt-6-luna",
     "gpt-6-sol",
@@ -262,6 +264,14 @@ test("ChatGPT and Codex API catalogs offer GPT-6 models", () => {
     cost: { input: 2, output: 10, cacheRead: 0.1, cacheWrite: 2.5 },
     capabilities: FULL_CAPABILITIES,
   });
+  for (const provider of ["openai", OPENAI_CODEX_PROVIDER_ID, CODEX_API_PROVIDER_ID]) {
+    for (const [model, contextWindowTokens] of [["gpt-6.2-sol", 500_000], ["gpt-6.2-astra", 272_000]] as const) {
+      expect(findKnownModel(provider, model)).toMatchObject({
+        model, contextWindowTokens, inputCapabilities: ["text", "image"],
+        reasoningLevels: ["low", "medium", "high", "xhigh", "max", "ultra"],
+      });
+    }
+  }
   expect(findKnownModel(OPENAI_CODEX_PROVIDER_ID, "gpt-6-astra")).toMatchObject({
     displayName: "GPT-6 Astra",
     reasoningLevels: ["low", "medium", "high", "xhigh", "max", "ultra"],
