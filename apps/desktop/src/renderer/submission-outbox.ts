@@ -3,6 +3,7 @@ export interface PendingSubmission {
   sessionId: string;
   mode: "queue" | "steer" | "followup";
   text: string;
+  imageDigest?: string;
   submissionId: string;
   state: "sending" | "unknown" | "confirmed";
 }
@@ -23,7 +24,8 @@ export class SubmissionOutbox {
   snapshot = (): readonly PendingSubmission[] => this.entries;
   subscribe = (listener: () => void): (() => void) => { this.listeners.add(listener); return () => { this.listeners.delete(listener); }; };
   reserve(input: Omit<PendingSubmission, "submissionId" | "state">): PendingSubmission {
-    const existing = this.entries.find((entry) => entry.projectId === input.projectId && entry.sessionId === input.sessionId && entry.mode === input.mode && entry.text === input.text);
+    const existing = this.entries.find((entry) => entry.projectId === input.projectId && entry.sessionId === input.sessionId && entry.mode === input.mode && entry.text === input.text
+      && entry.imageDigest === input.imageDigest);
     const entry: PendingSubmission = { ...input, submissionId: existing?.submissionId ?? crypto.randomUUID(), state: "sending" };
     this.publish([...this.entries.filter((item) => item.submissionId !== entry.submissionId), entry]);
     return entry;

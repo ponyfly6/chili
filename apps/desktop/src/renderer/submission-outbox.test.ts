@@ -49,3 +49,12 @@ test("observed durable receipt keeps retry identity until the sender observes it
   restored.accepted(original.submissionId);
   expect(restored.reserve(input).submissionId).not.toBe(original.submissionId);
 });
+
+test("image retries keep their ID and changing an attachment creates a separate submission", () => {
+  const outbox = new SubmissionOutbox();
+  const input = { sessionId: "session", text: "", mode: "followup" as const, imageDigest: "first" };
+  const first = outbox.reserve(input);
+  outbox.uncertain(first.submissionId);
+  expect(outbox.reserve({ ...input, imageDigest: "second" }).submissionId).not.toBe(first.submissionId);
+  expect(outbox.reserve(input).submissionId).toBe(first.submissionId);
+});

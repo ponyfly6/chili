@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { openAdvancedTaskDialog, openDesktopSettings, openSessionSearch, assertConversationDesign } from "./conversation-design.js";
+import { openAdvancedTaskDialog, openDesktopSettings, openSessionSearch, startEmptyConversation, waitForConversationIdle, assertConversationDesign } from "./conversation-design.js";
 import { assertCompositionEscape, assertModelPicker, chooseDesktopModel, deepseekFixtureModel } from "./model-picker.js";
 import type { ChiliDesktopApi } from "../src/shared/contracts.js";
 import assert from "node:assert/strict";
@@ -224,6 +224,7 @@ try {
     logStep("launch 3/4: persist an in-flight streamed input for explicit recovery");
     currentLaunch = await launchDesktop("stream-controls", "deepseek");
     await assertDeletedConversationsStayRemoved(currentLaunch.page, workspace);
+    await assertComposerImages(currentLaunch.page);
     const interruptedInputId = await createSlowProviderTaskThroughUi(currentLaunch.page);
     await assertProgressDismissalDuringWork(currentLaunch.page);
     await assertMultipleProjects(currentLaunch);
@@ -1265,6 +1266,43 @@ async function startFixtureProvider(): Promise<FixtureProvider> {
   };
 }
 
+async function assertComposerImages(page: Page): Promise<void> {
+  await startEmptyConversation(page);
+  const composer = page.getByLabel("Message composer", { exact: true });
+  const trigger = page.getByRole("button", { name: "Composer model", exact: true });
+  await chooseDesktopModel(trigger, { provider: "deepseek", model: "deepseek-flash" });
+  const png = await readFile(join(repositoryRoot, "assets/brand/chili-icon-tile-512.png"));
+  const chooser = page.waitForEvent("filechooser");
+  await page.getByRole("button", { name: "添加图片", exact: true }).click();
+  await (await chooser).setFiles({ name: "chili.png", mimeType: "image/png", buffer: png });
+  await page.getByRole("button", { name: "移除 chili.png" }).waitFor();
+  await page.screenshot({ path: join(artifacts, "composer-image-upload.png") });
+  await page.getByRole("button", { name: "Send message", exact: true }).click();
+  await page.getByText("Fixture response: image only", { exact: true }).waitFor();
+  await waitForConversationIdle(page);
+  await composer.fill("inspect pasted screenshot");
+  await composer.evaluate(async (node) => {
+    // A noisy screen capture exceeds the runtime image budget even as PNG.
+    const canvas = document.createElement("canvas");
+    canvas.width = canvas.height = 640;
+    const context = canvas.getContext("2d")!;
+    const pixels = context.createImageData(canvas.width, canvas.height);
+    for (let start = 0; start < pixels.data.length; start += 65536) {
+      crypto.getRandomValues(pixels.data.subarray(start, start + 65536));
+    }
+    context.putImageData(pixels, 0, 0);
+    const screenshot = await new Promise<Blob>((resolve) => canvas.toBlob((blob) => resolve(blob!), "image/png"));
+    if (screenshot.size <= 750_000) throw new Error("PNG fixture must require compression");
+    const clipboard = new DataTransfer();
+    clipboard.items.add(new File([screenshot], "pasted.png", { type: "image/png" }));
+    node.dispatchEvent(new ClipboardEvent("paste", { bubbles: true, cancelable: true, clipboardData: clipboard }));
+  });
+  await page.getByRole("button", { name: "移除 pasted.webp" }).waitFor();
+  await composer.press("Enter");
+  await page.getByText("Fixture response: inspect pasted screenshot", { exact: true }).waitFor();
+  await waitForConversationIdle(page);
+}
+
 async function handleFixtureRequest(
   request: IncomingMessage,
   response: ServerResponse,
@@ -1285,8 +1323,20 @@ async function handleFixtureRequest(
   }
   const body = JSON.parse(await readRequestBody(request)) as unknown;
   assert.ok(isRecord(body) && body.stream === true && Array.isArray(body.input), "Responses fixture requires streamed input");
-  assert.equal(body.model, "deepseek-v4-pro");
-  const text = providerPromptText(body);
+  let text: string;
+  if (body.model === "deepseek-flash") {
+    const user = body.input.findLast((item: unknown) => isRecord(item) && item.role === "user");
+    assert.ok(isRecord(user) && Array.isArray(user.content));
+    const image = user.content.find((item: unknown) => isRecord(item) && item.type === "input_image");
+    text = messageText(user) || "image only";
+    const prefix = text === "image only" ? "data:image/png;base64,iVBOR" : "data:image/webp;base64,UklGR";
+    assert.ok(isRecord(image) && typeof image.image_url === "string" && image.image_url.startsWith(prefix),
+      "The current user message must carry the selected PNG or compressed screenshot to the provider");
+    assert.ok(image.image_url.split(",")[1]!.length <= 1_000_000);
+  } else {
+    assert.equal(body.model, "deepseek-v4-pro");
+    text = providerPromptText(body);
+  }
   const slow = text.includes(SLOW_STEER_PROMPT);
   const observed: ProviderRequest = { text, slow, aborted: false };
   requests.push(observed);

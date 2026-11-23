@@ -62,11 +62,14 @@ export function createElectronTransport(api: ChiliDesktopApi, projectId?: string
     reloadMcp: (sessionId) => invoke({ type: "mcp.reload", ...(sessionId ? { sessionId } : {}) }),
     connectMcp: (server, sessionId) => invoke({ type: "mcp.connect", server, ...(sessionId ? { sessionId } : {}) }),
     disconnectMcp: (server, sessionId) => invoke({ type: "mcp.disconnect", server, ...(sessionId ? { sessionId } : {}) }),
-    send: async (sessionId, text, mode) => {
+    send: async (sessionId, text, mode, images) => {
       const outbox = submissionOutbox();
-      const pending = outbox.reserve({ ...(projectId ? { projectId } : {}), sessionId, text, mode });
+      // Store only the image fingerprint so a retry can reuse its durable receipt.
+      const digest = images?.length ? await crypto.subtle.digest("SHA-256", new TextEncoder().encode(JSON.stringify(images))) : undefined;
+      const imageDigest = digest ? Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join("") : undefined;
+      const pending = outbox.reserve({ ...(projectId ? { projectId } : {}), sessionId, text, mode, ...(imageDigest ? { imageDigest } : {}) });
       try {
-        const result = await invoke({ type: "session.send", sessionId, text, mode, submissionId: pending.submissionId });
+        const result = await invoke({ type: "session.send", sessionId, text, mode, ...(images?.length ? { images } : {}), submissionId: pending.submissionId });
         outbox.accepted(pending.submissionId);
         return result;
       } catch (error) {

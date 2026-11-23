@@ -1,3 +1,4 @@
+import type { DesktopPromptImage } from "../shared/prompt-images.js";
 import {
   normalizeSessionTitle, parseUserInputAnswers, parseUserInputQuestions,
   type ChiliEvent, type PendingUserInputRequest, type UserInputQuestion, type RuntimeInputQueue, type SessionId,
@@ -815,7 +816,7 @@ export class DesktopControlService {
       const lease = this.captureClientLease();
       return this.withSessionActor(
         request.sessionId,
-        () => this.send(request.sessionId, request.text, request.mode, lease, "local", request.submissionId),
+        () => this.send(request.sessionId, request.text, request.mode, lease, "local", request.submissionId, request.images),
         "send",
       );
     }
@@ -935,10 +936,10 @@ export class DesktopControlService {
       return partial(error);
     }
 
-    if (request.prompt !== undefined) {
+    if (request.prompt !== undefined || request.images?.length) {
       stage = "prompt";
       try {
-        await lease.client.submitPromptAsync({ sessionId, text: request.prompt, signal: lease.signal });
+        await lease.client.submitPromptAsync({ sessionId, text: request.prompt ?? "", ...(request.images ? { images: request.images } : {}), signal: lease.signal });
         this.assertClientLease(lease);
         this.markOptimisticBusy(String(sessionId), lease);
         return { sessionId: String(sessionId), status: "started", startState: "started", started: true };
@@ -1227,10 +1228,10 @@ export class DesktopControlService {
 
   private async send(
     sessionId: string, text: string, mode: SendMode | "followup", lease: ClientLease,
-    origin: string = "local", submissionId: string = crypto.randomUUID(),
+    origin: string = "local", submissionId: string = crypto.randomUUID(), images?: DesktopPromptImage[],
   ): Promise<{ status: "accepted" | "queued"; position?: number }> {
     this.assertClientLease(lease);
-    const input = { sessionId: sessionId as SessionId, text, mode, submissionId, inputSource: origin, signal: lease.signal };
+    const input = { sessionId: sessionId as SessionId, text, mode, submissionId, ...(images ? { images } : {}), inputSource: origin, signal: lease.signal };
     let accepted;
     try {
       accepted = await lease.client.submitPromptAsync(input);

@@ -1,3 +1,4 @@
+import { MAX_PROMPT_IMAGES, MAX_PROMPT_IMAGE_CHARS, PROMPT_IMAGE_TYPES, type DesktopPromptImage } from "./prompt-images.js";
 import type { ReadingPreferences } from "./reading-preferences.js";
 import { DESKTOP_FONTS, DESKTOP_PALETTES, DESKTOP_TEXT_SIZES, type DesktopAppearance } from "./appearance.js";
 import { isResultPreviewUrl, MAX_RESULT_IMAGE_BYTES, MAX_RESULT_TEXT_BYTES, resultFileType, type DesktopResultRead } from "./result-preview.js";
@@ -143,6 +144,7 @@ export interface UserInputRequest {
 export interface DesktopCreateSessionOptions {
   title?: string;
   prompt?: string;
+  images?: DesktopPromptImage[];
   modelSelection?: ModelSelection;
   reasoningLevel?: ReasoningLevel;
   serviceTier?: ServiceTier;
@@ -211,7 +213,7 @@ type DesktopOperation =
   | { type: "mcp.status"; sessionId?: string }
   | { type: "mcp.reload"; sessionId?: string }
   | { type: "mcp.connect" | "mcp.disconnect"; server: string; sessionId?: string }
-  | { type: "session.send"; sessionId: string; text: string; mode: SendMode | "followup"; submissionId?: string }
+  | { type: "session.send"; sessionId: string; text: string; mode: SendMode | "followup"; images?: DesktopPromptImage[]; submissionId?: string }
   | { type: "session.input.cancel"; sessionId: string; inputId: string; expectedRevision: number }
   | { type: "session.stop"; sessionId: string }
   | { type: "agent.send"; sessionId: string; agentId: string; text: string; mode?: SendMode }
@@ -441,12 +443,14 @@ function parseDesktopOperation(value: unknown): DesktopOperation {
     return { type, server, ...(record.sessionId !== undefined ? { sessionId: requireIdentifier(record.sessionId, "sessionId") } : {}) };
   }
   if (type === "session.send") {
+    const images = parsePromptImages(record.images);
     const mode = record.mode;
     if (mode !== "queue" && mode !== "steer" && mode !== "followup") throw new TypeError("Invalid delivery mode");
     return {
       type,
       sessionId: requireIdentifier(record.sessionId, "sessionId"),
-      text: requireString(record.text, "text", 200_000),
+      text: requireString(record.text, "text", 200_000, Boolean(images)),
+      ...(images ? { images } : {}),
       mode,
       ...(record.submissionId !== undefined ? { submissionId: requireIdentifier(record.submissionId, "submissionId") } : {}),
     };
@@ -503,6 +507,19 @@ function parseDesktopOperation(value: unknown): DesktopOperation {
   throw new TypeError(`Unsupported desktop request: ${type}`);
 }
 
+function parsePromptImages(value: unknown): DesktopPromptImage[] | undefined {
+  if (value === undefined) return undefined;
+  if (!Array.isArray(value) || !value.length || value.length > MAX_PROMPT_IMAGES) throw new TypeError("Invalid image count");
+  return value.map((item) => {
+    const record = requireRecord(item, "image");
+    assertOnlyKeys(record, ["mimeType", "data", "filename"]);
+    const mimeType = requireEnum(record.mimeType, PROMPT_IMAGE_TYPES, "image mimeType");
+    const data = requireString(record.data, "image data", MAX_PROMPT_IMAGE_CHARS);
+    if (data.length % 4 !== 0 || !/^[A-Za-z0-9+/]+={0,2}$/u.test(data)) throw new TypeError("Invalid image data");
+    return { mimeType, data, filename: requireString(record.filename, "image filename", 512) };
+  });
+}
+
 function parseCreateSessionRequest(
   record: Record<string, unknown>,
 ): Extract<DesktopRequest, { type: "sessions.create" }> {
@@ -510,7 +527,9 @@ function parseCreateSessionRequest(
   if (record.title !== undefined) {
     request.title = normalizeSessionTitle(requireString(record.title, "title", 2_000));
   }
-  if (record.prompt !== undefined) request.prompt = requireString(record.prompt, "prompt", 200_000);
+  const images = parsePromptImages(record.images);
+  if (images) request.images = images;
+  if (record.prompt !== undefined) request.prompt = requireString(record.prompt, "prompt", 200_000, Boolean(images));
   if (record.modelSelection !== undefined) {
     request.modelSelection = parseModelSelection(record.modelSelection, "modelSelection");
   }
@@ -1191,6 +1210,7 @@ function requestKeys(type: string): readonly string[] {
       "type",
       "title",
       "prompt",
+      "images",
       "modelSelection",
       "reasoningLevel",
       "serviceTier",
@@ -1222,7 +1242,7 @@ function requestKeys(type: string): readonly string[] {
   if (type === "session.delegation.set") return ["type", "sessionId", "policy"];
   if (type === "mcp.status" || type === "mcp.reload") return ["type", "sessionId"];
   if (type === "mcp.connect" || type === "mcp.disconnect") return ["type", "server", "sessionId"];
-  if (type === "session.send") return ["type", "sessionId", "text", "mode", "submissionId"];
+  if (type === "session.send") return ["type", "sessionId", "text", "mode", "images", "submissionId"];
   if (type === "session.input.cancel") return ["type", "sessionId", "inputId", "expectedRevision"];
   if (type === "agent.send") return ["type", "sessionId", "agentId", "text", "mode"];
   if (type === "agent.stop" || type === "agent.resume") return ["type", "sessionId", "agentId"];

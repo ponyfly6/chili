@@ -689,3 +689,18 @@ describe("desktop IPC contracts", () => {
 function runtimeEnvelope(type: string, payload: Record<string, unknown>, id: string) {
   return { id, type, time: 1, sessionId: "session_1", payload };
 }
+
+test("desktop accepts bounded user images on first messages and follow-ups", () => {
+  const images = [{ filename: "截图.png", data: "AA==", mimeType: "image/png" }];
+  for (const request of [
+    { type: "sessions.create", prompt: "", images },
+    { type: "session.send", sessionId: "session", mode: "followup", text: "", images },
+  ] as const) {
+    expect(parseDesktopRequest(request)).toEqual(request);
+    for (const invalid of [[], Array(9).fill(images[0]), [{ ...images[0], sourcePath: "/file" }],
+      [{ ...images[0], data: "invalid!" }], [{ ...images[0], mimeType: "image/svg+xml" }]]) {
+      expect(() => parseDesktopRequest({ ...request, images: invalid })).toThrow();
+    }
+  }
+  expect(() => parseDesktopRequest({ type: "session.send", sessionId: "session", mode: "followup", text: "" })).toThrow();
+});

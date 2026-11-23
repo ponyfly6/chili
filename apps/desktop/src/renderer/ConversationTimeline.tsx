@@ -105,7 +105,7 @@ function UnconfirmedMessages({ messages, ...props }: HistoryProps & { messages: 
   return <>{entries.filter((entry) => entry.state !== "confirmed" && entry.projectId === props.projectId && entry.sessionId === props.sessionId && !known.has(entry.submissionId)).map((entry) =>
     <article key={entry.submissionId} className="timeline-item message message-user pending-message"><div className="message-content">
       <div className="message-body"><MarkdownText text={entry.text} /></div>
-      <div className="message-receipt">{entry.state === "sending" ? "正在发送…" : <>送达尚未确认 <button onClick={() => {
+      <div className="message-receipt">{entry.state === "sending" ? "正在发送…" : entry.imageDigest ? "图片送达尚未确认，可在输入框中用相同附件重试。" : <>送达尚未确认 <button onClick={() => {
         setError(undefined); void props.transport.send(props.sessionId, entry.text, entry.mode).catch((cause: unknown) => setError(cause instanceof Error ? cause.message : "发送未成功"));
       }}>重试</button></>}</div>
     </div></article>)}{error ? <p role="alert">{error}</p> : null}</>;
