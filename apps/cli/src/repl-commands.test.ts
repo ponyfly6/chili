@@ -66,13 +66,13 @@ test("model, reasoning, service, and delegation changes use persisted session co
   const registry = createCliReplCommandRegistry();
   const ctx = context(calls, "session_model" as SessionId);
 
-  await dispatchCliReplCommand(registry, ctx, "/model select xai/grok-4.6");
+  await dispatchCliReplCommand(registry, ctx, "/model select xai/grok-4.7");
   await dispatchCliReplCommand(registry, ctx, "/thinking effort ultra");
   await dispatchCliReplCommand(registry, ctx, "/model service fast");
   await dispatchCliReplCommand(registry, ctx, "/session delegation proactive");
 
   expect(calls).toEqual([
-    "model:session_model:xai/grok-4.6",
+    "model:session_model:xai/grok-4.7",
     "reasoning:session_model:ultra",
     "service:session_model:fast",
     "delegation:session_model:proactive",

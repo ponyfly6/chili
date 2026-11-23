@@ -5,7 +5,6 @@ export type ReasoningParameterStyle =
   | "deepseek"
   | "moonshot"
   | "moonshot-k3"
-  | "moonshot-k2.7"
   | "zai"
   | "zai-5.3"
   | "xai"
@@ -140,8 +139,7 @@ function detectChatCompletionsCompatibility(input: CompatibilityResolutionInput)
   const isCerebras = provider === "cerebras" || baseUrl.includes("cerebras.ai");
   const isChutes = baseUrl.includes("chutes.ai");
   const isKimiK3 = isMoonshot && model === "kimi-k3";
-  const isGrokConfigurable = isXai && (model.startsWith("grok-4.6") || model.startsWith("grok-4.7"));
-  const isKimiK27 = isMoonshot && (model === "kimi-k2.7-code" || model === "kimi-k2.7-code-highspeed");
+  const isGrokConfigurable = isXai && model.startsWith("grok-4.7");
   const isZai53 = isZai && model.startsWith("glm-5.3");
   const isNonStandard = isZai || isXai || isDeepSeek || isMoonshot || isCerebras || isChutes;
 
@@ -151,13 +149,13 @@ function detectChatCompletionsCompatibility(input: CompatibilityResolutionInput)
     supportsReasoningEffort: isKimiK3 || isGrokConfigurable || isZai53 || (!isXai && !isMoonshot),
     reasoningEffortMap: detectReasoningEffortMap(model, isDeepSeek, isGroq, isZai, isKimiK3, isGrokConfigurable, isZai53),
     supportsUsageInStreaming: true,
-    maxTokensField: isKimiK3 || isKimiK27
+    maxTokensField: isKimiK3
       ? "max_completion_tokens"
       : isDeepSeek || isMoonshot || isZai || isChutes
         ? "max_tokens"
         : "max_completion_tokens",
     requiresReasoningContentOnAssistantMessages: isDeepSeek || isMoonshot || isZai,
-    reasoningParameterStyle: isKimiK27 ? "moonshot-k2.7" : detectReasoningParameterStyle(
+    reasoningParameterStyle: detectReasoningParameterStyle(
       provider,
       baseUrl,
       isDeepSeek,

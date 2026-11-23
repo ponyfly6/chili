@@ -77,10 +77,8 @@ test("accepts only cataloged OpenAI Codex models", () => {
     expect(() => createOpenAICodexProvider({ model })).not.toThrow();
   }
 
-  expect(createOpenAICodexModel({ model: "gpt-5.6" }).model).toBe("gpt-5.6-sol");
-  expect(createOpenAICodexProvider({ model: "gpt-5.6" }).models().find((model) => model.default)?.model).toBe(
-    "gpt-5.6-sol",
-  );
+  expect(() => createOpenAICodexModel({ model: "gpt-5.6" })).toThrow("Unsupported OpenAI Codex model");
+  expect(() => createOpenAICodexProvider({ model: "gpt-5.6" })).toThrow("Unsupported OpenAI Codex model");
   expect(() => createOpenAICodexModel({ model: "gpt-5.5" })).toThrow(
     'Unsupported OpenAI Codex model "gpt-5.5"',
   );
@@ -98,7 +96,7 @@ test("accepts only cataloged OpenAI Codex models", () => {
   })).not.toThrow();
   expect(() => resolveOpenAICodexStreamRequestOptions(
     { messages: [], model: "gpt-5.1" },
-    { model: "gpt-5.6-sol" },
+    { model: "gpt-6-sol" },
   )).toThrow('Unsupported OpenAI Codex model "gpt-5.1"');
 });
 
@@ -112,11 +110,11 @@ test("accepts the same cataloged models for Codex API", () => {
     expect(() => createCodexApiProvider({ model })).not.toThrow();
   }
 
-  expect(createCodexApiModel({
+  expect(() => createCodexApiModel({
     model: "gpt-5.6",
     apiKey: "api-key",
     baseUrl: "https://gateway.test/v1",
-  }).model).toBe("gpt-5.6-sol");
+  })).toThrow("Unsupported Codex API model");
   expect(() => createCodexApiModel({
     model: "gpt-5.5",
     apiKey: "api-key",
@@ -160,7 +158,7 @@ test("converts Chili messages and tools into a Codex Responses body", () => {
       metadata: { sessionId: "session_codex" },
     },
     {
-      model: "gpt-5.6-sol",
+      model: "gpt-6-sol",
       maxTokens: 123,
       sessionId: "session_codex",
       reasoningEffort: "minimal",
@@ -168,7 +166,7 @@ test("converts Chili messages and tools into a Codex Responses body", () => {
   );
 
   expect(body).toMatchObject({
-    model: "gpt-5.6-sol",
+    model: "gpt-6-sol",
     store: false,
     stream: true,
     instructions: "runtime system\n\nstored system",
@@ -221,7 +219,7 @@ test("adds controlled execution context to Codex function outputs", () => {
       tools: [],
       system: [],
     },
-    { model: "gpt-5.6-sol" },
+    { model: "gpt-6-sol" },
   );
 
   expect((body.input as unknown[]).at(-1)).toEqual({
@@ -245,7 +243,7 @@ test("rejects phase-less assistant text when building Codex history", () => {
       tools: [],
       system: [],
     },
-    { model: "gpt-5.6-sol" },
+    { model: "gpt-6-sol" },
   )).toThrow("assistant text part is missing phase");
 
   expect(() => buildOpenAICodexResponsesRequestBody(
@@ -256,7 +254,7 @@ test("rejects phase-less assistant text when building Codex history", () => {
       tools: [],
       system: [],
     },
-    { model: "gpt-5.6-sol" },
+    { model: "gpt-6-sol" },
   )).not.toThrow();
 });
 
@@ -270,7 +268,7 @@ test("adds developer fragments to instructions and contextual fragments to input
       contextualUser: ["memory context"],
     },
     {
-      model: "gpt-5.6-sol",
+      model: "gpt-6-sol",
     },
   );
 
@@ -291,7 +289,7 @@ test("sets Codex service tier only for fast mode", () => {
       system: [],
     },
     {
-      model: "gpt-5.6-sol",
+      model: "gpt-6-sol",
       serviceTier: "fast",
     },
   );
@@ -304,7 +302,7 @@ test("sets Codex service tier only for fast mode", () => {
       system: [],
     },
     {
-      model: "gpt-5.6-sol",
+      model: "gpt-6-sol",
       serviceTier: "standard",
     },
   );
@@ -332,7 +330,7 @@ test("adds image tool results as Codex input images", () => {
       system: [],
     },
     {
-      model: "gpt-5.6-sol",
+      model: "gpt-6-sol",
     },
   );
 
@@ -363,7 +361,7 @@ test("adds pasted user images as Codex input images", () => {
       system: [],
     },
     {
-      model: "gpt-5.6-sol",
+      model: "gpt-6-sol",
     },
   );
 
@@ -431,14 +429,14 @@ test("resolves per-stream Codex model and reasoning request options", () => {
     resolveOpenAICodexStreamRequestOptions(
       {
         messages: [],
-        model: "openai-codex/gpt-5.6-terra:xhigh",
+        model: "openai-codex/gpt-6-astra:xhigh",
         reasoning: "low",
         metadata: { sessionId: "session_2" },
       },
-      { model: "gpt-5.6-sol", reasoningEffort: "medium" },
+      { model: "gpt-6-sol", reasoningEffort: "medium" },
     ),
   ).toMatchObject({
-    model: "gpt-5.6-terra",
+    model: "gpt-6-astra",
     reasoningEffort: "low",
     sessionId: "session_2",
   });
@@ -447,57 +445,57 @@ test("resolves per-stream Codex model and reasoning request options", () => {
     resolveOpenAICodexStreamRequestOptions(
       {
         messages: [],
-        model: "openai-codex/gpt-5.6-terra:xhigh",
+        model: "openai-codex/gpt-6-astra:xhigh",
       },
-      { model: "gpt-5.6-sol", reasoningEffort: "medium" },
+      { model: "gpt-6-sol", reasoningEffort: "medium" },
     ),
   ).toMatchObject({
-    model: "gpt-5.6-terra",
+    model: "gpt-6-astra",
     reasoningEffort: "xhigh",
   });
 
   expect(resolveCodexApiStreamRequestOptions({
     messages: [],
-    model: "codex-api/gpt-5.6-luna:high",
+    model: "codex-api/gpt-6-luna:high",
   }, {
-    model: "gpt-5.6-sol",
+    model: "gpt-6-sol",
   })).toMatchObject({
-    model: "gpt-5.6-luna",
+    model: "gpt-6-luna",
     reasoningEffort: "high",
   });
 
   expect(resolveOpenAICodexStreamRequestOptions({
     messages: [],
-    model: "openai-codex/gpt-5.6:max",
+    model: "openai-codex/gpt-6-sol:max",
   }, {
-    model: "gpt-5.6-luna",
+    model: "gpt-6-luna",
     reasoningMode: "pro",
     reasoningContext: "current_turn",
   })).toMatchObject({
-    model: "gpt-5.6-sol",
+    model: "gpt-6-sol",
     reasoningEffort: "max",
     reasoningMode: "pro",
     reasoningContext: "current_turn",
   });
 });
 
-test("maps GPT-5.6 reasoning levels and merges Responses reasoning options", () => {
-  expect(clampOpenAICodexReasoningEffort("gpt-5.6-sol", "off")).toBe("none");
-  expect(clampOpenAICodexReasoningEffort("gpt-5.6-sol", "minimal")).toBe("low");
-  expect(clampOpenAICodexReasoningEffort("gpt-5.6-sol", "max")).toBe("max");
-  expect(clampOpenAICodexReasoningEffort("gpt-5.6", "ultra")).toBe("max");
-  expect(clampOpenAICodexReasoningEffort("gpt-5.6-luna", "ultra")).toBe("max");
+test("maps GPT-6 reasoning levels and merges Responses reasoning options", () => {
+  expect(clampOpenAICodexReasoningEffort("gpt-6-sol", "off")).toBe("none");
+  expect(clampOpenAICodexReasoningEffort("gpt-6-sol", "minimal")).toBe("low");
+  expect(clampOpenAICodexReasoningEffort("gpt-6-sol", "max")).toBe("max");
+  expect(clampOpenAICodexReasoningEffort("gpt-6-sol", "ultra")).toBe("max");
+  expect(clampOpenAICodexReasoningEffort("gpt-6-luna", "ultra")).toBe("max");
 
   const omittedBody = buildOpenAICodexResponsesRequestBody(
     { messages: [] },
-    { model: "gpt-5.6-sol" },
+    { model: "gpt-6-sol" },
   );
   expect(omittedBody).not.toHaveProperty("reasoning");
 
   const body = buildOpenAICodexResponsesRequestBody(
     { messages: [] },
     {
-      model: "gpt-5.6-sol",
+      model: "gpt-6-sol",
       reasoningEffort: "off",
     },
   );
@@ -507,7 +505,7 @@ test("maps GPT-5.6 reasoning levels and merges Responses reasoning options", () 
   const configuredBody = buildOpenAICodexResponsesRequestBody(
     { messages: [] },
     {
-      model: "gpt-5.6",
+      model: "gpt-6-sol",
       reasoningEffort: "ultra",
       reasoningMode: "pro",
       reasoningContext: "all_turns",
@@ -515,7 +513,7 @@ test("maps GPT-5.6 reasoning levels and merges Responses reasoning options", () 
     },
   );
   expect(configuredBody).toMatchObject({
-    model: "gpt-5.6-sol",
+    model: "gpt-6-sol",
     reasoning: {
       effort: "max",
       mode: "pro",
@@ -590,8 +588,8 @@ test("ChatGPT OAuth ignores legacy API environment and always uses the fixed end
     requestedUrl = String(input);
     headers = new Headers(init?.headers);
     return new Response(streamText([
-      data({ type: "response.created", response: { id: "resp_oauth_fixed", model: "gpt-5.6-sol" } }),
-      data({ type: "response.completed", response: { id: "resp_oauth_fixed", model: "gpt-5.6-sol", status: "completed" } }),
+      data({ type: "response.created", response: { id: "resp_oauth_fixed", model: "gpt-6-sol" } }),
+      data({ type: "response.completed", response: { id: "resp_oauth_fixed", model: "gpt-6-sol", status: "completed" } }),
     ].join("")), {
       status: 200,
       headers: { "content-type": "text/event-stream" },
@@ -599,7 +597,7 @@ test("ChatGPT OAuth ignores legacy API environment and always uses the fixed end
   }) as typeof fetch;
   const oauthAccess = jwtWithAccount("acct_oauth_fixed");
   const model = new OpenAICodexResponsesModel({
-    model: "gpt-5.6-sol",
+    model: "gpt-6-sol",
     authStorage: staticOAuthStorage(oauthAccess, "acct_oauth_fixed"),
     fetch: fetchImpl,
     env: {
@@ -618,14 +616,14 @@ test("ChatGPT OAuth ignores legacy API environment and always uses the fixed end
 test("ChatGPT OAuth keeps its request limit internal and omits max_output_tokens on the wire", async () => {
   let body: Record<string, unknown> = {};
   const model = new OpenAICodexResponsesModel({
-    model: "gpt-5.6-sol",
+    model: "gpt-6-sol",
     maxTokens: 123,
     authStorage: staticOAuthStorage(jwtWithAccount("acct_oauth_limit"), "acct_oauth_limit"),
     fetch: (async (_input, init) => {
       body = JSON.parse(String(init?.body)) as Record<string, unknown>;
       return new Response(streamText([
-        data({ type: "response.created", response: { id: "resp_oauth_limit", model: "gpt-5.6-sol" } }),
-        data({ type: "response.completed", response: { id: "resp_oauth_limit", model: "gpt-5.6-sol", status: "completed" } }),
+        data({ type: "response.created", response: { id: "resp_oauth_limit", model: "gpt-6-sol" } }),
+        data({ type: "response.completed", response: { id: "resp_oauth_limit", model: "gpt-6-sol", status: "completed" } }),
       ].join("")), {
         status: 200,
         headers: { "content-type": "text/event-stream" },
@@ -634,7 +632,7 @@ test("ChatGPT OAuth keeps its request limit internal and omits max_output_tokens
   });
 
   const requestOptions = resolveOpenAICodexStreamRequestOptions({ messages: [] }, {
-    model: "gpt-5.6-sol",
+    model: "gpt-6-sol",
     maxTokens: 123,
   });
   await collect(model.stream({ messages: [] }));
@@ -646,15 +644,15 @@ test("ChatGPT OAuth keeps its request limit internal and omits max_output_tokens
 test("Codex API sends configured max_output_tokens on the wire", async () => {
   let body: Record<string, unknown> = {};
   const model = new CodexApiResponsesModel({
-    model: "gpt-5.6-sol",
+    model: "gpt-6-sol",
     apiKey: "api-key",
     baseUrl: "https://gateway.test/v1",
     maxTokens: 456,
     fetch: (async (_input, init) => {
       body = JSON.parse(String(init?.body)) as Record<string, unknown>;
       return new Response(streamText([
-        data({ type: "response.created", response: { id: "resp_api_limit", model: "gpt-5.6-sol" } }),
-        data({ type: "response.completed", response: { id: "resp_api_limit", model: "gpt-5.6-sol", status: "completed" } }),
+        data({ type: "response.created", response: { id: "resp_api_limit", model: "gpt-6-sol" } }),
+        data({ type: "response.completed", response: { id: "resp_api_limit", model: "gpt-6-sol", status: "completed" } }),
       ].join("")), {
         status: 200,
         headers: { "content-type": "text/event-stream" },
@@ -797,8 +795,8 @@ test("ChatGPT Codex refreshes expiring OAuth credentials, persists them, and pre
     modelCalls += 1;
     modelHeaders = new Headers(init?.headers);
     return new Response(streamText([
-      data({ type: "response.created", response: { id: "resp_refreshed", model: "gpt-5.6-sol" } }),
-      data({ type: "response.completed", response: { id: "resp_refreshed", model: "gpt-5.6-sol", status: "completed" } }),
+      data({ type: "response.created", response: { id: "resp_refreshed", model: "gpt-6-sol" } }),
+      data({ type: "response.completed", response: { id: "resp_refreshed", model: "gpt-6-sol", status: "completed" } }),
     ].join("")), {
       status: 200,
       headers: { "content-type": "text/event-stream" },
@@ -806,7 +804,7 @@ test("ChatGPT Codex refreshes expiring OAuth credentials, persists them, and pre
   }) as typeof fetch;
 
   const model = new OpenAICodexResponsesModel({
-    model: "gpt-5.6-sol",
+    model: "gpt-6-sol",
     authStorage: storage,
     fetch: fetchImpl,
   });
@@ -844,7 +842,7 @@ test("ChatGPT Codex does not request a model or overwrite credentials when OAuth
     return new Response(null, { status: 500 });
   }) as typeof fetch;
   const model = new OpenAICodexResponsesModel({
-    model: "gpt-5.6-sol",
+    model: "gpt-6-sol",
     authStorage: storage,
     fetch: fetchImpl,
   });
@@ -874,7 +872,7 @@ test("sends ChatGPT Codex headers and parses Responses SSE events", async () => 
     headers = new Headers(init?.headers);
     body = JSON.parse(String(init?.body)) as Record<string, unknown>;
     return new Response(streamText([
-      data({ type: "response.created", response: { id: "resp_1", model: "gpt-5.6-sol" } }),
+      data({ type: "response.created", response: { id: "resp_1", model: "gpt-6-sol" } }),
       data({ type: "response.output_item.added", output_index: 0, item: { type: "message", id: "msg_1", phase: "final_answer" } }),
       data({ type: "response.output_text.delta", output_index: 0, delta: "hello" }),
       data({
@@ -893,7 +891,7 @@ test("sends ChatGPT Codex headers and parses Responses SSE events", async () => 
         type: "response.completed",
         response: {
           id: "resp_1",
-          model: "gpt-5.6-sol",
+          model: "gpt-6-sol",
           status: "completed",
           usage: {
             input_tokens: 5,
@@ -910,7 +908,7 @@ test("sends ChatGPT Codex headers and parses Responses SSE events", async () => 
   }) as typeof fetch;
 
   const model = new OpenAICodexResponsesModel({
-    model: "gpt-5.6-sol",
+    model: "gpt-6-sol",
     reasoningEffort: "medium",
     reasoningMode: "pro",
     reasoningContext: "current_turn",
@@ -921,7 +919,7 @@ test("sends ChatGPT Codex headers and parses Responses SSE events", async () => 
   const events = await collect(
     model.stream({
       messages: [],
-      model: "openai-codex/gpt-5.6-terra:high",
+      model: "openai-codex/gpt-6-astra:high",
       tools: [],
       system: [],
       metadata: { sessionId: "session_1" },
@@ -935,7 +933,7 @@ test("sends ChatGPT Codex headers and parses Responses SSE events", async () => 
   expect(headers.get("openai-beta")).toBe("responses=experimental");
   expect(headers.get("session_id")).toBe("session_1");
   expect(body).toMatchObject({
-    model: "gpt-5.6-terra",
+    model: "gpt-6-astra",
     prompt_cache_key: "session_1",
     reasoning: {
       effort: "high",
@@ -979,7 +977,7 @@ test("sends ChatGPT Codex headers and parses Responses SSE events", async () => 
 
 test("preserves assistant phase for every Codex message output item", async () => {
   const model = codexStreamModel([
-    data({ type: "response.created", response: { id: "resp_phases", model: "gpt-5.6-sol" } }),
+    data({ type: "response.created", response: { id: "resp_phases", model: "gpt-6-sol" } }),
     data({
       type: "response.output_item.added",
       output_index: 0,
@@ -995,7 +993,7 @@ test("preserves assistant phase for every Codex message output item", async () =
     data({ type: "response.output_text.delta", output_index: 2, delta: "Done." }),
     data({
       type: "response.completed",
-      response: { id: "resp_phases", model: "gpt-5.6-sol", status: "completed" },
+      response: { id: "resp_phases", model: "gpt-6-sol", status: "completed" },
     }),
   ]);
 
@@ -1115,16 +1113,16 @@ test("sanitizes malformed Codex stream indexes and phases", async () => {
 
 test("preserves reasoning summary sections from Codex Responses streams", async () => {
   const model = new CodexApiResponsesModel({
-    model: "gpt-5.6-sol",
+    model: "gpt-6-sol",
     apiKey: "api-key",
     baseUrl: "https://gateway.test/v1",
     fetch: sseFetch([
-      data({ type: "response.created", response: { id: "resp_reasoning", model: "gpt-5.6-sol" } }),
+      data({ type: "response.created", response: { id: "resp_reasoning", model: "gpt-6-sol" } }),
       data({ type: "response.reasoning_summary_text.delta", item_id: "reasoning_1", output_index: 0, summary_index: 0, delta: "**Inspecting " }),
       data({ type: "response.reasoning_summary_text.delta", item_id: "reasoning_1", output_index: 0, summary_index: 0, delta: "core**" }),
       data({ type: "response.reasoning_summary_text.delta", item_id: "reasoning_1", output_index: 0, summary_index: 1, delta: "**Checking " }),
       data({ type: "response.reasoning_summary_text.delta", item_id: "reasoning_1", output_index: 0, summary_index: 1, delta: "schema**" }),
-      data({ type: "response.completed", response: { id: "resp_reasoning", model: "gpt-5.6-sol", status: "completed" } }),
+      data({ type: "response.completed", response: { id: "resp_reasoning", model: "gpt-6-sol", status: "completed" } }),
     ]),
     env: {},
   });
@@ -1338,7 +1336,7 @@ test("replays the completed encrypted reasoning item on the next stateless reque
     provider_extension: { retained: true },
   };
   const model = codexStreamModel([
-    data({ type: "response.created", response: { id: "resp_round_trip", model: "gpt-5.6-sol" } }),
+    data({ type: "response.created", response: { id: "resp_round_trip", model: "gpt-6-sol" } }),
     data({ type: "response.output_item.added", output_index: 0, item: addedItem }),
     data({
       type: "response.reasoning_summary_text.delta",
@@ -1350,7 +1348,7 @@ test("replays the completed encrypted reasoning item on the next stateless reque
     data({ type: "response.output_item.done", output_index: 0, item: completedItem }),
     data({
       type: "response.completed",
-      response: { id: "resp_round_trip", model: "gpt-5.6-sol", status: "completed" },
+      response: { id: "resp_round_trip", model: "gpt-6-sol", status: "completed" },
     }),
   ]);
 
@@ -1382,7 +1380,7 @@ test("replays the completed encrypted reasoning item on the next stateless reque
       tools: [],
       system: [],
     },
-    { model: "gpt-5.6-sol", reasoningContext: "all_turns" },
+    { model: "gpt-6-sol", reasoningContext: "all_turns" },
   );
 
   expect(body.reasoning).toEqual({ context: "all_turns", summary: "auto" });
@@ -1394,11 +1392,11 @@ test("replays the completed encrypted reasoning item on the next stateless reque
 
 test("maps incomplete Codex tool-call responses to length", async () => {
   const model = new CodexApiResponsesModel({
-    model: "gpt-5.6-sol",
+    model: "gpt-6-sol",
     apiKey: "api-key",
     baseUrl: "https://gateway.test/v1",
     fetch: sseFetch([
-      data({ type: "response.created", response: { id: "resp_incomplete", model: "gpt-5.6-sol" } }),
+      data({ type: "response.created", response: { id: "resp_incomplete", model: "gpt-6-sol" } }),
       data({
         type: "response.output_item.added",
         output_index: 0,
@@ -1411,7 +1409,7 @@ test("maps incomplete Codex tool-call responses to length", async () => {
       }),
       data({
         type: "response.incomplete",
-        response: { id: "resp_incomplete", model: "gpt-5.6-sol" },
+        response: { id: "resp_incomplete", model: "gpt-6-sol" },
       }),
     ]),
     env: {},
@@ -1425,11 +1423,11 @@ test("maps incomplete Codex tool-call responses to length", async () => {
 
 test("marks invalid Codex tool arguments", async () => {
   const model = new CodexApiResponsesModel({
-    model: "gpt-5.6-sol",
+    model: "gpt-6-sol",
     apiKey: "api-key",
     baseUrl: "https://gateway.test/v1",
     fetch: sseFetch([
-      data({ type: "response.created", response: { id: "resp_invalid_args", model: "gpt-5.6-sol" } }),
+      data({ type: "response.created", response: { id: "resp_invalid_args", model: "gpt-6-sol" } }),
       data({
         type: "response.output_item.added",
         output_index: 0,
@@ -1447,7 +1445,7 @@ test("marks invalid Codex tool arguments", async () => {
       }),
       data({
         type: "response.completed",
-        response: { id: "resp_invalid_args", model: "gpt-5.6-sol", status: "completed" },
+        response: { id: "resp_invalid_args", model: "gpt-6-sol", status: "completed" },
       }),
     ]),
     env: {},
@@ -1473,14 +1471,14 @@ test("sends OpenAI-compatible Codex requests without ChatGPT account headers", a
     headers = new Headers(init?.headers);
     body = JSON.parse(String(init?.body)) as Record<string, unknown>;
     return new Response(streamText([
-      data({ type: "response.created", response: { id: "resp_gateway", model: "gpt-5.6-sol" } }),
+      data({ type: "response.created", response: { id: "resp_gateway", model: "gpt-6-sol" } }),
       data({
         type: "response.output_item.added",
         output_index: 0,
         item: { type: "message", id: "msg_gateway", phase: "final_answer" },
       }),
       data({ type: "response.output_text.delta", output_index: 0, delta: "ok" }),
-      data({ type: "response.completed", response: { id: "resp_gateway", model: "gpt-5.6-sol", status: "completed" } }),
+      data({ type: "response.completed", response: { id: "resp_gateway", model: "gpt-6-sol", status: "completed" } }),
     ].join("")), {
       status: 200,
       headers: { "content-type": "text/event-stream" },
@@ -1489,7 +1487,7 @@ test("sends OpenAI-compatible Codex requests without ChatGPT account headers", a
 
   const apiKey = jwtWithAccount("must_not_be_inferred");
   const model = new CodexApiResponsesModel({
-    model: "gpt-5.6-sol",
+    model: "gpt-6-sol",
     apiKey,
     baseUrl: "https://api.codexapi.space/v1",
     reasoningEffort: "xhigh",
@@ -1503,21 +1501,21 @@ test("sends OpenAI-compatible Codex requests without ChatGPT account headers", a
   expect(headers.get("chatgpt-account-id")).toBeNull();
   expect(headers.get("openai-beta")).toBeNull();
   expect(body).toMatchObject({
-    model: "gpt-5.6-sol",
+    model: "gpt-6-sol",
     reasoning: { effort: "xhigh", summary: "auto" },
     service_tier: "priority",
   });
-  expect(events[0]).toMatchObject({ type: "metadata", provider: "codex-api", model: "gpt-5.6-sol" });
+  expect(events[0]).toMatchObject({ type: "metadata", provider: "codex-api", model: "gpt-6-sol" });
   expect(events).toContainEqual({ type: "text_delta", text: "ok", index: 0, phase: "final_answer" });
 });
 
 test("surfaces nested OpenAI Codex SSE error details", async () => {
   const model = new CodexApiResponsesModel({
-    model: "gpt-5.6-sol",
+    model: "gpt-6-sol",
     apiKey: "api-key",
     baseUrl: "https://gateway.test/v1",
     fetch: sseFetch([
-      data({ type: "response.created", response: { id: "resp_error", model: "gpt-5.6-sol" } }),
+      data({ type: "response.created", response: { id: "resp_error", model: "gpt-6-sol" } }),
       data({
         type: "error",
         error: {
@@ -1545,7 +1543,7 @@ test("surfaces nested OpenAI Codex SSE error details", async () => {
 
 test("surfaces OpenAI Codex response.failed error details", async () => {
   const model = new CodexApiResponsesModel({
-    model: "gpt-5.6-sol",
+    model: "gpt-6-sol",
     apiKey: "api-key",
     baseUrl: "https://gateway.test/v1",
     fetch: sseFetch([
@@ -1553,7 +1551,7 @@ test("surfaces OpenAI Codex response.failed error details", async () => {
         type: "response.failed",
         response: {
           id: "resp_failed",
-          model: "gpt-5.6-sol",
+          model: "gpt-6-sol",
           status: "failed",
           error: {
             message: "Rate limit reached",
@@ -1595,7 +1593,7 @@ test("types Codex string-form HTTP and SSE machine errors", async () => {
   }
 
   const httpModel = new CodexApiResponsesModel({
-    model: "gpt-5.6-sol",
+    model: "gpt-6-sol",
     apiKey: "api-key",
     baseUrl: "https://gateway.test/v1",
     fetch: (async () => new Response(JSON.stringify({ error: "rate_limit_exceeded" }), {
@@ -1616,7 +1614,7 @@ test("types Codex string-form HTTP and SSE machine errors", async () => {
 
 test("types missing-body and 2xx JSON Codex response failures", async () => {
   const missingBody = new CodexApiResponsesModel({
-    model: "gpt-5.6-sol",
+    model: "gpt-6-sol",
     apiKey: "api-key",
     baseUrl: "https://gateway.test/v1",
     fetch: (async () => new Response(null, {
@@ -1634,7 +1632,7 @@ test("types missing-body and 2xx JSON Codex response failures", async () => {
   });
 
   const envelope = new CodexApiResponsesModel({
-    model: "gpt-5.6-sol",
+    model: "gpt-6-sol",
     apiKey: "api-key",
     baseUrl: "https://gateway.test/v1",
     fetch: (async () => new Response(JSON.stringify({
@@ -1670,7 +1668,7 @@ test("types missing-body and 2xx JSON Codex response failures", async () => {
 
 test("surfaces OpenAI Codex HTTP error details", async () => {
   const model = new CodexApiResponsesModel({
-    model: "gpt-5.6-sol",
+    model: "gpt-6-sol",
     apiKey: "api-key",
     baseUrl: "https://gateway.test/v1",
     fetch: (async () =>
@@ -1701,7 +1699,7 @@ test("surfaces OpenAI Codex HTTP error details", async () => {
 
 test("validates structured Codex error fields before selecting a public message", async () => {
   const model = new CodexApiResponsesModel({
-    model: "gpt-5.6-sol",
+    model: "gpt-6-sol",
     apiKey: "api-key",
     baseUrl: "https://gateway.test/v1",
     fetch: (async () => new Response(JSON.stringify({
@@ -1734,7 +1732,7 @@ test("validates structured Codex error fields before selecting a public message"
 
 test("does not expose sensitive Codex machine fields", async () => {
   const model = new CodexApiResponsesModel({
-    model: "gpt-5.6-sol",
+    model: "gpt-6-sol",
     apiKey: "api-key",
     baseUrl: "https://gateway.test/v1",
     fetch: (async () => new Response(JSON.stringify({
@@ -1770,7 +1768,7 @@ test("does not expose sensitive Codex machine fields", async () => {
 test("normalizes Codex API HTTP and raw SSE failures without exposing provider bodies", async () => {
   const html = "<!DOCTYPE html><html><body>gateway 10.9.8.7 bearer-secret-123</body></html>";
   const httpModel = new CodexApiResponsesModel({
-    model: "gpt-5.6-sol",
+    model: "gpt-6-sol",
     apiKey: "api-key",
     baseUrl: "https://gateway.test/v1",
     fetch: (async () => new Response(html, { status: 502 })) as unknown as typeof fetch,
@@ -1789,7 +1787,7 @@ test("normalizes Codex API HTTP and raw SSE failures without exposing provider b
   expect(httpError.message).not.toContain("bearer-secret-123");
 
   const sseModel = new CodexApiResponsesModel({
-    model: "gpt-5.6-sol",
+    model: "gpt-6-sol",
     apiKey: "api-key",
     baseUrl: "https://gateway.test/v1",
     fetch: sseFetch([`event: error\ndata: ${html}\n\n`]),
@@ -1817,7 +1815,7 @@ test("keeps transient ChatGPT 429 failures retryable", async () => {
   })) as unknown as typeof fetch;
 
   const apiModel = new CodexApiResponsesModel({
-    model: "gpt-5.6-sol",
+    model: "gpt-6-sol",
     apiKey: "api-key",
     baseUrl: "https://gateway.test/v1",
     fetch: rateLimitFetch(),
@@ -1827,7 +1825,7 @@ test("keeps transient ChatGPT 429 failures retryable", async () => {
   );
 
   const oauthModel = new OpenAICodexResponsesModel({
-    model: "gpt-5.6-sol",
+    model: "gpt-6-sol",
     authStorage: staticOAuthStorage(jwtWithAccount("acct_limit"), "acct_limit"),
     fetch: rateLimitFetch(),
   });
@@ -1847,7 +1845,7 @@ test.each(["usage_limit_reached", "usage_not_included"])(
   "opens the ChatGPT usage circuit for %s",
   async (code) => {
     const model = new OpenAICodexResponsesModel({
-      model: "gpt-5.6-sol",
+      model: "gpt-6-sol",
       authStorage: staticOAuthStorage(jwtWithAccount("acct_limit"), "acct_limit"),
       fetch: (async () => new Response(JSON.stringify({
         error: {
@@ -1926,7 +1924,7 @@ function sseFetch(events: string[]): typeof fetch {
 function codexStreamModel(events: readonly string[]): CodexApiResponsesModel {
   return new CodexApiResponsesModel({
     backpressureCoordinator: new ProviderBackpressureCoordinator(),
-    model: "gpt-5.6-sol",
+    model: "gpt-6-sol",
     apiKey: "api-key",
     baseUrl: "https://gateway.test/v1",
     fetch: sseFetch([...events]),

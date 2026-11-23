@@ -4,7 +4,7 @@ Owner boundary: this directory defines the official Claude API connection and mo
 
 Verified against official docs on **2026-10-07**:
 
-- [Model overview](https://platform.claude.com/docs/en/models/overview): current public coding lineup; Opus 5.5 is the default, with Sonnet 5.5, Fable 5.1 and the dated Haiku 4.5 ID also registered.
+- [Model overview](https://platform.claude.com/docs/en/models/overview): current public coding lineup; Opus 5.5 is the default, with Sonnet 5.5 and Fable 5.1 also registered.
 - [Opus 5.5](https://platform.claude.com/docs/en/models/opus-5-5/overview), [Sonnet 5.5](https://platform.claude.com/docs/en/models/sonnet-5-5/overview), [Fable 5.1](https://platform.claude.com/docs/en/models/fable-5-1/overview), [Haiku 4.5](https://platform.claude.com/docs/en/models/haiku-4-5/overview): limits, supported inputs, and model IDs.
 - [Pricing](https://platform.claude.com/docs/en/about-claude/pricing): catalog prices are USD per million tokens for the standard Claude API. Cache writes use the 5-minute rate, with 1-hour rates in notes. Batch, Fast Mode, regional platforms and account discounts are not calculated.
 - [Thinking](https://platform.claude.com/docs/en/build-with-claude/thinking), [effort](https://platform.claude.com/docs/en/build-with-claude/effort), [manual extended thinking](https://platform.claude.com/docs/en/build-with-claude/extended-thinking): latest adaptive models accept low/medium/high/xhigh/max; their catalog does not offer fully disabled thinking. Haiku uses Chili's low/medium/high budget mapping of 1,024/4,096/16,384 tokens, always below the requested output limit. New adaptive models omit unsupported sampling temperatures. Haiku's enabled thinking normalizes temperature to 1.

@@ -1,3 +1,4 @@
+import { requireActiveModel } from "@chili/protocol";
 import { MINIMAX_DEFINITION, MINIMAX_ENVIRONMENT } from "./config.js";
 import type { ServiceTier } from "@chili/protocol";
 import type { ChiliModelProvider, ModelDescriptor, ModelStreamInput, ReasoningLevel } from "../../types.js";
@@ -13,12 +14,11 @@ import { type EnvironmentSource, readEnvironmentSpec } from "../../env.js";
 import { findKnownModel, listKnownModels } from "../../models.js";
 import {
   MINIMAX_BASE_URL,
-  MINIMAX_M3_MODEL,
   MINIMAX_M31_FLASH_PREVIEW_MODEL,
   MINIMAX_PROVIDER_ID,
 } from "./models.js";
 
-export { MINIMAX_BASE_URL, MINIMAX_M3_MODEL, MINIMAX_M31_FLASH_PREVIEW_MODEL, MINIMAX_PROVIDER_ID } from "./models.js";
+export { MINIMAX_BASE_URL, MINIMAX_M31_FLASH_PREVIEW_MODEL, MINIMAX_PROVIDER_ID } from "./models.js";
 
 export interface MiniMaxModelOptions {
   apiKey?: string;
@@ -76,7 +76,7 @@ export class MiniMaxProvider implements ChiliModelProvider {
 
   private defaultModel(): string {
     const env = readEnvironmentSpec(MINIMAX_ENVIRONMENT, this.options.env);
-    return this.options.model ?? env.model ?? MINIMAX_M3_MODEL;
+    return requireActiveModel(MINIMAX_PROVIDER_ID, this.options.model ?? env.model ?? MINIMAX_M31_FLASH_PREVIEW_MODEL);
   }
 
   private defaultBaseUrl(): string {
@@ -102,7 +102,7 @@ export function createMiniMaxRouter(options: MiniMaxModelOptions = {}): Response
 
 export function createMiniMaxM3Model(options: MiniMaxModelOptions = {}): ResponsesModel {
   const env = readEnvironmentSpec(MINIMAX_ENVIRONMENT, options.env);
-  const model = options.model ?? env.model ?? MINIMAX_M3_MODEL;
+  const model = requireActiveModel(MINIMAX_PROVIDER_ID, options.model ?? env.model ?? MINIMAX_M31_FLASH_PREVIEW_MODEL);
   const descriptor = findKnownModel(MINIMAX_PROVIDER_ID, model);
   const baseUrl = options.baseUrl ?? env.baseUrl ?? descriptor?.baseUrl ?? MINIMAX_BASE_URL;
   return createApiKeyResponsesModel({
@@ -126,7 +126,6 @@ export function createMiniMaxM3Model(options: MiniMaxModelOptions = {}): Respons
         inputCapabilities: descriptor?.inputCapabilities ?? ["text"],
       };
       if (requested !== undefined) resolved.reasoningEffort = requested;
-      else if (model === MINIMAX_M3_MODEL) resolved.reasoningEffort = "high";
       const temperature = input.temperature ?? options.temperature;
       if (temperature !== undefined) resolved.temperature = temperature;
       const serviceTier = input.serviceTier ?? options.serviceTier;
@@ -170,7 +169,7 @@ export function buildMiniMaxResponsesRequestBody(input: ModelStreamInput, option
   if (options.reasoningEffort !== undefined) {
     const effort = options.model === MINIMAX_M31_FLASH_PREVIEW_MODEL
       ? clampReasoningLevel(options.reasoningEffort, ["low", "medium", "high", "xhigh", "max"])
-      : options.reasoningEffort === "off" ? "none" : options.model === MINIMAX_M3_MODEL ? "high"
+      : options.reasoningEffort === "off" ? "none"
         : clampReasoningLevel(options.reasoningEffort, ["minimal", "low", "medium", "high", "xhigh", "max"]);
     body.reasoning = { effort };
   }

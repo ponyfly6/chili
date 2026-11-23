@@ -12,10 +12,10 @@ import type {
 import {
   AnthropicCompatibleModelRouter,
   createMiniMaxM3Router,
-  MINIMAX_M3_MODEL,
+  MINIMAX_M31_FLASH_PREVIEW_MODEL,
 } from "./anthropic-compatible-model.js";
 
-test("MiniMax M3 router defaults to 131072 output tokens and supports image input", async () => {
+test("MiniMax M3.1 router defaults to 131072 output tokens and supports image input", async () => {
   let body: Record<string, unknown> = {};
   const fetchImpl = (async (_url, init) => {
     body = JSON.parse(String(init?.body)) as Record<string, unknown>;
@@ -53,10 +53,10 @@ test("MiniMax M3 router defaults to 131072 output tokens and supports image inpu
     // drain stream
   }
 
-  expect(body.model).toBe(MINIMAX_M3_MODEL);
+  expect(body.model).toBe(MINIMAX_M31_FLASH_PREVIEW_MODEL);
   expect(body.max_output_tokens).toBe(131072);
   expect(body.stream).toBe(true);
-  expect(body.reasoning).toEqual({ effort: "high" });
+  expect(body.reasoning).toBeUndefined();
   expect(body).not.toHaveProperty("service_tier");
   expect(body.input).toEqual([{
     role: "user",
@@ -67,7 +67,7 @@ test("MiniMax M3 router defaults to 131072 output tokens and supports image inpu
   }]);
 });
 
-test("MiniMax M3 request controls override router defaults", async () => {
+test("MiniMax M3.1 request controls override router defaults", async () => {
   const bodies: Record<string, unknown>[] = [];
   const fetchImpl = (async (_url, init) => {
     bodies.push(JSON.parse(String(init?.body)) as Record<string, unknown>);
@@ -112,13 +112,13 @@ test("MiniMax M3 request controls override router defaults", async () => {
     // drain stream
   }
 
-  expect(bodies[0]?.reasoning).toEqual({ effort: "none" });
+  expect(bodies[0]?.reasoning).toEqual({ effort: "low" });
   expect(bodies[0]).not.toHaveProperty("service_tier");
   expect(bodies[1]?.reasoning).toEqual({ effort: "high" });
   expect(bodies[1]?.service_tier).toBe("priority");
 });
 
-test("MiniMax M3 env precedence matches the provider and supports MINIMAX_BASE_URL", async () => {
+test("MiniMax M3.1 env precedence matches the provider and supports MINIMAX_BASE_URL", async () => {
   const requests: Array<{ url: string; headers: Record<string, string>; body: Record<string, unknown> }> = [];
   const fetchImpl = (async (input, init) => {
     requests.push({
@@ -170,7 +170,7 @@ test("MiniMax M3 env precedence matches the provider and supports MINIMAX_BASE_U
   expect(requests[1]).toMatchObject({
     url: "https://fallback-only.test/v1/responses",
     headers: { authorization: "Bearer fallback-key" },
-    body: { model: MINIMAX_M3_MODEL },
+    body: { model: MINIMAX_M31_FLASH_PREVIEW_MODEL },
   });
 });
 
@@ -227,7 +227,7 @@ test("fixed Anthropic-compatible router ignores cross-provider model selections"
   }) as typeof fetch;
 
   const router = new AnthropicCompatibleModelRouter({
-    model: MINIMAX_M3_MODEL,
+    model: MINIMAX_M31_FLASH_PREVIEW_MODEL,
     apiKey: "test-key",
     baseUrl: "https://model.test",
     fetch: fetchImpl,
@@ -244,7 +244,7 @@ test("fixed Anthropic-compatible router ignores cross-provider model selections"
     // drain stream
   }
 
-  expect(body.model).toBe(MINIMAX_M3_MODEL);
+  expect(body.model).toBe(MINIMAX_M31_FLASH_PREVIEW_MODEL);
 });
 
 test("Anthropic-compatible router sends controlled tool execution context", async () => {
@@ -295,7 +295,7 @@ test("Anthropic-compatible router sends controlled tool execution context", asyn
     },
   ];
   const router = new AnthropicCompatibleModelRouter({
-    model: MINIMAX_M3_MODEL,
+    model: MINIMAX_M31_FLASH_PREVIEW_MODEL,
     apiKey: "test-key",
     baseUrl: "https://model.test",
     fetch: fetchImpl,

@@ -224,12 +224,12 @@ test("uses Kimi K3 reasoning effort without the legacy thinking switch", () => {
   expect(lowestEffort).not.toHaveProperty("thinking");
 });
 
-test("uses Grok 4.6 reasoning effort without a thinking switch", () => {
+test("uses Grok 4.7 reasoning effort without a thinking switch", () => {
   const enabled = buildOpenAICompletionsRequestBody(
     { messages: [], tools: [], system: [] },
     {
       provider: "xai",
-      model: "grok-4.6",
+      model: "grok-4.7",
       baseUrl: "https://api.x.ai/v1",
       reasoning: true,
       reasoningEffort: "xhigh",
@@ -243,7 +243,7 @@ test("uses Grok 4.6 reasoning effort without a thinking switch", () => {
     { messages: [], tools: [], system: [] },
     {
       provider: "xai",
-      model: "grok-4.6",
+      model: "grok-4.7",
       baseUrl: "https://api.x.ai/v1",
       reasoning: false,
     },
@@ -333,7 +333,7 @@ const perRequestReasoningCases: Array<{
   {
     name: "xAI reasoning",
     provider: "xai",
-    model: "grok-4.6",
+    model: "grok-4.7",
     baseUrl: "https://api.x.ai/v1",
     modelReasoning: true,
     modelEffort: "high",

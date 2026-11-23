@@ -6,12 +6,12 @@ import {
   createKimiModel,
   createKimiProvider,
   KIMI_K3_MODEL,
-  KIMI_K27_CODE_MODEL,
-  KIMI_K27_CODE_HIGHSPEED_MODEL,
   KIMI_OPENAI_BASE_URL,
   KIMI_PROVIDER_ID,
 } from "./provider.js";
 import { buildKimiResponsesRequestBody, resolveKimiResponsesRequestOptions, resolveKimiResponsesUrl } from "./request.js";
+
+const CUSTOM_KIMI_MODEL = "kimi-custom-chat";
 
 test("Kimi K3 uses Responses with its own environment and request contract", async () => {
   let url = "";
@@ -64,32 +64,10 @@ test("Kimi K3 selects supported reasoning efforts and honors request overrides",
 });
 
 test("Kimi catalog exposes Responses only for K3 and preserves configured defaults", () => {
-  const models = createKimiProvider({ env: { MOONSHOT_MODEL: KIMI_K27_CODE_MODEL, MOONSHOT_BASE_URL: "https://moonshot.test/v1" } }).models();
-  expect(models.find((model) => model.model === KIMI_K3_MODEL)).toMatchObject({
-    provider: KIMI_PROVIDER_ID, apiFamily: "openai-responses", baseUrl: "https://moonshot.test/v1",
-  });
-  expect(models.find((model) => model.default)).toMatchObject({ model: KIMI_K27_CODE_MODEL, apiFamily: "openai-completions" });
+  const models = createKimiProvider({ env: { MOONSHOT_MODEL: CUSTOM_KIMI_MODEL, MOONSHOT_BASE_URL: "https://moonshot.test/v1" } }).models();
+  expect(models.find((model) => model.model === KIMI_K3_MODEL)).toMatchObject({ provider: KIMI_PROVIDER_ID, apiFamily: "openai-responses" });
+  expect(models.find((model) => model.default)).toMatchObject({ model: CUSTOM_KIMI_MODEL, apiFamily: "openai-completions", baseUrl: "https://moonshot.test/v1" });
   expect(models.filter((model) => model.default)).toHaveLength(1);
-});
-
-test("K2.7 models retain Chat Completions and thinking retention", async () => {
-  for (const modelId of [KIMI_K27_CODE_MODEL, KIMI_K27_CODE_HIGHSPEED_MODEL]) {
-    let url = "";
-    let body: Record<string, unknown> = {};
-    const model = createKimiModel({
-      apiKey: "key", env: {}, model: modelId, reasoning: false, reasoningEffort: "max",
-      fetch: (async (input, init) => {
-        url = String(input);
-        body = JSON.parse(String(init?.body)) as Record<string, unknown>;
-        return chatResponse();
-      }) as typeof fetch,
-    });
-    await collect(model.stream({ messages: [] }));
-    expect(url).toBe("https://api.moonshot.cn/v1/chat/completions");
-    expect(body).toMatchObject({ model: modelId, max_completion_tokens: 131072, thinking: { type: "enabled", keep: "all" } });
-    expect(body).not.toHaveProperty("reasoning_effort");
-    expect(body).not.toHaveProperty("max_output_tokens");
-  }
 });
 
 test("Kimi custom models do not inherit K3 protocol, image support, or token budget", async () => {
@@ -216,7 +194,7 @@ test("Kimi K3 accepts base and Responses URLs and rejects old protocol-specific 
   for (const suffix of ["chat/completions", "messages"]) {
     expect(() => createKimiModel({ env: {}, apiKey: "key", baseUrl: `https://moonshot.test/v1/${suffix}` })).toThrow("Kimi K3 uses Responses");
   }
-  expect(() => createKimiModel({ env: {}, apiKey: "key", model: KIMI_K27_CODE_MODEL, baseUrl: "https://moonshot.test/v1/responses" }))
+  expect(() => createKimiModel({ env: {}, apiKey: "key", model: CUSTOM_KIMI_MODEL, baseUrl: "https://moonshot.test/v1/responses" }))
     .toThrow("currently supports only kimi-k3");
 });
 
@@ -224,7 +202,7 @@ test("Kimi Responses rejects cross-provider and unsupported per-request model se
   let calls = 0;
   const model = createKimiModel({ env: {}, apiKey: "key", fetch: (async () => { calls++; return eventResponse([completed()]); }) as unknown as typeof fetch });
   await expect(collect(model.stream({ messages: [], provider: "openai" }))).rejects.toThrow("cannot stream provider");
-  await expect(collect(model.stream({ messages: [], model: KIMI_K27_CODE_MODEL }))).rejects.toThrow("supports only kimi-k3");
+  await expect(collect(model.stream({ messages: [], model: CUSTOM_KIMI_MODEL }))).rejects.toThrow("supports only kimi-k3");
   expect(calls).toBe(0);
 });
 

@@ -264,9 +264,8 @@ test("CLI MiniMax env resolution uses Responses base URL and ignores the removed
 
   expect(url).toBe("https://api.minimaxi.com/v1/responses");
   expect(body).toMatchObject({
-    model: "MiniMax-M3",
+    model: "MiniMax-M3.1-Flash-Preview",
     max_output_tokens: 131072,
-    reasoning: { effort: "high" },
   });
   expect(body).not.toHaveProperty("thinking");
 });
@@ -279,12 +278,12 @@ test("CLI runtime model selection resolves explicit provider aliases to concrete
   delete process.env.ZAI_MODEL;
   delete process.env.XAI_MODEL;
   process.env.DEEPSEEK_MODEL = "deepseek-v4-flash";
-  process.env.CODEX_API_MODEL = "gpt-5.6-terra";
-  process.env.OPENAI_CODEX_MODEL = "gpt-5.6-luna";
+  process.env.CODEX_API_MODEL = "gpt-6-astra";
+  process.env.OPENAI_CODEX_MODEL = "gpt-6-luna";
 
   expect(resolveCliRuntimeModelSelection({ model: "minimax" })).toEqual({
     provider: "minimax",
-    model: "MiniMax-M3",
+    model: "MiniMax-M3.1-Flash-Preview",
   });
   expect(resolveCliRuntimeModelSelection({ provider: "deepseek" })).toEqual({
     provider: "deepseek",
@@ -302,13 +301,13 @@ test("CLI runtime model selection resolves explicit provider aliases to concrete
     provider: "xai",
     model: "grok-4.7",
   });
-  expect(resolveCliRuntimeModelSelection({ model: "xai/grok-4.6" })).toEqual({
+  expect(resolveCliRuntimeModelSelection({ model: "xai/grok-4.7" })).toEqual({
     provider: "xai",
-    model: "grok-4.6",
+    model: "grok-4.7",
   });
-  expect(resolveCliRuntimeModelSelection({ model: "grok-4.6" })).toEqual({
+  expect(resolveCliRuntimeModelSelection({ model: "grok-4.7" })).toEqual({
     provider: "xai",
-    model: "grok-4.6",
+    model: "grok-4.7",
   });
   expect(resolveCliRuntimeModelSelection({ model: "codex" })).toEqual({
     provider: "openai-codex",
@@ -316,16 +315,10 @@ test("CLI runtime model selection resolves explicit provider aliases to concrete
   });
   expect(resolveCliRuntimeModelSelection({ model: "codex-api" })).toEqual({
     provider: "codex-api",
-    model: "gpt-5.6-terra",
+    model: "gpt-6-astra",
   });
-  expect(resolveCliRuntimeModelSelection({ model: "codex-api/gpt-5.6" })).toEqual({
-    provider: "codex-api",
-    model: "gpt-5.6-sol",
-  });
-  expect(resolveCliRuntimeModelSelection({ model: "gpt-5.6" })).toEqual({
-    provider: "openai-codex",
-    model: "gpt-5.6-sol",
-  });
+  expect(() => resolveCliRuntimeModelSelection({ model: "codex-api/gpt-5.6" })).toThrow('Unsupported Codex API model "gpt-5.6"');
+  expect(() => resolveCliRuntimeModelSelection({ model: "openai-codex/gpt-5.6-sol" })).toThrow('Unsupported OpenAI Codex model "gpt-5.6-sol"');
   expect(resolveCliRuntimeModelSelection({ model: "fake" })).toBeUndefined();
 });
 
@@ -354,10 +347,10 @@ test("CLI runtime model selection rejects pre-5.6 Codex models", () => {
 test("CLI ChatGPT Codex ignores API env and uses OAuth endpoint and headers", async () => {
   process.env.CODEX_API_KEY = "third-party-key";
   process.env.CODEX_API_BASE_URL = "https://gateway.test/v1";
-  process.env.CODEX_API_MODEL = "gpt-5.6-terra";
+  process.env.CODEX_API_MODEL = "gpt-6-astra";
   process.env.OPENAI_CODEX_ACCESS_TOKEN = "legacy-third-party-key";
   process.env.OPENAI_CODEX_BASE_URL = "https://legacy-gateway.test/v1";
-  process.env.OPENAI_CODEX_MODEL = "gpt-5.6-luna";
+  process.env.OPENAI_CODEX_MODEL = "gpt-6-luna";
 
   let url = "";
   let headers = new Headers();
@@ -439,10 +432,10 @@ test("CLI ChatGPT Codex ignores API env and uses OAuth endpoint and headers", as
 test("CLI Codex API uses its key, endpoint, headers, and new env precedence", async () => {
   process.env.CODEX_API_KEY = "codex-api-key";
   process.env.CODEX_API_BASE_URL = "https://gateway.test/v1";
-  process.env.CODEX_API_MODEL = "gpt-5.6-terra";
+  process.env.CODEX_API_MODEL = "gpt-6-astra";
   process.env.OPENAI_CODEX_ACCESS_TOKEN = "legacy-key";
   process.env.OPENAI_CODEX_BASE_URL = "https://legacy-gateway.test/v1";
-  process.env.OPENAI_CODEX_MODEL = "gpt-5.6-luna";
+  process.env.OPENAI_CODEX_MODEL = "gpt-6-luna";
 
   let url = "";
   let headers = new Headers();
@@ -462,13 +455,13 @@ test("CLI Codex API uses its key, endpoint, headers, and new env precedence", as
   expect(headers.get("chatgpt-account-id")).toBeNull();
   expect(headers.get("openai-beta")).toBeNull();
   expect(body).toMatchObject({
-    model: "gpt-5.6-terra",
+    model: "gpt-6-astra",
     max_output_tokens: 128000,
   });
   expect(events).toContainEqual(expect.objectContaining({
     type: "metadata",
     provider: "codex-api",
-    model: "gpt-5.6-terra",
+    model: "gpt-6-astra",
   }));
 });
 
@@ -478,14 +471,14 @@ test("CLI Codex API accepts legacy OPENAI_CODEX env only as a fallback", async (
   delete process.env.CODEX_API_MODEL;
   process.env.OPENAI_CODEX_ACCESS_TOKEN = "legacy-key";
   process.env.OPENAI_CODEX_BASE_URL = "https://legacy-gateway.test/v1";
-  process.env.OPENAI_CODEX_MODEL = "gpt-5.6-terra";
+  process.env.OPENAI_CODEX_MODEL = "gpt-6-astra";
 
   let url = "";
   let authorization = "";
   const fetchImpl = (async (input, init) => {
     url = String(input);
     authorization = new Headers(init?.headers).get("authorization") ?? "";
-    return codexResponse("gpt-5.6-terra");
+    return codexResponse("gpt-6-astra");
   }) as typeof fetch;
 
   const model = await createCliModel("codex-api", { fetch: fetchImpl });
@@ -506,11 +499,11 @@ test("CLI rejects API key and endpoint options for OAuth-only openai-codex", asy
 
 test("CLI Codex request limits follow a per-request model override", async () => {
   process.env.OPENAI_CODEX_ACCESS_TOKEN = jwtWithAccount("acct_cli");
-  process.env.OPENAI_CODEX_MODEL = "gpt-5.6-sol";
+  process.env.OPENAI_CODEX_MODEL = "gpt-6-sol";
 
   const model = await createCliModel("codex");
   const limits = await model.resolveRequestLimits?.({
-    modelSelection: { provider: "openai-codex", model: "gpt-5.6-luna" },
+    modelSelection: { provider: "openai-codex", model: "gpt-6-luna" },
   });
 
   expect(limits).toEqual({ contextWindowTokens: 1050000, requestMaxOutputTokens: 128000 });
@@ -527,11 +520,11 @@ test("CLI Codex supports bare concrete model ids with thinking", async () => {
     return codexResponse(String(body.model));
   }) as typeof fetch;
 
-  const model = await createCliModel("gpt-5.6-terra:high", { fetch: fetchImpl, authStorage: oauthStorage() });
+  const model = await createCliModel("gpt-6-astra:high", { fetch: fetchImpl, authStorage: oauthStorage() });
   await collect(model.stream(emptyInput()));
 
   expect(body).toMatchObject({
-    model: "gpt-5.6-terra",
+    model: "gpt-6-astra",
     reasoning: { effort: "high", summary: "auto" },
   });
 });
@@ -547,16 +540,16 @@ test("CLI Codex maps ultra reasoning to max on the wire", async () => {
     return codexResponse(String(body.model));
   }) as typeof fetch;
 
-  const model = await createCliModel("gpt-5.6-sol:ultra", { fetch: fetchImpl, authStorage: oauthStorage() });
+  const model = await createCliModel("gpt-6-sol:ultra", { fetch: fetchImpl, authStorage: oauthStorage() });
   await collect(model.stream(emptyInput()));
 
   expect(body).toMatchObject({
-    model: "gpt-5.6-sol",
+    model: "gpt-6-sol",
     reasoning: { effort: "max", summary: "auto" },
   });
 });
 
-test("CLI Codex canonicalizes the gpt-5.6 alias and maps off to none", async () => {
+test("CLI Codex rejects retired GPT-5 models and maps off to none", async () => {
   process.env.OPENAI_CODEX_ACCESS_TOKEN = jwtWithAccount("acct_cli");
   process.env.OPENAI_CODEX_BASE_URL = "https://chatgpt.test/backend-api";
   delete process.env.OPENAI_CODEX_MODEL;
@@ -567,11 +560,15 @@ test("CLI Codex canonicalizes the gpt-5.6 alias and maps off to none", async () 
     return codexResponse(String(body.model));
   }) as typeof fetch;
 
-  const model = await createCliModel("gpt-5.6:off", { fetch: fetchImpl, authStorage: oauthStorage() });
+  for (const retired of ["gpt-5.6:off", "openai-codex/gpt-5.6-sol", "openai-codex/gpt-5.5"]) {
+    await expect((async () => collect((await createCliModel(retired, { fetch: fetchImpl, authStorage: oauthStorage() })).stream(emptyInput())))())
+      .rejects.toThrow(/Unsupported|not found|Unknown/u);
+  }
+  const model = await createCliModel("gpt-6-sol:off", { fetch: fetchImpl, authStorage: oauthStorage() });
   await collect(model.stream(emptyInput()));
 
   expect(body).toMatchObject({
-    model: "gpt-5.6-sol",
+    model: "gpt-6-sol",
     reasoning: { effort: "none", summary: "auto" },
   });
 });
@@ -589,14 +586,14 @@ test("CLI router passes core modelSelection and reasoningLevel through to provid
   }) as typeof fetch;
 
   const model = await createCliModel(
-    { provider: "openai-codex", model: "gpt-5.6", reasoningLevel: "low" },
+    { provider: "openai-codex", model: "gpt-6-sol", reasoningLevel: "low" },
     { fetch: fetchImpl, authStorage: oauthStorage() },
   );
 
   await collect(model.stream(emptyInput()));
   await collect(model.stream({
     ...emptyInput(),
-    modelSelection: { provider: "openai-codex", model: "gpt-5.6-luna" },
+    modelSelection: { provider: "openai-codex", model: "gpt-6-luna" },
     reasoningLevel: "high",
     serviceTier: "fast",
   } as ModelStreamInput & {
@@ -607,11 +604,11 @@ test("CLI router passes core modelSelection and reasoningLevel through to provid
 
   expect(bodies).toHaveLength(2);
   expect(bodies.at(0)).toMatchObject({
-    model: "gpt-5.6-sol",
+    model: "gpt-6-sol",
     reasoning: { effort: "low", summary: "auto" },
   });
   expect(bodies.at(1)).toMatchObject({
-    model: "gpt-5.6-luna",
+    model: "gpt-6-luna",
     reasoning: { effort: "high", summary: "auto" },
     service_tier: "priority",
   });
@@ -620,7 +617,7 @@ test("CLI router passes core modelSelection and reasoningLevel through to provid
 test("CLI router switches between ChatGPT OAuth and Codex API without mixing credentials", async () => {
   process.env.CODEX_API_KEY = "codex-api-key";
   process.env.CODEX_API_BASE_URL = "https://gateway.test/v1";
-  process.env.CODEX_API_MODEL = "gpt-5.6-terra";
+  process.env.CODEX_API_MODEL = "gpt-6-astra";
 
   const requests: Array<{ url: string; headers: Headers; body: Record<string, unknown> }> = [];
   const fetchImpl = (async (input, init) => {
@@ -633,7 +630,7 @@ test("CLI router switches between ChatGPT OAuth and Codex API without mixing cre
   await collect(model.stream(emptyInput()));
   await collect(model.stream({
     ...emptyInput(),
-    modelSelection: { provider: "codex-api", model: "gpt-5.6-luna" },
+    modelSelection: { provider: "codex-api", model: "gpt-6-luna" },
   } as ModelStreamInput & { modelSelection: { provider: string; model: string } }));
 
   expect(requests).toHaveLength(2);
@@ -649,7 +646,7 @@ test("CLI binds explicit credentials and headers to their initial provider", asy
   process.env.DEEPSEEK_MODEL = "deepseek-v4-flash";
   process.env.CODEX_API_KEY = "codex-api-key";
   process.env.CODEX_API_BASE_URL = "https://gateway.test/v1";
-  process.env.CODEX_API_MODEL = "gpt-5.6-terra";
+  process.env.CODEX_API_MODEL = "gpt-6-astra";
 
   const requests: Array<{ url: string; headers: Headers; body: Record<string, unknown> }> = [];
   const fetchImpl = (async (input, init) => {
@@ -671,7 +668,7 @@ test("CLI binds explicit credentials and headers to their initial provider", asy
   await collect(model.stream(emptyInput()));
   await collect(model.stream({
     ...emptyInput(),
-    modelSelection: { provider: "codex-api", model: "gpt-5.6-luna" },
+    modelSelection: { provider: "codex-api", model: "gpt-6-luna" },
   } as ModelStreamInput & { modelSelection: { provider: string; model: string } }));
 
   expect(requests).toHaveLength(2);
@@ -694,7 +691,7 @@ test("CLI Codex API never falls back to stored ChatGPT OAuth", async () => {
     authStorage: oauthStorage(),
     fetch: (async () => {
       fetchCalled = true;
-      return codexResponse("gpt-5.6-sol");
+      return codexResponse("gpt-6-sol");
     }) as unknown as typeof fetch,
   });
 
@@ -702,38 +699,32 @@ test("CLI Codex API never falls back to stored ChatGPT OAuth", async () => {
   expect(fetchCalled).toBe(false);
 });
 
-test("CLI model catalog exposes GPT-6 and retained GPT-5.6 models for both Codex providers", async () => {
+test("CLI model catalog exposes only GPT-6 models for both Codex providers", async () => {
   process.env.CODEX_API_KEY = "secret-key";
   process.env.CODEX_API_BASE_URL = "https://user:password@gateway.example:8443/v1?api_key=hidden#fragment";
-  process.env.CODEX_API_MODEL = "gpt-5.6-sol";
+  process.env.CODEX_API_MODEL = "gpt-6-sol";
 
   const router = await createCliModel("codex-api", { authStorage: oauthStorage("acct_catalog") });
   const models = await router.listModels?.() ?? [];
-  const chatGpt = models.find((model) => model.provider === "openai-codex" && model.model === "gpt-5.6-sol");
-  const api = models.find((model) => model.provider === "codex-api" && model.model === "gpt-5.6-sol");
+  const chatGpt = models.find((model) => model.provider === "openai-codex" && model.model === "gpt-6-sol");
+  const api = models.find((model) => model.provider === "codex-api" && model.model === "gpt-6-sol");
 
   expect(models.filter((model) => model.provider === "openai-codex").map((model) => model.model)).toEqual([
     "gpt-6.1-sol",
     "gpt-6-astra",
     "gpt-6-luna",
     "gpt-6-sol",
-    "gpt-5.6-sol",
-    "gpt-5.6-terra",
-    "gpt-5.6-luna",
   ]);
   expect(models.filter((model) => model.provider === "codex-api").map((model) => model.model)).toEqual([
     "gpt-6.1-sol",
     "gpt-6-astra",
     "gpt-6-luna",
     "gpt-6-sol",
-    "gpt-5.6-sol",
-    "gpt-5.6-terra",
-    "gpt-5.6-luna",
   ]);
 
   expect(chatGpt).toMatchObject({
     provider: "openai-codex",
-    model: "gpt-5.6-sol",
+    model: "gpt-6-sol",
     providerDisplayName: "ChatGPT",
     connectionLabel: "ChatGPT OAuth",
     authSource: "oauth",
@@ -795,39 +786,6 @@ test("CLI Kimi K3 clamps reasoning off to low without sending a thinking switch"
     reasoning: { effort: "low" },
   });
   expect(body).not.toHaveProperty("thinking");
-});
-
-test("CLI Kimi model switches select Responses for K3 and retain Chat Completions for K2.7", async () => {
-  const requests: { url: string; headers: Headers; body: Record<string, unknown> }[] = [];
-  const model = await createCliModel({ provider: "kimi", model: "kimi-k3" }, {
-    env: {},
-    apiKey: "kimi-switch-key",
-    baseUrl: "https://kimi-switch.invalid/v1",
-    fetch: (async (url, init) => {
-      const request = { url: String(url), headers: new Headers(init?.headers), body: JSON.parse(String(init?.body)) as Record<string, unknown> };
-      requests.push(request);
-      if (request.url.endsWith("/responses")) return responsesResponse(String(request.body.model));
-      return Response.json({ id: "chatcmpl_k27", model: request.body.model, choices: [{ index: 0, message: { content: "ok" }, finish_reason: "stop" }] });
-    }) as typeof fetch,
-  });
-
-  await collect(model.stream(emptyInput()));
-  await collect(model.stream({
-    ...emptyInput(),
-    modelSelection: { provider: "kimi", model: "kimi-k2.7-code" },
-  } as ModelStreamInput & { modelSelection: { provider: string; model: string } }));
-  await collect(model.stream(emptyInput()));
-
-  expect(requests.map((request) => request.url)).toEqual([
-    "https://kimi-switch.invalid/v1/responses",
-    "https://kimi-switch.invalid/v1/chat/completions",
-    "https://kimi-switch.invalid/v1/responses",
-  ]);
-  expect(requests.map((request) => request.body.model)).toEqual(["kimi-k3", "kimi-k2.7-code", "kimi-k3"]);
-  expect(requests.map((request) => request.headers.get("authorization"))).toEqual(Array(3).fill("Bearer kimi-switch-key"));
-  expect(requests[0]?.body).toHaveProperty("input");
-  expect(requests[1]?.body).toHaveProperty("messages");
-  expect(requests[1]?.body).not.toHaveProperty("input");
 });
 
 async function collect(stream: AsyncIterable<unknown>): Promise<unknown[]> {

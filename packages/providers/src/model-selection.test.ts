@@ -9,7 +9,7 @@ import {
   KIMI_PROVIDER_ID,
   listKnownModels,
   listModelCatalog,
-  MINIMAX_M3_MODEL,
+  MINIMAX_M31_FLASH_PREVIEW_MODEL,
   MINIMAX_PROVIDER_ID,
   OPENAI_CODEX_DEFAULT_MODEL,
   OPENAI_CODEX_PROVIDER_ID,
@@ -18,7 +18,7 @@ import {
   supportsMaxReasoning,
   supportsUltraReasoning,
   supportsXHighReasoning,
-  XAI_GROK_46_MODEL,
+  XAI_GROK_47_MODEL,
   XAI_PROVIDER_ID,
   ZAI_GLM_53_1M_MODEL,
   ZAI_GLM_53_MODEL,
@@ -33,9 +33,9 @@ test("parses current provider/model patterns and optional reasoning suffixes", (
     reasoning: "ultra",
     thinking: "ultra",
   });
-  expect(parseModelSelectionPattern("xai/grok-4.6:xhigh")).toEqual({
+  expect(parseModelSelectionPattern("xai/grok-4.7:xhigh")).toEqual({
     provider: XAI_PROVIDER_ID,
-    model: XAI_GROK_46_MODEL,
+    model: XAI_GROK_47_MODEL,
     reasoning: "xhigh",
     thinking: "xhigh",
   });
@@ -60,12 +60,12 @@ test("reasoning capability inference recognizes only the current advanced famili
   expect(supportsUltraReasoning("gpt-6-astra")).toBe(true);
   expect(supportsUltraReasoning("gpt-6-sol")).toBe(true);
   expect(supportsUltraReasoning("gpt-6-luna")).toBe(false);
-  expect(supportsXHighReasoning(XAI_GROK_46_MODEL)).toBe(true);
+  expect(supportsXHighReasoning(XAI_GROK_47_MODEL)).toBe(true);
   expect(supportsMaxReasoning(DEEPSEEK_V4_PRO_MODEL)).toBe(true);
   expect(supportsMaxReasoning(KIMI_K3_MODEL)).toBe(true);
   expect(supportsMaxReasoning(ZAI_GLM_53_MODEL)).toBe(true);
-  expect(supportsUltraReasoning("gpt-5.6-terra")).toBe(true);
-  expect(supportsUltraReasoning("gpt-5.6-luna")).toBe(false);
+  expect(supportsUltraReasoning("gpt-6-astra")).toBe(true);
+  expect(supportsUltraReasoning("gpt-6-luna")).toBe(false);
 
   expect(supportsXHighReasoning("gpt-5.5")).toBe(false);
   expect(supportsMaxReasoning("deepseek-v3.2")).toBe(false);
@@ -94,11 +94,10 @@ test("catalog descriptors define the exact selectable reasoning levels", () => {
     "max",
   ]);
   expect(getModelSelectionAvailableReasoningLevels(model(ZAI_PROVIDER_ID, ZAI_GLM_53_1M_MODEL))).toEqual([]);
-  expect(getModelSelectionAvailableReasoningLevels(model(MINIMAX_PROVIDER_ID, MINIMAX_M3_MODEL))).toEqual([
-    "off",
-    "high",
+  expect(getModelSelectionAvailableReasoningLevels(model(MINIMAX_PROVIDER_ID, MINIMAX_M31_FLASH_PREVIEW_MODEL))).toEqual([
+    "low", "medium", "high", "xhigh", "max",
   ]);
-  expect(getModelSelectionAvailableReasoningLevels(model(XAI_PROVIDER_ID, XAI_GROK_46_MODEL))).toEqual([
+  expect(getModelSelectionAvailableReasoningLevels(model(XAI_PROVIDER_ID, XAI_GROK_47_MODEL))).toEqual([
     "low",
     "medium",
     "high",
@@ -112,7 +111,7 @@ test("catalog descriptors define the exact selectable reasoning levels", () => {
     "max",
     "ultra",
   ]);
-  expect(getModelSelectionAvailableReasoningLevels(model(OPENAI_CODEX_PROVIDER_ID, "gpt-5.6-luna"))).toEqual([
+  expect(getModelSelectionAvailableReasoningLevels(model(OPENAI_CODEX_PROVIDER_ID, "gpt-6-luna"))).toEqual([
     "off",
     "low",
     "medium",
@@ -134,11 +133,11 @@ test("resolves current catalog models and clamps reasoning to each model contrac
   expect(resolveModelSelectionPattern("zai/glm-5.3:max", models)).toMatchObject({
     selection: { provider: ZAI_PROVIDER_ID, model: ZAI_GLM_53_MODEL, reasoning: "max", thinking: "max" },
   });
-  expect(resolveModelSelectionPattern("minimax/MiniMax-M3:max", models)).toMatchObject({
-    selection: { provider: MINIMAX_PROVIDER_ID, model: MINIMAX_M3_MODEL, reasoning: "high", thinking: "high" },
+  expect(resolveModelSelectionPattern("minimax/MiniMax-M3.1-Flash-Preview:max", models)).toMatchObject({
+    selection: { provider: MINIMAX_PROVIDER_ID, model: MINIMAX_M31_FLASH_PREVIEW_MODEL, reasoning: "max", thinking: "max" },
   });
-  expect(resolveModelSelectionPattern("xai/grok-4.6:max", models)).toMatchObject({
-    selection: { provider: XAI_PROVIDER_ID, model: XAI_GROK_46_MODEL, reasoning: "xhigh", thinking: "xhigh" },
+  expect(resolveModelSelectionPattern("xai/grok-4.7:max", models)).toMatchObject({
+    selection: { provider: XAI_PROVIDER_ID, model: XAI_GROK_47_MODEL, reasoning: "xhigh", thinking: "xhigh" },
   });
   expect(resolveModelSelectionPattern("openai-codex/gpt-6.1-sol:ultra", models)).toMatchObject({
     selection: {
@@ -168,50 +167,17 @@ test("GPT-6 selection clamps unsupported reasoning in both Codex providers", () 
   }
 });
 
-test("selection canonicalizes the gpt-5.6 alias for both Codex providers", () => {
-  const models = [
-    ...listKnownModels(OPENAI_CODEX_PROVIDER_ID),
-    ...listKnownModels(CODEX_API_PROVIDER_ID),
-  ];
-
-  expect(resolveModelSelectionPattern("openai-codex/gpt-5.6:ultra", models)).toMatchObject({
-    selection: {
-      provider: OPENAI_CODEX_PROVIDER_ID,
-      model: "gpt-5.6-sol",
-      reasoning: "ultra",
-      thinking: "ultra",
-    },
-  });
-  expect(resolveModelSelectionPattern("codex-api/gpt-5.6:max", models)).toMatchObject({
-    selection: {
-      provider: CODEX_API_PROVIDER_ID,
-      model: "gpt-5.6-sol",
-      reasoning: "max",
-      thinking: "max",
-    },
-  });
-  expect(resolveModelSelectionPattern("gpt-5.6", models)).toEqual({});
-  expect(resolveModelSelectionPattern("gpt-5.6", models, {
-    defaultProvider: CODEX_API_PROVIDER_ID,
-  })).toMatchObject({
-    selection: { provider: CODEX_API_PROVIDER_ID, model: "gpt-5.6-sol" },
-  });
-});
-
-test("official OpenAI selection canonicalizes the GPT alias independently of ChatGPT", () => {
-  const models = listKnownModels("openai");
-  expect(resolveModelSelectionPattern("openai/gpt-5.6:high", models)).toMatchObject({
-    selection: { provider: "openai", model: "gpt-5.6-sol", reasoning: "high" },
-  });
-  expect(resolveModelSelectionPattern("gpt-5.6", models, { defaultProvider: "openai" })).toMatchObject({
-    selection: { provider: "openai", model: "gpt-5.6-sol" },
-  });
-});
-
 test("retired model IDs do not resolve from the built-in catalog", () => {
   const models = listKnownModels();
   for (const retired of [
     "openai-codex/gpt-5.5",
+    "openai-codex/gpt-5.6:ultra",
+    "codex-api/gpt-5.6:max",
+    "openai/gpt-5.6:high",
+    "kimi/kimi-k2.7-code",
+    "anthropic/claude-haiku-4-5",
+    "minimax/MiniMax-M3",
+    "xai/grok-4.6",
     "deepseek/deepseek-v3.2",
     "kimi/kimi-k2.6",
     "zai/glm-5.2",
@@ -244,14 +210,14 @@ test("catalog exposes configured xAI Grok with a sanitized endpoint", () => {
     env: {
       XAI_API_KEY: "token",
       XAI_BASE_URL: "https://user:secret@gateway.x.ai:8443/v1?token=hidden",
-      XAI_MODEL: XAI_GROK_46_MODEL,
+      XAI_MODEL: XAI_GROK_47_MODEL,
     },
   });
-  expect(catalog).toHaveLength(2);
-  expect(catalog.find((entry) => entry.model === XAI_GROK_46_MODEL)).toMatchObject({
+  expect(catalog).toHaveLength(1);
+  expect(catalog.find((entry) => entry.model === XAI_GROK_47_MODEL)).toMatchObject({
     provider: XAI_PROVIDER_ID,
-    model: XAI_GROK_46_MODEL,
-    displayName: "Grok 4.6",
+    model: XAI_GROK_47_MODEL,
+    displayName: "Grok 4.7",
     providerDisplayName: "xAI",
     available: true,
     authSource: "environment",
@@ -287,9 +253,6 @@ test("catalog exposes ChatGPT auth state and current GPT-6.1 metadata", () => {
     "gpt-6-astra",
     "gpt-6-luna",
     "gpt-6-sol",
-    "gpt-5.6-sol",
-    "gpt-5.6-terra",
-    "gpt-5.6-luna",
   ]);
   expect(catalog[0]).toMatchObject({
     providerDisplayName: "ChatGPT",

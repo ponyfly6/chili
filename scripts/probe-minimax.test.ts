@@ -9,7 +9,7 @@ test("MiniMax probe mock checks Responses independently of legacy environment se
   });
   const [status, stdout, stderr] = await Promise.all([child.exited, new Response(child.stdout).text(), new Response(child.stderr).text()]);
   expect(status).toBe(0);
-  expect(stdout.trim()).toBe("minimax/MiniMax-M3 mock Responses probe ok");
+  expect(stdout.trim()).toBe("minimax/MiniMax-M3.1-Flash-Preview mock Responses probe ok");
   expect(stderr).toBe("");
 });
 

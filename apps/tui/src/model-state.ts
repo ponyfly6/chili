@@ -242,7 +242,6 @@ function findProviderDefaultSelection(
 
 function normalizeModelReferenceAlias(reference: string): string {
   const normalized = reference.trim().toLowerCase();
-  if (normalized === "gpt-5.6") return "gpt-5.6-sol";
   const slashIndex = normalized.indexOf("/");
   if (slashIndex === -1) return normalized;
   const provider = normalizeProviderAlias(normalized.slice(0, slashIndex));

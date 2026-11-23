@@ -2,7 +2,7 @@ import { strict as assert } from "node:assert";
 import { ProviderError } from "../packages/providers/src/index.js";
 import { createCliModel } from "../apps/cli/src/model.js";
 
-const model = "minimax/MiniMax-M3";
+const model = "minimax/MiniMax-M3.1-Flash-Preview";
 
 export async function runMiniMaxProbe(mock = false): Promise<void> {
   const router = await createCliModel(model, {
@@ -26,7 +26,7 @@ export async function runMiniMaxProbe(mock = false): Promise<void> {
   const text = events.filter((event) => event.type === "text_delta").map((event) => event.text).join("");
   assert.equal(text.trim(), "ok");
   assert(events.some((event) => event.type === "finish"));
-  console.log(`minimax/MiniMax-M3${mock ? " mock" : ""} Responses probe ok`);
+  console.log(`${model}${mock ? " mock" : ""} Responses probe ok`);
 }
 
 /** Do not print provider messages, request bodies, headers, or credentials. */
@@ -54,10 +54,10 @@ function mockOptions(): Parameters<typeof createCliModel>[1] {
     fetch: (async (url, init) => {
       assert.equal(String(url), "https://provider-probe.test/v1/responses");
       const body = JSON.parse(String(init?.body));
-      assert.equal(body.model, "MiniMax-M3");
+      assert.equal(body.model, "MiniMax-M3.1-Flash-Preview");
       assert.equal(body.stream, true);
       assert.equal(body.max_output_tokens, 128);
-      assert.deepEqual(body.reasoning, { effort: "none" });
+      assert.deepEqual(body.reasoning, { effort: "low" });
       assert(Array.isArray(body.input));
       assert(!("messages" in body));
       assert(!("thinking" in body));
@@ -66,10 +66,10 @@ function mockOptions(): Parameters<typeof createCliModel>[1] {
       const output = [{ type: "message", id: "msg_probe_response", role: "assistant",
         status: "completed", content: [{ type: "output_text", text: "ok", annotations: [] }] }];
       const events = [
-        { type: "response.created", response: { id: "resp_probe", status: "in_progress", model: "MiniMax-M3" } },
+        { type: "response.created", response: { id: "resp_probe", status: "in_progress", model: "MiniMax-M3.1-Flash-Preview" } },
         { type: "response.output_item.added", output_index: 0, item: { ...output[0], status: "in_progress", content: [] } },
         { type: "response.output_text.delta", item_id: "msg_probe_response", output_index: 0, content_index: 0, delta: "ok" },
-        { type: "response.completed", response: { id: "resp_probe", status: "completed", model: "MiniMax-M3", output,
+        { type: "response.completed", response: { id: "resp_probe", status: "completed", model: "MiniMax-M3.1-Flash-Preview", output,
           usage: { input_tokens: 2, output_tokens: 1, total_tokens: 3 } } },
       ];
       return new Response(events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join(""),

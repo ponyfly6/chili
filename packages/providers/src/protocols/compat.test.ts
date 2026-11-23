@@ -113,7 +113,7 @@ test("detects chat completions differences from provider and baseUrl", () => {
   expect(
     resolveChatCompletionsCompatibility({
       provider: "xai",
-      model: "grok-4.6",
+      model: "grok-4.7",
       apiFamily: "openai-completions",
       baseUrl: "https://api.x.ai/v1",
     }),

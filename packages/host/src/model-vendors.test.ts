@@ -41,12 +41,12 @@ test("Host catalog isolates credentials for vendors sharing a protocol or model 
 test("bare GPT references keep their ChatGPT routing while explicit OpenAI selects the official API", () => {
   expect(resolveHostRuntimeModelSelection({ model: "gpt-6.1-sol" })).toEqual({ provider: "openai-codex", model: "gpt-6.1-sol" });
   expect(resolveHostRuntimeModelSelection({ model: "openai/gpt-6.1-sol" })).toEqual({ provider: "openai", model: "gpt-6.1-sol" });
-  expect(resolveHostRuntimeModelSelection({ provider: "openai", model: "gpt-5.6-sol" })).toEqual({ provider: "openai", model: "gpt-5.6-sol" });
+  expect(resolveHostRuntimeModelSelection({ provider: "openai", model: "gpt-6-sol" })).toEqual({ provider: "openai", model: "gpt-6-sol" });
 });
 
 test("switching to official APIs uses their own endpoint and credentials and keeps the original connection intact", async () => {
   const requests: { url: string; headers: Headers; body: Record<string, unknown> }[] = [];
-  const router = await createHostModel({ provider: "minimax", model: "MiniMax-M3" }, {
+  const router = await createHostModel({ provider: "minimax", model: "MiniMax-M3.1-Flash-Preview" }, {
     env: {
       ANTHROPIC_API_KEY: "anthropic-fake-key",
       ANTHROPIC_BASE_URL: "https://anthropic.invalid",
@@ -140,14 +140,14 @@ test("Host resolves stored API keys per selected provider after explicit and env
   try {
     await storage.set("minimax", { type: "api_key", key: "stored-minimax-fixture" });
     await storage.set("deepseek", { type: "api_key", key: "stored-deepseek-fixture" });
-    const stored = await createHostModel("minimax/MiniMax-M3", { authStorage: storage, env: {}, fetch: fetchImpl });
+    const stored = await createHostModel("minimax/MiniMax-M3.1-Flash-Preview", { authStorage: storage, env: {}, fetch: fetchImpl });
     for await (const _ of stored.stream(input)) { /* consume the real router */ }
     for await (const _ of stored.stream({ ...input, modelSelection: { provider: "deepseek", model: "deepseek-v4-pro" } })) { /* selected provider */ }
-    const environment = await createHostModel("minimax/MiniMax-M3", {
+    const environment = await createHostModel("minimax/MiniMax-M3.1-Flash-Preview", {
       authStorage: storage, env: { MINIMAX_API_KEY: "environment-minimax-fixture" }, fetch: fetchImpl,
     });
     for await (const _ of environment.stream(input)) { /* environment wins over storage */ }
-    const explicit = await createHostModel("minimax/MiniMax-M3", {
+    const explicit = await createHostModel("minimax/MiniMax-M3.1-Flash-Preview", {
       authStorage: storage, apiKey: "explicit-minimax-fixture",
       env: { MINIMAX_API_KEY: "environment-minimax-fixture" }, fetch: fetchImpl,
     });
@@ -158,7 +158,7 @@ test("Host resolves stored API keys per selected provider after explicit and env
       "Bearer explicit-minimax-fixture", "Bearer stored-deepseek-fixture",
     ]);
     expect(requests.map((request) => request.model)).toEqual([
-      "MiniMax-M3", "deepseek-v4-pro", "MiniMax-M3", "MiniMax-M3", "deepseek-v4-pro",
+      "MiniMax-M3.1-Flash-Preview", "deepseek-v4-pro", "MiniMax-M3.1-Flash-Preview", "MiniMax-M3.1-Flash-Preview", "deepseek-v4-pro",
     ]);
     // A missing target credential must not borrow the selected provider's key.
     const emptyTarget = new FileAuthStorage(join(root, "only-minimax.json"));

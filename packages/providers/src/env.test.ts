@@ -11,7 +11,7 @@ import {
   KIMI_K3_MODEL,
   KIMI_PROVIDER_ID,
   MINIMAX_ENVIRONMENT,
-  MINIMAX_M3_MODEL,
+  MINIMAX_M31_FLASH_PREVIEW_MODEL,
   MINIMAX_PROVIDER_ID,
   OPENAI_CODEX_ENVIRONMENT,
   OPENAI_CODEX_PROVIDER_ID,
@@ -24,7 +24,7 @@ import {
   readXaiEnvironment,
   readZaiEnvironment,
   XAI_ENVIRONMENT,
-  XAI_GROK_46_MODEL,
+  XAI_GROK_47_MODEL,
   XAI_PROVIDER_ID,
   ZAI_ENVIRONMENT,
   ZAI_GLM_53_MODEL,
@@ -128,7 +128,7 @@ test("MiniMax environment resolution uses MiniMax variables without consuming An
     MINIMAX_ANTHROPIC_BASE_URL: "https://minimax-anthropic.test",
     ANTHROPIC_BASE_URL: "https://anthropic.test",
     MINIMAX_BASE_URL: "https://minimax-generic.test/v1",
-    MINIMAX_MODEL: MINIMAX_M3_MODEL,
+    MINIMAX_MODEL: MINIMAX_M31_FLASH_PREVIEW_MODEL,
     ANTHROPIC_MODEL: "alternate-current-model",
   };
   expect(readMiniMaxEnvironment(env)).toEqual({
@@ -136,7 +136,7 @@ test("MiniMax environment resolution uses MiniMax variables without consuming An
     apiKeyEnv: "MINIMAX_API_KEY",
     baseUrl: "https://minimax-generic.test/v1",
     baseUrlEnv: "MINIMAX_BASE_URL",
-    model: MINIMAX_M3_MODEL,
+    model: MINIMAX_M31_FLASH_PREVIEW_MODEL,
     modelEnv: "MINIMAX_MODEL",
   });
   expect(readProviderEnvironment(MINIMAX_PROVIDER_ID, env)).toEqual(readMiniMaxEnvironment(env));
@@ -148,14 +148,14 @@ test("MiniMax environment resolution uses MiniMax variables without consuming An
   expect(snapshotProviderEnvironment(MINIMAX_PROVIDER_ID, env)).toEqual({
     MINIMAX_API_KEY: "minimax-key",
     MINIMAX_BASE_URL: "https://minimax-generic.test/v1",
-    MINIMAX_MODEL: MINIMAX_M3_MODEL,
+    MINIMAX_MODEL: MINIMAX_M31_FLASH_PREVIEW_MODEL,
   });
 
   expect(readMiniMaxEnvironment({
     ANTHROPIC_API_KEY: "anthropic-key",
     ANTHROPIC_BASE_URL: "https://anthropic.test",
     MINIMAX_BASE_URL: "https://minimax-generic.test/v1",
-    ANTHROPIC_MODEL: MINIMAX_M3_MODEL,
+    ANTHROPIC_MODEL: MINIMAX_M31_FLASH_PREVIEW_MODEL,
   })).toEqual({
     baseUrl: "https://minimax-generic.test/v1",
     baseUrlEnv: "MINIMAX_BASE_URL",
@@ -185,7 +185,7 @@ test("xAI environment resolution supports Grok API key, endpoint, and model vari
   const env = {
     XAI_API_KEY: "xai-key",
     XAI_BASE_URL: "https://api.x.ai/v1",
-    XAI_MODEL: XAI_GROK_46_MODEL,
+    XAI_MODEL: XAI_GROK_47_MODEL,
     OPENAI_API_KEY: "ignored-key",
   };
   const expected = {
@@ -193,7 +193,7 @@ test("xAI environment resolution supports Grok API key, endpoint, and model vari
     apiKeyEnv: "XAI_API_KEY",
     baseUrl: "https://api.x.ai/v1",
     baseUrlEnv: "XAI_BASE_URL",
-    model: XAI_GROK_46_MODEL,
+    model: XAI_GROK_47_MODEL,
     modelEnv: "XAI_MODEL",
   };
   expect(readXaiEnvironment(env)).toEqual(expected);
@@ -209,7 +209,7 @@ test("ChatGPT OAuth provider ignores API environment variables", () => {
   const env = {
     OPENAI_CODEX_ACCESS_TOKEN: "ignored-token",
     OPENAI_CODEX_BASE_URL: "https://ignored.test/v1",
-    OPENAI_CODEX_MODEL: "gpt-5.6-sol",
+    OPENAI_CODEX_MODEL: "gpt-6-sol",
     CODEX_API_KEY: "ignored-api-key",
   };
   expect(readOpenAICodexEnvironment(env)).toEqual({});
@@ -224,7 +224,7 @@ test("Codex API environment uses the clean variable family atomically", () => {
     CODEX_API_MODEL: "gpt-5.6",
     OPENAI_CODEX_ACCESS_TOKEN: "legacy-key",
     OPENAI_CODEX_BASE_URL: "https://legacy.test/v1",
-    OPENAI_CODEX_MODEL: "gpt-5.6-terra",
+    OPENAI_CODEX_MODEL: "gpt-6-astra",
   };
   const expected = {
     apiKey: "clean-key",
@@ -247,14 +247,14 @@ test("Codex API environment falls back to the complete legacy variable family", 
   const env = {
     OPENAI_CODEX_ACCESS_TOKEN: "legacy-key",
     OPENAI_CODEX_BASE_URL: "https://legacy.test/v1",
-    OPENAI_CODEX_MODEL: "gpt-5.6-sol",
+    OPENAI_CODEX_MODEL: "gpt-6-sol",
   };
   expect(readCodexApiEnvironment(env)).toEqual({
     apiKey: "legacy-key",
     apiKeyEnv: "OPENAI_CODEX_ACCESS_TOKEN",
     baseUrl: "https://legacy.test/v1",
     baseUrlEnv: "OPENAI_CODEX_BASE_URL",
-    model: "gpt-5.6-sol",
+    model: "gpt-6-sol",
     modelEnv: "OPENAI_CODEX_MODEL",
   });
   expect(findConfiguredEnvironmentNames(CODEX_API_PROVIDER_ID, env)).toEqual([

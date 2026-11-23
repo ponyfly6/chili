@@ -3,7 +3,7 @@
 This directory owns the `xai` provider, catalog, environment variables and factory.
 Responses framing, lifecycle, cancellation and error handling are shared.
 
-Default: `grok-4.7`; `grok-4.6` remains selectable. Both accept text and images,
+The default model `grok-4.7` accepts text and images,
 500K context and low/medium/high/xhigh reasoning. The catalog has no verified
 vendor output cap; Chili's 128,000 request allowance is a separate limit. xAI's
 `max_output_tokens` limits visible output only, excluding reasoning and function
@@ -13,7 +13,7 @@ Grok 4.7 Fast is not listed because it was not on the public API when checked.
 Configure `XAI_API_KEY`, optional `XAI_BASE_URL` and `XAI_MODEL`. Price metadata
 is standard USD pricing below 200K prompt tokens; longer context costs 2x.
 
-Both catalog models use `/v1/responses` by default. Full `/responses` endpoints
+Grok 4.7 uses `/v1/responses` by default. Full `/responses` endpoints
 are accepted; a previously configured `/chat/completions` suffix is migrated to
 `/responses`. Requests use `store: false` and explicitly request encrypted
 reasoning. Chili resends local history and matching-connection reasoning items;

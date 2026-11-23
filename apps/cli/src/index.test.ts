@@ -48,7 +48,7 @@ test("CLI environment defaults accept max and ultra reasoning", () => {
 test("explicit CLI model ignores environment provider default", () => {
   expect(applyCliEnvironmentDefaults(
     { model: "fake" },
-    { provider: "minimax", model: "MiniMax-M3", reasoningLevel: "high", serviceTier: "fast" },
+    { provider: "minimax", model: "MiniMax-M3.1-Flash-Preview", reasoningLevel: "high", serviceTier: "fast" },
   )).toEqual({
     model: "fake",
     reasoningLevel: "high",
@@ -59,7 +59,7 @@ test("explicit CLI model ignores environment provider default", () => {
 test("explicit CLI provider ignores an environment model from another provider", () => {
   expect(applyCliEnvironmentDefaults(
     { provider: "openai-codex" },
-    { provider: "minimax", model: "MiniMax-M3", reasoningLevel: "high", serviceTier: "fast" },
+    { provider: "minimax", model: "MiniMax-M3.1-Flash-Preview", reasoningLevel: "high", serviceTier: "fast" },
   )).toEqual({
     provider: "openai-codex",
     reasoningLevel: "high",

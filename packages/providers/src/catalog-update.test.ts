@@ -39,7 +39,6 @@ async function consume(model: ChiliModel, input: ModelStreamInput): Promise<void
 
 const visionModels: readonly [BuiltinProviderId, string][] = [
   ["deepseek", "deepseek-flash"], ["deepseek", "deepseek-v4-flash"],
-  ["kimi", "kimi-k2.7-code"], ["kimi", "kimi-k2.7-code-highspeed"],
   ["zai", "glm-5.3-flash"], ["zai", "glm-5.3-flashx"],
   ["xai", "grok-4.7"], ["minimax", "MiniMax-M3.1-Flash-Preview"],
 ];
@@ -85,20 +84,6 @@ test("text-only DeepSeek Pro and GLM flagship still reject image input before di
   }
 });
 
-for (const model of ["kimi-k2.7-code", "kimi-k2.7-code-highspeed"]) {
-  test(`${model} preserves reasoning and cannot send disabled thinking or configurable effort`, async () => {
-    const bodies: Record<string, unknown>[] = [];
-    const kimi = createKimiModel({ env: {}, model, apiKey: "fake-key", reasoning: false, reasoningEffort: "max", temperature: 0.2, fetch: transport((body) => bodies.push(body)) });
-    await consume(kimi, { messages: [message("assistant", "reasoning")], reasoning: "off" });
-    expect(bodies[0]).toMatchObject({
-      thinking: { type: "enabled", keep: "all" }, temperature: 1, max_completion_tokens: 131072,
-      messages: [{ role: "assistant", content: null, reasoning_content: "prior reasoning" }],
-    });
-    expect(bodies[0]).not.toHaveProperty("reasoning_effort");
-    expect(bodies[0]).not.toHaveProperty("max_tokens");
-  });
-}
-
 test("MiniMax preview maps per-request effort and keeps omitted effort at the server default", async () => {
   const bodies: Record<string, unknown>[] = [];
   const model = createMiniMaxM3Model({ env: {}, model: "MiniMax-M3.1-Flash-Preview", apiKey: "fake-key", fetch: transport((body) => bodies.push(body)) });
@@ -109,24 +94,36 @@ test("MiniMax preview maps per-request effort and keeps omitted effort at the se
     await consume(model, { messages: [], reasoning });
     expect(bodies.at(-1)).toMatchObject({ reasoning: { effort: expected } });
   }
-  const legacy = createMiniMaxM3Model({ env: {}, apiKey: "fake-key", reasoningEffort: "max", fetch: transport((body) => bodies.push(body)) });
-  await consume(legacy, { messages: [], reasoning: "off" });
-  expect(bodies.at(-1)).toMatchObject({ reasoning: { effort: "none" } });
+  const configured = createMiniMaxM3Model({ env: {}, apiKey: "fake-key", reasoningEffort: "max", fetch: transport((body) => bodies.push(body)) });
+  await consume(configured, { messages: [], reasoning: "off" });
+  expect(bodies.at(-1)).toMatchObject({ reasoning: { effort: "low" } });
   expect(bodies.at(-1)).not.toHaveProperty("output_config");
 });
 
 test("generic Chat Completions detection agrees with the new model contracts", () => {
   expect(resolveChatCompletionsCompatibility({ provider: "xai", model: "grok-4.7" })).toMatchObject({ supportsReasoningEffort: true, reasoningEffortMap: { ultra: "xhigh" } });
-  expect(resolveChatCompletionsCompatibility({ provider: "kimi", model: "kimi-k2.7-code-highspeed" })).toMatchObject({ supportsReasoningEffort: false, reasoningParameterStyle: "moonshot-k2.7", maxTokensField: "max_completion_tokens" });
 });
 
 test("reference prices distinguish currencies and do not invent preview pricing or output limits", () => {
   expect(findKnownModel("kimi", "kimi-k3")?.cost).toMatchObject({ currency: "CNY", input: 20, cacheWrite: 20 });
-  expect(findKnownModel("minimax", "MiniMax-M3")?.cost).toMatchObject({ currency: "CNY", input: 2.1 });
   expect(findKnownModel("deepseek", "deepseek-flash")?.cost?.notes).toContain("peak");
   expect(findKnownModel("xai", "grok-4.7")?.cost?.notes).toContain("200K");
   expect(findKnownModel("minimax", "MiniMax-M3.1-Flash-Preview")).not.toHaveProperty("cost");
-  for (const [provider, model] of [["minimax", "MiniMax-M3.1-Flash-Preview"], ["kimi", "kimi-k2.7-code"], ["kimi", "kimi-k2.7-code-highspeed"], ["xai", "grok-4.7"]] as const) {
+  for (const [provider, model] of [["minimax", "MiniMax-M3.1-Flash-Preview"], ["xai", "grok-4.7"]] as const) {
     expect(findKnownModel(provider, model)).not.toHaveProperty("maxOutputTokens");
+  }
+});
+
+test("retired model IDs cannot re-enter through fuzzy matching or custom provider settings", () => {
+  const retired: [BuiltinProviderId, string][] = [
+    ["anthropic", "claude-haiku-4-5-20251001"], ["kimi", "kimi-k2.7-code-highspeed"],
+    ["minimax", "MiniMax-M3"], ["xai", "grok-4.6"], ["openai", "gpt-5.6"],
+    ["codex-api", "gpt-5.6-sol"], ["openai-codex", "gpt-5.6-terra"],
+  ];
+  for (const [provider, model] of retired) {
+    expect(resolveModelSelectionPattern(model, listKnownModels(), { defaultProvider: provider, allowCustomModel: true })).toEqual({});
+    expect(() => createRegisteredProviderModel(provider, resolveProviderModelOptions(provider, {
+      env: {}, model, ...(provider === "openai-codex" ? {} : { apiKey: "test", baseUrl: "https://gateway.test/v1" }),
+    }))).toThrow("Unsupported");
   }
 });

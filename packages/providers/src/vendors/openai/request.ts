@@ -67,9 +67,7 @@ export function buildCodexResponsesRequestBody(
   includeMaxOutputTokens: boolean,
   requireAssistantPhase = true,
 ): Record<string, unknown> {
-  const model = options.model === "gpt-5.6"
-    ? canonicalizeOpenAICodexModel(options.model)
-    : options.model;
+  const model = options.model;
   const messages = prependContextualUserMessage(
     transformModelMessages(input.messages, { normalizeToolCallId: normalizeResponsesId }),
     input.contextualUser,
@@ -127,8 +125,7 @@ export function clampOpenAICodexReasoningEffort(
   model: string,
   effort: ReasoningLevel,
 ): OpenAICodexReasoningEffort {
-  const canonicalModel = model === "gpt-5.6" ? canonicalizeOpenAICodexModel(model) : model;
-  const clamped = clampModelReasoningLevel(canonicalModel, effort === "minimal" ? "low" : effort);
+  const clamped = clampModelReasoningLevel(model, effort === "minimal" ? "low" : effort);
   if (clamped === "off") return "none";
   if (clamped === "minimal") return "low";
   if (clamped === "ultra") return "max";

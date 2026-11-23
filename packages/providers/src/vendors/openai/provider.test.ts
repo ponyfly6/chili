@@ -20,7 +20,7 @@ test("official OpenAI uses its own environment and defaults independently of Cod
   const model = createOpenAIModel({
     env: {
       OPENAI_API_KEY: "official-key",
-      OPENAI_MODEL: "gpt-5.6-luna",
+      OPENAI_MODEL: "gpt-6-luna",
       CODEX_API_KEY: "other-key",
       CODEX_API_MODEL: "gpt-6-astra",
       CODEX_API_BASE_URL: "https://other.test/v1",
@@ -28,10 +28,9 @@ test("official OpenAI uses its own environment and defaults independently of Cod
     },
   });
   expect(model.provider).toBe("openai");
-  expect(model.model).toBe("gpt-5.6-luna");
+  expect(model.model).toBe("gpt-6-luna");
   expect(createOpenAIModel({ env: {}, apiKey: "test-key" }).model).toBe(modelId);
-  expect(createOpenAIProvider({ env: {}, model: "gpt-5.6" }).models().find((model) => model.default)?.model)
-    .toBe("gpt-5.6-sol");
+  expect(() => createOpenAIProvider({ env: {}, model: "gpt-5.6" })).toThrow("Unsupported OpenAI model");
 });
 
 test("official OpenAI resolves endpoint variants and per-request selection", () => {
@@ -40,11 +39,11 @@ test("official OpenAI resolves endpoint variants and per-request selection", () 
   expect(resolveOpenAIResponsesUrl("https://proxy.test/v1/responses")).toBe("https://proxy.test/v1/responses");
   expect(resolveOpenAIStreamRequestOptions({
     messages: [],
-    model: "openai/gpt-5.6-luna:high",
+    model: "openai/gpt-6-luna:high",
     reasoning: "low",
     metadata: { sessionId: "official-session" },
   }, { model: modelId, maxTokens: 432 })).toMatchObject({
-    model: "gpt-5.6-luna",
+    model: "gpt-6-luna",
     reasoningEffort: "low",
     maxTokens: 432,
     sessionId: "official-session",
@@ -89,7 +88,7 @@ test("official OpenAI explicit options override only its own environment", async
     },
     apiKey: "explicit-key",
     baseUrl: "https://explicit.test/v1",
-    model: "gpt-5.6-luna",
+    model: "gpt-6-luna",
     fetch: (async (input, init) => {
       url = String(input);
       headers = new Headers(init?.headers);
@@ -100,7 +99,7 @@ test("official OpenAI explicit options override only its own environment", async
   await collect(model.stream({ messages: [] }));
   expect(url).toBe("https://explicit.test/v1/responses");
   expect(headers.get("authorization")).toBe("Bearer explicit-key");
-  expect(body.model).toBe("gpt-5.6-luna");
+  expect(body.model).toBe("gpt-6-luna");
 });
 
 test("official OpenAI tolerates missing assistant phase and preserves supplied phase", async () => {

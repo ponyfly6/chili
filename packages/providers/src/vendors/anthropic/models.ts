@@ -5,7 +5,6 @@ export const ANTHROPIC_BASE_URL = "https://api.anthropic.com";
 export const ANTHROPIC_OPUS_55_MODEL = "claude-opus-5-5";
 export const ANTHROPIC_SONNET_55_MODEL = "claude-sonnet-5-5";
 export const ANTHROPIC_FABLE_51_MODEL = "claude-fable-5-1";
-export const ANTHROPIC_HAIKU_45_MODEL = "claude-haiku-4-5-20251001";
 
 const shared = {
   provider: ANTHROPIC_PROVIDER_ID,
@@ -42,13 +41,5 @@ export const ANTHROPIC_MODELS: readonly ModelDescriptor[] = [
     ...shared, model: ANTHROPIC_FABLE_51_MODEL, displayName: "Claude Fable 5.1",
     cost: { currency: "USD", input: 10, output: 50, cacheRead: 0.25, cacheWrite: 12.5,
       notes: "Standard Claude API; cacheWrite is 5-minute TTL (1-hour: $20/MTok)." },
-  },
-  {
-    ...shared, model: ANTHROPIC_HAIKU_45_MODEL, displayName: "Claude Haiku 4.5",
-    contextWindowTokens: 200_000, maxOutputTokens: 64_000,
-    reasoningLevels: ["off", "low", "medium", "high"],
-    compatibility: { messages: { supportsBudgetThinking: true, supportsThinkingReplay: true } },
-    cost: { currency: "USD", input: 1, output: 5, cacheRead: 0.1, cacheWrite: 1.25,
-      notes: "Standard Claude API; cacheWrite is 5-minute TTL (1-hour: $2/MTok)." },
   },
 ];

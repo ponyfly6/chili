@@ -1,11 +1,7 @@
 # MiniMax
 
 This directory owns `minimax`, model metadata, environment settings and request
-construction. Both catalog models use the shared **Responses** transport.
-
-Default model: `MiniMax-M3`. Chili explicitly sends `reasoning.effort: high` to
-keep thinking enabled; `off` maps to `none`. For M3, non-`none` effort enables
-thinking without tuning depth. `MiniMax-M3.1-Flash-Preview` is an M Plan selection
+construction. The default model, `MiniMax-M3.1-Flash-Preview`, uses the shared Responses transport
 with always-on reasoning and low/medium/high/xhigh/max effort. Omitting effort
 keeps its server default of max. Unverified preview prices/output caps remain
 unspecified.

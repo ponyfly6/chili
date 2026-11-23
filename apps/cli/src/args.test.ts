@@ -52,10 +52,10 @@ test("parses xAI and Grok as CLI models", () => {
     model: "grok",
     prompt: "hello",
   });
-  expect(parseArgs(["--provider", "xai", "--model", "grok-4.6", "hello"])).toMatchObject({
+  expect(parseArgs(["--provider", "xai", "--model", "grok-4.7", "hello"])).toMatchObject({
     command: "run",
     provider: "xai",
-    model: "grok-4.6",
+    model: "grok-4.7",
     prompt: "hello",
   });
 });
@@ -79,10 +79,10 @@ test("parses the separate Codex API provider", () => {
     model: "codex-api",
     prompt: "hello",
   });
-  expect(parseArgs(["--provider", "codex-api", "--model", "gpt-5.6-sol", "hello"])).toMatchObject({
+  expect(parseArgs(["--provider", "codex-api", "--model", "gpt-6-sol", "hello"])).toMatchObject({
     command: "run",
     provider: "codex-api",
-    model: "gpt-5.6-sol",
+    model: "gpt-6-sol",
     prompt: "hello",
   });
 });
@@ -109,33 +109,33 @@ test("CLI help exposes the registered vendors and their selection aliases", () =
 });
 
 test("parses provider and concrete model references", () => {
-  expect(parseArgs(["--provider", "openai-codex", "--model", "gpt-5.6", "hello"])).toMatchObject({
+  expect(parseArgs(["--provider", "openai-codex", "--model", "gpt-6-sol", "hello"])).toMatchObject({
     command: "run",
     provider: "openai-codex",
-    model: "gpt-5.6",
+    model: "gpt-6-sol",
     prompt: "hello",
   });
-  expect(parseArgs(["--model", "openai-codex/gpt-5.6-terra", "hello"])).toMatchObject({
+  expect(parseArgs(["--model", "openai-codex/gpt-6-astra", "hello"])).toMatchObject({
     command: "run",
-    model: "openai-codex/gpt-5.6-terra",
+    model: "openai-codex/gpt-6-astra",
     prompt: "hello",
   });
-  expect(parseArgs(["--model", "codex-api/gpt-5.6-terra", "hello"])).toMatchObject({
+  expect(parseArgs(["--model", "codex-api/gpt-6-astra", "hello"])).toMatchObject({
     command: "run",
-    model: "codex-api/gpt-5.6-terra",
+    model: "codex-api/gpt-6-astra",
     prompt: "hello",
   });
-  expect(parseArgs(["--model", "gpt-5.6", "hello"])).toMatchObject({
+  expect(parseArgs(["--model", "gpt-6-sol", "hello"])).toMatchObject({
     command: "run",
-    model: "gpt-5.6",
+    model: "gpt-6-sol",
     prompt: "hello",
   });
 });
 
 test("parses thinking and reasoning levels", () => {
-  expect(parseArgs(["--model", "gpt-5.6-luna:high", "hello"])).toMatchObject({
+  expect(parseArgs(["--model", "gpt-6-luna:high", "hello"])).toMatchObject({
     command: "run",
-    model: "gpt-5.6-luna",
+    model: "gpt-6-luna",
     reasoningLevel: "high",
     prompt: "hello",
   });
@@ -144,9 +144,9 @@ test("parses thinking and reasoning levels", () => {
     reasoningLevel: "xhigh",
     prompt: "hello",
   });
-  expect(parseArgs(["--model", "gpt-5.6-sol:max", "hello"])).toMatchObject({
+  expect(parseArgs(["--model", "gpt-6-sol:max", "hello"])).toMatchObject({
     command: "run",
-    model: "gpt-5.6-sol",
+    model: "gpt-6-sol",
     reasoningLevel: "max",
     prompt: "hello",
   });

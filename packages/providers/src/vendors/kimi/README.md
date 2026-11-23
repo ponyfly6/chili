@@ -5,8 +5,7 @@ and request policy. Shared protocol code handles streaming, cancellation, errors
 and connection-scoped reasoning replay.
 
 Default: `kimi-k3`, using `/v1/responses`. The official Responses API currently
-supports only K3. `kimi-k2.7-code` and `kimi-k2.7-code-highspeed` retain Chat
-Completions; no Responses support is inferred for them or custom model names.
+supports only K3. Custom model names use Chat Completions.
 The class name `KimiOpenAIProvider` remains for source compatibility.
 
 K3 sends `max_output_tokens` (default 131072, documented maximum 1048576) and
@@ -33,9 +32,7 @@ manages history locally; it does not use `previous_response_id` or remote storag
 Only Chili's function tools are exposed, not Kimi's server-side search or custom
 apply-patch tool formats.
 
-K2.7 Code always preserves thinking (`keep: "all"`) and accepts no configurable
-effort. It uses `max_completion_tokens`; the precise maximum output limit remains
-unspecified. Unknown model names use conservative text-only Chat defaults with
+Unknown model names use conservative text-only Chat defaults with
 8192 requested output tokens, rather than inheriting K3 limits and reasoning
 parameters. Explicit custom capabilities/Chat compatibility remain possible.
 

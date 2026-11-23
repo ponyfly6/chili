@@ -174,10 +174,10 @@ MiniMax 配置优先使用这些环境变量：
 ```bash
 MINIMAX_API_KEY=...
 MINIMAX_BASE_URL=https://api.minimax.cn/v1
-MINIMAX_MODEL=MiniMax-M3
+MINIMAX_MODEL=MiniMax-M3.1-Flash-Preview
 ```
 
-MiniMax 只读取 `MINIMAX_*`；曾使用 `ANTHROPIC_*` 配置 MiniMax 的用户需要迁移变量名，`ANTHROPIC_*` 现在专用于 Anthropic。默认使用 `MiniMax-M3`：1M context、524,288 最大输出；CLI 默认申请 131,072 输出 token。默认通过 Responses 接入，`--thinking off|high` 对应 `reasoning.effort=none|high`，`--service-tier fast` 对应 priority tier。另可选择 `MiniMax-M3.1-Flash-Preview`（仅限 M Plan／MiniMax Code），支持 `low|medium|high|xhigh|max` 推理强度，不能关闭思考；它不会替换 M3 默认值。
+MiniMax 只读取 `MINIMAX_*`；曾使用 `ANTHROPIC_*` 配置 MiniMax 的用户需要迁移变量名，`ANTHROPIC_*` 现在专用于 Anthropic。默认通过 Responses 接入 `MiniMax-M3.1-Flash-Preview`（M Plan／MiniMax Code），支持图片、1M 上下文和 `low|medium|high|xhigh|max` 推理强度。
 
 DeepSeek V4 默认使用 Responses 接入：
 
@@ -209,7 +209,7 @@ MOONSHOT_BASE_URL=https://api.moonshot.cn/v1
 MOONSHOT_MODEL=kimi-k3
 ```
 
-也兼容 `KIMI_API_KEY`、`KIMI_BASE_URL`、`KIMI_MODEL` 命名。K3 为固定 thinking 模型，支持 `low|high|max` effort，1,048,576 context；CLI 使用 `max_output_tokens=131072` 作为请求默认值。目录还提供 `kimi-k2.7-code` 和 `kimi-k2.7-code-highspeed`：262,144 context、支持图片，始终思考并保留历史推理，无可调 effort；这两个模型继续使用 Chat Completions。
+也兼容 `KIMI_API_KEY`、`KIMI_BASE_URL`、`KIMI_MODEL` 命名。K3 为固定 thinking 模型，支持 `low|high|max` effort，1,048,576 context；CLI 使用 `max_output_tokens=131072` 作为请求默认值。
 
 Z.ai 默认使用最新 `glm-5.3`：
 
@@ -237,7 +237,7 @@ XAI_BASE_URL=https://api.x.ai/v1
 XAI_MODEL=grok-4.7
 ```
 
-`grok`、`xai` 和 `x.ai` 都可作为 provider alias。Grok 4.7 支持 text/image、500k context 与 `low|medium|high|xhigh` reasoning；reasoning 不能关闭。Responses 未显式设置时使用 128,000 的可见输出默认值（不含思考和工具调用），仍可显式选择 Grok 4.6。
+`grok`、`xai` 和 `x.ai` 都可作为 provider alias。Grok 4.7 支持 text/image、500k context 与 `low|medium|high|xhigh` reasoning；reasoning 不能关闭。Responses 未显式设置时使用 128,000 的可见输出默认值（不含思考和工具调用）。
 
 新增接入也可直接通过 provider 选择：
 
@@ -255,7 +255,7 @@ XAI_MODEL=grok-4.7
 默认只声明文本能力、使用保守输出额度，不自动猜测底层模型的思考和图片能力。
 高级用法见对应厂商文档。模型目录中的“已配置”表示存在凭据，不等于已核验套餐权限。
 
-支持的厂商和模型默认优先使用 Responses：OpenAI 三种连接、MiniMax、DeepSeek 已知模型、Kimi K3、阿里和豆包目录模型、xAI。Anthropic 使用原生 Messages；Kimi K2.7，以及未确认支持 Responses 的 DeepSeek／Kimi 自定义模型，保留 Chat Completions。智谱／Z.ai 可通过各自官方 `/api/v1` 地址或完整 `/responses` 地址显式启用 Responses，使用前请核对账号及套餐限制，详见厂商文档。请求失败不会自动切换协议重试。
+支持的厂商和模型默认优先使用 Responses：OpenAI 三种连接、MiniMax、DeepSeek 已知模型、Kimi K3、阿里和豆包目录模型、xAI。Anthropic 使用原生 Messages；未确认支持 Responses 的 DeepSeek／Kimi 自定义模型，保留 Chat Completions。智谱／Z.ai 可通过各自官方 `/api/v1` 地址或完整 `/responses` 地址显式启用 Responses，使用前请核对账号及套餐限制，详见厂商文档。请求失败不会自动切换协议重试。
 
 MiniMax 的旧 `MINIMAX_ANTHROPIC_BASE_URL` 需要改为 `MINIMAX_BASE_URL`，国内地址改为 `https://api.minimax.cn/v1`（国际账号使用 `https://api.minimax.io/v1`）；不保留旧变量回退。
 
@@ -296,7 +296,7 @@ bun run tui
 bun run chili -- --model openai-codex/gpt-6.1-sol "总结这个仓库"
 ```
 
-ChatGPT 与 Codex API 的默认模型为 `gpt-6.1-sol`，目录还提供 `gpt-6-astra`、`gpt-6-luna`、`gpt-6-sol`，并保留 `gpt-5.6-sol`、`gpt-5.6-terra`、`gpt-5.6-luna`。官方 alias `gpt-5.6` 仍规范化为 `gpt-5.6-sol`，不会随默认模型改变。以上模型均为 1,050,000 context、128,000 最大输出。
+ChatGPT 与 Codex API 的默认模型为 `gpt-6.1-sol`，目录还提供 `gpt-6-astra`、`gpt-6-luna`、`gpt-6-sol`。以上模型均为 1,050,000 context、128,000 最大输出。
 
 GPT-6.1 Sol 和 GPT-6 Astra 的推理档位从 `low` 开始，旧配置中的 `off` / `minimal` 会转换为 `low`；GPT-6 Sol 和 GPT-6 Luna 支持 `off`（发送 `reasoning.effort=none`）。Luna 最高支持 `max`，其余型号保留 Chili 的 `ultra` 选项（请求转换为 `max`）。GPT-6 开启推理时不发送 `temperature`。实际模型访问权限取决于 ChatGPT 账号或 API 服务商。型号与参数核对于 2026-10-01，参见 [OpenAI 模型说明](https://learn.chatgpt.com/docs/models)和 [GPT-6 接入指南](https://developers.openai.com/api/docs/guides/latest-model)。
 
@@ -367,7 +367,7 @@ bun run scripts/probe-minimax.ts --mock
 
 `bun run test:index` 会输出当前 smoke 脚本和按 workspace 分组的 `*.test.ts` 清单，便于后续 worker 快速选择验证范围。
 
-配置好 `MINIMAX_API_KEY` 和所属地区的 `MINIMAX_BASE_URL` 后，可以运行 `bun run probe:minimax` 验证 `MiniMax-M3` 的 Responses 接入。探针关闭推理并限制输出预算；加上 `--mock` 可在本地验证请求和流式响应。
+配置好 `MINIMAX_API_KEY` 和所属地区的 `MINIMAX_BASE_URL` 后，可以运行 `bun run probe:minimax` 验证 `MiniMax-M3.1-Flash-Preview` 的 Responses 接入。探针使用最低推理强度并限制输出预算；加上 `--mock` 可在本地验证请求和流式响应。
 
 Prompt、memory/project context 和 skills 的维护说明见 [docs/prompt-skills.md](docs/prompt-skills.md)。
 

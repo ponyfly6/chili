@@ -411,7 +411,7 @@ test("partial-stream recovery can compact durable history before continuing", as
 test("a truncated Responses SSE stream recovers through the real provider adapter", async () => {
   let requests = 0;
   const provider = new CodexApiResponsesModel({
-    model: "gpt-5.6-sol", apiKey: "test-key", baseUrl: "https://gateway.test/v1", env: {},
+    model: "gpt-6-sol", apiKey: "test-key", baseUrl: "https://gateway.test/v1", env: {},
     backpressureCoordinator: new ProviderBackpressureCoordinator(),
     fetch: (async (_url, init) => {
       requests++;

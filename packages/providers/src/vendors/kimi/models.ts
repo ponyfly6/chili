@@ -2,8 +2,6 @@ import type { ModelDescriptor } from "../../types.js";
 
 export const KIMI_PROVIDER_ID = "kimi";
 export const KIMI_K3_MODEL = "kimi-k3";
-export const KIMI_K27_CODE_MODEL = "kimi-k2.7-code";
-export const KIMI_K27_CODE_HIGHSPEED_MODEL = "kimi-k2.7-code-highspeed";
 export const KIMI_OPENAI_BASE_URL = "https://api.moonshot.cn/v1";
 
 export const KIMI_MODELS = [
@@ -43,30 +41,4 @@ export const KIMI_MODELS = [
       },
     },
   },
-  ...[KIMI_K27_CODE_MODEL, KIMI_K27_CODE_HIGHSPEED_MODEL].map((model): ModelDescriptor => ({
-    provider: KIMI_PROVIDER_ID,
-    model,
-    displayName: model === KIMI_K27_CODE_MODEL ? "Kimi K2.7 Code" : "Kimi K2.7 Code Highspeed",
-    apiFamily: "openai-completions",
-    baseUrl: KIMI_OPENAI_BASE_URL,
-    inputCapabilities: ["text", "image"],
-    contextWindowTokens: 262144,
-    reasoningLevels: ["high"],
-    cost: model === KIMI_K27_CODE_MODEL
-      ? { input: 6.5, output: 27, cacheRead: 1.3, cacheWrite: 0, currency: "CNY", notes: "Moonshot CN; no separate cache-write rate listed for K2.7." }
-      : { input: 13, output: 54, cacheRead: 2.6, cacheWrite: 0, currency: "CNY", notes: "Moonshot CN; no separate cache-write rate listed for K2.7." },
-    capabilities: { streaming: true, reasoning: true, toolCalls: true, toolCallDeltas: true, usage: true, responseId: true },
-    compatibility: {
-      chatCompletions: {
-        supportsStore: false,
-        supportsDeveloperRole: false,
-        supportsReasoningEffort: false,
-        supportsUsageInStreaming: true,
-        maxTokensField: "max_completion_tokens",
-        requiresReasoningContentOnAssistantMessages: true,
-        reasoningParameterStyle: "moonshot-k2.7",
-        toolCallDeltaMode: "standard",
-      },
-    },
-  })),
 ] satisfies readonly ModelDescriptor[];

@@ -3,7 +3,7 @@ import type { Message, MessageId, PartId, SessionId, TimestampMs } from "@chili/
 import { buildAnthropicRequestBody } from "../../protocols/messages.js";
 import type { ModelStreamEvent } from "../../types.js";
 import { createAnthropicProvider, createAnthropicRouter } from "./provider.js";
-import { ANTHROPIC_HAIKU_45_MODEL, ANTHROPIC_MODELS, ANTHROPIC_OPUS_55_MODEL, ANTHROPIC_SONNET_55_MODEL } from "./models.js";
+import { ANTHROPIC_MODELS, ANTHROPIC_OPUS_55_MODEL, ANTHROPIC_SONNET_55_MODEL } from "./models.js";
 
 function requestCapture(response = jsonResponse()) {
   const requests: { url: string; headers: Headers; body: Record<string, unknown> }[] = [];
@@ -77,20 +77,6 @@ test("Claude catalog has independent caps and clamps unavailable off to low for 
   await collect(createAnthropicRouter({ apiKey: "test", model: ANTHROPIC_SONNET_55_MODEL, ...capture }).stream({ messages: [], reasoning: "off" }));
   expect(capture.requests[0]?.body.thinking).toEqual({ type: "adaptive", block_binding: { prefix_mismatch_behavior: "drop_block" } });
   expect(capture.requests[0]?.body.output_config).toEqual({ effort: "low" });
-});
-
-test("Haiku uses bounded manual thinking and never sends adaptive effort or binding controls", async () => {
-  const capture = requestCapture();
-  await collect(createAnthropicRouter({ apiKey: "test", model: ANTHROPIC_HAIKU_45_MODEL, temperature: 0.3, ...capture }).stream({ messages: [], reasoning: "high", maxTokens: 128_000 }));
-  expect(capture.requests[0]?.body).toMatchObject({ max_tokens: 64_000, temperature: 1, thinking: { type: "enabled", budget_tokens: 16384 } });
-  expect(capture.requests[0]?.body).not.toHaveProperty("output_config");
-  expect(capture.requests[0]?.headers.has("anthropic-beta")).toBe(false);
-  const disabled = requestCapture();
-  await collect(createAnthropicRouter({ apiKey: "test", model: ANTHROPIC_HAIKU_45_MODEL, ...disabled }).stream({ messages: [], reasoning: "off" }));
-  expect(disabled.requests[0]?.body.thinking).toEqual({ type: "disabled" });
-  const bounded = requestCapture();
-  await collect(createAnthropicRouter({ apiKey: "test", model: ANTHROPIC_HAIKU_45_MODEL, maxTokens: 1200, ...bounded }).stream({ messages: [] }));
-  expect(bounded.requests[0]?.body.thinking).toEqual({ type: "enabled", budget_tokens: 1199 });
 });
 
 test("unknown model IDs do not inherit guessed Claude limits or adaptive thinking", async () => {

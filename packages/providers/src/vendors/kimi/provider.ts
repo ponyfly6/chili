@@ -1,3 +1,4 @@
+import { requireActiveModel } from "@chili/protocol";
 import { KIMI_DEFINITION, KIMI_ENVIRONMENT } from "./config.js";
 import type { ChiliModel, ChiliModelProvider, ModelDescriptor, ModelInputCapability, ReasoningLevel } from "../../types.js";
 import { type EnvironmentSource, readEnvironmentSpec } from "../../env.js";
@@ -13,7 +14,7 @@ import type { ProviderBackpressureCoordinator } from "../../runtime/backpressure
 import { buildKimiResponsesRequestBody, resolveKimiResponsesRequestOptions, resolveKimiResponsesUrl } from "./request.js";
 import { OpenAICompletionsModel, type OpenAICompletionsModelOptions } from "../../protocols/chat-completions.js";
 
-export { KIMI_K3_MODEL, KIMI_K27_CODE_MODEL, KIMI_K27_CODE_HIGHSPEED_MODEL, KIMI_OPENAI_BASE_URL, KIMI_PROVIDER_ID } from "./models.js";
+export { KIMI_K3_MODEL, KIMI_OPENAI_BASE_URL, KIMI_PROVIDER_ID } from "./models.js";
 
 export interface KimiModelOptions {
   apiKey?: string;
@@ -69,7 +70,7 @@ export class KimiOpenAIProvider implements ChiliModelProvider {
 
   private defaultModel(): string {
     const env = readEnvironmentSpec(KIMI_ENVIRONMENT, this.options.env);
-    return this.options.model ?? env.model ?? KIMI_K3_MODEL;
+    return requireActiveModel(KIMI_PROVIDER_ID, this.options.model ?? env.model ?? KIMI_K3_MODEL);
   }
 
   private defaultBaseUrl(): string {
@@ -103,7 +104,7 @@ export function createMoonshotRouter(options: KimiModelOptions = {}): ChiliModel
 
 export function createKimiModel(options: KimiModelOptions = {}): ChiliModel {
   const env = readEnvironmentSpec(KIMI_ENVIRONMENT, options.env);
-  const model = options.model ?? env.model ?? KIMI_K3_MODEL;
+  const model = requireActiveModel(KIMI_PROVIDER_ID, options.model ?? env.model ?? KIMI_K3_MODEL);
   const apiKey = (options.apiKey ?? env.apiKey ?? "").trim();
   if (!apiKey) {
     throw new Error("Kimi provider requires MOONSHOT_API_KEY or KIMI_API_KEY");

@@ -13,22 +13,22 @@ import {
 
 test("model search ranks relevant results and keeps ChatGPT and Api variants together", () => {
   const candidates = [
-    { provider: "codex-api", providerDisplayName: "Api", model: "gpt-5.6-luna" },
-    { provider: "openai-codex", providerDisplayName: "ChatGPT", model: "gpt-5.6-luna" },
-    { provider: "codex-api", providerDisplayName: "Api", model: "gpt-5.6-sol", default: true },
-    { provider: "openai-codex", providerDisplayName: "ChatGPT", model: "gpt-5.6-sol", default: true },
+    { provider: "codex-api", providerDisplayName: "Api", model: "gpt-6-luna" },
+    { provider: "openai-codex", providerDisplayName: "ChatGPT", model: "gpt-6-luna" },
+    { provider: "codex-api", providerDisplayName: "Api", model: "gpt-6-sol", default: true },
+    { provider: "openai-codex", providerDisplayName: "ChatGPT", model: "gpt-6-sol", default: true },
   ];
-  const current = { provider: "openai-codex", model: "gpt-5.6-sol" };
+  const current = { provider: "openai-codex", model: "gpt-6-sol" };
 
-  expect(filterModelCandidates(candidates, "5.6", current).map(({ provider, model }) => `${model}:${provider}`)).toEqual([
-    "gpt-5.6-sol:openai-codex",
-    "gpt-5.6-sol:codex-api",
-    "gpt-5.6-luna:openai-codex",
-    "gpt-5.6-luna:codex-api",
+  expect(filterModelCandidates(candidates, "gpt-6", current).map(({ provider, model }) => `${model}:${provider}`)).toEqual([
+    "gpt-6-sol:openai-codex",
+    "gpt-6-sol:codex-api",
+    "gpt-6-luna:openai-codex",
+    "gpt-6-luna:codex-api",
   ]);
   expect(filterModelCandidates(candidates, "luna", current).map(({ model }) => model)).toEqual([
-    "gpt-5.6-luna",
-    "gpt-5.6-luna",
+    "gpt-6-luna",
+    "gpt-6-luna",
   ]);
   expect(filterModelCandidates(candidates, "chatgpt", current).every(({ provider }) => provider === "openai-codex")).toBe(true);
   expect(filterModelCandidates(candidates, "api", current).every(({ provider }) => provider === "codex-api")).toBe(true);
@@ -54,19 +54,19 @@ test("model ordering keeps same-name providers adjacent when their default flags
   ]);
 
   expect(filterModelCandidates([
-    { provider: "codex-api", model: "gpt-5.6-sol", default: true },
-    { provider: "openai-codex", model: "gpt-5.6-sol" },
-  ], "", { provider: "openai-codex", model: "gpt-5.6-sol" })[0]?.provider).toBe("openai-codex");
+    { provider: "codex-api", model: "gpt-6-sol", default: true },
+    { provider: "openai-codex", model: "gpt-6-sol" },
+  ], "", { provider: "openai-codex", model: "gpt-6-sol" })[0]?.provider).toBe("openai-codex");
 });
 
 test("built-in model capabilities distinguish reasoning output from configurable controls", () => {
   const candidates = defaultModelCandidates();
-  const minimax = { provider: "minimax", model: "MiniMax-M3" };
-  const codex = { provider: "openai-codex", model: "gpt-5.6-sol" };
-  const grok = { provider: "xai", model: "grok-4.6" };
+  const minimax = { provider: "minimax", model: "MiniMax-M3.1-Flash-Preview" };
+  const codex = { provider: "openai-codex", model: "gpt-6-sol" };
+  const grok = { provider: "xai", model: "grok-4.7" };
 
   expect(modelSupportsReasoning(minimax, candidates)).toBe(true);
-  expect(modelSupportsServiceTier(minimax, candidates)).toBe(true);
+  expect(modelSupportsServiceTier(minimax, candidates)).toBe(false);
   expect(modelSupportsReasoning(codex, candidates)).toBe(true);
   expect(modelSupportsServiceTier(codex, candidates)).toBe(true);
   expect(modelSupportsReasoning(grok, candidates)).toBe(true);
@@ -81,27 +81,13 @@ test("built-in picker exposes only current model generations", () => {
     .filter(({ provider }) => provider === "openai-codex" || provider === "codex-api")
     .map(({ model }) => model);
 
-  expect(openAIModels).toEqual([
-    "gpt-6.1-sol",
-    "gpt-5.6-luna",
-    "gpt-5.6-sol",
-    "gpt-5.6-terra",
-    "gpt-6-astra",
-    "gpt-6-luna",
-    "gpt-6-sol",
-    "gpt-6.1-sol",
-    "gpt-5.6-luna",
-    "gpt-5.6-sol",
-    "gpt-5.6-terra",
-    "gpt-6-astra",
-    "gpt-6-luna",
-    "gpt-6-sol",
-  ]);
-  expect(models).toContain("minimax/MiniMax-M3");
+  expect(openAIModels).toEqual(["gpt-6.1-sol", "gpt-6-astra", "gpt-6-luna", "gpt-6-sol",
+    "gpt-6.1-sol", "gpt-6-astra", "gpt-6-luna", "gpt-6-sol"]);
+  expect(models).toContain("minimax/MiniMax-M3.1-Flash-Preview");
   expect(models).toContain("kimi/kimi-k3");
   expect(models).toContain("zai/glm-5.3");
-  expect(models).toContain("xai/grok-4.6");
   expect(models).toContain("xai/grok-4.7");
+  expect(models).not.toContain("xai/grok-4.6");
   expect(models.some((entry) => entry.includes("gpt-5.5"))).toBe(false);
   expect(models).not.toContain("minimax/MiniMax-M2.7");
   expect(models).not.toContain("minimax/MiniMax-M3[1m]");
@@ -109,25 +95,12 @@ test("built-in picker exposes only current model generations", () => {
   expect(models).not.toContain("zai/glm-5.2");
 });
 
-test("model references canonicalize the official GPT alias", () => {
+test("retired GPT references cannot select a model", () => {
   const candidates = defaultModelCandidates();
-
-  expect(findExactModelSelection("codex/gpt-5.6", candidates)).toEqual({
-    provider: "openai-codex",
-    model: "gpt-5.6-sol",
-  });
-  expect(findExactModelSelection("codex-api/gpt-5.6", candidates)).toEqual({
-    provider: "codex-api",
-    model: "gpt-5.6-sol",
-  });
-  expect(findExactModelSelection("openai/gpt-5.6", candidates)).toEqual({
-    provider: "openai",
-    model: "gpt-5.6-sol",
-  });
-  expect(parseModelCommand("codex/gpt-5.6:high", candidates)).toEqual({
-    selection: { provider: "openai-codex", model: "gpt-5.6-sol" },
-    reasoningLevel: "high",
-  });
+  for (const provider of ["codex", "codex-api", "openai"]) {
+    expect(findExactModelSelection(`${provider}/gpt-5.6`, candidates)).toBeUndefined();
+    expect(parseModelCommand(`${provider}/gpt-5.6:high`, candidates).selection).toBeUndefined();
+  }
 });
 
 test("Grok aliases select xAI and expose image and reasoning controls", () => {
@@ -137,13 +110,13 @@ test("Grok aliases select xAI and expose image and reasoning controls", () => {
   expect(parseModelCommand("grok", candidates)).toEqual({
     selection: { provider: "xai", model: "grok-4.7" },
   });
-  expect(findExactModelSelection("grok/grok-4.6", candidates)).toEqual({
+  expect(findExactModelSelection("grok/grok-4.7", candidates)).toEqual({
     provider: "xai",
-    model: "grok-4.6",
+    model: "grok-4.7",
   });
-  expect(findExactModelSelection("x.ai/grok-4.6", candidates)).toEqual({
+  expect(findExactModelSelection("x.ai/grok-4.7", candidates)).toEqual({
     provider: "xai",
-    model: "grok-4.6",
+    model: "grok-4.7",
   });
   expect(grok?.inputCapabilities).toEqual(["text", "image"]);
   expect(grok?.reasoningLevels).toEqual(["low", "medium", "high", "xhigh"]);

@@ -1,3 +1,4 @@
+import { isRetiredModel, requireActiveModel } from "@chili/protocol";
 import type {
   RuntimeEvent,
   DelegationPolicy,
@@ -716,6 +717,7 @@ export class RuntimeService {
     return this.withMutationAdmission(async () => {
       await this.assertSessionTurnAllowed(input.sessionId);
       const modelSelection = normalizeModelSelection(input.modelSelection);
+      requireActiveModel(modelSelection.provider, modelSelection.model);
       const state = await this.resolveSessionModelState(input.sessionId);
       const previousReasoningLevel = state.reasoningLevel;
       state.modelSelection = modelSelection;
@@ -1698,6 +1700,7 @@ export class RuntimeService {
   private async resolvePromptModelState(input: SubmitPromptInput): Promise<RuntimeSessionModelState> {
     const state = await this.resolveSessionModelState(input.sessionId);
     if (input.modelSelection) state.modelSelection = normalizeModelSelection(input.modelSelection);
+    if (state.modelSelection) requireActiveModel(state.modelSelection.provider, state.modelSelection.model);
     const reasoningRequested = input.reasoningLevel !== undefined;
     if (input.reasoningLevel !== undefined) {
       if (!isReasoningLevel(input.reasoningLevel)) throw new Error(`Invalid reasoning level: ${input.reasoningLevel}`);
@@ -1816,7 +1819,8 @@ export class RuntimeService {
     });
     for (const event of modelEvents) {
       if (event.type === "session.model_changed" && isModelSelectionPayload(event.payload)) {
-        state.modelSelection = normalizeModelSelection(event.payload.modelSelection);
+        const selection = normalizeModelSelection(event.payload.modelSelection);
+        if (!isRetiredModel(selection.provider, selection.model)) state.modelSelection = selection;
       }
     }
 

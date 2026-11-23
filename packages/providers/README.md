@@ -188,8 +188,7 @@ the common provider sanitization boundary.
 ## Responses routing
 
 Responses is the default for supported models: the three OpenAI connections,
-MiniMax, known DeepSeek models, Kimi K3, Alibaba Qwen, Doubao and xAI. Kimi K2.7
-continues to use Chat Completions. Unknown model behavior is vendor-specific and
+MiniMax, known DeepSeek models, Kimi K3, Alibaba Qwen, Doubao and xAI. Unknown model behavior is vendor-specific and
 conservative; see each README. Anthropic uses native Messages. Domestic 智谱 and
 international Z.ai select Responses when configured with a supported official
 `/api/v1` base or complete `/responses` URL; their default pay-as-you-go endpoints

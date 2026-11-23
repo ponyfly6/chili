@@ -1,8 +1,7 @@
+import { isRetiredModel } from "@chili/protocol";
 import type { ModelDescriptor, ModelSelection, ReasoningLevel, ThinkingLevel } from "./types.js";
 import { REASONING_LEVELS } from "./types.js";
 import {
-  CODEX_API_PROVIDER_ID,
-  canonicalizeOpenAICodexModel,
   findKnownModel,
   isOpenAICodexModel,
   OPENAI_CODEX_PROVIDER_ID,
@@ -75,10 +74,11 @@ export function resolveModelSelectionPattern(
   models: readonly ModelDescriptor[],
   options: ResolveModelSelectionPatternOptions = {},
 ): ModelSelectionPatternResult {
-  const input = pattern.trim();
-  if (!input) return {};
-  const trimmed = canonicalizeOfficialModelAlias(input, options.defaultProvider);
+  const trimmed = pattern.trim();
+  if (!trimmed) return {};
 
+  const reference = parseModelSelectionPattern(trimmed);
+  if (reference && isRetiredModel(reference.provider ?? options.defaultProvider, reference.model)) return {};
   const matched = tryMatchModel(trimmed, models, options.allowFuzzy ?? true, options.defaultProvider);
   if (matched) {
     return {
@@ -145,26 +145,11 @@ export function resolveModelSelectionPattern(
   };
 }
 
-function canonicalizeOfficialModelAlias(pattern: string, defaultProvider: string | undefined): string {
-  const match = /^(?:(openai-codex|codex-api|openai)\/)?gpt-5\.6(.*)$/i.exec(pattern);
-  if (!match) return pattern;
-  const suffix = match[2] ?? "";
-  if (suffix && !suffix.startsWith(":")) return pattern;
-
-  const explicitProvider = match[1]?.toLowerCase();
-  const provider = explicitProvider
-    ?? (defaultProvider === OPENAI_CODEX_PROVIDER_ID || defaultProvider === CODEX_API_PROVIDER_ID || defaultProvider === "openai"
-      ? defaultProvider
-      : undefined);
-  if (!provider) return pattern;
-  return `${provider}/${canonicalizeOpenAICodexModel("gpt-5.6")}${suffix}`;
-}
-
 export function getModelSelectionAvailableReasoningLevels(model: ModelDescriptor | undefined): readonly ReasoningLevel[] {
   if (model && model.capabilities?.reasoning === false) return [];
   if (model?.reasoningLevels !== undefined) return model.reasoningLevels;
   if (model && isOpenAICodexModel(model.model)) {
-    const known = findKnownModel(OPENAI_CODEX_PROVIDER_ID, canonicalizeOpenAICodexModel(model.model));
+    const known = findKnownModel(OPENAI_CODEX_PROVIDER_ID, model.model);
     if (known?.reasoningLevels) return known.reasoningLevels;
   }
   if (supportsUltraReasoning(model)) return REASONING_LEVELS;
@@ -196,15 +181,9 @@ export function supportsXHighReasoning(model: ModelDescriptor | string | undefin
   if (!modelId) return false;
   const id = modelId.toLowerCase();
   return (
-    id.includes("gpt-5.6") ||
     /^gpt-6(?:\.1)?-/.test(id) ||
-    id.includes("grok-4.6") ||
     id.includes("grok-4.7") ||
-    id.includes("minimax-m3.1-flash-preview") ||
-    id.includes("opus-4-6") ||
-    id.includes("opus-4.6") ||
-    id.includes("opus-4-7") ||
-    id.includes("opus-4.7")
+    id.includes("minimax-m3.1-flash-preview")
   );
 }
 
@@ -212,8 +191,7 @@ export function supportsMaxReasoning(model: ModelDescriptor | string | undefined
   const modelId = typeof model === "string" ? model : model?.model;
   if (!modelId) return false;
   const id = modelId.toLowerCase();
-  return id.includes("gpt-5.6")
-    || /^gpt-6(?:\.1)?-/.test(id)
+  return /^gpt-6(?:\.1)?-/.test(id)
     || id.includes("deepseek-v4-")
     || id === "deepseek-flash"
     || id.includes("minimax-m3.1-flash-preview")
@@ -225,7 +203,7 @@ export function supportsUltraReasoning(model: ModelDescriptor | string | undefin
   const modelId = typeof model === "string" ? model : model?.model;
   if (!modelId) return false;
   const id = modelId.toLowerCase();
-  return (id.includes("gpt-5.6") || /^gpt-6(?:\.1)?-/.test(id)) && !id.endsWith("-luna");
+  return /^gpt-6(?:\.1)?-/.test(id) && !id.endsWith("-luna");
 }
 
 export function formatModelSelection(selection: Pick<ModelSelection, "provider" | "model" | "reasoning">): string {

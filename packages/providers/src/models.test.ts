@@ -1,7 +1,5 @@
 import { expect, test } from "bun:test";
 import {
-  assertCodexApiModel,
-  assertOpenAICodexModel,
   canonicalizeCodexApiModel,
   canonicalizeOpenAICodexModel,
   CODEX_API_DEFAULT_MODEL,
@@ -17,20 +15,16 @@ import {
   isCodexApiModel,
   isOpenAICodexModel,
   KIMI_K3_MODEL,
-  KIMI_K27_CODE_MODEL,
-  KIMI_K27_CODE_HIGHSPEED_MODEL,
   KIMI_OPENAI_BASE_URL,
   KIMI_PROVIDER_ID,
   listKnownModels,
   MINIMAX_BASE_URL,
-  MINIMAX_M3_MODEL,
   MINIMAX_M31_FLASH_PREVIEW_MODEL,
   MINIMAX_PROVIDER_ID,
   OPENAI_CODEX_BASE_URL,
   OPENAI_CODEX_DEFAULT_MODEL,
   OPENAI_CODEX_MODELS,
   OPENAI_CODEX_PROVIDER_ID,
-  XAI_GROK_46_MODEL,
   XAI_GROK_47_MODEL,
   XAI_OPENAI_BASE_URL,
   XAI_PROVIDER_ID,
@@ -96,8 +90,8 @@ test("catalog exposes current DeepSeek Pro and Flash, retaining the legacy Flash
   expect(findKnownModel(DEEPSEEK_PROVIDER_ID, "deepseek-v3.2")).toBeUndefined();
 });
 
-test("catalog exposes Kimi K3 and K2.7 Code with image input and current token limits", () => {
-  expect(listKnownModels(KIMI_PROVIDER_ID).map((model) => model.model)).toEqual([KIMI_K3_MODEL, KIMI_K27_CODE_MODEL, KIMI_K27_CODE_HIGHSPEED_MODEL]);
+test("catalog exposes Kimi K3 with image input and current token limits", () => {
+  expect(listKnownModels(KIMI_PROVIDER_ID).map((model) => model.model)).toEqual([KIMI_K3_MODEL]);
   expect(findDefaultKnownModel(KIMI_PROVIDER_ID)).toMatchObject({
     provider: KIMI_PROVIDER_ID,
     model: KIMI_K3_MODEL,
@@ -175,21 +169,18 @@ test("catalog exposes GLM-5.3 and its Anthropic protocol alias", () => {
   expect(findKnownModel(ZAI_PROVIDER_ID, "glm-5.2[1m]")).toBeUndefined();
 });
 
-test("catalog keeps MiniMax M3 as the default alongside its plan-only preview with current reasoning, tier, and pricing metadata", () => {
-  expect(listKnownModels(MINIMAX_PROVIDER_ID).map((model) => model.model)).toEqual([MINIMAX_M3_MODEL, MINIMAX_M31_FLASH_PREVIEW_MODEL]);
+test("catalog keeps MiniMax M3.1 Flash Preview as the default", () => {
+  expect(listKnownModels(MINIMAX_PROVIDER_ID).map((model) => model.model)).toEqual([MINIMAX_M31_FLASH_PREVIEW_MODEL]);
   expect(findDefaultKnownModel(MINIMAX_PROVIDER_ID)).toMatchObject({
     provider: MINIMAX_PROVIDER_ID,
-    model: MINIMAX_M3_MODEL,
-    displayName: "MiniMax M3",
+    model: MINIMAX_M31_FLASH_PREVIEW_MODEL,
+    displayName: "MiniMax M3.1 Flash Preview (M Plan)",
     apiFamily: "openai-responses",
     baseUrl: MINIMAX_BASE_URL,
     default: true,
     inputCapabilities: ["text", "image"],
     contextWindowTokens: 1_000_000,
-    maxOutputTokens: 524_288,
-    reasoningLevels: ["off", "high"],
-    serviceTiers: ["standard", "fast"],
-    cost: { input: 2.1, output: 8.4, cacheRead: 0.42, cacheWrite: 0, currency: "CNY" },
+    reasoningLevels: ["low", "medium", "high", "xhigh", "max"],
     capabilities: FULL_CAPABILITIES,
   });
   for (const unlisted of ["MiniMax-M2.7", "MiniMax-M2.7-highspeed", "MiniMax-M3[1m]"]) {
@@ -197,8 +188,8 @@ test("catalog keeps MiniMax M3 as the default alongside its plan-only preview wi
   }
 });
 
-test("catalog defaults to xAI Grok 4.7 and retains explicit 4.6 selections with current limits, reasoning, and pricing", () => {
-  expect(listKnownModels(XAI_PROVIDER_ID).map((model) => model.model)).toEqual([XAI_GROK_47_MODEL, XAI_GROK_46_MODEL]);
+test("catalog defaults to xAI Grok 4.7 with current limits, reasoning, and pricing", () => {
+  expect(listKnownModels(XAI_PROVIDER_ID).map((model) => model.model)).toEqual([XAI_GROK_47_MODEL]);
   const grok = findDefaultKnownModel(XAI_PROVIDER_ID);
   expect(grok).toMatchObject({
     provider: XAI_PROVIDER_ID,
@@ -232,7 +223,7 @@ test("catalog defaults to xAI Grok 4.7 and retains explicit 4.6 selections with 
 });
 
 test("catalog lookups deep-clone nested compatibility maps", () => {
-  const first = findKnownModel(XAI_PROVIDER_ID, XAI_GROK_46_MODEL);
+  const first = findKnownModel(XAI_PROVIDER_ID, XAI_GROK_47_MODEL);
   const responses = first?.compatibility?.responses;
   expect(responses).toBeDefined();
   if (!responses) throw new Error("Grok descriptor is missing Responses compatibility");
@@ -240,19 +231,16 @@ test("catalog lookups deep-clone nested compatibility maps", () => {
   if (!reasoningEffortMap) throw new Error("Grok descriptor is missing its reasoning effort map");
   reasoningEffortMap.high = "mutated";
 
-  const fresh = findKnownModel(XAI_PROVIDER_ID, XAI_GROK_46_MODEL);
+  const fresh = findKnownModel(XAI_PROVIDER_ID, XAI_GROK_47_MODEL);
   expect(fresh?.compatibility?.responses?.reasoningEffortMap?.high).toBe("high");
 });
 
-test("ChatGPT and Codex API catalogs offer GPT-6 models and retain GPT-5.6 selections", () => {
+test("ChatGPT and Codex API catalogs offer GPT-6 models", () => {
   const expectedModels: Array<(typeof OPENAI_CODEX_MODELS)[number]> = [
     "gpt-6.1-sol",
     "gpt-6-astra",
     "gpt-6-luna",
     "gpt-6-sol",
-    "gpt-5.6-sol",
-    "gpt-5.6-terra",
-    "gpt-5.6-luna",
   ];
   expect([...OPENAI_CODEX_MODELS]).toEqual(expectedModels);
   expect([...CODEX_API_MODELS]).toEqual(expectedModels);
@@ -289,15 +277,6 @@ test("ChatGPT and Codex API catalogs offer GPT-6 models and retain GPT-5.6 selec
     reasoningLevels: ["off", "low", "medium", "high", "xhigh", "max", "ultra"],
     cost: { input: 2, output: 10, cacheRead: 0.2, cacheWrite: 2.5 },
   });
-  expect(findKnownModel(OPENAI_CODEX_PROVIDER_ID, "gpt-5.6-terra")).toMatchObject({
-    displayName: "GPT-5.6 Terra",
-    cost: { input: 2, output: 12, cacheRead: 0.2, cacheWrite: 2.5 },
-  });
-  expect(findKnownModel(OPENAI_CODEX_PROVIDER_ID, "gpt-5.6-luna")).toMatchObject({
-    displayName: "GPT-5.6 Luna",
-    reasoningLevels: ["off", "low", "medium", "high", "xhigh", "max"],
-    cost: { input: 0.2, output: 1.2, cacheRead: 0.02, cacheWrite: 0.25 },
-  });
   expect(findDefaultKnownModel(CODEX_API_PROVIDER_ID)).toMatchObject({
     provider: CODEX_API_PROVIDER_ID,
     model: CODEX_API_DEFAULT_MODEL,
@@ -312,20 +291,11 @@ test("ChatGPT and Codex API catalogs offer GPT-6 models and retain GPT-5.6 selec
   expect(findKnownModel(CODEX_API_PROVIDER_ID, "gpt-5.4")).toBeUndefined();
 });
 
-test("gpt-5.6 is accepted only as an alias and canonicalizes to GPT-5.6 Sol", () => {
-  expect(isOpenAICodexModel("gpt-5.6")).toBe(true);
-  expect(isCodexApiModel("gpt-5.6")).toBe(true);
-  expect(canonicalizeOpenAICodexModel("gpt-5.6")).toBe("gpt-5.6-sol");
-  expect(canonicalizeCodexApiModel("gpt-5.6")).toBe("gpt-5.6-sol");
-  expect(findKnownModel(OPENAI_CODEX_PROVIDER_ID, "gpt-5.6")).toBeUndefined();
-  expect(findKnownModel(CODEX_API_PROVIDER_ID, "gpt-5.6")).toBeUndefined();
-
-  expect(isOpenAICodexModel("gpt-5.5")).toBe(false);
-  expect(isCodexApiModel("gpt-5.5")).toBe(false);
-  expect(() => assertOpenAICodexModel("gpt-5.5")).toThrow(
-    'Unsupported OpenAI Codex model "gpt-5.5"',
-  );
-  expect(() => assertCodexApiModel("gpt-5.5")).toThrow(
-    'Unsupported Codex API model "gpt-5.5"',
-  );
+test("retired GPT IDs are rejected at both Codex provider boundaries", () => {
+  for (const id of ["gpt-5.5", "gpt-5.6", "gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna"]) {
+    expect(isOpenAICodexModel(id)).toBe(false);
+    expect(isCodexApiModel(id)).toBe(false);
+    expect(() => canonicalizeOpenAICodexModel(id)).toThrow("Unsupported OpenAI Codex model");
+    expect(() => canonicalizeCodexApiModel(id)).toThrow("Unsupported Codex API model");
+  }
 });

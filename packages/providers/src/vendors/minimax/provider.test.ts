@@ -1,12 +1,12 @@
 import { expect, test } from "bun:test";
-import { createMiniMaxM3Model, createMiniMaxProvider, resolveMiniMaxResponsesUrl, MINIMAX_M3_MODEL, MINIMAX_PROVIDER_ID } from "./provider.js";
+import { createMiniMaxM3Model, createMiniMaxProvider, resolveMiniMaxResponsesUrl, MINIMAX_PROVIDER_ID } from "./provider.js";
 import type { Message, MessageId, PartId, SessionId, TimestampMs } from "@chili/protocol";
 import { MINIMAX_BASE_URL, MINIMAX_M31_FLASH_PREVIEW_MODEL } from "./models.js";
 import type { ModelStreamEvent } from "../../types.js";
 
 const rawCallId = "call/minimax:" + "x".repeat(100);
 
-test("MiniMax M3 model factory resolves model, baseUrl, and API key from env", async () => {
+test("MiniMax M3.1 model factory resolves model, baseUrl, and API key from env", async () => {
   let url = "";
   let headers: Record<string, string> = {};
   let body: Record<string, unknown> = {};
@@ -21,7 +21,7 @@ test("MiniMax M3 model factory resolves model, baseUrl, and API key from env", a
     env: {
       MINIMAX_API_KEY: "env-key",
       MINIMAX_BASE_URL: "https://env.minimax.test/v1",
-      MINIMAX_MODEL: MINIMAX_M3_MODEL,
+      MINIMAX_MODEL: MINIMAX_M31_FLASH_PREVIEW_MODEL,
     },
     fetch: fetchImpl,
   });
@@ -30,12 +30,12 @@ test("MiniMax M3 model factory resolves model, baseUrl, and API key from env", a
 
   expect(url).toBe("https://env.minimax.test/v1/responses");
   expect(headers.authorization).toBe("Bearer env-key");
-  expect(body.model).toBe(MINIMAX_M3_MODEL);
+  expect(body.model).toBe(MINIMAX_M31_FLASH_PREVIEW_MODEL);
   expect(body).not.toHaveProperty("thinking");
   expect(body).not.toHaveProperty("messages");
   expect(body).not.toHaveProperty("include");
   expect(body.max_output_tokens).toBe(131072);
-  expect(body.reasoning).toEqual({ effort: "high" });
+  expect(body.reasoning).toBeUndefined();
   expect(body).not.toHaveProperty("service_tier");
   expect(events.at(-1)).toMatchObject({ type: "finish", reason: "stop", responseId: "msg_env" });
 });
@@ -98,22 +98,22 @@ test("MiniMax provider lists a configured custom default model without dropping 
   for (const key of ["capabilities", "compatibility", "contextWindowTokens", "maxOutputTokens", "cost", "reasoningLevels"]) {
     expect(models[0]).not.toHaveProperty(key);
   }
-  expect(models.some((model) => model.model === MINIMAX_M3_MODEL)).toBe(true);
+  expect(models.some((model) => model.model === MINIMAX_M31_FLASH_PREVIEW_MODEL)).toBe(true);
   expect(models.filter((model) => model.default)).toHaveLength(1);
 });
 
 test("MiniMax provider marks an env-selected catalog model as default", () => {
   const provider = createMiniMaxProvider({
     env: {
-      MINIMAX_MODEL: MINIMAX_M3_MODEL,
+      MINIMAX_MODEL: MINIMAX_M31_FLASH_PREVIEW_MODEL,
       MINIMAX_BASE_URL: "https://catalog.minimax.test/v1",
     },
   });
 
   const models = provider.models();
 
-  expect(models.find((model) => model.model === MINIMAX_M3_MODEL)).toMatchObject({
-    model: MINIMAX_M3_MODEL,
+  expect(models.find((model) => model.model === MINIMAX_M31_FLASH_PREVIEW_MODEL)).toMatchObject({
+    model: MINIMAX_M31_FLASH_PREVIEW_MODEL,
     baseUrl: "https://catalog.minimax.test/v1",
     default: true,
   });
@@ -135,9 +135,9 @@ test("MiniMax maps explicit reasoning and fast service tier options", async () =
 
   await collect(model.stream({ messages: [], tools: [], system: [] }));
 
-  expect(body.model).toBe(MINIMAX_M3_MODEL);
+  expect(body.model).toBe(MINIMAX_M31_FLASH_PREVIEW_MODEL);
   expect(body.max_output_tokens).toBe(131072);
-  expect(body.reasoning).toEqual({ effort: "none" });
+  expect(body.reasoning).toEqual({ effort: "low" });
   expect(body.service_tier).toBe("priority");
 });
 
@@ -177,7 +177,7 @@ test("MiniMax per-request reasoning and service tier override model options", as
     serviceTier: "fast",
   }));
 
-  expect(bodies[0]?.reasoning).toEqual({ effort: "none" });
+  expect(bodies[0]?.reasoning).toEqual({ effort: "low" });
   expect(bodies[0]).not.toHaveProperty("service_tier");
   expect(bodies[1]?.reasoning).toEqual({ effort: "high" });
   expect(bodies[1]?.service_tier).toBe("priority");
@@ -288,7 +288,7 @@ test("MiniMax Responses streams reasoning and tool arguments, then replays retur
       bodies.push(JSON.parse(String(init?.body)) as Record<string, unknown>);
       if (bodies.length > 1) return completedResponse();
       return sseResponse([
-        { type: "response.created", response: { id: "resp_1", model: MINIMAX_M3_MODEL, status: "in_progress" } },
+        { type: "response.created", response: { id: "resp_1", model: MINIMAX_M31_FLASH_PREVIEW_MODEL, status: "in_progress" } },
         { type: "response.output_item.added", output_index: 0, item: { ...reasoning, status: "in_progress", content: [] } },
         { type: "response.reasoning_text.delta", output_index: 0, content_index: 0, delta: "Inspect files." },
         { type: "response.reasoning_text.done", output_index: 0, content_index: 0, text: "Inspect files." },

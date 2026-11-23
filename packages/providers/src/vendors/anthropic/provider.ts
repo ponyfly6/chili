@@ -1,3 +1,4 @@
+import { requireActiveModel } from "@chili/protocol";
 import { AnthropicCompatibleModel, type AnthropicCompatibleModelOptions } from "../../protocols/messages.js";
 import { type EnvironmentSource, readEnvironmentSpec } from "../../env.js";
 import { findKnownModel, listKnownModels } from "../../models.js";
@@ -28,7 +29,7 @@ export class AnthropicProvider implements ChiliModelProvider {
 
   models(): readonly ModelDescriptor[] {
     const env = readEnvironmentSpec(ANTHROPIC_ENVIRONMENT, this.options.env);
-    const selected = this.options.model ?? env.model ?? ANTHROPIC_OPUS_55_MODEL;
+    const selected = requireActiveModel(ANTHROPIC_PROVIDER_ID, this.options.model ?? env.model ?? ANTHROPIC_OPUS_55_MODEL);
     const registered = listKnownModels(this.id);
     const catalog = registered.length ? registered : structuredClone(ANTHROPIC_MODELS);
     const models = catalog.map((model) => {
@@ -60,7 +61,7 @@ export function createAnthropicProvider(options: AnthropicModelOptions = {}): An
 
 export function createAnthropicRouter(options: AnthropicModelOptions = {}): AnthropicCompatibleModel {
   const env = readEnvironmentSpec(ANTHROPIC_ENVIRONMENT, options.env);
-  const model = options.model ?? env.model ?? ANTHROPIC_OPUS_55_MODEL;
+  const model = requireActiveModel(ANTHROPIC_PROVIDER_ID, options.model ?? env.model ?? ANTHROPIC_OPUS_55_MODEL);
   const descriptor = findKnownModel(ANTHROPIC_PROVIDER_ID, model) ?? ANTHROPIC_MODELS.find((entry) => entry.model === model);
   const maxTokens = Math.min(options.maxTokens ?? ANTHROPIC_DEFINITION.defaultRequestMaxTokens, descriptor?.maxOutputTokens ?? Infinity);
   const modelOptions: AnthropicCompatibleModelOptions = {

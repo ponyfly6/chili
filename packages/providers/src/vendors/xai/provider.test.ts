@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import type { Message, MessageId, PartId, SessionId, TimestampMs, ToolCallId } from "@chili/protocol";
-import { createXaiModel, createXaiProvider, XAI_GROK_46_MODEL, XAI_PROVIDER_ID } from "./provider.js";
+import { createXaiModel, createXaiProvider, XAI_GROK_47_MODEL, XAI_PROVIDER_ID } from "./provider.js";
 import { buildXaiResponsesRequestBody, resolveXaiResponsesUrl } from "./request.js";
 import type { ModelStreamEvent } from "../../types.js";
 
@@ -11,7 +11,7 @@ test("xAI defaults to Responses with isolated request fields and both reasoning 
   let headers = new Headers();
   let body: Record<string, unknown> = {};
   const model = createXaiModel({
-    env: { XAI_API_KEY: "env-key", XAI_MODEL: XAI_GROK_46_MODEL },
+    env: { XAI_API_KEY: "env-key", XAI_MODEL: XAI_GROK_47_MODEL },
     fetch: (async (input, init) => {
       url = String(input);
       headers = new Headers(init?.headers);
@@ -35,7 +35,7 @@ test("xAI defaults to Responses with isolated request fields and both reasoning 
   expect(headers.get("chatgpt-account-id")).toBeNull();
   expect(headers.get("openai-beta")).toBeNull();
   expect(body).toMatchObject({
-    model: XAI_GROK_46_MODEL, max_output_tokens: 128_000,
+    model: XAI_GROK_47_MODEL, max_output_tokens: 128_000,
     reasoning: { effort: "high" }, stream: true, store: false, include: ["reasoning.encrypted_content"],
   });
   for (const field of ["max_tokens", "max_completion_tokens", "reasoning_effort", "thinking", "stream_options", "text", "service_tier", "prompt_cache_key", "previous_response_id"]) {
@@ -117,8 +117,8 @@ test("xAI replays finalized encrypted reasoning only to its originating connecti
 });
 
 test("xAI model catalog uses Responses and does not borrow known capabilities for custom IDs", async () => {
-  const models = createXaiProvider({ env: { XAI_MODEL: XAI_GROK_46_MODEL, XAI_BASE_URL: "https://xai.test/v1" } }).models();
-  expect(models.find((model) => model.model === XAI_GROK_46_MODEL)).toMatchObject({ provider: XAI_PROVIDER_ID, apiFamily: "openai-responses", baseUrl: "https://xai.test/v1", inputCapabilities: ["text", "image"], default: true });
+  const models = createXaiProvider({ env: { XAI_MODEL: XAI_GROK_47_MODEL, XAI_BASE_URL: "https://xai.test/v1" } }).models();
+  expect(models.find((model) => model.model === XAI_GROK_47_MODEL)).toMatchObject({ provider: XAI_PROVIDER_ID, apiFamily: "openai-responses", baseUrl: "https://xai.test/v1", inputCapabilities: ["text", "image"], default: true });
   expect(models.filter((model) => model.default)).toHaveLength(1);
   const custom = createXaiProvider({ model: "custom-id", env: {} }).models()[0];
   expect(custom).toMatchObject({ model: "custom-id", apiFamily: "openai-responses" });

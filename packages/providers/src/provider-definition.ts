@@ -1,3 +1,4 @@
+import { requireActiveModel } from "@chili/protocol";
 import type { ProviderDefinition } from "./provider-types.js";
 import { ALIBABA_DEFINITION } from "./vendors/alibaba/config.js";
 import { ANTHROPIC_DEFINITION } from "./vendors/anthropic/config.js";
@@ -48,5 +49,5 @@ export function inferBuiltinProviderId(model: string): BuiltinProviderId | undef
 }
 
 export function canonicalizeProviderModel(provider: BuiltinProviderId, model: string): string {
-  return BUILTIN_PROVIDERS[provider].canonicalizeModel?.(model) ?? model;
+  return BUILTIN_PROVIDERS[provider].canonicalizeModel?.(model) ?? requireActiveModel(provider, model);
 }

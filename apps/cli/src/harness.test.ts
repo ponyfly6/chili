@@ -724,7 +724,7 @@ test("CLI harness uses the user last model for new workspaces without forcing a 
   try {
     await mkdir(repo, { recursive: true });
     await writeUserModelSelection(
-      { provider: "openai-codex", model: "gpt-5.6-sol" },
+      { provider: "openai-codex", model: "gpt-6-sol" },
       { chiliHome: home, now: () => 1 },
     );
 
@@ -740,7 +740,7 @@ test("CLI harness uses the user last model for new workspaces without forcing a 
     });
     const config = await harness.service.getModelConfig(session.sessionId);
 
-    expect(config.modelSelection).toEqual({ provider: "openai-codex", model: "gpt-5.6-sol" });
+    expect(config.modelSelection).toEqual({ provider: "openai-codex", model: "gpt-6-sol" });
     expect(harness.defaultModelSelection).toBeUndefined();
   } finally {
     await harness?.close();
@@ -835,12 +835,12 @@ test("CLI harness persists setModel to the user last model state", async () => {
 
     await harness.service.setModel({
       ...session,
-      modelSelection: { provider: "openai-codex", model: "gpt-5.5" },
+      modelSelection: { provider: "openai-codex", model: "gpt-6-sol" },
     });
 
     expect(await readUserModelSelection({ chiliHome: home })).toEqual({
       provider: "openai-codex",
-      model: "gpt-5.5",
+      model: "gpt-6-sol",
     });
   } finally {
     await harness?.close();

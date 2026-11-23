@@ -3,7 +3,7 @@ import type { Message, MessageId, PartId, SessionId, TimestampMs, ToolCallId } f
 import {
   AnthropicCompatibleModel,
   buildAnthropicRequestBody,
-  MINIMAX_M3_MODEL,
+  MINIMAX_M31_FLASH_PREVIEW_MODEL,
   normalizeAnthropicToolCallId,
   ProviderBackpressureCoordinator,
   ProviderError,
@@ -88,13 +88,13 @@ test("adds MiniMax thinking and priority fields only when explicitly configured"
     stream: true,
   });
   const adaptiveFast = buildAnthropicRequestBody(input, {
-    model: MINIMAX_M3_MODEL,
+    model: MINIMAX_M31_FLASH_PREVIEW_MODEL,
     reasoning: true,
     serviceTier: "fast",
     stream: true,
   });
   const disabledStandard = buildAnthropicRequestBody(input, {
-    model: MINIMAX_M3_MODEL,
+    model: MINIMAX_M31_FLASH_PREVIEW_MODEL,
     reasoning: false,
     serviceTier: "standard",
     stream: true,
@@ -275,13 +275,13 @@ test("Messages includes image tool results as multimodal context", async () => {
     baseUrl: "https://messages.test/anthropic",
     inputCapabilities: ["text", "image"],
     apiKey: "test-key",
-    model: MINIMAX_M3_MODEL,
+    model: MINIMAX_M31_FLASH_PREVIEW_MODEL,
     fetch: (async (_input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
       fetchCalled = true;
       body = JSON.parse(String(init?.body)) as Record<string, unknown>;
       return new Response(JSON.stringify({
         id: "msg_text",
-        model: MINIMAX_M3_MODEL,
+        model: MINIMAX_M31_FLASH_PREVIEW_MODEL,
         content: [{ type: "text", text: "ok" }],
         stop_reason: "end_turn",
       }), {
@@ -409,7 +409,7 @@ test("passes AbortSignal through to fetch and requests streaming", async () => {
 
   const model = new AnthropicCompatibleModel({
     provider: "minimax",
-    model: MINIMAX_M3_MODEL,
+    model: MINIMAX_M31_FLASH_PREVIEW_MODEL,
     reasoning: true,
     apiKey: "test-key",
     baseUrl: "https://messages.test/anthropic",
@@ -428,7 +428,7 @@ test("passes AbortSignal through to fetch and requests streaming", async () => {
 
   expect(url).toBe("https://messages.test/anthropic/v1/messages");
   expect(signal).toBeInstanceOf(AbortSignal);
-  expect(body?.model).toBe(MINIMAX_M3_MODEL);
+  expect(body?.model).toBe(MINIMAX_M31_FLASH_PREVIEW_MODEL);
   expect(body?.max_tokens).toBe(64);
   expect(body?.stream).toBe(true);
   expect(body?.thinking).toEqual({ type: "adaptive" });
@@ -795,7 +795,7 @@ test("types MiniMax 2062 as non-retryable and short-circuits sibling requests", 
   }) as unknown as typeof fetch;
   const options = {
     provider: "minimax",
-    model: MINIMAX_M3_MODEL,
+    model: MINIMAX_M31_FLASH_PREVIEW_MODEL,
     apiKey: "shared-key",
     baseUrl: "https://api.minimaxi.test/anthropic",
     fetch: fetchImpl,
@@ -851,7 +851,7 @@ test("honors Retry-After across Anthropic-compatible requests", async () => {
   }) as unknown as typeof fetch;
   const model = new AnthropicCompatibleModel({
     provider: "minimax",
-    model: MINIMAX_M3_MODEL,
+    model: MINIMAX_M31_FLASH_PREVIEW_MODEL,
     apiKey: "rate-key",
     baseUrl: "https://api.minimaxi.test/anthropic",
     fetch: fetchImpl,

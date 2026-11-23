@@ -12,66 +12,48 @@ export const OPENAI_CODEX_MODELS = [
   "gpt-6-astra",
   "gpt-6-luna",
   "gpt-6-sol",
-  "gpt-5.6-sol",
-  "gpt-5.6-terra",
-  "gpt-5.6-luna",
 ] as const;
-export const OPENAI_CODEX_MODEL_ALIASES = ["gpt-5.6"] as const;
-export type OpenAICodexCanonicalModel = (typeof OPENAI_CODEX_MODELS)[number];
-export type OpenAICodexModelAlias = (typeof OPENAI_CODEX_MODEL_ALIASES)[number];
-export type OpenAICodexModel = OpenAICodexCanonicalModel | OpenAICodexModelAlias;
+export type OpenAICodexModel = (typeof OPENAI_CODEX_MODELS)[number];
 export const CODEX_API_PROVIDER_ID = "codex-api";
 export const CODEX_API_DEFAULT_MODEL = OPENAI_CODEX_DEFAULT_MODEL;
 export const CODEX_API_MODELS = [...OPENAI_CODEX_MODELS] as const;
-export type CodexApiCanonicalModel = (typeof CODEX_API_MODELS)[number];
-export type CodexApiModel = CodexApiCanonicalModel | OpenAICodexModelAlias;
+export type CodexApiModel = (typeof CODEX_API_MODELS)[number];
 
 export function isOpenAICodexModel(model: string): model is OpenAICodexModel {
-  return (OPENAI_CODEX_MODELS as readonly string[]).includes(model)
-    || (OPENAI_CODEX_MODEL_ALIASES as readonly string[]).includes(model);
+  return (OPENAI_CODEX_MODELS as readonly string[]).includes(model);
 }
 
 export function assertOpenAICodexModel(model: string): asserts model is OpenAICodexModel {
   if (isOpenAICodexModel(model)) return;
-  throw new Error(
-    `Unsupported OpenAI Codex model "${model}". Supported models: ${[
-      ...OPENAI_CODEX_MODELS,
-      ...OPENAI_CODEX_MODEL_ALIASES,
-    ].join(", ")}`,
-  );
+  throw new Error(`Unsupported OpenAI Codex model "${model}". Supported models: ${OPENAI_CODEX_MODELS.join(", ")}`);
 }
 
 export function isCodexApiModel(model: string): model is CodexApiModel {
-  return (CODEX_API_MODELS as readonly string[]).includes(model)
-    || (OPENAI_CODEX_MODEL_ALIASES as readonly string[]).includes(model);
+  return (CODEX_API_MODELS as readonly string[]).includes(model);
 }
 
 export function assertCodexApiModel(model: string): asserts model is CodexApiModel {
   if (isCodexApiModel(model)) return;
-  throw new Error(
-    `Unsupported Codex API model "${model}". Supported models: ${[
-      ...CODEX_API_MODELS,
-      ...OPENAI_CODEX_MODEL_ALIASES,
-    ].join(", ")}`,
-  );
+  throw new Error(`Unsupported Codex API model "${model}". Supported models: ${CODEX_API_MODELS.join(", ")}`);
 }
 
-export function canonicalizeOpenAICodexModel(model: string): OpenAICodexCanonicalModel {
+/** Validates a ChatGPT model at the provider boundary; retired IDs such as the GPT-5 series are rejected. */
+export function canonicalizeOpenAICodexModel(model: string): OpenAICodexModel {
   assertOpenAICodexModel(model);
-  return model === "gpt-5.6" ? "gpt-5.6-sol" : model;
+  return model;
 }
 
-export function canonicalizeCodexApiModel(model: string): CodexApiCanonicalModel {
+export function canonicalizeCodexApiModel(model: string): CodexApiModel {
   assertCodexApiModel(model);
-  return model === "gpt-5.6" ? "gpt-5.6-sol" : model;
+  return model;
 }
 
 export const OPENAI_MODELS = [...OPENAI_CODEX_MODELS] as const;
-export type OpenAIModel = (typeof OPENAI_MODELS)[number] | OpenAICodexModelAlias;
+export type OpenAIModel = (typeof OPENAI_MODELS)[number];
 
-export function canonicalizeOpenAIModel(model: string): OpenAICodexCanonicalModel {
-  if (isOpenAICodexModel(model)) return canonicalizeOpenAICodexModel(model);
-  throw new Error(`Unsupported OpenAI model "${model}". Supported models: ${[...OPENAI_MODELS, ...OPENAI_CODEX_MODEL_ALIASES].join(", ")}`);
+export function canonicalizeOpenAIModel(model: string): OpenAIModel {
+  if (isOpenAICodexModel(model)) return model;
+  throw new Error(`Unsupported OpenAI model "${model}". Supported models: ${OPENAI_MODELS.join(", ")}`);
 }
 
 const OPENAI_CODEX_MODEL_COSTS = {
@@ -79,9 +61,6 @@ const OPENAI_CODEX_MODEL_COSTS = {
   "gpt-6-astra": { input: 10, output: 50, cacheRead: 1, cacheWrite: 12.5 },
   "gpt-6-luna": { input: 0.1, output: 0.5, cacheRead: 0.01, cacheWrite: 0.125 },
   "gpt-6-sol": { input: 2, output: 10, cacheRead: 0.2, cacheWrite: 2.5 },
-  "gpt-5.6-sol": { input: 5, output: 30, cacheRead: 0.5, cacheWrite: 6.25 },
-  "gpt-5.6-terra": { input: 2, output: 12, cacheRead: 0.2, cacheWrite: 2.5 },
-  "gpt-5.6-luna": { input: 0.2, output: 1.2, cacheRead: 0.02, cacheWrite: 0.25 },
 } satisfies Record<(typeof OPENAI_CODEX_MODELS)[number], ModelCost>;
 
 export const OPENAI_MODEL_DESCRIPTORS = [

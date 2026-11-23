@@ -31,8 +31,8 @@ import {
 const models: RuntimeModelDescriptor[] = [
   {
     provider: "openai-codex",
-    model: "gpt-5.6-sol",
-    displayName: "GPT-5.6 Sol",
+    model: "gpt-6-sol",
+    displayName: "GPT-6 Sol",
     default: true,
     reasoningLevels: ["low", "high", "xhigh"],
     serviceTiers: ["standard", "fast"],
@@ -349,7 +349,7 @@ describe("new task setup", () => {
     expect(newTaskSubmission(draft, models)).toEqual({
       title: "Overnight polish",
       prompt: "Finish the desktop control console.",
-      modelSelection: { provider: "openai-codex", model: "gpt-5.6-sol" },
+      modelSelection: { provider: "openai-codex", model: "gpt-6-sol" },
       reasoningLevel: "high",
       serviceTier: "standard",
       permissionProfile: "auto-review",

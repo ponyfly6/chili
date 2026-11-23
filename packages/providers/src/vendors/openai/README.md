@@ -45,7 +45,7 @@ and sanitized errors. Adapters do not add automatic model retries.
 Responses request, streaming and replay contracts checked against official
 documentation on 2026-10-07; no live account or entitlement probe was run.
 
-`models.ts` owns the existing GPT-6/GPT-5.6 selections, aliases, capabilities and
+`models.ts` owns the GPT-6 selections, capabilities and
 reference costs. This vendor split preserves those selections. A model appearing
 in Chili's catalog does not establish API availability or subscription entitlement
 for an individual account. A configured gateway can expose different pricing and

@@ -1,3 +1,4 @@
+import { requireActiveModel } from "@chili/protocol";
 import { XAI_ENVIRONMENT } from "./config.js";
 import type { ChiliModelProvider, ModelDescriptor, ReasoningLevel } from "../../types.js";
 import { type EnvironmentSource, readEnvironmentSpec } from "../../env.js";
@@ -12,7 +13,7 @@ import type { ResponsesModel } from "../../protocols/responses.js";
 import type { ProviderBackpressureCoordinator } from "../../runtime/backpressure.js";
 import { buildXaiResponsesRequestBody, resolveXaiResponsesUrl, resolveXaiStreamRequestOptions } from "./request.js";
 
-export { XAI_GROK_46_MODEL, XAI_GROK_47_MODEL, XAI_OPENAI_BASE_URL, XAI_PROVIDER_ID } from "./models.js";
+export { XAI_GROK_47_MODEL, XAI_OPENAI_BASE_URL, XAI_PROVIDER_ID } from "./models.js";
 
 export interface XaiModelOptions {
   apiKey?: string;
@@ -66,7 +67,7 @@ export class XaiOpenAIProvider implements ChiliModelProvider {
 
   private defaultModel(): string {
     const env = readEnvironmentSpec(XAI_ENVIRONMENT, this.options.env);
-    return this.options.model ?? env.model ?? XAI_GROK_47_MODEL;
+    return requireActiveModel(XAI_PROVIDER_ID, this.options.model ?? env.model ?? XAI_GROK_47_MODEL);
   }
 
   private defaultBaseUrl(): string {
@@ -86,7 +87,7 @@ export function createXaiRouter(options: XaiModelOptions = {}): ResponsesModel {
 
 export function createXaiModel(options: XaiModelOptions = {}): ResponsesModel {
   const env = readEnvironmentSpec(XAI_ENVIRONMENT, options.env);
-  const model = options.model ?? env.model ?? XAI_GROK_47_MODEL;
+  const model = requireActiveModel(XAI_PROVIDER_ID, options.model ?? env.model ?? XAI_GROK_47_MODEL);
   const apiKey = options.apiKey ?? env.apiKey ?? "";
   if (!apiKey) throw new Error("xAI provider requires XAI_API_KEY");
 

@@ -58,6 +58,9 @@ export async function assertModelPicker(page: Page, settings: Locator, artifacts
   await trigger.click();
   const unavailable = picker.getByRole("button", { name: /^显示不可用模型/ });
   await unavailable.click();
+  await search.fill("gpt-5");
+  assert.equal(await picker.getByRole("option").count(), 0, "Retired GPT models are absent even with unavailable entries visible");
+  await search.fill("");
   const disabled = picker.getByRole("option", { disabled: true }).first();
   await disabled.click({ force: true });
   assert.equal(await trigger.innerText(), initial);
