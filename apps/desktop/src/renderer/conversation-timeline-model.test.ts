@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import type { HistoryMessage } from "@chili/protocol";
 import type { HistoryPart } from "@chili/protocol";
-import { mergeHistoryParts, conversationTasks, formatElapsed, formatStepDuration, historyToolStatus, historyToolTitle, isProcessPart, outputTail, processEntries, processOverview } from "./conversation-timeline-model.js";
+import { codeModeHeadline, mergeHistoryParts, conversationTasks, formatElapsed, formatStepDuration, historyToolStatus, historyToolTitle, isProcessPart, outputTail, processEntries, processOverview } from "./conversation-timeline-model.js";
 
 const message = (id: string, workId: string, role: HistoryMessage["role"] = "assistant"): HistoryMessage => ({ id, workId, sessionId: "s", role, createdAt: 1, parts: [{ id: `${id}_text`, type: "text", text: id, hasMore: false }] });
 test("loading an earlier page extends the same task without reordering supplements or requiring the whole task", () => {
@@ -68,4 +68,12 @@ test("adjacent thinking forms one disclosure and empty provider reasoning is hid
   const second = { ...message("second", "task"), parts: [reasoning("r3", "  "), reasoning("r4", "continue"), tool("b", "completed")] };
   const grouped = processEntries([first, second]).map(({ entries }) => entries.map((entry) => entry.kind === "reasoning" ? entry.parts.map((part) => part.id) : entry.part.id));
   expect(grouped).toEqual([[["r1"], "a", ["r2", "r4"]], ["b"]]);
+});
+
+test("Code Mode rows that start or wait on agents read as agent work", () => {
+  const child = (name: string, subject?: string) => ({ id: `${name}_${subject}`, name, status: "completed", startedAt: 0, updatedAt: 0, ...(subject ? { subject } : {}) });
+  expect(codeModeHeadline([child("agent_spawn", "history-arc"), child("agent_spawn", "code-craft"), child("agent_wait")]))
+    .toEqual({ title: "安排子任务", subject: "history-arc、code-craft" });
+  expect(codeModeHeadline([child("agent_wait", "agent_89522c942668ff7c118c5d1bfb92e283")])).toEqual({ title: "等待子任务" });
+  expect(codeModeHeadline([child("read", "README.md")])).toBeUndefined();
 });

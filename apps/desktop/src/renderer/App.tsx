@@ -16,7 +16,7 @@ import { composerSubmitMode } from "./composer-controls-model.js";
 import { conversationActivity } from "./conversation-activity.js";
 import { ResultsPanel } from "./ResultsPanel.js";
 import { DeliveryCard } from "./DeliveryCard.js";
-import { agentProgressSummary } from "./progress-model.js";
+import { agentChips, agentProgressSummary } from "./progress-model.js";
 import { ProgressPanel } from "./ProgressPanel.js";
 import { ChangesPanel } from "./ChangesPanel.js";
 import { latestFileChange } from "./latest-file-change.js";
@@ -1420,7 +1420,7 @@ export function App({ transport: hostTransport }: { transport: ControlTransport 
           <div className="chat-surface">
           {transport.conversationPage && selectedId && !emptyConversation ? <ConversationTimeline key={conversationScope} transport={projectTransport(desktop)} sessionId={selectedId} revision={snapshot} workspace={desktop.workspace} projectId={desktop.projectId}
             inputQueue={snapshot?.inputQueue} statusNote={conversationStatusNote(snapshot?.events ?? [], selectedId, presentation?.chat.status, presentation?.chat.statusReason)}
-            agentSummary={agentProgressSummary(descendantAgents)} onOpenAgents={() => openPanel("progress")}
+            agentSummary={agentProgressSummary(descendantAgents)} agents={agentChips(descendantAgents)} onOpenAgents={() => openPanel("progress")}
             running={sessionBusy} liveTool={liveTool} onOpenResult={(path) => openPanel("files", path)}
             changeCard={changeTarget && turnChanges?.files.length ? { turnId: changeTarget.turnId,
               node: <ChangeSummaryCard summary={turnChanges} onOpen={() => openPanel("changes")} /> } : undefined} /> : <>

@@ -127,3 +127,14 @@ export function processEntries(messages: readonly HistoryMessage[]): Array<{ mes
     return { message, entries };
   });
 }
+
+/** Code Mode hides the calls it makes; agent work inside it should still read as agent work. */
+export function codeModeHeadline(children: readonly HistoryTool[]): { title: string; subject?: string } | undefined {
+  for (const name of ["agent_spawn", "agent_send", "agent_wait"]) {
+    const calls = children.filter((child) => child.name === name);
+    if (!calls.length) continue;
+    const subjects = [...new Set(calls.flatMap((call) => visibleToolSubject(call.subject) ?? []))];
+    return { title: historyToolTitle(name), ...(subjects.length ? { subject: subjects.join("、") } : {}) };
+  }
+  return undefined;
+}

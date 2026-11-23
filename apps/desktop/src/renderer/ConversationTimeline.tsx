@@ -6,18 +6,21 @@ import { TimelineViewport } from "./TimelineViewport.js";
 import { MarkdownText } from "./App.js";
 import { DeliveryCard } from "./DeliveryCard.js";
 import { localResultPath } from "./result-model.js";
-import { agentSenderName, mergeHistoryParts, conversationTasks, formatElapsed, formatStepDuration, historyToolStatus, historyToolTitle, isProcessPart, outputTail, partTool,
+import { agentSenderName, codeModeHeadline, mergeHistoryParts, conversationTasks, formatElapsed, formatStepDuration, historyToolStatus, historyToolTitle, isProcessPart, outputTail, partTool,
   processEntries, processOverview, type ConversationTask, type ProcessEntry } from "./conversation-timeline-model.js";
 import "./conversation-timeline.css";
 import { submissionOutbox } from "./submission-outbox.js";
+import type { AgentChip } from "./progress-model.js";
 
 /** Live runtime detail for a tool call that the stored history does not carry. */
 export interface LiveToolState { output?: string; durationMs?: number }
 
 interface HistoryProps { transport: ControlTransport; sessionId: string; targetSessionId?: string; revision?: unknown; workspace?: string | undefined; onOpenResult?: ((path: string) => void) | undefined; deliveryOwners?: ReadonlyMap<string, string>;
-  inputQueue?: RuntimeInputQueue | undefined; statusNote?: string | undefined; onOpenAgents?: (() => void) | undefined; agentSummary?: string | undefined; projectId?: string | undefined;
+  inputQueue?: RuntimeInputQueue | undefined; statusNote?: string | undefined; onOpenAgents?: (() => void) | undefined; agentSummary?: string | undefined; agents?: readonly AgentChip[] | undefined; projectId?: string | undefined;
   /** The session is working, so its latest task is still in progress. */
   running?: boolean | undefined; liveTool?: ((callId: string) => LiveToolState | undefined) | undefined;
+  /** Changes after each debounced history refresh, unlike the per-event snapshot revision. */
+  refreshed?: unknown;
   /** A summary card shown at the end of the task that produced the given turn. */
   changeCard?: { turnId: string; node: ReactNode } | undefined; }
 
@@ -65,16 +68,30 @@ export function ConversationTimeline(props: HistoryProps) {
     {state.before ? <button className="secondary history-load" disabled={state.loading} onClick={() => void historyRef.current?.older()}>加载更早的消息</button> : null}
     {state.loading && !state.messages.length ? <p role="status">正在读取消息…</p> : null}
     {state.error ? <p role="alert">{state.error} <button onClick={() => void historyRef.current?.refresh()}>重试</button></p> : null}
-    {tasks.map((task, index) => <TaskHistory key={task.id} task={task} {...props} active={Boolean(props.running) && index === tasks.length - 1}
+    {tasks.map((task, index) => <TaskHistory key={task.id} task={task} {...props} refreshed={state} active={Boolean(props.running) && index === tasks.length - 1}
       deliveryOwners={deliveryOwners} loadParts={loadParts} partLoads={partLoads} />)}
     {props.statusNote ? <p className="conversation-status-note" role="status">{props.statusNote}</p> : null}
-    {props.agentSummary && props.onOpenAgents ? <button className="conversation-agent-link" onClick={props.onOpenAgents}>{props.agentSummary} <span aria-hidden="true">›</span></button> : null}
+    {props.agentSummary && props.onOpenAgents ? <AgentStrip summary={props.agentSummary} agents={props.agents ?? []} onOpen={props.onOpenAgents} /> : null}
     {(props.inputQueue?.items ?? []).filter((input) => !input.readAt && input.state !== "settled" && !visibleMessages.some((message) => message.inputId === input.inputId))
       .sort((a, b) => a.sequence - b.sequence).map((input) => <PendingMessage key={input.inputId} input={input} {...props} onChange={() => { void historyRef.current?.refresh(); }} />)}
     {!targetSessionId ? <UnconfirmedMessages {...props} messages={state.messages} /> : null}
     {!state.loading && !state.error && state.messages.length === 0 && !props.inputQueue?.items.length ? <p className="empty-copy">暂无消息</p> : null}
   </>;
   return <TimelineViewport scopeKey={`${sessionId}:${targetSessionId ?? "root"}`} firstItemKey={state.messages[0]?.id} onReachTop={state.before && !state.loading && !state.error ? () => { void historyRef.current?.older(); } : undefined}>{content}</TimelineViewport>;
+}
+
+const VISIBLE_AGENT_CHIPS = 4;
+
+/** Delegated agents stay visible by name while they work, and open the progress panel. */
+function AgentStrip({ summary, agents, onOpen }: { summary: string; agents: readonly AgentChip[]; onOpen: () => void }) {
+  const hidden = agents.length - VISIBLE_AGENT_CHIPS;
+  return <button type="button" className="conversation-agents" onClick={onOpen}>
+    <span className="conversation-agents-summary">{summary}</span>
+    <span className="conversation-agents-list">{agents.slice(0, VISIBLE_AGENT_CHIPS).map((agent) =>
+      <span key={agent.id} className={`agent-chip agent-chip-${agent.tone}`} title={`${agent.name} · ${agent.label}`}><span className="agent-chip-dot" aria-hidden="true" />{agent.name}</span>)}
+      {hidden > 0 ? <span className="agent-chip">+{hidden}</span> : null}</span>
+    <span className="conversation-agents-open" aria-hidden="true">›</span>
+  </button>;
 }
 
 function UnconfirmedMessages({ messages, ...props }: HistoryProps & { messages: readonly HistoryMessage[] }) {
@@ -241,6 +258,8 @@ function partDelivery(part: HistoryPart, workspace?: string): { path: string; ti
 
 function ToolHistory({ tool, ...props }: HistoryProps & { tool: HistoryTool }) {
   const [open, setOpen] = useState(false);
+  const delegated = useCodeModeHeadline(props, tool);
+  const subject = tool.subject ?? delegated?.subject;
   const live = props.liveTool?.(tool.id);
   const tone = stepTone(tool.status);
   const tail = tone === "running" && live?.output ? outputTail(live.output) : undefined;
@@ -248,8 +267,8 @@ function ToolHistory({ tool, ...props }: HistoryProps & { tool: HistoryTool }) {
     <details className="tool-details" data-status={tool.status} onToggle={(event) => setOpen(event.currentTarget.open)}>
       <summary>
         <span className="step-icon" aria-hidden="true" />
-        <span className="step-title">{historyToolTitle(tool.name)}</span>
-        {tool.subject ? <code className="history-tool-subject" title={tool.subject}>{tool.subject}</code> : <span className="history-tool-subject" />}
+        <span className="step-title">{delegated?.title ?? historyToolTitle(tool.name)}</span>
+        {subject ? <code className="history-tool-subject" title={subject}>{subject}</code> : <span className="history-tool-subject" />}
         {tone !== "done" ? <small className="step-status">{historyToolStatus(tool.status)}</small>
           : live?.durationMs !== undefined ? <small className="step-duration">{formatStepDuration(live.durationMs)}</small> : null}
       </summary>
@@ -261,6 +280,22 @@ function ToolHistory({ tool, ...props }: HistoryProps & { tool: HistoryTool }) {
     </details>
     {tail ? <pre className="step-live-output" aria-label="实时输出">{tail}</pre> : null}
   </div>;
+}
+
+/** Code Mode children load with the row, so delegated agents show without opening it. */
+function useCodeModeHeadline({ transport, sessionId, targetSessionId, refreshed }: HistoryProps, tool: HistoryTool) {
+  const [headline, setHeadline] = useState<ReturnType<typeof codeModeHeadline>>();
+  const codeMode = tool.name === "code_mode" && Boolean(transport.historyTools);
+  // A running script can start agents at any moment; finished rows only reload when their status changes.
+  const live = tool.status === "running" ? refreshed : undefined;
+  useEffect(() => {
+    if (!codeMode) return;
+    let current = true;
+    transport.historyTools!({ sessionId, ...(targetSessionId ? { targetSessionId } : {}), parentCallId: tool.id })
+      .then((page) => { if (current) setHeadline(codeModeHeadline(page.tools)); }, () => undefined);
+    return () => { current = false; };
+  }, [codeMode, sessionId, targetSessionId, tool.id, tool.status, live]);
+  return headline;
 }
 
 function stepTone(status: string): "done" | "running" | "review" | "failed" | "stopped" {
