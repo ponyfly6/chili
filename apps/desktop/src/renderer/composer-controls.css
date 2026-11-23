@@ -29,7 +29,7 @@
 .model-picker-chip .model-picker-trigger:disabled { opacity: .55; cursor: default; }
 .composer-chip svg { flex: none; width: 14px; height: 14px; fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; }
 .model-picker-chip { flex: 0 1 auto; min-width: 0; }
-.model-picker-chip .model-picker-trigger { max-width: 260px; }
+.model-picker-chip .model-picker-trigger { max-width: 360px; }
 .model-picker-chip .model-picker-trigger { overflow: hidden; }
 .model-picker-chip .model-picker-value { display: block; flex: 0 1 auto; min-width: 0; overflow: hidden; }
 .model-picker-chip .model-picker-value > span { display: block; }
