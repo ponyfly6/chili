@@ -28,7 +28,8 @@
 .process-steps { margin: 4px 0 0; }
 .conversation-process .message { margin: 0; }
 .conversation-process .message-content { width: 100%; max-width: 100%; }
-.conversation-process .message-body { display: grid; gap: 0; }
+/* A minmax(0) track keeps nowrap command text from widening the column; subjects truncate instead. */
+.conversation-process .message-body { display: grid; grid-template-columns: minmax(0, 1fr); gap: 0; }
 .conversation-process .message-body > * { margin: 0; }
 .process-step { border-bottom: 1px solid var(--line); }
 .process-steps .message:last-child .process-step:last-child { border-bottom: 0; }

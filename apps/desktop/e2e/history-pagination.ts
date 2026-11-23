@@ -42,6 +42,9 @@ export async function assertHistoryPagination(page: Page, workspace: string, rep
   assert.equal(await timeline.locator("[data-message-id]").count(), 61, "Every message remains reachable across the oversized middle row");
   const processGroup = timeline.locator(".conversation-process").filter({ has: page.getByText("history_probe", { exact: true }) });
   await processGroup.locator(":scope > summary").click();
+  await processGroup.locator("code.history-tool-subject").filter({ hasText: "shortlog" }).waitFor();
+  const overflow = await timeline.evaluate((element) => ({ scroll: element.scrollWidth, client: element.clientWidth }));
+  assert.ok(overflow.scroll <= overflow.client + 1, `A long command must truncate inside the column: ${JSON.stringify(overflow)}`);
   const tool = timeline.locator("details.tool-details").filter({ has: page.getByText("history_probe", { exact: true }) });
   await tool.locator(":scope > summary").click();
   await tool.getByText("调用参数", { exact: true }).click();
