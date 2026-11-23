@@ -1,6 +1,6 @@
 import type { Database } from "bun:sqlite";
 import {
-  RUNTIME_STATE_SNAPSHOT_MAX_BYTES,
+  RUNTIME_STATE_SNAPSHOT_MAX_BYTES, agentInputSender,
   type ChiliEvent, type RuntimeStateSnapshot, type SessionId,
 } from "@chili/protocol";
 import type { StoredContentCodec } from "./content-store.js";
@@ -317,7 +317,8 @@ export function readRuntimeStateSnapshot(
       const inputColumns = `input_id, submission_id, session_id, mode, state, revision, sequence,
         substr(text, 1, ${FIELD_CHARS}) as text, length(text) as text_length, accepted_at, updated_at,
         execution_ref, message_id, result_message_id, turn_id, outcome, read_at, parent_input_id,
-        substr(error, 1, ${FIELD_CHARS}) as error, length(error) as error_length`;
+        substr(error, 1, ${FIELD_CHARS}) as error, length(error) as error_length,
+        case when source like 'agent:%' then 'agent:' else '' end as source_kind`;
       const activeInputs = queryRows<Row>(db, `select ${inputColumns} from session_inputs
         where session_id = ? and state != 'settled'
         order by resumed desc, case mode when 'steer' then 0 else 1 end, sequence limit ${MAX_REQUIRED_ROWS + 1}`, sessionId);
@@ -328,6 +329,7 @@ export function readRuntimeStateSnapshot(
       const items: Record<string, unknown>[] = [];
       let queueBytes = 0;
       const addInput = (row: Row): void => {
+        const senderAgentPath = agentInputSender(String(row.source_kind), String(row.text));
         const item = { inputId: row.input_id, submissionId: row.submission_id, sessionId: row.session_id,
           mode: row.mode, state: row.state, revision: row.revision, sequence: row.sequence,
           text: text(row.text, row.text_length), acceptedAt: row.accepted_at, updatedAt: row.updated_at,
@@ -338,6 +340,7 @@ export function readRuntimeStateSnapshot(
           ...(row.result_message_id ? { resultMessageId: row.result_message_id } : {}),
           ...(row.turn_id ? { turnId: row.turn_id } : {}), ...(row.outcome ? { outcome: row.outcome } : {}),
           ...(row.error ? { error: text(row.error, row.error_length) } : {}),
+          ...(senderAgentPath ? { senderAgentPath } : {}),
         };
         queueBytes += Buffer.byteLength(JSON.stringify(item));
         if (items.length >= MAX_REQUIRED_ROWS || usedBytes + queueBytes > maxBytes) throw new RuntimeSnapshotLimitError();

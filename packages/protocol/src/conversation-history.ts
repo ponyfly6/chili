@@ -1,3 +1,4 @@
+import { normalizeAgentPath, type AgentPath } from "./agent-path.js";
 import type { MessageRole } from "./message.js";
 
 /** Display records are independent of model messages and event replay. */
@@ -27,6 +28,8 @@ export interface HistoryMessage {
   inputId?: string;
   submissionId?: string;
   readAt?: number;
+  /** A user-role message delivered by a collaborating agent rather than a person. */
+  senderAgentPath?: AgentPath;
   parts: HistoryPart[];
   partCount?: number;
   nextPartOffset?: number;
@@ -80,6 +83,9 @@ export function parseHistoryMessage(value: unknown): HistoryMessage {
   if (message.inputId !== undefined) string(message.inputId);
   if (message.submissionId !== undefined) string(message.submissionId);
   if (message.readAt !== undefined) number(message.readAt);
+  if (message.senderAgentPath !== undefined && (typeof message.senderAgentPath !== "string" || !isCanonicalAgentPath(message.senderAgentPath))) {
+    throw new TypeError("Invalid history sender");
+  }
   if (message.partCount !== undefined) number(message.partCount);
   if (message.nextPartOffset !== undefined) number(message.nextPartOffset);
   if (!Array.isArray(message.parts) || message.parts.length > 32) throw new TypeError("Invalid history parts");
@@ -126,4 +132,8 @@ function string(value: unknown, max = 512, empty = false): void {
 }
 function number(value: unknown): void {
   if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0) throw new TypeError("Invalid history number");
+}
+
+function isCanonicalAgentPath(value: string): boolean {
+  try { return normalizeAgentPath(value) === value; } catch { return false; }
 }

@@ -35,7 +35,7 @@ import type { Message } from "./message.js";
 import type { RuntimeInputQueue, RuntimeSessionInput } from "./session-input.js";
 import type { ExecutionIdentity } from "./execution-identity.js";
 import type { PreparedModelIdentity } from "./prepared-request.js";
-import { assertAgentSegment, normalizeAgentPath } from "./agent-path.js";
+import { assertAgentSegment, normalizeAgentPath, type AgentPath } from "./agent-path.js";
 import type { PersistedToolPolicy, SessionAgentMetadata } from "./session-agent.js";
 import type { MessageId } from "./ids.js";
 
@@ -378,7 +378,16 @@ export function parseRuntimeSessionInput(value: unknown, path = "input"): Runtim
   assignOptionalString(input, "turnId", row.turnId, path);
   assignOptionalString(input, "error", row.error, path);
   if (row.outcome !== undefined) input.outcome = parseRuntimeEnum(row.outcome, ["completed", "failed", "cancelled", "interrupted"] as const, `${path}.outcome`);
+  if (row.senderAgentPath !== undefined) input.senderAgentPath = parseCanonicalAgentPath(row.senderAgentPath, `${path}.senderAgentPath`);
   return input;
+}
+
+function parseCanonicalAgentPath(value: unknown, path: string): AgentPath {
+  const agentPath = parseRuntimeIdentifier(value, path);
+  try {
+    if (normalizeAgentPath(agentPath) === agentPath) return agentPath as AgentPath;
+  } catch { /* Report the canonical-path requirement below. */ }
+  throw new RuntimeValidationError(path, "must be a canonical absolute agent path");
 }
 
 export function parseRuntimeInputQueue(value: unknown, path = "queue"): RuntimeInputQueue {

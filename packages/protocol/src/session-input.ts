@@ -1,3 +1,4 @@
+import { normalizeAgentPath, type AgentPath } from "./agent-path.js";
 import type { MessageId, SessionId, TurnId } from "./ids.js";
 
 export type RuntimeInputMode = "start" | "queue" | "steer" | "followup";
@@ -26,6 +27,8 @@ export interface RuntimeSessionInput {
   turnId?: TurnId;
   outcome?: RuntimeInputOutcome;
   error?: string;
+  /** The collaborating agent that sent this input; absent for people and remote clients. */
+  senderAgentPath?: AgentPath;
 }
 
 export interface RuntimeInputQueue {
@@ -44,4 +47,29 @@ export interface RuntimeInputAccepted {
   sessionId: SessionId;
   input: RuntimeSessionInput;
   queue: RuntimeInputQueue;
+}
+
+const AGENT_INPUT_PREFIX = /^\[Agent (\/[a-z0-9_/-]*)\] /u;
+
+/**
+ * Identify the sending agent of a stored input. Only the runtime's agent
+ * channel writes `agent:` sources, so a person typing the same prefix is
+ * never mistaken for an agent.
+ */
+export function agentInputSender(source: string, text: string): AgentPath | undefined {
+  if (!source.startsWith("agent:")) return undefined;
+  const match = AGENT_INPUT_PREFIX.exec(text);
+  if (!match) return undefined;
+  try {
+    const path = normalizeAgentPath(match[1]!);
+    return path === match[1] ? path : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** The agent's own words, without the attribution prefix added for transcripts. */
+export function agentInputBody(text: string, sender: AgentPath): string {
+  const prefix = `[Agent ${sender}] `;
+  return text.startsWith(prefix) ? text.slice(prefix.length) : text;
 }

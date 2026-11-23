@@ -1,5 +1,5 @@
 import type { Database } from "bun:sqlite";
-import { modernizeFailureCheckpointText } from "@chili/protocol";
+import { agentInputSender, modernizeFailureCheckpointText } from "@chili/protocol";
 import type { ConversationPage, HistoryMessage, HistoryContent, HistoryToolPage, HistoryPart, MessageRole } from "@chili/protocol";
 import type { StoredContentCodec } from "./content-store.js";
 
@@ -169,12 +169,14 @@ export class ConversationHistoryReader {
       where m.session_id = ? and m.role = 'user' and not exists (select 1 from message_parts p where p.message_id = m.id and p.type = 'compaction') and (m.created_event_seq, m.created_at, m.id) <= (?, ?, ?) order by m.created_event_seq desc, m.created_at desc, m.id desc limit 1`)
       .get(row.session_id, row.created_event_seq, row.created_at, row.id);
     const workId = anchor?.work_id ?? this.db.query<{ id: string }, [string]>("select id from messages where session_id = ? order by created_event_seq, created_at, id limit 1").get(row.session_id)?.id;
-    const receipt = row.role === "user" ? this.db.query<{ input_id: string; submission_id: string; read_at: number | null }, [string, string]>(
-      "select input_id, submission_id, read_at from session_inputs where session_id = ? and message_id = ?").get(row.session_id, row.id) : undefined;
+    const receipt = row.role === "user" ? this.db.query<{ input_id: string; submission_id: string; read_at: number | null; source: string; text: string }, [string, string]>(
+      "select input_id, submission_id, read_at, source, substr(text, 1, 256) as text from session_inputs where session_id = ? and message_id = ?").get(row.session_id, row.id) : undefined;
+    const senderAgentPath = receipt ? agentInputSender(receipt.source, receipt.text) : undefined;
     const partCount = this.db.query<{ count: number }, [string]>("select count(*) as count from message_parts where message_id = ?").get(row.id)!.count;
     return { id: row.id, partCount, sessionId: row.session_id, role: row.role, createdAt: row.created_at,
       ...(workId ? { workId } : {}), ...(receipt ? { inputId: receipt.input_id, submissionId: receipt.submission_id } : {}),
       ...(receipt?.read_at != null ? { readAt: receipt.read_at } : {}),
+      ...(senderAgentPath ? { senderAgentPath } : {}),
       ...(row.turn_id ? { turnId: row.turn_id } : {}), parts,
       ...(rows.length > 32 ? { nextPartOffset: offset + 32 } : {}) };
   }

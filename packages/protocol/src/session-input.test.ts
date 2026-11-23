@@ -43,3 +43,14 @@ test("result message identifiers reject malformed persisted pointers", () => {
     expect(() => parseRuntimeSessionInput({ ...input, resultMessageId })).toThrow("resultMessageId");
   }
 });
+
+test("only the runtime agent channel attributes an input to an agent", async () => {
+  const { agentInputBody, agentInputSender } = await import("./session-input.js");
+  expect(agentInputSender("agent:child", "[Agent /root/engineering-health] __probe__")).toBe("/root/engineering-health");
+  expect(agentInputSender("agent:child", "[Agent /root] read package")).toBe("/root");
+  expect(agentInputSender("local", "[Agent /root/engineering-health] typed by a person")).toBeUndefined();
+  expect(agentInputSender("agent:child", "[Agent /root//x] malformed")).toBeUndefined();
+  expect(agentInputBody("[Agent /root/engineering-health] __probe__", "/root/engineering-health")).toBe("__probe__");
+  expect(parseRuntimeSessionInput({ ...input, senderAgentPath: "/root/engineering-health" }).senderAgentPath).toBe("/root/engineering-health");
+  expect(() => parseRuntimeSessionInput({ ...input, senderAgentPath: "root" })).toThrow("canonical absolute agent path");
+});

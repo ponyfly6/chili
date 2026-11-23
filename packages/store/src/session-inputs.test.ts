@@ -77,6 +77,28 @@ test("message provenance comes from durable input source and survives settlement
   } finally { reopened.close(); }
 });
 
+test("agent-channel inputs name their sender through the queue, snapshot, and history", async () => {
+  const { store } = await fixture();
+  const text = "[Agent /root/engineering-health] __probe__";
+  store.mutateSessionInputs({ kind: "accept", sessionId, submissionId: "agent_message", inputId: "input_agent_message",
+    mode: "queue", source: "agent:child_session", payload: '{"text":"agent"}', text });
+  // A person typing the same attribution stays a person's message.
+  store.mutateSessionInputs({ kind: "accept", sessionId, submissionId: "typed_lookalike", inputId: "input_typed_lookalike",
+    mode: "queue", source: "local", payload: '{"text":"typed"}', text });
+  const items = store.sessionInputQueue(sessionId).items;
+  expect(items.find((item) => item.inputId === "input_agent_message")?.senderAgentPath).toBe("/root/engineering-health");
+  expect(items.find((item) => item.inputId === "input_typed_lookalike")?.senderAgentPath).toBeUndefined();
+  const snapshot = await store.runtimeSnapshot({ sessionId });
+  const queued = JSON.stringify(snapshot);
+  expect(queued).toContain('"senderAgentPath":"/root/engineering-health"');
+  expect(queued).not.toContain("agent:child_session");
+
+  const claimed = claim(store).input!;
+  store.mutateSessionInputs({ kind: "promote", sessionId, inputId: claimed.inputId, claimId: "claim_1", text: "agent", displayText: text });
+  const page = await store.conversationPage!({ sessionId });
+  expect(page.messages.find((message) => message.id === claimed.messageId)).toMatchObject({ role: "user", senderAgentPath: "/root/engineering-health" });
+});
+
 test("pause and claim are atomic across connections; resume is explicit", async () => {
   const { path, store } = await fixture();
   const peer = new SqliteEventStore(path);

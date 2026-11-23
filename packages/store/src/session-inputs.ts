@@ -1,4 +1,5 @@
 import type { Database } from "bun:sqlite";
+import { agentInputSender } from "@chili/protocol";
 import type {
   ApprovalId, RuntimeEvent, MessageId, PartId, RuntimeInputMode, RuntimeInputOutcome,
   RuntimeInputQueue, RuntimeSessionInput, SessionId, TimestampMs, TurnId,
@@ -357,6 +358,7 @@ export class SessionInputRepository {
 }
 
 function publicInput(row: InputRow): RuntimeSessionInput {
+  const senderAgentPath = agentInputSender(row.source, row.text);
   return {
     inputId: row.input_id, submissionId: row.submission_id, sessionId: row.session_id as SessionId,
     mode: row.mode, state: row.state, revision: row.revision, sequence: row.sequence,
@@ -368,6 +370,7 @@ function publicInput(row: InputRow): RuntimeSessionInput {
     ...(row.turn_id ? { turnId: row.turn_id as TurnId } : {}),
     ...(row.outcome ? { outcome: row.outcome } : {}), ...(row.error ? { error: row.error } : {}),
     ...(row.result_message_id ? { resultMessageId: row.result_message_id as MessageId } : {}),
+    ...(senderAgentPath ? { senderAgentPath } : {}),
   };
 }
 
