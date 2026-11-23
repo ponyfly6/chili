@@ -22,7 +22,7 @@ import { DesktopRemoteSettings } from "./remote-control-settings.js";
 import { DeferredElectronQuit } from "./deferred-electron-quit.js";
 import { registerDesktopIpc, type DesktopIpcController } from "./ipc.js";
 import { shouldUseMockKeychain } from "./keychain-policy.js";
-import { DesktopNotificationGate } from "./notifications.js";
+import { DesktopNotificationGate, type DesktopNotificationContent } from "./notifications.js";
 import { processGroupExists } from "./process-groups.js";
 import {
   containsRendererCredentialMaterial,
@@ -286,16 +286,20 @@ async function selectWorkspace(): Promise<string | undefined> {
 }
 
 function maybeNotify(event: ChiliEvent, generation: number, gate: DesktopNotificationGate, projectId: string): void {
-  const window = mainWindow;
-  if (!window || (window.isFocused() && projects?.activeProjectId() === projectId) || !Notification.isSupported()) return;
+  // Completion is decided after a settle delay, so check focus when the notification is due.
+  const show = (content: DesktopNotificationContent): void => {
+    const window = mainWindow;
+    if (!window || (window.isFocused() && projects?.activeProjectId() === projectId) || !Notification.isSupported()) return;
+    const notification = new Notification({ ...content, silent: false });
+    notification.on("click", () => {
+      focusMainWindow();
+      void projects?.activate(projectId).catch(() => undefined);
+    });
+    notification.show();
+  };
   const content = gate.notificationForEvent(event, generation);
-  if (!content) return;
-  const notification = new Notification({ ...content, silent: false });
-  notification.on("click", () => {
-    focusMainWindow();
-    void projects?.activate(projectId).catch(() => undefined);
-  });
-  notification.show();
+  if (content) show(content);
+  gate.observeWork(event, generation, show);
 }
 
 function focusMainWindow(): void {
