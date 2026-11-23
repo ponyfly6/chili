@@ -1,4 +1,4 @@
-import { useEffect, useState, useRef, useSyncExternalStore, type ReactNode } from "react";
+import { Fragment, useEffect, useState, useRef, useSyncExternalStore, type ReactNode } from "react";
 import { agentInputBody, type AgentPath, type HistoryContent, type HistoryMessage, type HistoryPart, type HistoryTool, type RuntimeInputQueue, type RuntimeSessionInput } from "@chili/protocol";
 import type { ControlTransport } from "./transport.js";
 import { MessageHistory, type MessageHistoryState } from "./message-history.js";
@@ -7,7 +7,7 @@ import { MarkdownText } from "./App.js";
 import { DeliveryCard } from "./DeliveryCard.js";
 import { localResultPath } from "./result-model.js";
 import { agentSenderName, mergeHistoryParts, conversationTasks, formatElapsed, formatStepDuration, historyToolStatus, historyToolTitle, isProcessPart, outputTail, partTool,
-  processOverview, type ConversationTask } from "./conversation-timeline-model.js";
+  processEntries, processOverview, type ConversationTask, type ProcessEntry } from "./conversation-timeline-model.js";
 import "./conversation-timeline.css";
 import { submissionOutbox } from "./submission-outbox.js";
 
@@ -137,9 +137,9 @@ function ProcessSteps({ task, active, ...props }: HistoryProps & { task: Convers
       {duration ? <span className="process-duration">{live ? `已用 ${formatElapsed(duration)}` : formatElapsed(duration)}</span> : null}
       <span className="process-toggle" aria-hidden="true">{open ? "收起" : "展开"}</span>
     </summary>
-    <div className="process-steps">{items.map((item) => <HistoryMessageView key={item.id}
-      message={{ ...item, parts: item.parts.filter(isProcessPart) }}
-      processOnly={item.parts.some((part) => !isProcessPart(part))} {...props} />)}</div>
+    <div className="process-steps">{processEntries(items.map((item) => ({ ...item, parts: item.parts.filter(isProcessPart) }))).map(({ message, entries }, index) =>
+      <HistoryMessageView key={message.id} message={message} entries={entries}
+        processOnly={items[index]!.parts.some((part) => !isProcessPart(part))} {...props} />)}</div>
   </details>;
 }
 
@@ -176,14 +176,16 @@ function PendingMessage({ input, onChange, ...props }: HistoryProps & { input: R
   </article>;
 }
 
-function HistoryMessageView({ message, processOnly, ...props }: HistoryProps & { message: HistoryMessage; processOnly?: boolean }) {
+function HistoryMessageView({ message, processOnly, entries, ...props }: HistoryProps & { message: HistoryMessage; processOnly?: boolean; entries?: ProcessEntry[] }) {
   if (message.role === "user" && message.senderAgentPath && !processOnly) {
     const text = message.parts.filter((part) => part.type === "text").map((part) => part.text).join("\n");
     return <AgentMessageView sender={message.senderAgentPath} text={text} messageId={message.id} />;
   }
   return <article className={`timeline-item message message-${message.role}`} data-message-id={processOnly ? undefined : message.id}>
     <div className="message-content">
-      <div className="message-body">{message.parts.map((part) => <HistoryPartView key={part.id} part={part} {...props} />)}</div>
+      <div className="message-body">{(entries ?? processEntries([message])[0]!.entries).map((entry) => entry.kind === "reasoning"
+        ? <ReasoningDisclosure key={entry.id} parts={entry.parts.map((part) => ({ ...part, more: part.hasMore ? <FullPartText {...props} part={part} /> : undefined }))} />
+        : <HistoryPartView key={entry.part.id} part={entry.part} {...props} />)}</div>
       {message.role === "user" && message.inputId && !message.readAt ? <p className="message-receipt">已保存 · 下一步读取</p> : null}
     </div>
   </article>;
@@ -204,10 +206,27 @@ function HistoryPartView({ part, ...props }: HistoryProps & { part: HistoryPart 
   if (part.callId) {
     return <ToolHistory {...props} tool={partTool(part)} />;
   }
-  const body = <>{part.text ? <MarkdownText text={part.text} compact={part.type === "reasoning"} /> : part.type === "image" ? <p className="attachment">图片附件 · {part.filename ?? part.mimeType}</p> : null}
-    {part.completion === "cancelled" || part.completion === "failed" ? <p className="work-history-note">{part.completion === "cancelled" ? "已停止，内容未完成" : "生成失败，内容未完成"}</p> : null}
-    {part.hasMore ? <details className="tool-details"><summary>查看完整内容</summary><ContentOnOpen {...props} revision={part.completion} kind="part" id={part.id} field="text" /></details> : null}</>;
-  return part.type === "reasoning" ? <details className="work-reasoning"><summary>思考过程</summary>{body}</details> : body;
+  return <>{part.text ? <MarkdownText text={part.text} /> : part.type === "image" ? <p className="attachment">图片附件 · {part.filename ?? part.mimeType}</p> : null}
+    {part.completion === "cancelled" || part.completion === "failed" ? <p className="work-history-note">{incompleteNote(part.completion)}</p> : null}
+    {part.hasMore ? <FullPartText {...props} part={part} /> : null}</>;
+}
+
+function FullPartText({ part, ...props }: HistoryProps & { part: HistoryPart }) {
+  return <details className="tool-details"><summary>查看完整内容</summary><ContentOnOpen {...props} revision={part.completion} kind="part" id={part.id} field="text" /></details>;
+}
+
+function incompleteNote(completion: string | undefined): string | undefined {
+  return completion === "cancelled" ? "已停止，内容未完成" : completion === "failed" ? "生成失败，内容未完成" : undefined;
+}
+
+/** One disclosure for a run of thinking, shared by the history timeline and live transcripts. */
+export function ReasoningDisclosure({ parts }: { parts: ReadonlyArray<{ id: string; text: string; completion?: string | undefined; more?: ReactNode }> }) {
+  const visible = parts.filter((part) => part.text.trim() || part.more);
+  if (!visible.length) return null;
+  const incomplete = incompleteNote(visible.at(-1)!.completion);
+  return <details className="work-reasoning"><summary>思考过程{incomplete ? ` · ${incomplete}` : ""}</summary>
+    {visible.map((part) => <Fragment key={part.id}>{part.text.trim() ? <MarkdownText text={part.text} compact /> : null}{part.more}</Fragment>)}
+  </details>;
 }
 
 function partDelivery(part: HistoryPart, workspace?: string): { path: string; title?: string; description?: string } | undefined {

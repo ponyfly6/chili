@@ -45,6 +45,7 @@ export async function assertHistoryPagination(page: Page, workspace: string, rep
   await processGroup.locator("code.history-tool-subject").filter({ hasText: "shortlog" }).waitFor();
   const overflow = await timeline.evaluate((element) => ({ scroll: element.scrollWidth, client: element.clientWidth }));
   assert.ok(overflow.scroll <= overflow.client + 1, `A long command must truncate inside the column: ${JSON.stringify(overflow)}`);
+  assert.equal(await processGroup.locator(".work-reasoning").count(), 1, "Adjacent and empty reasoning items read as one disclosure");
   const tool = timeline.locator("details.tool-details").filter({ has: page.getByText("history_probe", { exact: true }) });
   await tool.locator(":scope > summary").click();
   await tool.getByText("调用参数", { exact: true }).click();

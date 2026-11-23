@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import type { HistoryMessage } from "@chili/protocol";
 import type { HistoryPart } from "@chili/protocol";
-import { mergeHistoryParts, conversationTasks, formatElapsed, formatStepDuration, historyToolStatus, historyToolTitle, isProcessPart, outputTail, processOverview } from "./conversation-timeline-model.js";
+import { mergeHistoryParts, conversationTasks, formatElapsed, formatStepDuration, historyToolStatus, historyToolTitle, isProcessPart, outputTail, processEntries, processOverview } from "./conversation-timeline-model.js";
 
 const message = (id: string, workId: string, role: HistoryMessage["role"] = "assistant"): HistoryMessage => ({ id, workId, sessionId: "s", role, createdAt: 1, parts: [{ id: `${id}_text`, type: "text", text: id, hasMore: false }] });
 test("loading an earlier page extends the same task without reordering supplements or requiring the whole task", () => {
@@ -60,4 +60,12 @@ test("validating tools read as checking in Chinese and keep the process live", (
   expect(historyToolTitle("tool_search")).toBe("查找工具");
   expect(processOverview([tool("a", "validating", { subject: "bun test" })], false))
     .toEqual({ state: "running", steps: 1, label: "工作中 · 1 步 · 运行命令 bun test" });
+});
+
+test("adjacent thinking forms one disclosure and empty provider reasoning is hidden", () => {
+  const reasoning = (id: string, text: string): HistoryPart => ({ id, type: "reasoning", text, hasMore: false });
+  const first = { ...message("first", "task"), parts: [reasoning("r1", "plan"), reasoning("r1_state", ""), tool("a", "completed"), reasoning("r2", "next")] };
+  const second = { ...message("second", "task"), parts: [reasoning("r3", "  "), reasoning("r4", "continue"), tool("b", "completed")] };
+  const grouped = processEntries([first, second]).map(({ entries }) => entries.map((entry) => entry.kind === "reasoning" ? entry.parts.map((part) => part.id) : entry.part.id));
+  expect(grouped).toEqual([[["r1"], "a", ["r2", "r4"]], ["b"]]);
 });

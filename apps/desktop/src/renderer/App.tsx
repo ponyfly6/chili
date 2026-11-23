@@ -24,7 +24,7 @@ import { useTurnChanges } from "./useTurnChanges.js";
 import { ChangeSummaryCard } from "./ChangeSummaryCard.js";
 import { discoverDesktopResults } from "./result-model.js";
 import { TimelineViewport } from "./TimelineViewport.js";
-import { ConversationTimeline, type LiveToolState } from "./ConversationTimeline.js";
+import { ConversationTimeline, ReasoningDisclosure, type LiveToolState } from "./ConversationTimeline.js";
 import { conversationStatusNote } from "./conversation-timeline-model.js";
 import { HistoryNavigation, type HistoryNavigationState } from "./history-navigation.js";
 import { sessionDescendantAgents } from "./agent-details-model.js";
@@ -2062,7 +2062,7 @@ function WorkDetail({ item }: { item: ChatTranscriptItem }) {
     const preview = note.find((part) => part.type === "text");
     return (
       <div className="work-note">
-        {reasoning.map((part) => <MessagePart key={part.id} part={part} compact />)}
+        <ReasoningDisclosure parts={reasoning} />
         {note.length > 0 ? <details className="work-commentary"><summary><span>{preview?.type === "text" ? preview.text.split("\n").find((line) => line.trim()) || "过程说明" : "过程说明"}</span></summary><div>{note.map((part) => <MessagePart key={part.id} part={part} compact />)}</div></details> : null}
       </div>
     );
@@ -2109,13 +2109,11 @@ function WorkDetail({ item }: { item: ChatTranscriptItem }) {
 }
 
 export function MessagePart({ part, compact = false }: { part: ChatMessagePart; compact?: boolean }) {
-  if (part.type === "text" || part.type === "reasoning") {
+  if (part.type === "reasoning") return <ReasoningDisclosure parts={[part]} />;
+  if (part.type === "text") {
     const incomplete = part.completion === "cancelled" ? "已停止，内容未完成"
       : part.completion === "failed" ? "生成失败，内容未完成" : undefined;
-    const content = <MarkdownText text={part.text} compact={part.type === "reasoning" || compact} />;
-    return part.type === "reasoning"
-      ? <details className="work-reasoning"><summary>思考过程{incomplete ? ` · ${incomplete}` : ""}</summary>{content}</details>
-      : <>{content}{incomplete ? <p className="work-history-note">{incomplete}</p> : null}</>;
+    return <><MarkdownText text={part.text} compact={compact} />{incomplete ? <p className="work-history-note">{incomplete}</p> : null}</>;
   }
   if (part.type === "summary") return <div className="summary-part"><MarkdownText text={part.text} compact /></div>;
   if (part.type === "image") return <p className="attachment">Image · {part.filename ?? part.mimeType}</p>;

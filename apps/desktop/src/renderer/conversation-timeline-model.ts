@@ -107,3 +107,23 @@ export function agentSenderName(path: string): string {
   const name = path.split("/").filter(Boolean).at(-1);
   return !name || path === "/root" ? "主智能体" : name;
 }
+
+export type ProcessEntry = { kind: "part"; part: HistoryPart } | { kind: "reasoning"; id: string; parts: HistoryPart[] };
+
+/**
+ * Adjacent thinking reads as one disclosure, even across message boundaries.
+ * Providers also store empty reasoning items that only carry model state; those show nothing.
+ */
+export function processEntries(messages: readonly HistoryMessage[]): Array<{ message: HistoryMessage; entries: ProcessEntry[] }> {
+  let thinking: Extract<ProcessEntry, { kind: "reasoning" }> | undefined;
+  return messages.map((message) => {
+    const entries: ProcessEntry[] = [];
+    for (const part of message.parts) {
+      if (part.type !== "reasoning") { thinking = undefined; entries.push({ kind: "part", part }); continue; }
+      if (!part.text.trim() && !part.hasMore) continue;
+      if (thinking) thinking.parts.push(part);
+      else { thinking = { kind: "reasoning", id: part.id, parts: [part] }; entries.push(thinking); }
+    }
+    return { message, entries };
+  });
+}
