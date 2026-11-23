@@ -1,12 +1,12 @@
 import { useEffect, useState, useRef, useSyncExternalStore, type ReactNode } from "react";
-import type { HistoryContent, HistoryMessage, HistoryPart, HistoryTool, RuntimeInputQueue, RuntimeSessionInput } from "@chili/protocol";
+import { agentInputBody, type AgentPath, type HistoryContent, type HistoryMessage, type HistoryPart, type HistoryTool, type RuntimeInputQueue, type RuntimeSessionInput } from "@chili/protocol";
 import type { ControlTransport } from "./transport.js";
 import { MessageHistory, type MessageHistoryState } from "./message-history.js";
 import { TimelineViewport } from "./TimelineViewport.js";
 import { MarkdownText } from "./App.js";
 import { DeliveryCard } from "./DeliveryCard.js";
 import { localResultPath } from "./result-model.js";
-import { mergeHistoryParts, conversationTasks, formatElapsed, formatStepDuration, historyToolStatus, historyToolTitle, isProcessPart, outputTail, partTool,
+import { agentSenderName, mergeHistoryParts, conversationTasks, formatElapsed, formatStepDuration, historyToolStatus, historyToolTitle, isProcessPart, outputTail, partTool,
   processOverview, type ConversationTask } from "./conversation-timeline-model.js";
 import "./conversation-timeline.css";
 import { submissionOutbox } from "./submission-outbox.js";
@@ -166,6 +166,7 @@ function PendingMessage({ input, onChange, ...props }: HistoryProps & { input: R
     finally { setBusy(false); }
   }
   if (withdrawn) return null;
+  if (input.senderAgentPath) return <AgentMessageView sender={input.senderAgentPath} text={input.text} pending inputId={input.inputId} />;
   return <article className="timeline-item message message-user pending-message" data-input-id={input.inputId}>
     <div className="message-content"><div className="message-body"><MarkdownText text={input.text} /></div>
       <div className="message-receipt"><span>已保存 · {props.inputQueue?.paused ? "继续后读取" : "下一步读取"}</span>
@@ -176,11 +177,26 @@ function PendingMessage({ input, onChange, ...props }: HistoryProps & { input: R
 }
 
 function HistoryMessageView({ message, processOnly, ...props }: HistoryProps & { message: HistoryMessage; processOnly?: boolean }) {
+  if (message.role === "user" && message.senderAgentPath && !processOnly) {
+    const text = message.parts.filter((part) => part.type === "text").map((part) => part.text).join("\n");
+    return <AgentMessageView sender={message.senderAgentPath} text={text} messageId={message.id} />;
+  }
   return <article className={`timeline-item message message-${message.role}`} data-message-id={processOnly ? undefined : message.id}>
     <div className="message-content">
       <div className="message-body">{message.parts.map((part) => <HistoryPartView key={part.id} part={part} {...props} />)}</div>
       {message.role === "user" && message.inputId && !message.readAt ? <p className="message-receipt">已保存 · 下一步读取</p> : null}
     </div>
+  </article>;
+}
+
+/** Messages between agents are collaboration context, not something the person typed or can withdraw. */
+export function AgentMessageView({ sender, text, pending = false, inputId, messageId }: { sender: AgentPath; text: string; pending?: boolean; inputId?: string; messageId?: string }) {
+  return <article className="timeline-item agent-message" data-input-id={inputId} data-message-id={messageId}>
+    <p className="agent-message-from">
+      <span className="agent-message-icon" aria-hidden="true" />
+      <strong>{agentSenderName(sender)}</strong><span>发来消息</span>{pending ? <small>等待读取</small> : null}
+    </p>
+    <div className="agent-message-body"><MarkdownText text={agentInputBody(text, sender)} compact /></div>
   </article>;
 }
 

@@ -58,3 +58,10 @@ code.history-tool-subject + .step-status, code.history-tool-subject + .step-dura
 .conversation-agent-link { border: 0; background: transparent; color: var(--muted); font-size: 12px; padding: 4px 0 14px; cursor: pointer; }
 .conversation-process .history-content pre { max-height: 420px; overflow: auto; }
 .pending-message .message-content { opacity: .8; }
+.agent-message { max-width: 100%; margin: 0; padding: 10px 14px; border: 1px solid var(--line); border-left: 3px solid color-mix(in srgb, var(--accent) 55%, var(--line)); border-radius: 10px; background: var(--panel); }
+.agent-message-from { display: flex; align-items: center; gap: 6px; margin: 0 0 4px; color: var(--muted); font-size: 12px; }
+.agent-message-from strong { color: var(--text-secondary); font-weight: 600; }
+.agent-message-from small { margin-left: auto; color: var(--muted); font-size: 12px; }
+.agent-message-icon { width: 14px; height: 14px; flex: none; border-radius: 50%; background: color-mix(in srgb, var(--accent) 22%, transparent); box-shadow: inset 0 0 0 4px var(--panel); }
+.agent-message-body { color: var(--text-secondary); }
+.agent-message-body .markdown { font-size: 13px; }

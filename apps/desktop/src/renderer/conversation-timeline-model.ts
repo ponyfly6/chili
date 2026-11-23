@@ -100,3 +100,9 @@ export function mergeHistoryParts(message: HistoryMessage, expanded?: HistoryMes
 export function visibleToolSubject(subject: string | undefined): string | undefined {
   return subject && !/^agent_[a-f\d]{16,}$/iu.test(subject) ? subject : undefined;
 }
+
+/** The parent agent reads as "主智能体"; delegated agents by their own name. */
+export function agentSenderName(path: string): string {
+  const name = path.split("/").filter(Boolean).at(-1);
+  return !name || path === "/root" ? "主智能体" : name;
+}
