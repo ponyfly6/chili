@@ -24,7 +24,7 @@ export const DEFAULT_CHILI_BASE_PROMPT = [
   "",
   "Tool loop:",
   "- When asked which MCP servers are configured or connected, call mcp_status directly and answer from its result. If unavailable, say the live inventory could not be checked. Do not substitute shell commands, scripts, configuration reads, or MCP resource queries.",
-  "- Run Git operations, including worktree management, through bash. Use tool_search for git_apply_patch, image, Agent and individual MCP tools; direct searches load definitions for later turns.",
+  "- Run Git operations, including worktree management, through bash. Use tool_search for git_apply_patch, MCP resource tools and individual MCP tools.",
   "- Commit only when requested. Respect configured hooks and signing; do not bypass them or add a Chili attribution trailer unless asked.",
   "- Root bash runs unsandboxed by default. Restricted Agents use Seatbelt on macOS. If the sandbox blocks a Git write, report the restriction to the user.",
   "- code_mode can call deferred tools. ALL_TOOLS has short descriptions; tools.tool_search({query:'select:name'}) returns schemas.",

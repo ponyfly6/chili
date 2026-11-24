@@ -617,6 +617,7 @@ export function parseRuntimeMcpLogoutResponse(value: unknown, path = "response")
 }
 
 const RUNTIME_EVENT_TYPES = [
+  "session.tool_order_changed",
   "session.tools_loaded",
   "session.input_queue_changed",
   "session.created",
@@ -668,6 +669,7 @@ const SESSION_SCOPED_EVENT_TYPES = new Set<ChiliEvent["type"]>([
   "message.part_committed",
   "message.part_stream_delta",
   "message.part_stream_snapshot",
+  "session.tool_order_changed",
   "session.tools_loaded",
   "session.created",
   "session.identity_bound",
@@ -803,6 +805,10 @@ function validateRuntimeEventPayload(
   _eventId: string,
 ): void {
   switch (type) {
+    case "session.tool_order_changed":
+      matchingEventSessionId(payload.sessionId, envelopeSessionId, `${path}.sessionId`);
+      parseRuntimeStringArray(payload.names, `${path}.names`);
+      return;
     case "session.tools_loaded":
       matchingEventSessionId(payload.sessionId, envelopeSessionId, `${path}.sessionId`);
       parseRuntimeIdentifier(payload.turnId, `${path}.turnId`);

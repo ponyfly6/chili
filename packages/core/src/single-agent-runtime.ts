@@ -71,7 +71,7 @@ export interface SingleAgentRuntimeOptions {
   /** Model definitions only; discovery and nested execution retain the authorized catalog. */
   toolExposure?: {
     eagerTools: readonly string[];
-    requiredTools?: (context: { sessionId: SessionId; cwd: string }) => Promise<readonly string[]>;
+    requiredTools?: (context: Pick<RunTurnInput, "sessionId" | "cwd" | "modelSelection">) => Promise<readonly string[]>;
   };
   contextBudget?: ContextBudgetOptions;
   contextBuilder?: ContextWindowBuilder;
@@ -642,16 +642,52 @@ export class SingleAgentRuntime implements AgentRunner {
     // Embedders that provide their own registry may not install a discovery tool.
     // Host opts into an explicit surface; unconfigured runtimes retain their catalog.
     if (!this.options.toolExposure) return [...available];
-    const selected = new Set(this.options.toolExposure.eagerTools);
-    const events = await this.options.store.events({ sessionId: input.sessionId, type: "session.tools_loaded" });
-    for (const event of events) {
-      const payload = event.payload as { names?: unknown } | null;
-      if (Array.isArray(payload?.names)) {
-        for (const name of payload.names) if (typeof name === "string") selected.add(name);
+    const { sessionId } = input;
+    const { eagerTools, requiredTools } = this.options.toolExposure;
+    const selected = new Set(eagerTools);
+    // Search activations are durable and can span multiple event-store pages.
+    let afterEventId: string | undefined;
+    const limit = 500;
+    while (true) {
+      const events = await this.options.store.events({
+        sessionId, type: "session.tools_loaded", limit, ...(afterEventId ? { afterEventId } : {}),
+      });
+      for (const event of events) {
+        const payload = event.payload as { names?: unknown } | null;
+        if (Array.isArray(payload?.names)) {
+          for (const name of payload.names) if (typeof name === "string") selected.add(name);
+        }
       }
+      if (events.length < limit) break;
+      afterEventId = events.at(-1)!.id;
     }
-    for (const name of await this.options.toolExposure?.requiredTools?.(input) ?? []) selected.add(name);
-    return available.filter((tool) => selected.has(tool.name));
+    for (const name of await requiredTools?.(input) ?? []) selected.add(name);
+
+    const byName = new Map(available.map((tool) => [tool.name, tool]));
+    return [...selected].flatMap((name) => {
+      const tool = byName.get(name);
+      return tool ? [tool] : [];
+    });
+  }
+
+  private async orderRequestTools(input: ModelStreamInput, eagerTools: readonly string[]): Promise<void> {
+    if (!input.tools.length) return;
+    // Only definitions that fit this request acquire a position. Historical names
+    // are ordering hints, so policy changes and catalog removals still take effect.
+    const { sessionId } = input;
+    const [previous] = await this.options.store.events({ sessionId, type: "session.tool_order_changed", tail: true, limit: 1 });
+    const previousNames = previous ? (previous.payload as { names: string[] }).names : [];
+    const order = new Set([...eagerTools, ...previousNames]);
+    const previousSize = order.size;
+    const byName = new Map(input.tools.map((tool) => [tool.name, tool]));
+    for (const name of byName.keys()) order.add(name);
+    if (order.size > previousSize) {
+      await this.append(input, "session.tool_order_changed", { sessionId, names: [...order] });
+    }
+    input.tools = [...order].flatMap((name) => {
+      const tool = byName.get(name);
+      return tool ? [tool] : [];
+    });
   }
 
   private async prepareRequest(
@@ -662,6 +698,9 @@ export class SingleAgentRuntime implements AgentRunner {
     advertisedCatalogRevision?: number,
     compactionSource?: CompactionRequestSource,
   ): Promise<PreparedModelRequest> {
+    if (purpose === "turn" && this.options.toolExposure) {
+      await this.orderRequestTools(modelInput, this.options.toolExposure.eagerTools);
+    }
     const sourceMessages = await messagesForContext(this.options.store, modelInput.sessionId);
     const lastEvent = (await this.options.store.events({ sessionId: modelInput.sessionId, tail: true, limit: 1, compactRequests: true }))[0];
     const revision = advertisedCatalogRevision ?? this.options.toolRegistry.getRevision?.();

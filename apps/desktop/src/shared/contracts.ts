@@ -967,7 +967,7 @@ function parseRuntimeEvent(value: unknown): ChiliEvent {
   const payload = requireRecord(event.payload, "event.payload");
   if (event.sessionId !== undefined) requireIdentifier(event.sessionId, "event.sessionId");
   assertJsonValue(payload, "event.payload", 0);
-  if (type === "session.created" || type === "session.input_queue_changed" || type === "session.tools_loaded") {
+  if (type === "session.created" || type === "session.input_queue_changed" || type === "session.tools_loaded" || type === "session.tool_order_changed") {
     const parsed = parseChiliEvent(value);
     assertRuntimePayloadIdentifiers(type, payload);
     if (parsed.type === "session.created" && parsed.payload.agent) {
@@ -1765,6 +1765,7 @@ const RUNTIME_EVENT_ID_FIELDS: Readonly<Record<string, readonly string[]>> = {
   "session.created": ["sessionId"],
   "session.identity_bound": ["sessionId"],
   "session.input_queue_changed": ["sessionId"],
+  "session.tool_order_changed": ["sessionId"],
   "session.tools_loaded": ["sessionId", "turnId", "callId"],
   "session.renamed": ["sessionId"],
   "session.status_changed": ["sessionId", "turnId"],

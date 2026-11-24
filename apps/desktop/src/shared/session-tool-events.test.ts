@@ -42,6 +42,7 @@ test("every declared session event used alongside skills has a desktop transport
   const identity = { profileId: "profile", profilePath: "/profile", authPath: "/profile/auth.json", projectId: "project", projectRoot: "/repo", workspaceId: "workspace", workspaceRoot: "/repo" };
   // This exhaustive type check makes a future session event require a fixture.
   const payloads: Record<SessionEvent["type"], Record<string, unknown>> = {
+    "session.tool_order_changed": { sessionId: "session_1", names: ["read_image"] },
     "session.tools_loaded": loaded.payload,
     "session.input_queue_changed": { sessionId: "session_1", paused: false, revision: 0, pendingCount: 0, interruptedCount: 0, items: [] },
     "session.created": { sessionId: "session_1", cwd: "/repo" },

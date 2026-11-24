@@ -88,6 +88,7 @@ export function compactRuntimeEvent(event: ChiliEvent): ChiliEvent {
 }
 
 export type SessionEvent =
+  | SessionScopedEventEnvelope<"session.tool_order_changed", { sessionId: SessionId; names: string[] }>
   | SessionScopedEventEnvelope<"session.tools_loaded", { sessionId: SessionId; turnId: TurnId; callId: ToolCallId; names: string[] }>
   | SessionScopedEventEnvelope<"session.input_queue_changed", RuntimeInputQueue>
   | SessionScopedEventEnvelope<"session.created", { sessionId: SessionId; cwd: string; identity?: ExecutionIdentity; agent?: SessionAgentMetadata }>

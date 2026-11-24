@@ -5,7 +5,8 @@ import { join } from "node:path";
 import type { ModelRouter, ModelStreamEvent, ModelStreamInput } from "@chili/core";
 import type { Message, SessionId } from "@chili/protocol";
 import { AGENT_CONTROL_TOOLS, DEFAULT_CODING_TOOLS } from "@chili/tools";
-import { createChiliHost } from "./host.js";
+import { createChiliHost, type ChiliHostOptions } from "./host.js";
+import { createHostMcpRuntime } from "./mcp-control.js";
 
 const textOf = (message: Message | undefined) => message?.parts.flatMap((part) => part.type === "text" ? [part.text] : []).join("") ?? "";
 function agentText(text: string): string {
@@ -22,7 +23,13 @@ async function workspace(limits = "max_children = 4\nmax_depth = 2\nmax_concurre
   const cwd = await mkdtemp(join(tmpdir(), "chili-unified-agent-"));
   await mkdir(join(cwd,".chili"));
   await writeFile(join(cwd,".chili","config.toml"), `[agents]\n${limits}\n`);
-  return {cwd,chiliHome:join(cwd,"profile"),permissionProfile:"full-access" as const,model:"fake" as const,mcpConnectMode:"manual" as const,staleTurnRecoveryIntervalMs:false as const};
+  return {
+    cwd, chiliHome: join(cwd, "profile"), permissionProfile: "full-access", model: "fake",
+    mcpConnectMode: "manual", staleTurnRecoveryIntervalMs: false,
+    mcpRuntimeFactory: (options, commands) => createHostMcpRuntime({
+      ...options, createClient: () => { throw new Error("Manual fixture has no connected MCP servers"); },
+    }, commands),
+  } satisfies ChiliHostOptions;
 }
 
 test("an MCP inventory request can query the session's servers directly", async () => {
@@ -69,15 +76,25 @@ test("an MCP inventory request can query the session's servers directly", async 
   }
 });
 
-test("Host recovers six Agent controls from durable session identities without Team tools", async () => {
+test("a root with existing Agents keeps list, wait and stop visible when delegation is off", async () => {
   const options=await workspace();
   const captured:ModelStreamInput[]=[];
-  const model:ModelRouter={async *stream(input){ captured.push(input); yield {type:"text_delta",text:`answer:${latestText(input)}`}; yield {type:"finish",reason:"stop"}; }};
+  const model: ModelRouter = {
+    listModels: () => [{ provider: "custom", model: "vision", default: true, inputCapabilities: ["image"] }],
+    async *stream(input) {
+      captured.push(input);
+      yield { type: "text_delta", text: `answer:${latestText(input)}` };
+      yield { type: "finish", reason: "stop" };
+    },
+  };
   const host=await createChiliHost({...options,modelRouter:model});
   try {
     const root=(await host.service.createSession()).sessionId;
     await host.service.submitPrompt({sessionId:root,text:"hello"});
-    expect(captured.at(-1)!.tools.map((tool)=>tool.name).sort()).toEqual(DEFAULT_CODING_TOOLS.filter((name)=>name!=="request_user_input").sort());
+    expect(captured.at(-1)!.tools.map((tool) => tool.name)).toEqual([
+      ...DEFAULT_CODING_TOOLS.filter((name) => name !== "request_user_input"),
+      "delegation_status", "delegation_set", "read_image", ...AGENT_CONTROL_TOOLS,
+    ]);
     const agents=host.agents.forSession(root);
     const first=await agents.spawnAgent({name:"reader",prompt:"first"});
     const second=await agents.sendAgent({agentId:first.agentId,text:"second"});
@@ -91,15 +108,77 @@ test("Host recovers six Agent controls from durable session identities without T
     const child = await host.store.session(first.agentId as SessionId);
     expect(child?.agent?.parentSessionId).toBe(root);
     expect(child).not.toHaveProperty("source");
+    const childTools = captured.find((request) => request.sessionId === child?.id)?.tools.map((tool) => tool.name);
+    expect(childTools).toEqual(expect.arrayContaining([...AGENT_CONTROL_TOOLS]));
+    expect(childTools).not.toContain("delegation_set");
+    expect(childTools).not.toContain("read_image");
     const callsBeforeDirectPrompt = captured.length;
     await expect(host.service.submitPrompt({ sessionId: first.agentId as SessionId, text: "bypass Agent access" })).rejects.toThrow();
     expect(captured).toHaveLength(callsBeforeDirectPrompt);
+    await host.service.setDelegationPolicy({ sessionId: root, policy: "off" });
     await host.service.submitPrompt({sessionId:root,text:"inspect agents"});
     const names=captured.at(-1)!.tools.map((tool)=>tool.name);
-    expect(names).toEqual(expect.arrayContaining([...AGENT_CONTROL_TOOLS]));
+    expect(names.filter((name) => name.startsWith("agent_"))).toEqual(["agent_list", "agent_wait", "agent_stop"]);
     expect(names.some((name)=>name.startsWith("team_")||name==="complete_task")).toBe(false);
     expect(await host.store.childSessions(root)).toHaveLength(1);
   } finally {await host.close();await rm(options.cwd,{recursive:true,force:true});}
+});
+
+test("root policy and model changes append direct schemas and hide blocked controls from search", async () => {
+  const options = await workspace();
+  const text = { provider: "custom", model: "text" };
+  const vision = { provider: "custom", model: "vision" };
+  const requests: string[][] = [];
+  const calls: Array<{ name: string; input: unknown }> = [];
+  const host = await createChiliHost({ ...options,
+    mcpRuntimeFactory: (runtimeOptions, commands) => {
+      const external = {
+        name: "mcp__fixture__describe_image", description: "Describe a workspace image",
+        risk: "read" as const, mcp: { rawToolName: "describe_image" }, inputSchema: { type: "object" },
+        async execute() { return { title: "description", output: "fixture" }; },
+      };
+      for (const registry of runtimeOptions.registries) registry.register(external);
+      return options.mcpRuntimeFactory(runtimeOptions, commands);
+    },
+    modelRouter: {
+      listModels: () => [{ ...text, inputCapabilities: ["text"], default: true }, { ...vision, inputCapabilities: ["text", "image"] }],
+      async *stream(input) {
+        requests.push(input.tools.map((tool) => tool.name));
+        const call = calls.shift();
+        if (call) yield { type: "tool_call", ...call };
+        yield { type: "finish", reason: call ? "tool_use" : "stop" };
+      },
+    },
+  });
+  try {
+    const { sessionId } = await host.service.createSession();
+    const submit = async (modelSelection = text, prompt = "inspect tools") => {
+      const result = await host.service.submitPrompt({ sessionId, text: prompt, modelSelection });
+      expect(result.status).toBe("completed");
+      return requests.at(-1)!;
+    };
+    await host.service.setDelegationPolicy({ sessionId, policy: "off" });
+    const off = await submit();
+    expect(off).toEqual([...DEFAULT_CODING_TOOLS.filter((name) => name !== "request_user_input"), "delegation_status", "delegation_set"]);
+    await host.service.setDelegationPolicy({ sessionId, policy: "explicit" });
+    expect(await submit()).toEqual([...off, ...AGENT_CONTROL_TOOLS]);
+    expect(await submit(vision)).toEqual([...off, ...AGENT_CONTROL_TOOLS, "read_image"]);
+    expect(await submit(vision, "<pasted_image_files>image.png</pasted_image_files>")).toEqual([...off, ...AGENT_CONTROL_TOOLS]);
+    await host.service.setDelegationPolicy({ sessionId, policy: "off" });
+    expect(await submit()).toEqual(off);
+
+    calls.push({ name: "tool_search", input: { query: "select:agent_spawn,agent_send,agent_resume" } },
+      { name: "agent_spawn", input: { name: "blocked", prompt: "work" } });
+    expect(await submit()).toEqual(off);
+    const results = (await host.store.messages(sessionId)).flatMap((message) => message.parts)
+      .filter((part) => part.type === "tool_result");
+    expect(results[0]?.structuredData).toMatchObject({ tools: [], loaded: [] });
+    expect(results[1]?.error).toBeTruthy();
+    expect(await host.store.childSessions(sessionId)).toHaveLength(0);
+  } finally {
+    await host.close();
+    await rm(options.cwd, { recursive: true, force: true });
+  }
 });
 
 test("root and nested Agents compose the same tools in Code Mode at one execution slot", async () => {

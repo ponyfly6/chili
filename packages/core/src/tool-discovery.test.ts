@@ -72,7 +72,7 @@ async function fixture() {
 test("search loads exact aliases and related controls durably across compaction and restart, scoped to the session", async () => {
   const f = await fixture();
   await f.run();
-  expect(f.names()).toEqual(["code_mode", "read", "tool_search"]);
+  expect(f.names()).toEqual(["read", "code_mode", "tool_search"]);
   await f.run([{ name: "tool_search", input: { query: "select:legacy_lookup" } }]);
   expect(f.names()).not.toContain("lookup");
   const events = await f.store.events({ sessionId: f.sessionId, type: "session.tools_loaded" });
@@ -88,6 +88,29 @@ test("search loads exact aliases and related controls durably across compaction 
   expect(f.names()).toContain("lookup");
   await f.run([], await f.newSession());
   expect(f.names()).not.toContain("lookup");
+});
+
+test("newly required and searched definitions append to the exact model prefix across restarts", async () => {
+  const f = await fixture();
+  f.required(["native_only"]);
+  await f.run([{ name: "tool_search", input: { query: "select:lookup" } }]);
+  const first = f.captured.at(-1)!.tools;
+  expect(first.map((tool) => tool.name)).toEqual(["read", "code_mode", "tool_search", "native_only"]);
+
+  f.restart();
+  await f.run();
+  const second = f.captured.at(-1)!.tools;
+  expect(second.slice(0, first.length)).toEqual(first);
+  expect(second.slice(first.length).map((tool) => tool.name)).toEqual(["followup", "lookup"]);
+
+  f.registry.register({ ...f.registry.get("read")!, name: "aaa_new_control" });
+  f.required(["aaa_new_control", "native_only"]);
+  await f.run();
+  expect(f.captured.at(-1)!.tools.slice(0, -1)).toEqual(second);
+  expect(f.names().at(-1)).toBe("aaa_new_control");
+  f.required([]);
+  await f.run();
+  expect(f.names()).toEqual(["read", "code_mode", "tool_search", "followup", "lookup"]);
 });
 
 test("unloaded direct calls and same-turn guessed calls cannot execute, including aliases", async () => {
