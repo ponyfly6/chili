@@ -521,6 +521,7 @@ export class ToolExecutor {
     callId: ToolCallId, spec: false | ExecutableResourceSpec,
   ): Promise<ToolReviewResult> {
     const request: ToolReviewRequest = Object.freeze({
+      ...(input.dispatchScope?.modelSelection !== undefined ? { modelSelection: input.dispatchScope.modelSelection } : {}),
       sessionId: input.sessionId,
       turnId: input.turnId,
       callId,
@@ -536,7 +537,7 @@ export class ToolExecutor {
       cwd: input.cwd,
       ...(spec === false ? {} : { resources: freezePreparedValue(spec) as ToolResourceSpecWithDefaults }),
     });
-    const result = await withAbort(this.options.gate.review(request, input.signal), input.signal);
+    const result = await withAbort(this.options.gate.review(request, input.signal, input.dispatchScope?.reviewFailures), input.signal);
     throwIfAborted(input.signal);
     const decision = result?.decision;
     const assertCurrent = result?.assertCurrent;

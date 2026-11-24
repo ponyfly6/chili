@@ -31,7 +31,7 @@ import {
 } from "@chili/protocol";
 import type { EventStore } from "@chili/store";
 import type { ChiliToolDefinition, ExecuteToolInput, PreparedToolCall, ToolAccessPolicy, ToolAccessPolicyResolver, ToolLifecyclePhase, ToolRegistry } from "@chili/tools";
-import { ToolDispatchScope, ToolExecutor, ToolValidationError, UnknownToolError, filterToolsByPolicy } from "@chili/tools";
+import { ToolReviewFailureGuard, ToolDispatchScope, ToolExecutor, ToolValidationError, UnknownToolError, filterToolsByPolicy } from "@chili/tools";
 import {
   ContextCompactionService,
   ContextWindowExceededError,
@@ -178,7 +178,7 @@ export type CompactContextResult =
     };
 
 export class SingleAgentRuntime implements AgentRunner {
-  private readonly promptGuards = new WeakMap<PromptExecutionScope, DoomLoopGuard>();
+  private readonly promptGuards = new WeakMap<PromptExecutionScope, { calls: DoomLoopGuard; reviews: ToolReviewFailureGuard }>();
   /** Exists only while its assistant turn is running; includes tool results in the same order. */
   private readonly assistantPartOrdinals = new Map<MessageId, number>();
 
@@ -306,9 +306,11 @@ export class SingleAgentRuntime implements AgentRunner {
 
     try {
       await this.append(input, "turn.started", { turnId });
-      const guard = this.guardForTurn(input);
+      const { calls: guard, reviews } = this.guardsForTurn(input);
       const dispatch: TurnToolDispatch = {
         scope: new ToolDispatchScope({
+          modelSelection: input.modelSelection ?? null,
+          reviewFailures: reviews,
           maxConcurrentCalls: this.options.maxConcurrentToolCalls ?? 10,
           beforeCall: async (request) => {
             if (dispatch.guardError) throw dispatch.guardError;
@@ -584,18 +586,17 @@ export class SingleAgentRuntime implements AgentRunner {
     }
   }
 
-  private guardForTurn(input: RunTurnInput): DoomLoopGuard {
+  private guardsForTurn(input: RunTurnInput) {
     const scope = input.promptExecution;
-    if (!scope) return new DoomLoopGuard(this.options.doomLoopGuard);
-    if (scope.sessionId !== input.sessionId) {
+    if (scope && scope.sessionId !== input.sessionId) {
       throw new Error("Prompt execution scope belongs to a different session");
     }
-    let guard = this.promptGuards.get(scope);
+    let guard = scope && this.promptGuards.get(scope);
     if (!guard) {
-      guard = new DoomLoopGuard(this.options.doomLoopGuard);
-      this.promptGuards.set(scope, guard);
+      guard = { calls: new DoomLoopGuard(this.options.doomLoopGuard), reviews: new ToolReviewFailureGuard() };
+      if (scope) this.promptGuards.set(scope, guard);
     }
-    guard.beginTurn();
+    guard.calls.beginTurn();
     return guard;
   }
 
@@ -1376,6 +1377,7 @@ export class SingleAgentRuntime implements AgentRunner {
       }
       failure ??= dispatch.guardError;
       if (failure) throw failure;
+      dispatch.scope.reviewFailures.signal.throwIfAborted();
     };
 
     for (const toolCall of toolCalls) {
@@ -1449,6 +1451,7 @@ export class SingleAgentRuntime implements AgentRunner {
       pendingToolCalls.delete(toolCall);
       const result = await this.runToolCall(input, turnId, assistantMessageId, toolCall, dispatch.scope);
       await this.appendPart(input, assistantMessageId, result.part);
+      dispatch.scope.reviewFailures.signal.throwIfAborted();
       if (result.cancelledError) throw result.cancelledError;
       if (dispatch.guardError) throw dispatch.guardError;
     }

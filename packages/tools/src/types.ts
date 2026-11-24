@@ -1,5 +1,6 @@
 import type {
   RuntimeEvent,
+  ModelSelection,
   EventEnvelope,
   SessionId,
   SnapshotId,
@@ -12,7 +13,7 @@ import type {
 } from "@chili/protocol";
 import type { BuiltinToolCatalog } from "./executor.js";
 import type { FileReadStateStore } from "./file-read-state.js";
-import type { ToolDispatchScope } from "./dispatch-scope.js";
+import type { ToolDispatchScope, ToolReviewFailureGuard } from "./dispatch-scope.js";
 
 export type ValidationResult<Input> =
   | { ok: true; value: Input }
@@ -151,6 +152,8 @@ export interface ToolEventSink {
 
 /** The host reviews the exact immutable operation prepared by the executor. */
 export interface ToolReviewRequest {
+  /** Selection of the issuing model. Null explicitly selects the task router default. */
+  readonly modelSelection?: ModelSelection | null;
   readonly sessionId: SessionId;
   readonly turnId: TurnId;
   readonly callId: ToolCallId;
@@ -177,7 +180,7 @@ export interface ToolReviewResult {
 }
 
 export interface ToolExecutionGate {
-  review(request: ToolReviewRequest, signal?: AbortSignal): Promise<ToolReviewResult>;
+  review(request: ToolReviewRequest, signal?: AbortSignal, failures?: ToolReviewFailureGuard): Promise<ToolReviewResult>;
 }
 
 export type ToolLifecyclePhase =

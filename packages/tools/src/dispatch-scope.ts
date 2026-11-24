@@ -1,9 +1,30 @@
+import type { ModelSelection } from "@chili/protocol";
+
+/** Shared by the dispatch scopes of one user prompt, including continuation turns. */
+export class ToolReviewFailureGuard {
+  private consecutiveFailures = 0;
+  private readonly controller = new AbortController();
+  readonly signal = this.controller.signal;
+
+  recordDecision(): void {
+    this.consecutiveFailures = 0;
+  }
+
+  recordFailure(): void {
+    if (++this.consecutiveFailures === 3) {
+      this.controller.abort(new Error("Automatic reviewer unavailable after 3 consecutive failures. Check the reviewer model and credentials, or switch to Full Access, then retry."));
+    }
+  }
+}
+
 export interface ToolDispatchRequest {
   toolName: string;
   input: unknown;
 }
 
 export interface ToolDispatchScopeOptions {
+  modelSelection?: ModelSelection | null;
+  reviewFailures?: ToolReviewFailureGuard;
   maxConcurrentCalls?: number;
   beforeCall?: (request: ToolDispatchRequest) => void | Promise<void>;
 }
@@ -19,6 +40,8 @@ interface Waiter {
 /** One turn's fair execution gate. Orchestrators never acquire a child permit. */
 export class ToolDispatchScope {
   readonly maxConcurrentCalls: number;
+  readonly modelSelection: ModelSelection | null | undefined;
+  readonly reviewFailures: ToolReviewFailureGuard;
   private active = 0;
   private exclusive = false;
   private readonly queue: Waiter[] = [];
@@ -37,6 +60,8 @@ export class ToolDispatchScope {
   }
 
   constructor(private readonly options: ToolDispatchScopeOptions = {}) {
+    this.modelSelection = options.modelSelection && Object.freeze({ ...options.modelSelection });
+    this.reviewFailures = options.reviewFailures ?? new ToolReviewFailureGuard();
     this.maxConcurrentCalls = options.maxConcurrentCalls ?? 10;
     if (!Number.isInteger(this.maxConcurrentCalls) || this.maxConcurrentCalls < 1) {
       throw new Error("maxConcurrentCalls must be a positive integer");

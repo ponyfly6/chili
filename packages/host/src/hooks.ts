@@ -2,9 +2,9 @@ import type {
   AgentLifecycleHooks, ModelLifecycleHooks, PromptFragment, RuntimeModelChangedInput, RuntimePromptFragmentsProvider,
 } from "@chili/core";
 import type { RuntimeEvent } from "@chili/protocol";
-import { EXECUTION_REVIEW_MODULE_ID } from "./approval.js";
+import { EXECUTION_REVIEW_MODULE_ID, ReviewerInfrastructureError } from "./approval.js";
 import { validateToolResultPresentation } from "@chili/tools";
-import type { ToolLifecycleHooks, ToolReviewRequest, ToolReviewResult } from "@chili/tools";
+import type { ToolLifecycleHooks, ToolReviewFailureGuard, ToolReviewRequest, ToolReviewResult } from "@chili/tools";
 
 export type HostPromptContext = Omit<Parameters<RuntimePromptFragmentsProvider>[0], "signal"> & {
   agentKind: "root" | "child";
@@ -48,6 +48,8 @@ export class HostHookError extends Error {
     this.name = "HostHookError";
   }
 }
+
+class HostHookTimeoutError extends Error {}
 
 const DEFAULT_TIMEOUT_MS = 30_000;
 const MAX_TIMEOUT_MS = 60_000;
@@ -157,7 +159,7 @@ export class HostModuleRegistry {
     return fragments;
   }
 
-  async review(request: ToolReviewRequest, signal?: AbortSignal): Promise<ToolReviewResult> {
+  async review(request: ToolReviewRequest, signal?: AbortSignal, failures?: ToolReviewFailureGuard): Promise<ToolReviewResult> {
     this.lifecycle.signal.throwIfAborted();
     const captured = copyData(request, true);
     const permits: Array<{ module: HostModule; permit: ToolReviewResult }> = [];
@@ -171,7 +173,14 @@ export class HostModuleRegistry {
           throw new TypeError("Review must return allow or deny with an optional reason and freshness assertion.");
         }
         return Object.freeze({ ...value });
-      }, signal);
+      }, signal).catch((error: unknown) => {
+        if (module.id === EXECUTION_REVIEW_MODULE_ID && error instanceof HostHookError
+          && (error.cause instanceof ReviewerInfrastructureError || error.cause instanceof HostHookTimeoutError)) {
+          failures?.recordFailure();
+        }
+        throw error;
+      });
+      if (module.id === EXECUTION_REVIEW_MODULE_ID && permit.source === "model") failures?.recordDecision();
       if (permit.decision === "deny") return module.id === EXECUTION_REVIEW_MODULE_ID
         ? permit : { ...permit, source: "extension" };
       permits.push({ module, permit });
@@ -238,7 +247,7 @@ export class HostModuleRegistry {
     const timeout = new AbortController();
     const combined = AbortSignal.any([timeout.signal, ...(!completion ? [this.lifecycle.signal] : []), ...(signal ? [signal] : [])]);
     const timeoutMs = module.timeoutMs ?? DEFAULT_TIMEOUT_MS;
-    const timer = setTimeout(() => timeout.abort(new Error(`Timed out after ${timeoutMs} ms.`)), timeoutMs);
+    const timer = setTimeout(() => timeout.abort(new HostHookTimeoutError(`Timed out after ${timeoutMs} ms.`)), timeoutMs);
     try {
       const result = await waitForSignal(() => operation(combined), combined);
       combined.throwIfAborted();

@@ -52,6 +52,88 @@ test("Host reviews the exact action before executing it", async () => {
   });
 });
 
+const fixtureMcp: NonNullable<ChiliHostOptions["mcpRuntimeFactory"]> = (options, commands) =>
+  createHostMcpRuntime({ ...options, createClient: () => { throw new Error("No MCP servers in reviewer fixture"); } }, commands);
+
+test("the shared reviewer follows the issuing task across inherited and per-prompt model selections", async () => {
+  await withWorkspace(async (options) => {
+    const overrideModel = { provider: "openai-codex", model: "gpt-6-sol" };
+    const minimax = { provider: "minimax", model: "MiniMax-M3.1-Flash-Preview" };
+    const requests: ModelStreamInput[] = [];
+    const host = await createChiliHost({ ...options, mcpRuntimeFactory: fixtureMcp, model: "openai-codex/gpt-6.2-astra", permissionProfile: "auto-review",
+      modelRouter: { async *stream(input) {
+        requests.push(input);
+        if (input.purpose === "review") {
+          yield { type: "text_delta", text: '{"decision":"allow","reason":"fixture"}' };
+        } else if (requests.length === 1) {
+          yield { type: "tool_call", name: "code_mode", input: { code: 'await tools.bash({command:"true"});' } };
+          yield { type: "finish", reason: "tool_use" };
+          return;
+        }
+        yield { type: "finish", reason: "stop" };
+      } }, bashRunner: fakeRunner(() => {}),
+    });
+    try {
+      const previous = await host.service.createSession();
+      await host.service.setModel({ sessionId: previous.sessionId, modelSelection: minimax });
+      await host.service.createSession({ sessionId });
+      for (const override of [undefined, overrideModel]) {
+        requests.length = 0;
+        const result = await host.service.submitPrompt({ sessionId, text: "Run the fixture.",
+          ...(override ? { modelSelection: override } : {}) });
+        expect(result.status).toBe("completed");
+        expect(requests.map((request) => request.modelSelection)).toEqual(Array(4).fill(override ?? minimax));
+        expect(requests.filter((request) => request.purpose === "review").map((request) => reviewAction(request).toolName)).toEqual(["code_mode", "bash"]);
+      }
+      expect(await host.store.events({ sessionId, type: "session.model_changed" })).toHaveLength(0);
+    } finally { await host.close(); }
+  });
+});
+
+test("three consecutive reviewer failures stop one user prompt across model continuations", async () => {
+  await withWorkspace(async (options) => {
+    const interrupted = ["401", "invalid", "deny", "401", "invalid", "allow", "401", "invalid", "timeout"];
+    let outcomes = ["401", "invalid"];
+    let taskCalls = 0;
+    let reviews = 0;
+    let executions = 0;
+    const host = await createChiliHost({ ...options, mcpRuntimeFactory: fixtureMcp, permissionProfile: "auto-review", reviewTimeoutMs: 250,
+      bashRunner: fakeRunner(() => { executions++; }),
+      modelRouter: { async *stream() {
+        taskCalls++;
+        if (reviews === outcomes.length) {
+          yield { type: "finish", reason: "stop" };
+          return;
+        }
+        yield { type: "tool_call", name: "bash", input: { command: `echo ${taskCalls}` } };
+        yield { type: "finish", reason: "tool_use" };
+      } },
+      reviewerModelRouter: { async *stream() {
+        const outcome = outcomes[reviews++];
+        if (outcome === "401") throw new Error("OAuth fixture returned HTTP 401");
+        if (outcome === "timeout") await new Promise(() => {});
+        yield { type: "text_delta", text: outcome === "invalid" ? "broken" : JSON.stringify({ decision: outcome, reason: "fixture" }) };
+        yield { type: "finish", reason: "stop" };
+      } },
+    });
+    try {
+      await host.service.createSession({ sessionId });
+      // Two failures in a completed prompt must not carry into the next one.
+      expect((await host.service.submitPrompt({ sessionId, text: "First prompt." })).status).toBe("completed");
+      expect(reviews).toBe(2);
+      reviews = 0;
+      taskCalls = 0;
+      outcomes = interrupted;
+      const result = await host.service.submitPrompt({ sessionId, text: "Test the reviewer.", maxTurns: 12 });
+      expect(result).toMatchObject({ status: "failed", error: { message: expect.stringMatching(/reviewer unavailable.*3 consecutive failures.*model and credentials.*Full Access/i) } });
+      expect(reviews).toBe(outcomes.length);
+      expect(taskCalls).toBe(outcomes.length);
+      expect(executions).toBe(1);
+      expect(await host.store.events({ sessionId, type: "tool.call_finished" })).toHaveLength(2 + taskCalls);
+    } finally { await host.close(); }
+  });
+});
+
 test("Host Full Access ignores retired project rules and never invokes the reviewer", async () => {
   await withWorkspace(async (options) => {
     await mkdir(join(options.cwd, ".chili"), { recursive: true });

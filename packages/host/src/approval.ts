@@ -1,6 +1,6 @@
 import { win32 } from "node:path";
 import { canonicalResourcePattern } from "@chili/tools";
-import type { ModelRouter, PromptFragment } from "@chili/core";
+import type { ModelRouter, ModelStreamInput, PromptFragment } from "@chili/core";
 import type { MessageId, ModelSelection, PartId, RuntimePermissionConfig, RuntimePermissionProfileId, TimestampMs } from "@chili/protocol";
 
 import type { HostModule } from "./hooks.js";
@@ -42,6 +42,8 @@ export interface HostExecutionGateOptions {
 export class ToolReviewError extends Error {
   override readonly name = "ToolReviewError";
 }
+
+export class ReviewerInfrastructureError extends ToolReviewError {}
 
 export function assertSupportedPermissionProfile(profile: RuntimePermissionProfileId): void {
   if (profile !== "auto-review" && profile !== "full-access") {
@@ -90,7 +92,7 @@ export function createHostExecutionGate(options: HostExecutionGateOptions): Tool
     async review(request, signal): Promise<ToolReviewResult> {
       const settings = options.settings();
       let assertContextCurrent: (() => Promise<void>) | undefined;
-      let selectedModelVersion: string | undefined;
+      let sessionModelVersion: string | undefined;
       assertSupportedPermissionProfile(settings.profile);
       const assertCurrent = async (): Promise<void> => {
         if (signal?.aborted) throw signal.reason ?? new ToolReviewError("Tool review was cancelled.");
@@ -99,9 +101,9 @@ export function createHostExecutionGate(options: HostExecutionGateOptions): Tool
         }
         await options.assertRequestCurrent?.(request);
         await assertContextCurrent?.();
-        if (selectedModelVersion !== undefined && !settings.reviewerModel) {
+        if (sessionModelVersion !== undefined && !settings.reviewerModel) {
           const currentSelection = await options.modelSelectionForRequest?.(request);
-          if (JSON.stringify(currentSelection ?? null) !== selectedModelVersion) {
+          if (JSON.stringify(currentSelection ?? null) !== sessionModelVersion) {
             throw new ToolReviewError("The active reviewer model changed; prepare and review this action again.");
           }
         }
@@ -125,7 +127,7 @@ export function createHostExecutionGate(options: HostExecutionGateOptions): Tool
         signal?.addEventListener("abort", onAbort, { once: true });
         if (signal?.aborted) onAbort();
         timer = setTimeout(() => {
-          const error = new ToolReviewError(`Automatic tool review timed out after ${timeoutMs} ms; the tool was not executed.`);
+          const error = new ReviewerInfrastructureError(`Automatic tool review timed out after ${timeoutMs} ms; the tool was not executed.`);
           controller.abort(error);
           reject(error);
         }, timeoutMs);
@@ -134,8 +136,12 @@ export function createHostExecutionGate(options: HostExecutionGateOptions): Tool
         const result = await Promise.race([cancelled, (async () => {
           const context = await options.contextForRequest(request);
           assertContextCurrent = context.assertCurrent;
-          const selection = settings.reviewerModel ?? await options.modelSelectionForRequest?.(request);
-          selectedModelVersion = JSON.stringify(selection ?? null);
+          const sessionSelection = settings.reviewerModel ? undefined : await options.modelSelectionForRequest?.(request);
+          sessionModelVersion = JSON.stringify(sessionSelection ?? null);
+          // Standalone gate callers may omit the task selection. A runtime-supplied
+          // null means the issuing task used the shared router's own default.
+          const taskSelection = request.modelSelection === undefined ? sessionSelection : request.modelSelection;
+          const selection = settings.reviewerModel ?? taskSelection;
           if (settings.reviewInstructions === DEFAULT_REVIEW_INSTRUCTIONS && await isBuiltinWorkspaceRead(request)) {
             return { decision: "allow", source: "policy", reason: "Host policy allows this workspace-scoped, read-only built-in." } as const;
           }
@@ -146,9 +152,7 @@ export function createHostExecutionGate(options: HostExecutionGateOptions): Tool
           }
           if (controller.signal.aborted) throw controller.signal.reason;
           const messageId = `review_${request.callId}` as MessageId;
-          let response = "";
-          let finished = false;
-          for await (const event of options.model.stream({
+          const decision = await readReviewerDecision(options.model, {
             purpose: "review",
             sessionId: request.sessionId,
             turnId: request.turnId,
@@ -161,24 +165,8 @@ export function createHostExecutionGate(options: HostExecutionGateOptions): Tool
             maxTokens: 1024,
             requestTimeoutMs: timeoutMs,
             signal: controller.signal,
-          })) {
-            if (controller.signal.aborted) throw controller.signal.reason;
-            if (event.type === "text_delta") {
-              response += event.text;
-              if (Buffer.byteLength(response) > 16_384) throw new ToolReviewError("Automatic reviewer response exceeded its output limit.");
-            } else if (event.type === "error") {
-              throw new ToolReviewError(`Automatic reviewer failed: ${errorMessage(event.error)}`);
-            } else if (event.type.startsWith("tool_call")) {
-              throw new ToolReviewError("Automatic reviewer attempted to call a tool instead of returning a decision.");
-            } else if (event.type === "finish") {
-              if (["length", "max_tokens", "tool_use", "error", "cancelled"].includes(event.reason)) {
-                throw new ToolReviewError(`Automatic reviewer did not complete its decision (${event.reason}).`);
-              }
-              finished = true;
-            }
-          }
-          if (!finished) throw new ToolReviewError("Automatic reviewer ended without completing its decision.");
-          return { ...parseReviewDecision(response), source: "model" as const };
+          });
+          return { ...decision, source: "model" as const };
         })()]);
         await assertCurrent();
         return { ...result, assertCurrent };
@@ -192,6 +180,34 @@ export function createHostExecutionGate(options: HostExecutionGateOptions): Tool
       }
     },
   };
+}
+
+async function readReviewerDecision(model: ModelRouter, input: ModelStreamInput): Promise<Pick<ToolReviewResult, "decision" | "reason">> {
+  let response = "";
+  let finished = false;
+  try {
+    for await (const event of model.stream(input)) {
+      input.signal?.throwIfAborted();
+      if (event.type === "text_delta") {
+        response += event.text;
+        if (Buffer.byteLength(response) > 16_384) throw new ReviewerInfrastructureError("Automatic reviewer response exceeded its output limit.");
+      } else if (event.type === "error") {
+        throw new ReviewerInfrastructureError(`Automatic reviewer failed: ${errorMessage(event.error)}`);
+      } else if (event.type.startsWith("tool_call")) {
+        throw new ReviewerInfrastructureError("Automatic reviewer attempted to call a tool instead of returning a decision.");
+      } else if (event.type === "finish") {
+        if (["length", "max_tokens", "tool_use", "error", "cancelled"].includes(event.reason)) {
+          throw new ReviewerInfrastructureError(`Automatic reviewer did not complete its decision (${event.reason}).`);
+        }
+        finished = true;
+      }
+    }
+    if (!finished) throw new ReviewerInfrastructureError("Automatic reviewer ended without completing its decision.");
+    return parseReviewDecision(response);
+  } catch (error) {
+    if (error instanceof ReviewerInfrastructureError || input.signal?.aborted) throw error;
+    throw new ReviewerInfrastructureError(`Automatic reviewer failed; the tool was not executed: ${errorMessage(error)}`);
+  }
 }
 
 async function isBuiltinWorkspaceRead(request: ToolReviewRequest): Promise<boolean> {
@@ -241,12 +257,12 @@ async function isBuiltinWorkspaceRead(request: ToolReviewRequest): Promise<boole
 
 function parseReviewDecision(text: string): Pick<ToolReviewResult, "decision" | "reason"> {
   let parsed: unknown;
-  try { parsed = JSON.parse(text); } catch { throw new ToolReviewError("Automatic reviewer returned invalid JSON; the tool was not executed."); }
-  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new ToolReviewError("Automatic reviewer returned an invalid decision.");
+  try { parsed = JSON.parse(text); } catch { throw new ReviewerInfrastructureError("Automatic reviewer returned invalid JSON; the tool was not executed."); }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new ReviewerInfrastructureError("Automatic reviewer returned an invalid decision.");
   const record = parsed as Record<string, unknown>;
   if (Object.keys(record).length !== 2 || (record.decision !== "allow" && record.decision !== "deny")
     || typeof record.reason !== "string" || !record.reason.trim() || record.reason.length > 8000) {
-    throw new ToolReviewError("Automatic reviewer returned an invalid decision; expected allow or deny and a non-empty reason.");
+    throw new ReviewerInfrastructureError("Automatic reviewer returned an invalid decision; expected allow or deny and a non-empty reason.");
   }
   return { decision: record.decision, reason: record.reason.trim() };
 }

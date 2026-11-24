@@ -13,11 +13,12 @@ export function createModuleExecutionGate(options: {
   if (!options.modules.hasReview(EXECUTION_REVIEW_MODULE_ID)) {
     throw new Error(`Host requires the registered ${EXECUTION_REVIEW_MODULE_ID} review module.`);
   }
-  return { async review(request, signal) {
+  return { async review(request, signal, failures) {
+    const reviewSignal = failures && signal ? AbortSignal.any([signal, failures.signal]) : failures?.signal ?? signal;
     const settings = options.settings();
     assertSupportedPermissionProfile(settings.profile);
     const assertSettingsCurrent = (): void => {
-      signal?.throwIfAborted();
+      reviewSignal?.throwIfAborted();
       if (settings.revision !== options.settings().revision) {
         throw new ToolReviewError("Execution review settings changed; prepare and review this action again.");
       }
@@ -25,7 +26,7 @@ export function createModuleExecutionGate(options: {
     assertSettingsCurrent();
     const permit = settings.profile === "full-access"
       ? { decision: "allow" as const }
-      : await options.modules.review(request, signal);
+      : await options.modules.review(request, reviewSignal, failures);
     return { ...permit, assertCurrent: async () => {
       assertSettingsCurrent();
       await options.assertRequestCurrent?.(request);

@@ -5,7 +5,7 @@ import { join } from "node:path";
 import type { ModelStreamInput } from "@chili/core";
 import { createHostMcpRuntime } from "@chili/host";
 import type { SessionId, TurnId } from "@chili/protocol";
-import { FileAuthStorage, OPENAI_CODEX_DEFAULT_MODEL, type OAuthCredential } from "@chili/providers";
+import { FileAuthStorage, OPENAI_CODEX_DEFAULT_MODEL, OPENAI_CODEX_TOKEN_URL, type OAuthCredential } from "@chili/providers";
 import { parseArgs } from "./args.js";
 import { applyCliEnvironmentDefaults, type CliEnvironmentDefaultSelection } from "./environment-defaults.js";
 import { createCliHarness } from "./harness.js";
@@ -452,6 +452,34 @@ test("CLI runtime model selection rejects pre-5.6 Codex models", () => {
   expect(() => resolveCliRuntimeModelSelection({ model: "codex-api" })).toThrow(
     'Unsupported Codex API model "gpt-5.3-codex"',
   );
+});
+
+test("task and review streams on the CLI router share the profile's rotated Codex credential", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "chili-cli-review-oauth-"));
+  try {
+    const storage = new FileAuthStorage(join(dir, "auth.json"));
+    await storage.setOAuthCredentials("openai-codex", { accountId: "fixture", refresh: "expired-refresh", access: "expired-access", expires: 0 });
+    let refreshes = 0;
+    const requests: Headers[] = [];
+    const fetchImpl = (async (url, init) => {
+      if (String(url) === OPENAI_CODEX_TOKEN_URL) {
+        if (++refreshes > 1) return new Response(null, { status: 401 });
+        return Response.json({ access_token: "rotated-access", refresh_token: "rotated-refresh", expires_in: 3600 });
+      }
+      expect(String(url)).toBe("https://chatgpt.com/backend-api/codex/responses");
+      requests.push(new Headers(init?.headers));
+      return new Response(data({ type: "response.completed", response: { id: "fixture", status: "completed" } }),
+        { headers: { "content-type": "text/event-stream" } });
+    }) as typeof fetch;
+    const router = await createCliModel("openai-codex/gpt-6.2-astra", { authStorage: storage, env: {}, fetch: fetchImpl });
+    const input = { ...emptyInput(), modelSelection: { provider: "openai-codex", model: "gpt-6.2-astra" } };
+    await collect(router.stream(input));
+    await collect(router.stream({ ...input, purpose: "review" }));
+    expect(refreshes).toBe(1);
+    expect(requests.map((headers) => [headers.get("authorization"), headers.get("chatgpt-account-id")]))
+      .toEqual(Array(2).fill(["Bearer rotated-access", "fixture"]));
+    expect((await storage.getOAuthCredentials("openai-codex"))?.refresh).toBe("rotated-refresh");
+  } finally { await rm(dir, { recursive: true, force: true }); }
 });
 
 test("CLI ChatGPT Codex ignores API env and uses OAuth endpoint and headers", async () => {

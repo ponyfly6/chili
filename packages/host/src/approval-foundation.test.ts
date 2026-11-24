@@ -1,8 +1,10 @@
 import { expect, test } from "bun:test";
 import type { ModelRouter, ModelStreamEvent, ModelStreamInput } from "@chili/core";
 import type { SessionId, ToolCallId, TurnId } from "@chili/protocol";
-import type { ToolReviewRequest } from "@chili/tools";
-import { createHostExecutionGate, DEFAULT_REVIEW_INSTRUCTIONS, type ReviewSettings } from "./approval.js";
+import { ToolReviewFailureGuard, type ToolReviewRequest } from "@chili/tools";
+import { HostModuleRegistry } from "./hooks.js";
+import { createModuleExecutionGate } from "./module-gate.js";
+import { createExecutionReviewModule, createHostExecutionGate, DEFAULT_REVIEW_INSTRUCTIONS, type ReviewSettings } from "./approval.js";
 
 const request: ToolReviewRequest = {
   sessionId: "session" as SessionId, turnId: "turn" as TurnId, callId: "call" as ToolCallId,
@@ -28,7 +30,8 @@ test("automatic review receives exact action and editable instructions without a
     contextForRequest: context,
     model: { async *stream(input) { inputs.push(input); yield* answer('{"decision":"allow","reason":"Within the requested task."}').stream(input); } },
   });
-  const permit = await gate.review(request);
+  const taskRequest = { ...request, modelSelection: { provider: "fixture", model: "task" } };
+  const permit = await gate.review(taskRequest);
   expect(permit.decision).toBe("allow");
   await permit.assertCurrent?.();
   expect(inputs).toHaveLength(1);
@@ -38,8 +41,19 @@ test("automatic review receives exact action and editable instructions without a
   const part = inputs[0]?.messages[0]?.parts[0];
   expect(part?.type).toBe("text");
   if (part?.type !== "text") throw new Error("Missing review payload");
-  expect(JSON.parse(part.text).action).toEqual(request);
+  expect(JSON.parse(part.text).action).toEqual(taskRequest);
   expect(JSON.parse(part.text).evidence.humanInstructions[0].source).toBe("human_user");
+});
+
+test("an implicit task router default takes precedence over a stored session selection", async () => {
+  const inputs: ModelStreamInput[] = [];
+  const selection = { provider: "fixture", model: "stored" };
+  const gate = createHostExecutionGate({ settings: defaults, contextForRequest: context, modelSelectionForRequest: async () => selection,
+    model: { async *stream(input) { inputs.push(input); yield* answer('{"decision":"allow","reason":"ok"}').stream(input); } },
+  });
+  await gate.review({ ...request, modelSelection: null });
+  await gate.review(request);
+  expect(inputs.map((input) => input.modelSelection)).toEqual([undefined, selection]);
 });
 
 test("each action is reviewed independently and denial has its own reason", async () => {
@@ -68,6 +82,33 @@ test("review errors and timeouts never authorize execution", async () => {
     model: { async *stream(): AsyncIterable<ModelStreamEvent> { await new Promise(() => {}); } },
   });
   await expect(hanging.review(request)).rejects.toThrow("timed out");
+});
+
+test("policy reads leave the reviewer failure streak intact and pending reviews stop at the threshold", async () => {
+  const failures = new ToolReviewFailureGuard();
+  let notifyStarted!: () => void;
+  const started = new Promise<void>((resolve) => { notifyStarted = resolve; });
+  let calls = 0;
+  const module = createExecutionReviewModule({ settings: defaults, contextForRequest: context,
+    model: { async *stream(input): AsyncIterable<ModelStreamEvent> {
+      if (++calls === 1) {
+        notifyStarted();
+        await new Promise<void>((resolve) => input.signal!.addEventListener("abort", () => resolve(), { once: true }));
+      }
+      throw new Error("Provider unavailable");
+    } },
+  });
+  const gate = createModuleExecutionGate({ settings: defaults, modules: new HostModuleRegistry({ builtins: [module] }) });
+  const pending = gate.review(request, undefined, failures).then(() => "allowed", (error: Error) => error.message);
+  await started;
+  const read: ToolReviewRequest = { ...request, toolName: "mcp_status", risk: "read", builtin: { staticallyReadOnly: true } };
+  for (let index = 0; index < 3; index++) {
+    expect(await gate.review(read, undefined, failures)).toMatchObject({ decision: "allow", source: "policy" });
+    await expect(gate.review(request, undefined, failures)).rejects.toThrow("Provider unavailable");
+  }
+  expect(await pending).toContain("Automatic reviewer unavailable");
+  await expect(gate.review(request, undefined, failures)).rejects.toThrow("Automatic reviewer unavailable");
+  expect(calls).toBe(4);
 });
 
 test("cancellation returns promptly even when reviewer ignores cancellation", async () => {
