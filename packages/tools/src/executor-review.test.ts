@@ -20,7 +20,11 @@ test("a denial returns its reason to the agent without executing", async () => {
   const fixture = setup({ review: async () => ({ decision: "deny", reason: "Target is outside the requested task." }) });
   const result = await fixture.executor.execute(call({ value: 1 }));
   expect(result.status).toBe("failed");
-  if (result.status === "failed") expect(result.error.message).toContain("Target is outside the requested task.");
+  if (result.status === "failed") {
+    expect(result.error.message).toContain("Target is outside the requested task.");
+    expect(result.error.message).toContain("Do not pursue the same outcome through another tool, command, or script.");
+    expect(result.error.message).toContain("Ask the user if the action is still needed.");
+  }
   expect(fixture.effects).toEqual([]);
 });
 
@@ -74,7 +78,10 @@ test("a failed reviewer request never executes the tool", async () => {
   const fixture = setup({ review: async () => { throw new Error("Reviewer unavailable"); } });
   const result = await fixture.executor.execute(call({}));
   expect(result.status).toBe("failed");
-  if (result.status === "failed") expect(result.error.message).toContain("Reviewer unavailable");
+  if (result.status === "failed") {
+    expect(result.error.message).toContain("Reviewer unavailable");
+    expect(result.error.message).not.toContain("Ask the user");
+  }
   expect(fixture.effects).toEqual([]);
 });
 

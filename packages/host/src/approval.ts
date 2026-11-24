@@ -1,3 +1,5 @@
+import { win32 } from "node:path";
+import { canonicalResourcePattern } from "@chili/tools";
 import type { ModelRouter, PromptFragment } from "@chili/core";
 import type { MessageId, ModelSelection, PartId, RuntimePermissionConfig, RuntimePermissionProfileId, TimestampMs } from "@chili/protocol";
 
@@ -55,7 +57,7 @@ export function runtimePermissionConfig(settings: Omit<ReviewSettings, "revision
     ...(settings.reviewerModel ? { reviewerModel: { ...settings.reviewerModel } } : {}),
     profiles: [
       { id: "full-access", label: "Full Access", description: "Execute tools directly without automated review.", current: settings.profile === "full-access" },
-      { id: "auto-review", label: "Auto-review", description: "An independent model reviews each tool call using your review instructions.", current: settings.profile === "auto-review" },
+      { id: "auto-review", label: "Auto-review", description: "With default instructions, the host allows verified workspace reads by policy. An independent model reviews other calls and applies custom instructions.", current: settings.profile === "auto-review" },
     ],
   };
 }
@@ -66,7 +68,7 @@ export function reviewPromptFragment(settings: Omit<ReviewSettings, "revision">)
     lifecycle: "turn", trust: "system",
     content: settings.profile === "full-access"
       ? "Tool execution mode: Full Access. The host executes tool calls without permission review. Continue following the user's task and any delegated scope."
-      : `Tool execution mode: Auto-review. The host automatically reviews prepared tool calls; do not request permission or invoke a reviewer yourself. A rejected call returns an explanation so you can adjust your approach. Current user review instructions:\n${settings.reviewInstructions}`,
+      : `Tool execution mode: Auto-review. The host automatically reviews prepared tool calls; do not request permission or invoke a reviewer yourself. If review denies an action, ask the user if it is still needed before pursuing that outcome. Current user review instructions:\n${settings.reviewInstructions}`,
   };
 }
 
@@ -134,6 +136,9 @@ export function createHostExecutionGate(options: HostExecutionGateOptions): Tool
           assertContextCurrent = context.assertCurrent;
           const selection = settings.reviewerModel ?? await options.modelSelectionForRequest?.(request);
           selectedModelVersion = JSON.stringify(selection ?? null);
+          if (settings.reviewInstructions === DEFAULT_REVIEW_INSTRUCTIONS && await isBuiltinWorkspaceRead(request)) {
+            return { decision: "allow", source: "policy", reason: "Host policy allows this workspace-scoped, read-only built-in." } as const;
+          }
           const payload = JSON.stringify({ action: request, evidence: context.evidence });
           const inputBytes = Buffer.byteLength(payload) + Buffer.byteLength(settings.reviewInstructions) + Buffer.byteLength(REVIEWER_SYSTEM_INSTRUCTIONS);
           if (inputBytes > (options.maxInputBytes ?? 200_000)) {
@@ -173,7 +178,7 @@ export function createHostExecutionGate(options: HostExecutionGateOptions): Tool
             }
           }
           if (!finished) throw new ToolReviewError("Automatic reviewer ended without completing its decision.");
-          return parseReviewDecision(response);
+          return { ...parseReviewDecision(response), source: "model" as const };
         })()]);
         await assertCurrent();
         return { ...result, assertCurrent };
@@ -187,6 +192,51 @@ export function createHostExecutionGate(options: HostExecutionGateOptions): Tool
       }
     },
   };
+}
+
+async function isBuiltinWorkspaceRead(request: ToolReviewRequest): Promise<boolean> {
+  if (!request.builtin?.staticallyReadOnly || request.risk !== "read") return false;
+  const { toolName, resources } = request;
+  switch (toolName) {
+    case "mcp_status":
+      return resources === undefined && request.builtin.resourcePolicy === undefined;
+    case "tool_search":
+    case "agent_list":
+    case "delegation_status":
+      return resources === undefined && request.builtin.resourcePolicy === "internal";
+    case "read": // read_file resolves to the canonical name before review.
+    case "read_image":
+    case "glob":
+    case "grep":
+      break;
+    default:
+      return false;
+  }
+
+  const permission = toolName === "read_image" ? "read" : toolName;
+  // The executor resolves file descriptors against cwd, including symlinked parents,
+  // and rechecks those identities before execution and after waiting for locks.
+  if (request.builtin.resourcePolicy !== "filesystem" || resources?.permission !== permission
+    || !resources.patterns.length || !resources.patterns.every((path) =>
+      path.length > 0 && !win32.isAbsolute(path) && !path.split(/[\\/]/).includes(".."))) return false;
+
+  // Glob describes a pattern under its scan root. Grep descriptors may treat a
+  // literal root as a wildcard or split a legacy space-separated path argument.
+  if (toolName === "glob" || toolName === "grep") {
+    const { path, paths } = resources.metadata;
+    if (toolName === "grep" && paths === undefined && typeof path === "string" && /\s/.test(path)) return false;
+    const roots = paths ?? (path === undefined ? [] : [path]);
+    if (!Array.isArray(roots)) return false;
+    try {
+      for (const root of roots) {
+        if (typeof root !== "string") return false;
+        await canonicalResourcePattern(request.cwd, root, true);
+      }
+    } catch {
+      return false;
+    }
+  }
+  return true;
 }
 
 function parseReviewDecision(text: string): Pick<ToolReviewResult, "decision" | "reason"> {

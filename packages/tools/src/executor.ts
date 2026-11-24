@@ -22,6 +22,7 @@ import { validateToolSchema } from "./input-schema.js";
 import { canonicalToolResources } from "./resource-policy.js";
 import { validateStructuredToolData } from "./structured-data.js";
 import { FileReadStateStore } from "./file-read-state.js";
+import type { InMemoryToolRegistry } from "./registry.js";
 import { ToolDispatchScope } from "./dispatch-scope.js";
 import { authorizeToolByPolicy, filterToolsByPolicy, executionPolicyFor, toolPolicyContext } from "./tool-policy.js";
 import {
@@ -46,6 +47,7 @@ import type {
   ToolNonExecutionOutcome,
   ToolExecutorOptions,
   PersistedToolOutputRegistration,
+  ToolRegistry,
   ToolRegistryContext,
   PreparedToolCall,
 } from "./types.js";
@@ -94,6 +96,23 @@ const MAX_RESOURCE_PERMISSION_BYTES = 512;
 const MAX_RESOURCE_PATTERNS = 64;
 const MAX_RESOURCE_PATTERN_BYTES = 8_192;
 const MAX_RESOURCE_PATTERNS_BYTES = 64_000;
+
+/** Kept by the host, separate from the registry exposed to dynamic tool providers. */
+export class BuiltinToolCatalog {
+  private readonly registrations = new WeakMap<ChiliToolDefinition, symbol>();
+
+  register(registry: InMemoryToolRegistry, definition: ChiliToolDefinition): void {
+    const tool = snapshotToolDefinition(definition);
+    if (tool.aliases) Object.freeze(tool.aliases);
+    registry.register(Object.freeze(tool));
+    this.registrations.set(tool, registry.getRegistrationId(tool.name)!);
+  }
+
+  has(registry: ToolRegistry, tool: ChiliToolDefinition): boolean {
+    const id = this.registrations.get(tool);
+    return id !== undefined && id === registry.getRegistrationId?.(tool.name);
+  }
+}
 
 export class ToolExecutor {
   private readonly fileReads: FileReadStateStore;
@@ -388,7 +407,7 @@ export class ToolExecutor {
       isConcurrencySafe,
     });
     this.preparedCalls.set(prepared, {
-      tool: { ...tool },
+      tool: this.options.builtinTools?.has(this.options.registry, tool) ? tool : { ...tool },
       context: preparationContext(input),
       fingerprint: toolFingerprint(tool),
       originalSpec,
@@ -502,6 +521,10 @@ export class ToolExecutor {
       toolName: tool.name,
       toolDescription: tool.description,
       risk: tool.risk,
+      ...(this.options.builtinTools?.has(this.options.registry, tool) ? { builtin: Object.freeze({
+        staticallyReadOnly: tool.isReadOnly === true && (tool.isDestructive === undefined || tool.isDestructive === false),
+        ...(tool.resourcePolicy ? { resourcePolicy: tool.resourcePolicy } : {}),
+      }) } : {}),
       input: validatedInput,
       cwd: input.cwd,
       ...(spec === false ? {} : { resources: freezePreparedValue(spec) as ToolResourceSpecWithDefaults }),
@@ -519,10 +542,10 @@ export class ToolExecutor {
     }
     await this.publish("tool.call_updated", input, {
       callId, status: "validating",
-      metadata: boundToolEventMetadata({ review: { decision, ...(reason ? { reason } : {}) } }),
+      metadata: boundToolEventMetadata({ review: { decision, ...(result.source ? { source: result.source } : {}), ...(reason ? { reason } : {}) } }),
     });
     if (decision === "deny") {
-      throw new ToolDeniedError(tool.name, reason ?? "Execution review rejected this operation.");
+      throw ToolDeniedError.fromReview(tool.name, reason);
     }
     // Copy the permit so a mutable gate result cannot replace its check later.
     return Object.freeze({ decision: "allow", ...(reason ? { reason } : {}),
@@ -817,7 +840,8 @@ export class ToolExecutor {
     let catalog: Promise<{ tools: ChiliToolDefinition[]; revision: number | undefined }> | undefined;
     const loadCatalog = () => catalog ??= (async () => {
       const revision = this.options.registry.getRevision?.();
-      const tools = (await this.visibleTools(input)).map(snapshotToolDefinition);
+      const tools = (await this.visibleTools(input)).map((tool) =>
+        this.options.builtinTools?.has(this.options.registry, tool) ? tool : snapshotToolDefinition(tool));
       if (revision !== this.options.registry.getRevision?.()) throw new Error("Tool catalog changed; start a new code_mode call.");
       return { tools, revision };
     })();

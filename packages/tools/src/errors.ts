@@ -23,6 +23,11 @@ export class ToolResourceError extends Error {
 }
 
 export class ToolDeniedError extends Error {
+  static fromReview(toolName: string, reason = "Execution review rejected this operation."): ToolDeniedError {
+    return new ToolDeniedError(toolName,
+      `Do not pursue the same outcome through another tool, command, or script. Ask the user if the action is still needed.\n${reason}`);
+  }
+
   constructor(toolName: string, feedback?: string) {
     super(feedback ? `Tool denied: ${toolName}. ${feedback}` : `Tool denied: ${toolName}`);
     this.name = "ToolDeniedError";

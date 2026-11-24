@@ -10,6 +10,7 @@ import type {
 } from "./types.js";
 
 interface RegisteredTool {
+  id: symbol;
   tool: ChiliToolDefinition;
   source?: string;
 }
@@ -24,6 +25,10 @@ export class InMemoryToolRegistry implements MutableToolRegistry {
     return this.revision;
   }
 
+  getRegistrationId(name: string): symbol | undefined {
+    return this.canonical.get(name)?.id;
+  }
+
   register(tool: ChiliToolDefinition, options: ToolRegistryRegisterOptions = {}): void {
     const existing = this.lookup.get(tool.name);
     if (existing && (!options.replace || existing.tool.name !== tool.name)) {
@@ -34,7 +39,7 @@ export class InMemoryToolRegistry implements MutableToolRegistry {
     this.assertCanReplace(removedNames, [tool]);
     if (existing) this.remove(existing.tool.name);
 
-    const registered: RegisteredTool = { tool };
+    const registered: RegisteredTool = { id: Symbol(tool.name), tool };
     if (options.source !== undefined) registered.source = options.source;
     this.canonical.set(tool.name, registered);
     this.lookup.set(tool.name, registered);

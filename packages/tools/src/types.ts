@@ -10,6 +10,7 @@ import type {
   ToolResult,
   TurnId,
 } from "@chili/protocol";
+import type { BuiltinToolCatalog } from "./executor.js";
 import type { FileReadStateStore } from "./file-read-state.js";
 import type { ToolDispatchScope } from "./dispatch-scope.js";
 
@@ -120,6 +121,8 @@ export type ContextualToolProvider = (
 ) => Promise<readonly ChiliToolDefinition[]> | readonly ChiliToolDefinition[];
 
 export interface ToolRegistry {
+  /** Opaque identity of the current static registration; replacements receive a new id. */
+  getRegistrationId?(name: string): symbol | undefined;
   getRevision?(): number;
   register(tool: ChiliToolDefinition, options?: ToolRegistryRegisterOptions): void;
   get(name: string): ChiliToolDefinition | undefined;
@@ -157,11 +160,17 @@ export interface ToolReviewRequest {
   readonly risk: ChiliToolDefinition["risk"];
   readonly input: unknown;
   readonly cwd: string;
+  /** Present only for an exact, host-registered built-in definition. */
+  readonly builtin?: {
+    readonly staticallyReadOnly: boolean;
+    readonly resourcePolicy?: ChiliToolDefinition["resourcePolicy"];
+  };
   readonly resources?: ToolResourceSpecWithDefaults;
 }
 
 export interface ToolReviewResult {
   decision: "allow" | "deny";
+  source?: "policy" | "model" | "extension";
   reason?: string;
   /** Check revocation/configuration changes without calling the model again. */
   assertCurrent?: () => Promise<void>;
@@ -234,6 +243,7 @@ export interface ToolNonExecutionOutcome {
 
 export interface ToolExecutorOptions {
   registry: ToolRegistry;
+  builtinTools?: BuiltinToolCatalog;
   events: ToolEventSink;
   gate: ToolExecutionGate;
   lifecycle?: ToolLifecycleHooks;

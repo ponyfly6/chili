@@ -2,6 +2,7 @@ import type {
   AgentLifecycleHooks, ModelLifecycleHooks, PromptFragment, RuntimeModelChangedInput, RuntimePromptFragmentsProvider,
 } from "@chili/core";
 import type { RuntimeEvent } from "@chili/protocol";
+import { EXECUTION_REVIEW_MODULE_ID } from "./approval.js";
 import { validateToolResultPresentation } from "@chili/tools";
 import type { ToolLifecycleHooks, ToolReviewRequest, ToolReviewResult } from "@chili/tools";
 
@@ -171,11 +172,13 @@ export class HostModuleRegistry {
         }
         return Object.freeze({ ...value });
       }, signal);
-      if (permit.decision === "deny") return permit;
+      if (permit.decision === "deny") return module.id === EXECUTION_REVIEW_MODULE_ID
+        ? permit : { ...permit, source: "extension" };
       permits.push({ module, permit });
     }
     if (!permits.length) throw new Error("Automatic review requires a registered review module.");
-    return { decision: "allow", reason: permits.map(({ permit }) => permit.reason).filter(Boolean).join("\n"),
+    const source = permits.find(({ module }) => module.id === EXECUTION_REVIEW_MODULE_ID)?.permit.source;
+    return { decision: "allow", ...(source ? { source } : {}), reason: permits.map(({ permit }) => permit.reason).filter(Boolean).join("\n"),
       assertCurrent: async () => {
         this.lifecycle.signal.throwIfAborted();
         signal?.throwIfAborted();

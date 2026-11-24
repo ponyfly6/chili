@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { mkdir, mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ModelRouter, ModelStreamEvent, ModelStreamInput, PromptFragment } from "@chili/core";
@@ -75,6 +75,48 @@ test("Hook observers see separately reviewed code-mode children without authoriz
         .filter((event): event is Extract<RuntimeEvent, { type: "tool.call_finished" }> => event.type === "tool.call_finished");
       expect(finished).toHaveLength(2);
       expect(finished.every((event) => event.payload.status === "failed")).toBe(true);
+    } finally { await host.close(); }
+  });
+});
+
+test("nested workspace reads use policy and extensions can still deny each child", async () => {
+  await withWorkspace(async (options) => {
+    await writeFile(join(options.cwd!, "fixture.txt"), "workspace fixture");
+    const modelReviews: string[] = [];
+    const moduleReviews: string[] = [];
+    const host = await createChiliHost({
+      ...options, permissionProfile: "auto-review",
+      mcpRuntimeFactory: (options, commands) => createHostMcpRuntime({
+        ...options, createClient: () => { throw new Error("No MCP server in this fixture."); },
+      }, commands),
+      modelRouter: singleToolModel("code_mode", {
+        code: 'text(await tools.read({filePath:"fixture.txt"})); text(await tools.glob({pattern:"*.txt"}));',
+      }),
+      reviewerModelRouter: reviewer((input) => {
+        modelReviews.push(reviewAction(input).toolName);
+        return { decision: "allow", reason: "Allowed by fixture model" };
+      }),
+      modules: [{ id: "fixture.read-policy", tools: { review(request) {
+        moduleReviews.push(request.toolName);
+        return request.toolName === "glob" ? { decision: "deny", reason: "Inventory denied" } : { decision: "allow" };
+      } } }],
+    });
+    try {
+      const sessionId = (await host.service.createSession()).sessionId;
+      await host.service.submitPrompt({ sessionId, text: "Read the fixture and list matching names." });
+      expect(modelReviews).toEqual(["code_mode"]);
+      expect(moduleReviews).toEqual(["code_mode", "read", "glob"]);
+      const events = await host.store.events({ sessionId, type: "tool.call_updated" });
+      const reviews = events
+        .filter((event): event is Extract<RuntimeEvent, { type: "tool.call_updated" }> => event.type === "tool.call_updated")
+        .flatMap((event) => event.payload.metadata?.review ? [event.payload.metadata.review] : []);
+      expect(reviews).toMatchObject([
+        { decision: "allow", source: "model" },
+        { decision: "allow", source: "policy", reason: expect.stringContaining("read-only") },
+        { decision: "deny", source: "extension", reason: "Inventory denied" },
+      ]);
+      const finished = await host.store.events({ sessionId, type: "tool.call_finished" });
+      expect(JSON.stringify(finished)).toContain("Ask the user if the action is still needed.");
     } finally { await host.close(); }
   });
 });

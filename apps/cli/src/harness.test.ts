@@ -417,7 +417,9 @@ test("CLI harness exposes one shared request_user_input tool only when a queue i
     const rootTool = controlled.root.get("request_user_input");
     const childTool = controlled.child?.get("request_user_input");
     expect(rootTool).toBeDefined();
-    expect(childTool).toBe(rootTool);
+    // Each registry holds its own frozen built-in snapshot; both drive the same queue.
+    expect(childTool).toEqual(rootTool!);
+    expect(childTool?.execute).toBe(rootTool!.execute);
   } finally {
     await controlledHarness?.close();
     await plainHarness?.close();

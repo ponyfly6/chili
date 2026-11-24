@@ -22,6 +22,7 @@ import type { ChiliEvent, ExecutionIdentity, ModelSelection, RuntimeEvent, Runti
 import { compactRuntimeEvent } from "@chili/protocol";
 import { HostOwnerClaim, ObservableEventStore, SqliteEventStore } from "@chili/store";
 import {
+  BuiltinToolCatalog,
   DeferredUserInputQueue,
   DELEGATION_OFF_DENIED_TOOL_NAMES,
   CODING_TOOL_GROUPS,
@@ -370,16 +371,17 @@ export async function createChiliHost(options: ChiliHostOptions): Promise<ChiliH
     const processes = new ManagedProcessManager();
     initializationDrains.push(() => processes.close("runtime_closed"));
     const childRunLimiter = new LocalSubagentConcurrencyLimiter(config.agents.maxConcurrent);
-    const registry = createToolRegistry(skillRegistryForCwd, bashRunner, processes, childRunLimiter);
-    const childRegistry = createToolRegistry(skillRegistryForCwd, bashRunner, processes, childRunLimiter);
+    const builtinTools = new BuiltinToolCatalog();
+    const registry = createToolRegistry(builtinTools, skillRegistryForCwd, bashRunner, processes, childRunLimiter);
+    const childRegistry = createToolRegistry(builtinTools, skillRegistryForCwd, bashRunner, processes, childRunLimiter);
     if (options.userInputQueue) {
       const userInputTool = createRequestUserInputTool(
         options.userInputQueue,
         { publish: (event: RuntimeEvent) => eventStore.append(event) },
         createId,
       );
-      registry.register(userInputTool);
-      childRegistry.register(userInputTool);
+      builtinTools.register(registry, userInputTool);
+      builtinTools.register(childRegistry, userInputTool);
     }
     let mcpRuntime: HostMcpRuntime | undefined;
     cleanupMcp = () => mcpRuntime?.close();
@@ -425,6 +427,7 @@ export async function createChiliHost(options: ChiliHostOptions): Promise<ChiliH
       createId,
     });
     const childToolExecutor = new ToolExecutor({
+      builtinTools,
       registry: childRegistry,
       executionContext: (operation) => withProcessOwner(owner.token, operation),
       events: { publish: (event: RuntimeEvent) => eventStore.append(event) },
@@ -491,6 +494,7 @@ export async function createChiliHost(options: ChiliHostOptions): Promise<ChiliH
     });
     initializationDrains.push(() => childService.shutdown("runtime_closed"));
     const toolExecutor = new ToolExecutor({
+      builtinTools,
       registry,
       executionContext: (operation) => withProcessOwner(owner.token, operation),
       events: { publish: (event: RuntimeEvent) => eventStore.append(event) },
@@ -552,8 +556,8 @@ export async function createChiliHost(options: ChiliHostOptions): Promise<ChiliH
       getDelegationConfig: (sessionId) => service.getDelegationConfig(sessionId),
     });
     const delegationController = createDelegationToolController(service);
-    registry.register(createDelegationStatusTool(delegationController));
-    registry.register(createDelegationSetTool(delegationController));
+    builtinTools.register(registry, createDelegationStatusTool(delegationController));
+    builtinTools.register(registry, createDelegationSetTool(delegationController));
     await reconcileStaleRuntimeState(true);
     const agents = new AgentControlService({
       normalizePolicy: (policy) => ({
@@ -576,12 +580,12 @@ export async function createChiliHost(options: ChiliHostOptions): Promise<ChiliH
       createId,
     });
     for (const agentRegistry of [registry, childRegistry]) {
-      agentRegistry.register(createAgentSpawnTool(agents));
-      agentRegistry.register(createAgentListTool(agents));
-      agentRegistry.register(createAgentSendTool(agents));
-      agentRegistry.register(suspendAgentTool(createAgentWaitTool(agents), childRunLimiter));
-      agentRegistry.register(createAgentStopTool(agents));
-      agentRegistry.register(createAgentResumeTool(agents));
+      builtinTools.register(agentRegistry, createAgentSpawnTool(agents));
+      builtinTools.register(agentRegistry, createAgentListTool(agents));
+      builtinTools.register(agentRegistry, createAgentSendTool(agents));
+      builtinTools.register(agentRegistry, suspendAgentTool(createAgentWaitTool(agents), childRunLimiter));
+      builtinTools.register(agentRegistry, createAgentStopTool(agents));
+      builtinTools.register(agentRegistry, createAgentResumeTool(agents));
     }
     mcpRuntime = await (options.mcpRuntimeFactory ?? createHostMcpRuntime)({
       cwd,
@@ -598,9 +602,9 @@ export async function createChiliHost(options: ChiliHostOptions): Promise<ChiliH
     }, baseCommands);
     commands = mcpRuntime.commands;
     for (const toolRegistry of [registry, childRegistry]) {
-      toolRegistry.register(createMcpStatusTool(mcpRuntime.control));
-      toolRegistry.register(createMcpResourcesListTool(mcpRuntime.resources));
-      toolRegistry.register(createMcpResourceReadTool(mcpRuntime.resources));
+      builtinTools.register(toolRegistry, createMcpStatusTool(mcpRuntime.control));
+      builtinTools.register(toolRegistry, createMcpResourcesListTool(mcpRuntime.resources));
+      builtinTools.register(toolRegistry, createMcpResourceReadTool(mcpRuntime.resources));
     }
     scheduleStaleTurnRecovery();
 
@@ -1025,30 +1029,32 @@ function shortHash(value: string): string {
 }
 
 function createToolRegistry(
+  builtinTools: BuiltinToolCatalog,
   skillRegistryForCwd: (cwd: string) => Promise<SkillRegistry>,
   bashRunner: BashRunner,
   processes: ManagedProcessManager,
   runLimiter: LocalSubagentConcurrencyLimiter,
 ): InMemoryToolRegistry {
   const registry = new InMemoryToolRegistry();
+  const register = (tool: ChiliToolDefinition) => builtinTools.register(registry, tool);
   const codeMode = createCodeModeTool();
-  registry.register({ ...codeMode, async execute(input, context) {
+  register({ ...codeMode, async execute(input, context) {
     try { return await codeMode.execute(input, context); }
     finally { await runLimiter.waitForResume(context.sessionId); }
   } });
-  registry.register(createReadFileTool({ defaultMaxBytes: DEFAULT_READ_MAX_BYTES, maxBytesLimit: READ_MAX_BYTES_LIMIT }));
-  registry.register(createReadImageTool());
-  registry.register(createPresentFileTool());
-  registry.register(createGlobTool());
-  registry.register(createGrepTool());
-  registry.register(createActivateSkillTool((context) => skillRegistryForCwd(context.cwd)));
-  registry.register(createEditTool());
-  registry.register(createWriteFileTool());
-  registry.register(createApplyPatchTool());
-  registry.register(createBashTool({ runner: bashRunner, processes }));
-  registry.register(createProcessTool(processes));
-  registerGitTools(registry);
-  registry.register(createToolSearchTool(registry, { groups: CODING_TOOL_GROUPS }));
+  register(createReadFileTool({ defaultMaxBytes: DEFAULT_READ_MAX_BYTES, maxBytesLimit: READ_MAX_BYTES_LIMIT }));
+  register(createReadImageTool());
+  register(createPresentFileTool());
+  register(createGlobTool());
+  register(createGrepTool());
+  register(createActivateSkillTool((context) => skillRegistryForCwd(context.cwd)));
+  register(createEditTool());
+  register(createWriteFileTool());
+  register(createApplyPatchTool());
+  register(createBashTool({ runner: bashRunner, processes }));
+  register(createProcessTool(processes));
+  register(createGitApplyPatchTool());
+  register(createToolSearchTool(registry, { groups: CODING_TOOL_GROUPS }));
   return registry;
 }
 
@@ -1060,10 +1066,6 @@ function stringArray(value: unknown): string[] | undefined {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-function registerGitTools(registry: InMemoryToolRegistry): void {
-  registry.register(createGitApplyPatchTool());
 }
 
 interface MutableHostPermissionProfileControl extends HostPermissionProfileControl {
