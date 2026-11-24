@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import type { RuntimeModelDescriptor } from "@chili/protocol";
-import { composerSubmitMode, modelChipLabel, permissionProfileLabel, reasoningShortLabel } from "./composer-controls-model.js";
+import { composerSubmitMode, modelChipLabel, needsFullAccessConfirmation, permissionProfileLabel, reasoningShortLabel } from "./composer-controls-model.js";
 import { modelKey } from "./task-console-model.js";
 
 const astra = { provider: "openai", model: "gpt-6.2-astra", displayName: "GPT-6.2 Astra" } as RuntimeModelDescriptor;
@@ -23,5 +23,12 @@ describe("composer controls", () => {
   test("permission profiles use the composer's plain-language names", () => {
     expect(permissionProfileLabel("auto-review")).toBe("自动审查");
     expect(permissionProfileLabel("full-access")).toBe("完全访问");
+  });
+
+  test("only switching into full access asks for confirmation", () => {
+    expect(needsFullAccessConfirmation("auto-review", "full-access")).toBe(true);
+    expect(needsFullAccessConfirmation(undefined, "full-access")).toBe(true);
+    expect(needsFullAccessConfirmation("full-access", "full-access")).toBe(false);
+    expect(needsFullAccessConfirmation("full-access", "auto-review")).toBe(false);
   });
 });

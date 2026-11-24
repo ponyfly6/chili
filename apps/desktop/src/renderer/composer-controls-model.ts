@@ -44,3 +44,10 @@ export function permissionProfileDescription(profile: RuntimePermissionProfileId
     ? "直接执行操作，不再逐项审查。"
     : "执行前由独立模型按审查说明判断。";
 }
+
+/** Leaving automated review is the one switch that needs an explicit acknowledgement. */
+export function needsFullAccessConfirmation(current: RuntimePermissionProfileId | undefined, next: RuntimePermissionProfileId): boolean {
+  return next === "full-access" && current !== "full-access";
+}
+
+export const FULL_ACCESS_WARNING = "开启后，Chili 会直接执行所有操作，包括修改和删除文件、运行任意命令、访问网络，不再由独立模型逐项审查。适用于此目录的所有会话。";

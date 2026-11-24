@@ -145,6 +145,7 @@ button { cursor: pointer; }
 .settings-row { display: flex; justify-content: space-between; align-items: center; gap: 18px; padding: 14px 0; border-bottom: 1px solid var(--line); font-size: 12px; }
 .settings-row > span:first-child { min-width: 0; }
 .settings-row small { display: block; color: var(--muted); line-height: 1.7; margin-top: 5px; font-size: 12px; overflow-wrap: anywhere; }
+.settings-risk-acknowledgement > span:first-child { color: light-dark(var(--red), #e99a8d); }
 .settings-row select { min-width: 100px; max-width: 58%; border: 1px solid var(--line); padding: 7px 9px; border-radius: 6px; font: inherit; font-size: 12px; color: var(--text); background: var(--panel-raised); }
 .settings-row input[type="checkbox"] { accent-color: var(--strong); width: 16px; height: 16px; flex: none; }
 .settings-row button { flex: none; }

@@ -7,6 +7,7 @@ import { AppearanceControls } from "./AppearanceControls.js";
 import { RemoteControlPanel } from "./RemoteControlPanel.js";
 import { McpConnectionList } from "./McpConnectionList.js";
 import { ModelPicker } from "./ModelPicker.js";
+import { FULL_ACCESS_WARNING, needsFullAccessConfirmation, permissionProfileLabel } from "./composer-controls-model.js";
 import { settingsPages, type ReadingPreferences, type SettingsPage } from "./conversation-design.js";
 import {
   availableReasoningLevels, availableServiceTiers, canSelectProviderDefault, createSessionModelSettingsDraft,
@@ -133,6 +134,8 @@ function SessionPreferencesForm({ section, config, models, disabled, onSave }: {
     reviewerModelKey: config.permission.reviewerModel ? modelKey(config.permission.reviewerModel) : "",
     delegationPolicy: config.delegation.policy,
   }));
+  const [fullAccessAcknowledged, setFullAccessAcknowledged] = useState(false);
+  const confirmFullAccess = needsFullAccessConfirmation(config.permission.profile, values.permissionProfile);
   const currentLocalModel = config.model.modelSelection;
   const missingLocalModel = currentLocalModel && !catalog.some((model) => modelKey(model) === modelKey(currentLocalModel));
   const usingLocalModel = missingLocalModel && values.modelKey === modelKey(currentLocalModel);
@@ -145,7 +148,9 @@ function SessionPreferencesForm({ section, config, models, disabled, onSave }: {
   const setReviewer = (key: string) => setValues((current) => ({ ...current, reviewerModelKey: key }));
   const localFallback = missingLocalModel && !isRetiredModel(currentLocalModel.provider, currentLocalModel.model) ? currentLocalModel : undefined;
   const reviewerFallback = missingReviewerModel && !isRetiredModel(reviewerModel.provider, reviewerModel.model) ? reviewerModel : undefined;
-  const valid = section === "permissions" ? values.permissionProfile === "full-access" || values.reviewInstructions.trim().length > 0 : validation.valid;
+  const valid = section === "permissions"
+    ? values.permissionProfile === "full-access" ? !confirmFullAccess || fullAccessAcknowledged : values.reviewInstructions.trim().length > 0
+    : validation.valid;
   const levelLabels: Record<string, string> = { none: "关闭", minimal: "最少", low: "较少", medium: "标准", high: "深入", xhigh: "更深入", max: "最高" };
   return <form onSubmit={(event) => { event.preventDefault(); if (valid && !disabled) onSave(values, section); }}>
     {section === "models" ? <SettingsSection title="当前会话" scope="从下一次回复开始生效">
@@ -162,9 +167,13 @@ function SessionPreferencesForm({ section, config, models, disabled, onSave }: {
     </SettingsSection> : <>
       <SettingsSection title="工作权限" scope="个人默认设置">
         <label className="settings-row"><span>权限方式</span><select aria-label="Task permission profile" value={values.permissionProfile} disabled={disabled} onChange={(event) => setValues({ ...values, permissionProfile: event.target.value as RuntimePermissionProfileId })}>
-          {config.permission.profiles.map((profile) => <option key={profile.id} value={profile.id} disabled={Boolean(profile.disabledReason)}>{profile.id === "full-access" ? "完全访问" : "帮我审批"}</option>)}
+          {config.permission.profiles.map((profile) => <option key={profile.id} value={profile.id} disabled={Boolean(profile.disabledReason)}>{permissionProfileLabel(profile.id)}</option>)}
         </select></label>
-        <p className="settings-note">{values.permissionProfile === "full-access" ? "直接执行工具，不进行自动审查。" : "每次执行工具前，由独立模型根据当前任务和审查说明决定是否执行。"}</p>
+        <p className="settings-note">{values.permissionProfile === "full-access" ? "直接执行工具，不进行自动审查。"
+          : values.reviewInstructions === config.permission.defaultReviewInstructions ? "工作区内的读取和搜索直接进行；其他操作执行前，由独立模型根据当前任务和审查说明决定是否执行。"
+          : "使用自定义审查说明时，每次执行工具前都由独立模型根据当前任务和审查说明决定是否执行。"}</p>
+        {confirmFullAccess ? <label className="settings-row settings-risk-acknowledgement"><span>我了解风险<small>{FULL_ACCESS_WARNING}</small></span>
+          <input type="checkbox" aria-label="确认开启完全访问" checked={fullAccessAcknowledged} disabled={disabled} onChange={(event) => setFullAccessAcknowledged(event.target.checked)} /></label> : null}
         <p className="settings-note">保存为个人默认，并立即用于此目录的所有会话。其他已打开的目录在重启 Chili 后应用。</p>
         {values.permissionProfile === "auto-review" ? <>
           <div className="settings-row"><span>审查模型<small>独立判断即将执行的操作。</small></span><ModelPicker label="审查模型" models={catalog}

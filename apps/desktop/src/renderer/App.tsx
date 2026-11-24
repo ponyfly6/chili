@@ -14,7 +14,7 @@ import { SidebarActivityMemory } from "./sidebar-activity-memory.js";
 import { UserInputCard } from "./UserInputCard.js";
 import { createUserInputDraft, type UserInputDraft } from "./user-input-drafts.js";
 import { ComposerAddMenu, ComposerModelChip, ComposerPermissionChip, ComposerSubmitButton } from "./ComposerControls.js";
-import { composerSubmitMode } from "./composer-controls-model.js";
+import { composerSubmitMode, FULL_ACCESS_WARNING, needsFullAccessConfirmation } from "./composer-controls-model.js";
 import { conversationActivity } from "./conversation-activity.js";
 import { ResultsPanel } from "./ResultsPanel.js";
 import { DeliveryCard } from "./DeliveryCard.js";
@@ -185,6 +185,7 @@ export function App({ transport: hostTransport }: { transport: ControlTransport 
   const [renameTarget, setRenameTarget] = useState<RuntimeSessionSummary>();
   const [archiveTarget, setArchiveTarget] = useState<RuntimeSessionSummary>();
   const [deleteTarget, setDeleteTarget] = useState<RuntimeSessionSummary>();
+  const [fullAccessConfirmOpen, setFullAccessConfirmOpen] = useState(false);
   const taskMenuButtonRefs = useRef(new Map<string, HTMLButtonElement>());
   const taskMenuRef = useRef<HTMLDivElement | null>(null);
   const dialogReturnFocusRef = useRef<HTMLElement | null>(null);
@@ -1230,12 +1231,16 @@ export function App({ transport: hostTransport }: { transport: ControlTransport 
     });
   };
 
-  const changeComposerPermission = (profile: RuntimePermissionProfileId) => {
+  const applyComposerPermission = (profile: RuntimePermissionProfileId) => {
     void runAction(async () => {
       await transport.setPermission(profile);
       if (selectedId) await reloadSessionConfig(selectedId);
       else setNewTaskPermissionConfig(await transport.permissionConfig());
     });
+  };
+  const changeComposerPermission = (profile: RuntimePermissionProfileId) => {
+    if (needsFullAccessConfirmation(permissionConfig?.profile, profile)) setFullAccessConfirmOpen(true);
+    else applyComposerPermission(profile);
   };
 
   async function runAction(action: () => Promise<void>): Promise<void> {
@@ -1696,6 +1701,14 @@ export function App({ transport: hostTransport }: { transport: ControlTransport 
         />
       ) : null}
 
+      {fullAccessConfirmOpen ? (
+        <FullAccessConfirmDialog
+          disabled={working}
+          onClose={() => !working && setFullAccessConfirmOpen(false)}
+          onConfirm={() => { setFullAccessConfirmOpen(false); applyComposerPermission("full-access"); }}
+        />
+      ) : null}
+
       {settingsOpen ? <ModalFrame labelId="desktop-settings-title" className="desktop-settings-dialog" onClose={() => setSettingsOpen(false)} closeDisabled={working || themeSaving || preferencesSaving}>
         <DesktopSettings page={settingsPage} onPage={setSettingsPage} project={projectLabel} session={selectedId} config={sessionConfig}
           models={models} disabled={runtimeActionsDisabled} busy={working} sessionBusy={sessionBusy} appearance={appearance} onAppearance={changeAppearance}
@@ -1733,12 +1746,15 @@ function NewTaskDialog({
   onSubmit: () => void;
 }) {
   useDialogEscape(onClose, disabled);
+  const [fullAccessAcknowledged, setFullAccessAcknowledged] = useState(false);
+  const confirmFullAccess = needsFullAccessConfirmation(permissionConfig?.profile, draft.permissionProfile);
   const validation = validateNewTaskDraft(draft, models);
+  const ready = validation.valid && (!confirmFullAccess || fullAccessAcknowledged);
   const reasoningLevels = availableReasoningLevels(models, draft.modelKey);
   const serviceTiers = availableServiceTiers(models, draft.modelKey);
   return (
     <ModalFrame labelId="new-task-title" className="new-task-dialog" onClose={onClose} closeDisabled={disabled}>
-      <form onSubmit={(event) => { event.preventDefault(); if (validation.valid && !disabled) onSubmit(); }}>
+      <form onSubmit={(event) => { event.preventDefault(); if (ready && !disabled) onSubmit(); }}>
         <header className="modal-heading">
           <div><p className="eyebrow">New task</p><h2 id="new-task-title">Create a new task</h2><p>Configure the runtime and launch work without opening a terminal.</p></div>
           <button className="icon-button" type="button" aria-label="Close new task" disabled={disabled} onClick={onClose}><Icon name="close" /></button>
@@ -1823,6 +1839,10 @@ function NewTaskDialog({
                 </select>
                 <small className="scope-warning"><Icon name="shield" />Saved as your default and applied to every task in this workspace.</small>
               </label>
+              {confirmFullAccess ? <label className="field-label risk-acknowledgement">
+                <span><input type="checkbox" aria-label="确认开启完全访问" checked={fullAccessAcknowledged} disabled={disabled} onChange={(event) => setFullAccessAcknowledged(event.target.checked)} /> 我了解风险</span>
+                <small className="danger-text">{FULL_ACCESS_WARNING}</small>
+              </label> : null}
               <label className="field-label">
                 <span>Delegation</span>
                 <select aria-label="Delegation" value={draft.delegationPolicy} disabled={disabled || choicesLoading} onChange={(event) => onChange({ ...draft, delegationPolicy: event.target.value as DelegationPolicy })}>
@@ -1836,7 +1856,7 @@ function NewTaskDialog({
         </div>
         <footer className="modal-actions">
           <span>{choicesLoading ? "Loading model and runtime permission choices…" : !choicesReady ? "Runtime choices could not be loaded. Close and try again." : "One task starts with one turn."}</span>
-          <div><button className="secondary" type="button" disabled={disabled} onClick={onClose}>Cancel</button><button className="primary create-run-button" type="submit" disabled={disabled || choicesLoading || !choicesReady || !validation.valid}>Create & run</button></div>
+          <div><button className="secondary" type="button" disabled={disabled} onClick={onClose}>Cancel</button><button className="primary create-run-button" type="submit" disabled={disabled || choicesLoading || !choicesReady || !ready}>Create & run</button></div>
         </footer>
       </form>
     </ModalFrame>
@@ -1918,6 +1938,23 @@ function DeleteTaskDialog({
         <header className="modal-heading"><div><h2 id="delete-task-title">删除会话？</h2><p>{session.title || session.preview || "新会话"}</p></div></header>
         <div className="compact-dialog-body archive-warning"><Icon name="trash" /><p>会话及其历史记录将永久删除，无法恢复。工作区中的文件会保留。</p>{deleteDisabled ? <small>请先停止正在处理的会话，再删除。</small> : null}</div>
         <footer className="modal-actions"><span /><div><button autoFocus data-modal-initial-focus="true" className="secondary" type="button" disabled={disabled} onClick={onClose}>取消</button><button className="danger" type="button" disabled={disabled || deleteDisabled} onClick={onDelete}>删除会话</button></div></footer>
+      </div>
+    </ModalFrame>
+  );
+}
+
+function FullAccessConfirmDialog({ disabled, onClose, onConfirm }: {
+  disabled: boolean;
+  onClose: () => void;
+  onConfirm: () => void;
+}) {
+  useDialogEscape(onClose, disabled);
+  return (
+    <ModalFrame labelId="full-access-title" className="compact-dialog" onClose={onClose} closeDisabled={disabled}>
+      <div>
+        <header className="modal-heading"><div><h2 id="full-access-title">切换到完全访问？</h2></div></header>
+        <div className="compact-dialog-body archive-warning"><Icon name="shield" /><p>{FULL_ACCESS_WARNING}</p></div>
+        <footer className="modal-actions"><span /><div><button autoFocus data-modal-initial-focus="true" className="secondary" type="button" disabled={disabled} onClick={onClose}>取消</button><button className="danger" type="button" disabled={disabled} onClick={onConfirm}>切换到完全访问</button></div></footer>
       </div>
     </ModalFrame>
   );
