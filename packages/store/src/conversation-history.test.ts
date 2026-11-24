@@ -95,6 +95,10 @@ test("legacy uncheckpointed deltas remain readable without replaying or merging 
 test("tools carry no arguments or results in message previews and children load separately", async () => fixture(async (store) => {
   await store.append(event("m", "message.created", { messageId: "tool_message", role: "assistant" }));
   await store.append(event("call_part", "message.part_added", { messageId: "tool_message", part: { id: "tool_part", messageId: "tool_message", sessionId: sid, type: "tool_call", callId: "parent", toolName: "code_mode", input: { private: "ARGUMENT_SECRET" }, status: "completed" } }));
+  expect(await store.historyTools({ sessionId: sid, parentCallId: "parent" })).toEqual({
+    sessionId: sid, parentCallId: "parent", tools: [],
+  });
+  await expect(store.historyTools({ sessionId: "foreign", parentCallId: "parent" })).rejects.toThrow("Unknown parent tool");
   await store.append(event("call_start", "tool.call_started", { callId: "parent", turnId: "turn", toolName: "code_mode", input: { private: "ARGUMENT_SECRET" } }));
   await store.append(event("call_finish", "tool.call_finished", { callId: "parent", status: "completed", output: "RESULT_SECRET".repeat(50_000) }));
   for (let i = 0; i < 55; i++) await store.append(event(`child_${i}`, "tool.call_started", { callId: `nested_${i}`, parentCallId: "parent", turnId: "turn", toolName: "bash", input: { command: "hidden" } }));
@@ -113,7 +117,7 @@ test("history queries reject foreign cursors, messages, parts and tools", async 
   await expect(store.conversationPage({ sessionId: "foreign", beforeMessageId: "known" })).rejects.toThrow();
   await expect(store.historyMessage({ sessionId: "foreign", messageId: "known" })).rejects.toThrow();
   await expect(store.historyContent({ sessionId: "foreign", kind: "part", id: "part_known", field: "text" })).rejects.toThrow();
-  await expect(store.historyTools({ sessionId: sid, parentCallId: "missing" })).rejects.toThrow();
+  await expect(store.historyTools({ sessionId: sid, parentCallId: "missing" })).rejects.toThrow("Unknown parent tool");
 }));
 
 test("oversized tool arguments serialize in bounded chunks without hydrating opaque references", async () => fixture(async (store) => {

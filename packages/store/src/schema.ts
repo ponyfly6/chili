@@ -63,6 +63,7 @@ export const SQLITE_SCHEMA = [
   )`,
   `create index if not exists message_parts_message_ordinal_idx on message_parts(message_id, ordinal)`,
   `create index if not exists message_parts_session_idx on message_parts(session_id)`,
+  `create index if not exists message_parts_session_call_idx on message_parts(session_id, json_extract(data_json, '$.callId')) where type = 'tool_call'`,
 
   `create table if not exists tool_calls (
     id text primary key,

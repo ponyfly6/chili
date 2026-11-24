@@ -55,7 +55,13 @@ export class ConversationHistoryReader {
   }
 
   tools(query: HistoryToolsQuery): HistoryToolPage {
-    if (!this.db.query("select 1 from tool_calls where session_id = ? and id = ?").get(query.sessionId, query.parentCallId)) throw new Error("Unknown parent tool");
+    if (!this.db.query("select 1 from tool_calls where session_id = ? and id = ?").get(query.sessionId, query.parentCallId)) {
+      // History can expose a tool call before the executor records its start.
+      const callPart = this.db.query(`select 1 from message_parts where session_id = ? and type = 'tool_call'
+        and json_extract(data_json, '$.callId') = ? limit 1`).get(query.sessionId, query.parentCallId);
+      if (!callPart) throw new Error("Unknown parent tool");
+      return { sessionId: query.sessionId, parentCallId: query.parentCallId, tools: [] };
+    }
     let cursor = 0;
     if (query.afterToolId) {
       const row = this.db.query<{ rowid: number }, [string, string, string]>("select rowid from tool_calls where session_id = ? and parent_call_id = ? and id = ?")
