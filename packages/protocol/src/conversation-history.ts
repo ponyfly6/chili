@@ -25,6 +25,8 @@ export interface HistoryMessage {
   createdAt: number;
   turnId?: string;
   workId?: string;
+  /** When the task this message belongs to was accepted, even if its first message is on an earlier page. */
+  workStartedAt?: number;
   inputId?: string;
   submissionId?: string;
   readAt?: number;
@@ -80,6 +82,7 @@ export function parseHistoryMessage(value: unknown): HistoryMessage {
   if (!["user", "assistant", "tool", "system"].includes(String(message.role))) throw new TypeError("Invalid history role");
   if (message.turnId !== undefined) string(message.turnId);
   if (message.workId !== undefined) string(message.workId);
+  if (message.workStartedAt !== undefined) number(message.workStartedAt);
   if (message.inputId !== undefined) string(message.inputId);
   if (message.submissionId !== undefined) string(message.submissionId);
   if (message.readAt !== undefined) number(message.readAt);

@@ -1153,7 +1153,7 @@ function parseRuntimeMcpReload(value: unknown, field: string): RuntimeMcpReloadR
 
 function parseAgentRecord(value: unknown): RuntimeAgentRecord {
   const agent = requireRecord(value, "agent");
-  assertOnlyKeys(agent, ["agentId", "name", "path", "parentAgentId", "state", "progress"]);
+  assertOnlyKeys(agent, ["agentId", "name", "path", "parentAgentId", "state", "progress", "createdAt"]);
   return {
     agentId: requireIdentifier(agent.agentId, "agent.agentId"),
     ...(agent.progress !== undefined ? { progress: parseRuntimeAgentProgress(agent.progress) } : {}),
@@ -1161,6 +1161,7 @@ function parseAgentRecord(value: unknown): RuntimeAgentRecord {
     path: requireString(agent.path, "agent.path", 4_096),
     state: requireEnum(agent.state, ["idle", "running", "paused"], "agent.state") as RuntimeAgentRecord["state"],
     ...(agent.parentAgentId !== undefined ? { parentAgentId: requireIdentifier(agent.parentAgentId, "agent.parentAgentId") } : {}),
+    ...(agent.createdAt !== undefined ? { createdAt: requireNonNegativeInteger(agent.createdAt, "agent.createdAt") } : {}),
   };
 }
 

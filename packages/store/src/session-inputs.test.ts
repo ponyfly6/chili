@@ -335,6 +335,9 @@ test("unread joined supplements recover with their original execution and revoke
     reopened.mutateSessionInputs({ kind: "read", sessionId, claimId: "next" });
     expect(reopened.sessionInput(sessionId, "local")?.readAt).toBeNumber();
     expect((await reopened.messages(sessionId)).filter((m) => m.id === extra.messageId)).toHaveLength(1);
+    // A joined supplement belongs to, and dates from, the task it joined.
+    const page = await reopened.conversationPage!({ sessionId });
+    expect(page.messages.find((m) => m.id === extra.messageId)).toMatchObject({ workId: original.inputId, workStartedAt: original.acceptedAt });
   } finally { reopened.close(); }
 });
 

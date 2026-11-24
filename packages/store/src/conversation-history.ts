@@ -164,17 +164,21 @@ export class ConversationHistoryReader {
     });
     // A page may start in the middle of a task. Find only its nearest user
     // anchor using the message index; never load preceding conversation bodies.
-    const anchor = this.db.query<{ work_id: string }, [string, number, number, string]>(`select coalesce(i.parent_input_id, i.input_id, m.id) as work_id
+    const anchor = this.db.query<{ work_id: string; work_started_at: number }, [string, number, number, string]>(`select coalesce(i.parent_input_id, i.input_id, m.id) as work_id,
+      coalesce(parent.accepted_at, i.accepted_at, m.created_at) as work_started_at
       from messages m left join session_inputs i on i.session_id = m.session_id and i.message_id = m.id
+      left join session_inputs parent on parent.session_id = m.session_id and parent.input_id = i.parent_input_id
       where m.session_id = ? and m.role = 'user' and not exists (select 1 from message_parts p where p.message_id = m.id and p.type = 'compaction') and (m.created_event_seq, m.created_at, m.id) <= (?, ?, ?) order by m.created_event_seq desc, m.created_at desc, m.id desc limit 1`)
       .get(row.session_id, row.created_event_seq, row.created_at, row.id);
-    const workId = anchor?.work_id ?? this.db.query<{ id: string }, [string]>("select id from messages where session_id = ? order by created_event_seq, created_at, id limit 1").get(row.session_id)?.id;
+    const first = anchor ? undefined : this.db.query<{ id: string; created_at: number }, [string]>("select id, created_at from messages where session_id = ? order by created_event_seq, created_at, id limit 1").get(row.session_id);
+    const workId = anchor?.work_id ?? first?.id;
+    const workStartedAt = anchor?.work_started_at ?? first?.created_at;
     const receipt = row.role === "user" ? this.db.query<{ input_id: string; submission_id: string; read_at: number | null; source: string; text: string }, [string, string]>(
       "select input_id, submission_id, read_at, source, substr(text, 1, 256) as text from session_inputs where session_id = ? and message_id = ?").get(row.session_id, row.id) : undefined;
     const senderAgentPath = receipt ? agentInputSender(receipt.source, receipt.text) : undefined;
     const partCount = this.db.query<{ count: number }, [string]>("select count(*) as count from message_parts where message_id = ?").get(row.id)!.count;
     return { id: row.id, partCount, sessionId: row.session_id, role: row.role, createdAt: row.created_at,
-      ...(workId ? { workId } : {}), ...(receipt ? { inputId: receipt.input_id, submissionId: receipt.submission_id } : {}),
+      ...(workId ? { workId } : {}), ...(workStartedAt !== undefined ? { workStartedAt } : {}), ...(receipt ? { inputId: receipt.input_id, submissionId: receipt.submission_id } : {}),
       ...(receipt?.read_at != null ? { readAt: receipt.read_at } : {}),
       ...(senderAgentPath ? { senderAgentPath } : {}),
       ...(row.turn_id ? { turnId: row.turn_id } : {}), parts,

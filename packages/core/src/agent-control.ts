@@ -80,7 +80,8 @@ export class AgentControlService implements AgentToolController {
       waitAgent: (input) => read((caller) => this.wait(input, caller)),
       stopAgent: (input) => call((caller) => this.stop(input, caller)),
       resumeAgent: (input) => call((caller) => this.resume(input, caller)),
-      listAgents: (_input) => read((caller) => this.list(caller)),
+      // Clients place each Agent beside the task that started it.
+      listAgents: (_input) => read((caller) => this.list(caller, { createdAt: true })),
     };
   }
 
@@ -217,20 +218,20 @@ export class AgentControlService implements AgentToolController {
     return { agentId: target.id, ...(inputId ? { inputId } : {}) };
   }
 
-  private async list(caller: Caller): Promise<AgentToolRecord[]> {
+  private async list(caller: Caller, options: { createdAt?: boolean } = {}): Promise<AgentToolRecord[]> {
     await this.authorize(caller);
     const root = (await this.ancestry(await this.activeSession(caller.sessionId))).at(-1)!;
     const records: AgentToolRecord[] = [];
     const pending = [root.id];
     const seen = new Set<SessionId>(pending);
-    records.push(this.record(root));
+    records.push(this.record(root, options));
     while (pending.length) {
       for (const row of await this.options.store.childSessions(pending.shift()!)) {
         if (seen.has(row.id)) throw new AgentControlAuthorizationError("Cyclic Agent ancestry");
         seen.add(row.id);
         if (row.status !== "active" || !row.agent) continue;
         pending.push(row.id);
-        records.push(this.record(row));
+        records.push(this.record(row, options));
       }
     }
     await this.authorize(caller);
@@ -279,7 +280,7 @@ export class AgentControlService implements AgentToolController {
     return session.agent ? this.options.runtime : this.options.rootRuntime;
   }
 
-  private record(row: SessionRow): AgentToolRecord {
+  private record(row: SessionRow, options: { createdAt?: boolean } = {}): AgentToolRecord {
     const runtime = this.runtimeFor(row);
     const queue = runtime.inputQueue(row.id);
     const progress = this.options.store.agentProgress?.(row.id);
@@ -288,6 +289,7 @@ export class AgentControlService implements AgentToolController {
       agentId: row.id, name: row.agent?.name ?? "root", path: row.agent?.path ?? "/root",
       ...(row.agent ? { parentAgentId: row.agent.parentSessionId } : {}),
       state: queue.paused ? "paused" : runtime.isRunning(row.id) || queue.items.some((item) => item.state === "claimed") ? "running" : "idle",
+      ...(options.createdAt ? { createdAt: row.createdAt } : {}),
     };
   }
 

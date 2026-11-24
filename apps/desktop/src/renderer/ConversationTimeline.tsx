@@ -6,17 +6,17 @@ import { TimelineViewport } from "./TimelineViewport.js";
 import { MarkdownText } from "./App.js";
 import { DeliveryCard } from "./DeliveryCard.js";
 import { localResultPath } from "./result-model.js";
-import { agentSenderName, codeModeHeadline, mergeHistoryParts, conversationTasks, formatElapsed, formatStepDuration, historyToolStatus, historyToolTitle, isProcessPart, outputTail, partTool,
+import { agentSenderName, agentsByTask, codeModeHeadline, mergeHistoryParts, conversationTasks, formatElapsed, formatStepDuration, historyToolStatus, historyToolTitle, isProcessPart, outputTail, partTool,
   processEntries, processOverview, type ConversationTask, type ProcessEntry } from "./conversation-timeline-model.js";
 import "./conversation-timeline.css";
 import { submissionOutbox } from "./submission-outbox.js";
-import type { AgentChip } from "./progress-model.js";
+import { agentChipSummary, type AgentChip } from "./progress-model.js";
 
 /** Live runtime detail for a tool call that the stored history does not carry. */
 export interface LiveToolState { output?: string; durationMs?: number }
 
 interface HistoryProps { transport: ControlTransport; sessionId: string; targetSessionId?: string; revision?: unknown; workspace?: string | undefined; onOpenResult?: ((path: string) => void) | undefined; deliveryOwners?: ReadonlyMap<string, string>;
-  inputQueue?: RuntimeInputQueue | undefined; statusNote?: string | undefined; onOpenAgents?: (() => void) | undefined; agentSummary?: string | undefined; agents?: readonly AgentChip[] | undefined; projectId?: string | undefined;
+  inputQueue?: RuntimeInputQueue | undefined; statusNote?: string | undefined; onOpenAgents?: (() => void) | undefined; agents?: readonly AgentChip[] | undefined; projectId?: string | undefined;
   /** The session is working, so its latest task is still in progress. */
   running?: boolean | undefined; liveTool?: ((callId: string) => LiveToolState | undefined) | undefined;
   /** Changes after each debounced history refresh, unlike the per-event snapshot revision. */
@@ -58,6 +58,7 @@ export function ConversationTimeline(props: HistoryProps) {
     }
   }
   const tasks = conversationTasks(messages);
+  const taskAgents = agentsByTask(props.agents ?? [], tasks);
   const visibleMessages = tasks.flatMap((task) => task.messages);
   const deliveryOwners = new Map<string, string>();
   for (const message of visibleMessages) for (const part of message.parts) {
@@ -68,10 +69,9 @@ export function ConversationTimeline(props: HistoryProps) {
     {state.before ? <button className="secondary history-load" disabled={state.loading} onClick={() => void historyRef.current?.older()}>加载更早的消息</button> : null}
     {state.loading && !state.messages.length ? <p role="status">正在读取消息…</p> : null}
     {state.error ? <p role="alert">{state.error} <button onClick={() => void historyRef.current?.refresh()}>重试</button></p> : null}
-    {tasks.map((task, index) => <TaskHistory key={task.id} task={task} {...props} refreshed={state} active={Boolean(props.running) && index === tasks.length - 1}
+    {tasks.map((task, index) => <TaskHistory key={task.id} task={task} {...props} agents={taskAgents[index]} refreshed={state} active={Boolean(props.running) && index === tasks.length - 1}
       deliveryOwners={deliveryOwners} loadParts={loadParts} partLoads={partLoads} />)}
     {props.statusNote ? <p className="conversation-status-note" role="status">{props.statusNote}</p> : null}
-    {props.agentSummary && props.onOpenAgents ? <AgentStrip summary={props.agentSummary} agents={props.agents ?? []} onOpen={props.onOpenAgents} /> : null}
     {(props.inputQueue?.items ?? []).filter((input) => !input.readAt && input.state !== "settled" && !visibleMessages.some((message) => message.inputId === input.inputId))
       .sort((a, b) => a.sequence - b.sequence).map((input) => <PendingMessage key={input.inputId} input={input} {...props} onChange={() => { void historyRef.current?.refresh(); }} />)}
     {!targetSessionId ? <UnconfirmedMessages {...props} messages={state.messages} /> : null}
@@ -83,7 +83,9 @@ export function ConversationTimeline(props: HistoryProps) {
 const VISIBLE_AGENT_CHIPS = 4;
 
 /** Delegated agents stay visible by name while they work, and open the progress panel. */
-function AgentStrip({ summary, agents, onOpen }: { summary: string; agents: readonly AgentChip[]; onOpen: () => void }) {
+function AgentStrip({ agents, onOpen }: { agents: readonly AgentChip[]; onOpen: () => void }) {
+  const summary = agentChipSummary(agents);
+  if (!summary) return null;
   const hidden = agents.length - VISIBLE_AGENT_CHIPS;
   return <button type="button" className="conversation-agents" onClick={onOpen}>
     <span className="conversation-agents-summary">{summary}</span>
@@ -115,12 +117,15 @@ function TaskHistory({ task, active, loadParts, partLoads, ...props }: HistoryPr
   loadParts: (message: HistoryMessage) => Promise<void>; partLoads: Record<string, { loading?: boolean; error?: string }> }) {
   const firstProcess = task.messages.find((message) => message.parts.some(isProcessPart))?.id;
   const awaitingFirstStep = active && !firstProcess && task.messages.at(-1)?.role === "user";
+  // Agents read as part of the task's work, directly under its steps.
+  const agentStrip = props.agents?.length && props.onOpenAgents ? <AgentStrip key="agents" agents={props.agents} onOpen={props.onOpenAgents} /> : null;
   return <section className="conversation-task" data-work-id={task.id}>
     {task.messages.flatMap((message) => {
       const publicParts = message.parts.filter((part) => !isProcessPart(part));
       return [
         publicParts.length || (!message.parts.length && message.nextPartOffset !== undefined) ? <HistoryMessageView key={`public:${message.id}`} message={{ ...message, parts: publicParts }} {...props} /> : null,
         message.id === firstProcess ? <ProcessSteps key="process" task={task} active={active} {...props} /> : null,
+        message.id === firstProcess ? agentStrip : null,
         message.nextPartOffset !== undefined ? <button key={`more:${message.id}`} className="secondary history-load" disabled={partLoads[message.id]?.loading} onClick={() => void loadParts(message)}>加载消息中的更多内容</button> : null,
         partLoads[message.id]?.error ? <p key={`error:${message.id}`} role="alert">{partLoads[message.id]?.error}</p> : null,
         ...message.parts.flatMap((part) => {
@@ -130,6 +135,7 @@ function TaskHistory({ task, active, loadParts, partLoads, ...props }: HistoryPr
         }),
       ];
     })}
+    {firstProcess ? null : agentStrip}
     {awaitingFirstStep ? <p className="process-pending" role="status"><span className="step-icon" aria-hidden="true" />正在思考…</p> : null}
     {!active && props.changeCard && task.messages.some((message) => message.turnId === props.changeCard!.turnId) ? props.changeCard.node : null}
   </section>;

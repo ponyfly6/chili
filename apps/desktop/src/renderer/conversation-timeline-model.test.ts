@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import type { HistoryMessage } from "@chili/protocol";
 import type { HistoryPart } from "@chili/protocol";
-import { codeModeHeadline, mergeHistoryParts, conversationTasks, formatElapsed, formatStepDuration, historyToolStatus, historyToolTitle, isProcessPart, outputTail, processEntries, processOverview } from "./conversation-timeline-model.js";
+import { agentsByTask, codeModeHeadline, mergeHistoryParts, conversationTasks, formatElapsed, formatStepDuration, historyToolStatus, historyToolTitle, isProcessPart, outputTail, processEntries, processOverview } from "./conversation-timeline-model.js";
 
 const message = (id: string, workId: string, role: HistoryMessage["role"] = "assistant"): HistoryMessage => ({ id, workId, sessionId: "s", role, createdAt: 1, parts: [{ id: `${id}_text`, type: "text", text: id, hasMore: false }] });
 test("loading an earlier page extends the same task without reordering supplements or requiring the whole task", () => {
@@ -76,4 +76,15 @@ test("Code Mode rows that start or wait on agents read as agent work", () => {
     .toEqual({ title: "安排子任务", subject: "history-arc、code-craft" });
   expect(codeModeHeadline([child("agent_wait", "agent_89522c942668ff7c118c5d1bfb92e283")])).toEqual({ title: "等待子任务" });
   expect(codeModeHeadline([child("read", "README.md")])).toBeUndefined();
+});
+
+test("each round shows only the agents it started, so later questions do not inherit earlier delegation", () => {
+  const at = (id: string, createdAt: number): HistoryMessage => ({ ...message(id, id, "user"), createdAt });
+  const tasks = conversationTasks([at("first", 1_000), at("second", 5_000)]);
+  const agents = [{ id: "early", createdAt: 1_200 }, { id: "late", createdAt: 5_100 }, { id: "unloaded", createdAt: 500 }, { id: "legacy" }];
+  expect(agentsByTask(agents, tasks).map((group) => group.map((agent) => agent.id))).toEqual([["early"], ["late", "legacy"]]);
+  expect(agentsByTask(agents, [])).toEqual([]);
+  // The loaded page starts after the agents were created, but the task itself began earlier.
+  const midTask = conversationTasks([{ ...message("reply", "first"), createdAt: 4_000, workStartedAt: 1_000 }, at("second", 5_000)]);
+  expect(agentsByTask(agents, midTask).map((group) => group.map((agent) => agent.id))).toEqual([["early"], ["late", "legacy"]]);
 });

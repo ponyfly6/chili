@@ -95,10 +95,13 @@ test("Agent creation and followup use one Session and wait returns the requested
   expect((original.result as Message).parts[0]).toMatchObject({ text: "answer 1" });
   expect((latest.result as Message).parts[0]).toMatchObject({ text: "answer 2" });
   expect((await f.store.sessions()).filter((row) => row.agent)).toHaveLength(1);
-  expect((await f.control.listAgents({})).map(({ progress, ...agent }) => agent)).toEqual([
+  const listed = await f.control.listAgents({});
+  expect(listed.map(({ progress, createdAt, ...agent }) => agent)).toEqual([
     { agentId: rootId, name: "root", path: "/root", state: "idle" },
     { agentId: first.agentId, name: "worker", path: "/root/worker", parentAgentId: rootId, state: "idle" },
   ]);
+  // Clients place each Agent beside the task that created it.
+  for (const agent of listed) expect(agent.createdAt).toBeNumber();
   expect(original.input).not.toHaveProperty("payload");
   expect(original.input).not.toHaveProperty("claimId");
   expect(original.input).not.toHaveProperty("resumed");
@@ -249,6 +252,8 @@ test("same-root peers and parent accept attributed messages, without granting li
   expect((rootResult.result as Message).sessionId).toBe(rootId);
   const visible = await asAlice((ctx) => f.agents.listAgents({}, ctx));
   expect(visible.map((agent) => agent.agentId).sort()).toEqual([rootId, alice.agentId, bob.agentId].sort());
+  // Model-facing agent_list output stays unchanged.
+  for (const agent of visible) expect(agent).not.toHaveProperty("createdAt");
   await expect(asAlice((ctx) => f.agents.stopAgent({ agentId: bob.agentId }, ctx))).rejects.toThrow("descendant");
   await expect(asAlice((ctx) => f.agents.resumeAgent({ agentId: bob.agentId }, ctx))).rejects.toThrow("descendant");
   await expect(asAlice((ctx) => f.agents.waitAgent({ ...bob, timeoutMs: 0 }, ctx))).rejects.toThrow("sender");

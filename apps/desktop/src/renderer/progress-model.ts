@@ -215,7 +215,7 @@ function hasWaitingQuestion(work: DesktopWorkItem | undefined): boolean {
     && ["queued", "checking", "waiting_permission", "running"].includes(item.displayStatus)));
 }
 
-export interface AgentChip { id: string; name: string; label: string; tone: "running" | "done" | "warning" | "idle" }
+export interface AgentChip { id: string; name: string; label: string; tone: "running" | "done" | "warning" | "idle"; createdAt?: number }
 
 /** Each delegated agent by name, so the conversation shows who is working, not only a count. */
 export function agentChips(agents: readonly RuntimeAgentRecord[]): AgentChip[] {
@@ -224,13 +224,14 @@ export function agentChips(agents: readonly RuntimeAgentRecord[]): AgentChip[] {
     const [label, tone]: [string, AgentChip["tone"]] = state === "failed" ? ["未完成", "warning"] : state === "completed" ? ["已完成", "done"]
       : state === "attention" ? ["需回应", "warning"] : state === "running" || state === "queued" ? ["进行中", "running"]
       : state === "paused" || state === "stopped" ? ["已停止", "idle"] : ["待安排", "idle"];
-    return { id: agent.agentId, name: agent.name.trim() || agent.path.split("/").at(-1) || agent.agentId, label, tone };
+    return { id: agent.agentId, name: agent.name.trim() || agent.path.split("/").at(-1) || agent.agentId, label, tone,
+      ...(agent.createdAt !== undefined ? { createdAt: agent.createdAt } : {}) };
   });
 }
 
-export function agentProgressSummary(agents: readonly RuntimeAgentRecord[]): string | undefined {
-  if (!agents.length) return undefined;
+export function agentChipSummary(chips: readonly AgentChip[]): string | undefined {
+  if (!chips.length) return undefined;
   const counts = new Map<string, number>();
-  for (const { label } of agentChips(agents)) counts.set(label, (counts.get(label) ?? 0) + 1);
+  for (const { label } of chips) counts.set(label, (counts.get(label) ?? 0) + 1);
   return `子任务 · ${[...counts].map(([label, count]) => `${count} ${label}`).join(" · ")}`;
 }

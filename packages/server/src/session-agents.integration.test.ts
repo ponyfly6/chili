@@ -42,9 +42,11 @@ test("HTTP Agent API uses real session receipts and lists the root separately fr
     const client = new HttpRuntimeClient({ baseUrl: "http://chili.test",
       fetch: ((input, init) => handler(new Request(input, init))) as typeof fetch });
 
-    expect((await client.listAgents({ sessionId: rootId })).map(({ progress, ...agent }) => agent)).toEqual([
+    const initial = await client.listAgents({ sessionId: rootId });
+    expect(initial.map(({ progress, createdAt, ...agent }) => agent)).toEqual([
       { agentId: rootId, name: "root", path: "/root", state: "idle" },
     ]);
+    expect(initial[0]?.createdAt).toBeNumber();
     const first = await client.spawnAgent({ sessionId: rootId, name: "first", prompt: "first job" });
     const second = await client.spawnAgent({ sessionId: rootId, name: "second", prompt: "second job" });
     await childRuntime.waitForIdle();

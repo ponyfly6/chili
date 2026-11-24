@@ -157,6 +157,9 @@ test("compaction stays within its original task and all summary content is proce
   await message(store, "response", "Finished");
   const page = await store.conversationPage({ sessionId: sid, limit: 2 });
   expect(page.messages.map((m) => m.workId)).toEqual(["original", "original"]);
+  // A page that starts mid-task still knows when its task began.
+  const original = (await store.conversationPage({ sessionId: sid })).messages.find((m) => m.id === "original")!;
+  expect(page.messages.map((m) => m.workStartedAt)).toEqual([original.createdAt, original.createdAt]);
   expect(page.messages[0]?.parts.every((part) => part.process)).toBe(true);
   expect(page.messages[1]?.parts[0]?.process).toBeUndefined();
 }));

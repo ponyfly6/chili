@@ -5,6 +5,21 @@ export function isProcessPart(part: HistoryPart): boolean {
 }
 
 export interface ConversationTask { id: string; messages: HistoryMessage[] }
+
+/**
+ * Each Agent belongs to the task during which it was created, so a later question does not
+ * inherit earlier delegation. Agents from history that is not loaded stay hidden; records
+ * without a creation time (older runtimes) join the latest task.
+ */
+export function agentsByTask<T extends { createdAt?: number }>(agents: readonly T[], tasks: readonly ConversationTask[]): T[][] {
+  const groups: T[][] = tasks.map(() => []);
+  const starts = tasks.map((task) => task.messages[0]?.workStartedAt ?? task.messages[0]?.createdAt ?? 0);
+  for (const agent of agents) {
+    const index = agent.createdAt === undefined ? tasks.length - 1 : starts.findLastIndex((start) => start <= agent.createdAt!);
+    if (index >= 0) groups[index]!.push(agent);
+  }
+  return groups;
+}
 /** Group only the loaded page slice. A stable server anchor joins page boundaries. */
 export function conversationTasks(messages: readonly HistoryMessage[]): ConversationTask[] {
   const tasks: ConversationTask[] = [];

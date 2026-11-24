@@ -8,6 +8,8 @@ export interface RuntimeAgentRecord {
   path: string;
   parentAgentId?: string;
   state: "idle" | "running" | "paused";
+  /** When the Agent was created. Set for trusted root reads, never in model-facing tool output. */
+  createdAt?: number;
   progress?: RuntimeAgentProgress;
 }
 
