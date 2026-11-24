@@ -39,14 +39,19 @@ export async function assertHistoryPagination(page: Page, workspace: string, rep
     await older.evaluate((element) => (element as HTMLButtonElement).click());
     await page.waitForTimeout(100);
   }
-  assert.equal(await timeline.locator("[data-message-id]").count(), 61, "Every message remains reachable across the oversized middle row");
+  const reachable = await timeline.evaluate((element) => new Set([
+    ...Array.from(element.querySelectorAll<HTMLElement>("[data-message-id]"), (node) => node.dataset.messageId!),
+    ...Array.from(element.querySelectorAll<HTMLElement>("[data-message-ids]"), (node) => node.dataset.messageIds!.split(" ")).flat(),
+  ]).size);
+  assert.equal(reachable, 61, "Every message remains reachable across the oversized middle row");
   const processGroup = timeline.locator(".conversation-process").filter({ has: page.getByText("history_probe", { exact: true }) });
-  await processGroup.locator(":scope > summary").click();
+  // Groups honour the 默认展开工作过程 preference, which an earlier scenario turns on.
+  if (!await processGroup.evaluate((element) => (element as HTMLDetailsElement).open)) await processGroup.locator(":scope > summary").click();
   await processGroup.locator("code.history-tool-subject").filter({ hasText: "shortlog" }).waitFor();
   const overflow = await timeline.evaluate((element) => ({ scroll: element.scrollWidth, client: element.clientWidth }));
   assert.ok(overflow.scroll <= overflow.client + 1, `A long command must truncate inside the column: ${JSON.stringify(overflow)}`);
-  assert.equal(await processGroup.locator(".work-reasoning").count(), 1, "Adjacent and empty reasoning items read as one disclosure");
-  const tool = timeline.locator("details.tool-details").filter({ has: page.getByText("history_probe", { exact: true }) });
+  assert.equal(await processGroup.locator(".process-reasoning").count(), 1, "Adjacent and empty reasoning items read as one row");
+  const tool = processGroup.locator("details.process-row-details").filter({ has: page.getByText("history_probe", { exact: true }) });
   await tool.locator(":scope > summary").click();
   await tool.getByText("调用参数", { exact: true }).click();
   await tool.getByText(/ARGUMENT_START/u).waitFor();

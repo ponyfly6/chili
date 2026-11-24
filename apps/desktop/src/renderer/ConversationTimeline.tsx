@@ -6,8 +6,9 @@ import { TimelineViewport } from "./TimelineViewport.js";
 import { MarkdownText } from "./App.js";
 import { DeliveryCard } from "./DeliveryCard.js";
 import { localResultPath } from "./result-model.js";
-import { agentSenderName, agentsByTask, codeModeHeadline, mergeHistoryParts, conversationTasks, formatElapsed, formatStepDuration, historyToolStatus, historyToolTitle, isProcessPart, outputTail, partTool,
-  processEntries, processOverview, type ConversationTask, type ProcessEntry } from "./conversation-timeline-model.js";
+import { agentSenderName, agentsByTask, codeModeHeadline, mergeHistoryParts, conversationTasks, formatElapsed, historyToolStatus, historyToolTitle, messageTime, outputTail, partTool,
+  processActivity, processEntries, processGroupSummary, processOverview, reasoningSnippet, stepCategory, taskSegments,
+  type ConversationTask, type ProcessEntry, type ProcessState, type StepCategory, type TaskSegment } from "./conversation-timeline-model.js";
 import "./conversation-timeline.css";
 import { submissionOutbox } from "./submission-outbox.js";
 import { agentChipSummary, type AgentChip } from "./progress-model.js";
@@ -22,7 +23,9 @@ interface HistoryProps { transport: ControlTransport; sessionId: string; targetS
   /** Changes after each debounced history refresh, unlike the per-event snapshot revision. */
   refreshed?: unknown;
   /** A summary card shown at the end of the task that produced the given turn. */
-  changeCard?: { turnId: string; node: ReactNode } | undefined; }
+  changeCard?: { turnId: string; node: ReactNode } | undefined;
+  /** Open process groups by default instead of showing only their one-line summary. */
+  expandWork?: boolean | undefined; }
 
 /** The parent remounts this component on project/session changes. */
 export function ConversationTimeline(props: HistoryProps) {
@@ -70,7 +73,7 @@ export function ConversationTimeline(props: HistoryProps) {
     {state.loading && !state.messages.length ? <p role="status">正在读取消息…</p> : null}
     {state.error ? <p role="alert">{state.error} <button onClick={() => void historyRef.current?.refresh()}>重试</button></p> : null}
     {tasks.map((task, index) => <TaskHistory key={task.id} task={task} {...props} agents={taskAgents[index]} refreshed={state} active={Boolean(props.running) && index === tasks.length - 1}
-      deliveryOwners={deliveryOwners} loadParts={loadParts} partLoads={partLoads} />)}
+      latest={index === tasks.length - 1} deliveryOwners={deliveryOwners} loadParts={loadParts} partLoads={partLoads} />)}
     {props.statusNote ? <p className="conversation-status-note" role="status">{props.statusNote}</p> : null}
     {(props.inputQueue?.items ?? []).filter((input) => !input.readAt && input.state !== "settled" && !visibleMessages.some((message) => message.inputId === input.inputId))
       .sort((a, b) => a.sequence - b.sequence).map((input) => <PendingMessage key={input.inputId} input={input} {...props} onChange={() => { void historyRef.current?.refresh(); }} />)}
@@ -113,57 +116,110 @@ function UnconfirmedMessages({ messages, ...props }: HistoryProps & { messages: 
     </div></article>)}{error ? <p role="alert">{error}</p> : null}</>;
 }
 
-function TaskHistory({ task, active, loadParts, partLoads, ...props }: HistoryProps & { task: ConversationTask; active: boolean;
-  loadParts: (message: HistoryMessage) => Promise<void>; partLoads: Record<string, { loading?: boolean; error?: string }> }) {
-  const firstProcess = task.messages.find((message) => message.parts.some(isProcessPart))?.id;
-  const awaitingFirstStep = active && !firstProcess && task.messages.at(-1)?.role === "user";
-  // Agents read as part of the task's work, directly under its steps.
-  const agentStrip = props.agents?.length && props.onOpenAgents ? <AgentStrip key="agents" agents={props.agents} onOpen={props.onOpenAgents} /> : null;
-  return <section className="conversation-task" data-work-id={task.id}>
-    {task.messages.flatMap((message) => {
-      const publicParts = message.parts.filter((part) => !isProcessPart(part));
-      return [
-        publicParts.length || (!message.parts.length && message.nextPartOffset !== undefined) ? <HistoryMessageView key={`public:${message.id}`} message={{ ...message, parts: publicParts }} {...props} /> : null,
-        message.id === firstProcess ? <ProcessSteps key="process" task={task} active={active} {...props} /> : null,
-        message.id === firstProcess ? agentStrip : null,
-        message.nextPartOffset !== undefined ? <button key={`more:${message.id}`} className="secondary history-load" disabled={partLoads[message.id]?.loading} onClick={() => void loadParts(message)}>加载消息中的更多内容</button> : null,
-        partLoads[message.id]?.error ? <p key={`error:${message.id}`} role="alert">{partLoads[message.id]?.error}</p> : null,
-        ...message.parts.flatMap((part) => {
-          const delivery = partDelivery(part, props.workspace);
-          return delivery && props.onOpenResult && props.deliveryOwners?.get(delivery.path) === part.id ? [<DeliveryCard key={part.id} result={{ id: delivery.path, path: delivery.path, label: delivery.title ?? delivery.path,
-            ...(delivery.description ? { description: delivery.description } : {}), source: "tool", messageId: part.callId!, updatedAt: 0 }} onOpen={props.onOpenResult} />] : [];
-        }),
-      ];
-    })}
-    {firstProcess ? null : agentStrip}
-    {awaitingFirstStep ? <p className="process-pending" role="status"><span className="step-icon" aria-hidden="true" />正在思考…</p> : null}
+type PartLoads = Record<string, { loading?: boolean; error?: string }>;
+
+function TaskHistory({ task, active, latest, loadParts, partLoads, ...props }: HistoryProps & { task: ConversationTask; active: boolean; latest: boolean;
+  loadParts: (message: HistoryMessage) => Promise<void>; partLoads: PartLoads }) {
+  const segments = taskSegments(task.messages);
+  const firstProcess = segments.findIndex((segment) => segment.kind === "process");
+  const lastProcess = segments.findLastIndex((segment) => segment.kind === "process");
+  const finalReply = active ? -1 : segments.findLastIndex((segment) => segment.kind === "public" && segment.message.role === "assistant");
+  const taskParts = segments.flatMap((segment) => segment.kind === "process" ? segment.messages.flatMap((message) => message.parts) : []);
+  const steps = taskParts.filter((part) => part.callId).length;
+  const startedAt = task.messages[0]?.workStartedAt ?? task.messages[0]?.createdAt;
+  // Settlement time when the runtime knows it; older history falls back to the last message.
+  const finishedAt = task.messages.findLast((message) => message.workEndedAt !== undefined)?.workEndedAt ?? task.messages.at(-1)?.createdAt;
+  const duration = !active && startedAt !== undefined && finishedAt !== undefined && finishedAt > startedAt ? formatElapsed(finishedAt - startedAt) : undefined;
+  // Per-message extras (part paging, deliveries) follow the last segment that shows the message.
+  const lastSegmentOf = new Map<string, number>();
+  segments.forEach((segment, index) => { for (const message of segment.kind === "public" ? [segment.message] : segment.messages) lastSegmentOf.set(message.id, index); });
+  // Agents read as part of the task's work, directly under its first steps.
+  const agentStrip = props.agents?.length && props.onOpenAgents ? <AgentStrip agents={props.agents} onOpen={props.onOpenAgents} /> : null;
+  return <section className={`conversation-task${latest ? " is-latest" : ""}`} data-work-id={task.id}>
+    {segments.map((segment, index) => <Fragment key={segment.key}>
+      {segment.kind === "public"
+        ? <HistoryMessageView message={segment.message} {...props}
+          actions={index === finalReply || (segment.message.role === "user" && !segment.message.senderAgentPath)} />
+        : <ProcessGroup segment={segment} {...props} live={active && index === segments.length - 1}
+          outcome={!active && index === lastProcess ? processOverview(taskParts, false, duration) : undefined} />}
+      {index === firstProcess ? agentStrip : null}
+      {task.messages.filter((message) => lastSegmentOf.get(message.id) === index).map((message) =>
+        <MessageExtras key={`extras:${message.id}`} message={message} loadParts={loadParts} partLoads={partLoads} {...props} />)}
+    </Fragment>)}
+    {firstProcess < 0 ? agentStrip : null}
+    {active ? <TaskTimer startedAt={startedAt} steps={steps} /> : null}
     {!active && props.changeCard && task.messages.some((message) => message.turnId === props.changeCard!.turnId) ? props.changeCard.node : null}
   </section>;
 }
 
-/** Tool steps stay open while the task works, then fold into a one-line outcome the user can reopen. */
-function ProcessSteps({ task, active, ...props }: HistoryProps & { task: ConversationTask; active: boolean }) {
-  const items = task.messages.filter((message) => message.parts.some(isProcessPart));
-  const overview = processOverview(items.flatMap((message) => message.parts.filter(isProcessPart)), active);
-  const live = overview.state === "running";
+function MessageExtras({ message, loadParts, partLoads, ...props }: HistoryProps & { message: HistoryMessage;
+  loadParts: (message: HistoryMessage) => Promise<void>; partLoads: PartLoads }) {
+  return <>
+    {message.nextPartOffset !== undefined ? <button className="secondary history-load" disabled={partLoads[message.id]?.loading} onClick={() => void loadParts(message)}>加载消息中的更多内容</button> : null}
+    {partLoads[message.id]?.error ? <p role="alert">{partLoads[message.id]?.error}</p> : null}
+    {message.parts.map((part) => {
+      const delivery = partDelivery(part, props.workspace);
+      return delivery && props.onOpenResult && props.deliveryOwners?.get(delivery.path) === part.id ? <DeliveryCard key={part.id} result={{ id: delivery.path, path: delivery.path, label: delivery.title ?? delivery.path,
+        ...(delivery.description ? { description: delivery.description } : {}), source: "tool", messageId: part.callId!, updatedAt: 0 }} onOpen={props.onOpenResult} /> : null;
+    })}
+  </>;
+}
+
+/**
+ * Work between two replies folds into one line: the live action while it runs, what it did
+ * afterwards, and the task outcome on the last group. Rows (and live output) only on request.
+ */
+function ProcessGroup({ segment, live, outcome, ...props }: HistoryProps & { segment: Extract<TaskSegment, { kind: "process" }>; live: boolean;
+  outcome?: { state: ProcessState; label: string } | undefined }) {
+  const parts = segment.messages.flatMap((message) => message.parts);
   const [toggled, setToggled] = useState<boolean>();
-  const open = toggled ?? live;
-  const startedAt = task.messages[0]?.createdAt;
-  const elapsed = useElapsed(live ? startedAt : undefined);
-  const finishedAt = task.messages.at(-1)?.createdAt;
-  const duration = live ? elapsed : startedAt && finishedAt && finishedAt > startedAt ? finishedAt - startedAt : undefined;
-  return <details className={`conversation-process process-${overview.state}`} open={open}
+  const open = toggled ?? Boolean(props.expandWork);
+  const tone = live ? "running" : outcome?.state ?? "group";
+  const label = live ? processActivity(parts) : outcome?.label ?? processGroupSummary(parts);
+  return <details className={`conversation-process process-${tone}`} open={open} data-message-ids={segment.messages.map((message) => message.id).join(" ")}
     onToggle={(event) => { if (event.currentTarget.open !== open) setToggled(event.currentTarget.open); }}>
-    <summary>
-      <span className="process-icon" aria-hidden="true" />
-      <span className="process-label">{overview.label}</span>
-      {duration ? <span className="process-duration">{live ? `已用 ${formatElapsed(duration)}` : formatElapsed(duration)}</span> : null}
-      <span className="process-toggle" aria-hidden="true">{open ? "收起" : "展开"}</span>
+    <summary title={label}>
+      {tone === "group" ? null : <span className="process-icon" aria-hidden="true" />}
+      <span className="process-label">{label}</span>
+      <span className="process-toggle">{live ? open ? "收起" : "展开" : <span className="sr-only">{open ? "收起" : "展开"}</span>}</span>
     </summary>
-    <div className="process-steps">{processEntries(items.map((item) => ({ ...item, parts: item.parts.filter(isProcessPart) }))).map(({ message, entries }, index) =>
-      <HistoryMessageView key={message.id} message={message} entries={entries}
-        processOnly={items[index]!.parts.some((part) => !isProcessPart(part))} {...props} />)}</div>
+    <ProcessRows follow={live}>{processEntries(segment.messages).flatMap(({ entries }) => entries).map((entry) => entry.kind === "reasoning"
+      ? <ReasoningRow key={entry.id} parts={entry.parts} {...props} />
+      : entry.part.callId ? <ToolHistory key={entry.part.id} tool={partTool(entry.part)} {...props} />
+        : <HistoryPartView key={entry.part.id} part={entry.part} {...props} />)}</ProcessRows>
   </details>;
+}
+
+/** A long group scrolls inside itself; a live one stays pinned to its newest step unless scrolled up. */
+function ProcessRows({ follow, children }: { follow: boolean; children: ReactNode }) {
+  const scroller = useRef<HTMLDivElement>(null);
+  const content = useRef<HTMLDivElement>(null);
+  const pinned = useRef(follow);
+  const [fade, setFade] = useState(false);
+  useEffect(() => {
+    const element = scroller.current;
+    if (!element) return;
+    const update = () => {
+      const remaining = element.scrollHeight - element.scrollTop - element.clientHeight;
+      pinned.current = follow && remaining < 8;
+      setFade(remaining > 4);
+    };
+    const grow = () => { if (pinned.current) element.scrollTop = element.scrollHeight; update(); };
+    grow();
+    element.addEventListener("scroll", update, { passive: true });
+    const observer = typeof ResizeObserver === "undefined" ? undefined : new ResizeObserver(grow);
+    if (content.current) observer?.observe(content.current);
+    return () => { element.removeEventListener("scroll", update); observer?.disconnect(); };
+  }, [follow]);
+  return <div ref={scroller} className="process-steps" data-fade={fade ? "" : undefined}><div ref={content}>{children}</div></div>;
+}
+
+function TaskTimer({ startedAt, steps }: { startedAt: number | undefined; steps: number }) {
+  const elapsed = useElapsed(startedAt);
+  return <p className="task-timer">
+    <span>处理中{elapsed !== undefined ? `，已用 ${formatElapsed(elapsed)}` : "…"}{steps ? ` · ${steps} 步` : ""}</span>
+    <span className="task-timer-dots" aria-hidden="true"><i /><i /><i /></span>
+  </p>;
 }
 
 function useElapsed(since: number | undefined): number | undefined {
@@ -199,19 +255,39 @@ function PendingMessage({ input, onChange, ...props }: HistoryProps & { input: R
   </article>;
 }
 
-function HistoryMessageView({ message, processOnly, entries, ...props }: HistoryProps & { message: HistoryMessage; processOnly?: boolean; entries?: ProcessEntry[] }) {
-  if (message.role === "user" && message.senderAgentPath && !processOnly) {
+function HistoryMessageView({ message, entries, actions, ...props }: HistoryProps & { message: HistoryMessage; entries?: ProcessEntry[]; actions?: boolean }) {
+  if (message.role === "user" && message.senderAgentPath) {
     const text = message.parts.filter((part) => part.type === "text").map((part) => part.text).join("\n");
     return <AgentMessageView sender={message.senderAgentPath} text={text} messageId={message.id} />;
   }
-  return <article className={`timeline-item message message-${message.role}`} data-message-id={processOnly ? undefined : message.id}>
+  return <article className={`timeline-item message message-${message.role}${actions ? " has-actions" : ""}`} data-message-id={message.id}>
     <div className="message-content">
       <div className="message-body">{(entries ?? processEntries([message])[0]!.entries).map((entry) => entry.kind === "reasoning"
         ? <ReasoningDisclosure key={entry.id} parts={entry.parts.map((part) => ({ ...part, more: part.hasMore ? <FullPartText {...props} part={part} /> : undefined }))} />
         : <HistoryPartView key={entry.part.id} part={entry.part} {...props} />)}</div>
       {message.role === "user" && message.inputId && !message.readAt ? <p className="message-receipt">已保存 · 下一步读取</p> : null}
     </div>
+    {actions ? <MessageActions message={message} /> : null}
   </article>;
+}
+
+/** Time and copy under a request or a final answer; the latest task keeps them visible. */
+function MessageActions({ message }: { message: HistoryMessage }) {
+  const [copied, setCopied] = useState(false);
+  const text = message.parts.filter((part) => part.type === "text").map((part) => part.text).join("\n\n").trim();
+  useEffect(() => {
+    if (!copied) return;
+    const timer = setTimeout(() => setCopied(false), 1500);
+    return () => clearTimeout(timer);
+  }, [copied]);
+  return <div className="message-actions">
+    <time dateTime={new Date(message.createdAt).toISOString()}>{messageTime(message.createdAt)}</time>
+    {text ? <button type="button" className="message-copy" aria-label={copied ? "已复制" : "复制"} title={copied ? "已复制" : "复制"}
+      onClick={() => { void navigator.clipboard?.writeText(text).then(() => setCopied(true), () => undefined); }}>
+      <svg viewBox="0 0 24 24" aria-hidden="true">{copied ? <path d="m5 12.5 4.5 4.5L19 7.5" />
+        : <path d="M9 9h10v11H9zM5 15V4h10" />}</svg>
+    </button> : null}
+  </div>;
 }
 
 /** Messages between agents are collaboration context, not something the person typed or can withdraw. */
@@ -262,6 +338,39 @@ function partDelivery(part: HistoryPart, workspace?: string): { path: string; ti
   return undefined;
 }
 
+const STEP_ICON_PATHS: Record<StepCategory, string> = {
+  think: "M12 3v3m0 12v3M3 12h3m12 0h3M6.3 6.3l2.1 2.1m7.2 7.2 2.1 2.1M6.3 17.7l2.1-2.1m7.2-7.2 2.1-2.1",
+  read: "M7 3h7l5 5v13H7zM14 3v5h5",
+  search: "M11 4a7 7 0 1 0 0 14 7 7 0 0 0 0-14ZM20 20l-4.2-4.2",
+  edit: "M4 20h4L19 9l-4-4L4 16v4ZM14 6l4 4",
+  command: "M4 5h16v14H4zM8 10l3 2-3 2m5 1h3",
+  web: "M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18ZM3 12h18M12 3c3 3.5 3 14.5 0 18M12 3c-3 3.5-3 14.5 0 18",
+  agent: "M9 11a3 3 0 1 0 0-6 3 3 0 0 0 0 6ZM3 20c0-3.3 2.7-6 6-6s6 2.7 6 6m1-9a3 3 0 1 0 0-6m5 15c0-3-2-5.4-4.5-5.9",
+  other: "M6 6h12v12H6z",
+};
+
+function StepIcon({ category, running = false }: { category: StepCategory; running?: boolean }) {
+  return running ? <span className="step-icon step-spinner" aria-hidden="true" />
+    : <svg className="step-glyph" viewBox="0 0 24 24" aria-hidden="true"><path d={STEP_ICON_PATHS[category]} /></svg>;
+}
+
+/** A run of thinking is one row: its first line as a preview, the full text on request. */
+function ReasoningRow({ parts, ...props }: HistoryProps & { parts: readonly HistoryPart[] }) {
+  const visible = parts.filter((part) => part.text.trim() || part.hasMore);
+  if (!visible.length) return null;
+  const incomplete = incompleteNote(visible.at(-1)!.completion);
+  return <details className="process-row-details process-reasoning">
+    <summary className="process-row">
+      <StepIcon category="think" />
+      <span className="step-title">思考</span>
+      <span className="step-preview">{reasoningSnippet(visible.map((part) => part.text).join("\n")) ?? "…"}</span>
+      {incomplete ? <small className="step-status">{incomplete}</small> : null}
+    </summary>
+    <div className="process-row-body">{visible.map((part) => <Fragment key={part.id}>
+      {part.text.trim() ? <MarkdownText text={part.text} compact /> : null}{part.hasMore ? <FullPartText {...props} part={part} /> : null}</Fragment>)}</div>
+  </details>;
+}
+
 function ToolHistory({ tool, ...props }: HistoryProps & { tool: HistoryTool }) {
   const [open, setOpen] = useState(false);
   const delegated = useCodeModeHeadline(props, tool);
@@ -270,20 +379,19 @@ function ToolHistory({ tool, ...props }: HistoryProps & { tool: HistoryTool }) {
   const tone = stepTone(tool.status);
   const tail = tone === "running" && live?.output ? outputTail(live.output) : undefined;
   return <div className={`process-step step-${tone}`}>
-    <details className="tool-details" data-status={tool.status} onToggle={(event) => setOpen(event.currentTarget.open)}>
-      <summary>
-        <span className="step-icon" aria-hidden="true" />
+    <details className="process-row-details" data-status={tool.status} onToggle={(event) => setOpen(event.currentTarget.open)}>
+      <summary className="process-row">
+        <StepIcon category={delegated ? "agent" : stepCategory({ type: "tool_call", toolName: tool.name })} running={tone === "running"} />
         <span className="step-title">{delegated?.title ?? historyToolTitle(tool.name)}</span>
-        {subject ? <code className="history-tool-subject" title={subject}>{subject}</code> : <span className="history-tool-subject" />}
-        {tone !== "done" ? <small className="step-status">{historyToolStatus(tool.status)}</small>
-          : live?.durationMs !== undefined ? <small className="step-duration">{formatStepDuration(live.durationMs)}</small> : null}
+        {subject ? <code className="history-tool-subject" title={subject}>{subject}</code> : null}
+        {tone === "done" ? null : <small className={`step-pill step-pill-${tone}`}>{historyToolStatus(tool.status)}</small>}
       </summary>
-      {tool.errorSummary ? <p className="history-tool-error">{tool.status === "rejected" ? `拦截原因：${tool.errorSummary}` : tool.errorSummary}</p> : null}
-      {open ? <>
+      {open ? <div className="process-row-body">
         {(["input", "output", "error"] as const).map((field) => <details key={field}><summary>{{ input: "调用参数", output: "执行结果", error: "错误详情" }[field]}</summary><ContentOnOpen {...props} revision={tool.status} kind="tool" id={tool.id} field={field} /></details>)}
         <ToolChildren {...props} parentCallId={tool.id} />
-      </> : null}
+      </div> : null}
     </details>
+    {tool.errorSummary ? <p className="history-tool-error">{tool.status === "rejected" ? `拦截原因：${tool.errorSummary}` : tool.errorSummary}</p> : null}
     {tail ? <pre className="step-live-output" aria-label="实时输出">{tail}</pre> : null}
   </div>;
 }
@@ -304,10 +412,11 @@ function useCodeModeHeadline({ transport, sessionId, targetSessionId, refreshed 
   return headline;
 }
 
-function stepTone(status: string): "done" | "running" | "review" | "failed" | "stopped" {
+function stepTone(status: string): "done" | "running" | "review" | "failed" | "blocked" | "stopped" {
   if (status === "completed") return "done";
   if (status === "waiting_for_approval") return "review";
-  if (status === "failed" || status === "rejected") return "failed";
+  if (status === "rejected") return "blocked";
+  if (status === "failed") return "failed";
   if (status === "cancelled" || status === "interrupted") return "stopped";
   return "running";
 }

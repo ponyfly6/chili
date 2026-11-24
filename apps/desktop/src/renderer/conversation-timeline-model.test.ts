@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import type { HistoryMessage } from "@chili/protocol";
 import type { HistoryPart } from "@chili/protocol";
-import { agentsByTask, codeModeHeadline, conversationStatusNote, failureReasonText, mergeHistoryParts, conversationTasks, formatElapsed, formatStepDuration, historyToolStatus, historyToolTitle, isProcessPart, outputTail, processEntries, processOverview } from "./conversation-timeline-model.js";
+import { agentsByTask, codeModeHeadline, conversationStatusNote, failureReasonText, mergeHistoryParts, conversationTasks, formatElapsed, formatStepDuration, historyToolStatus, historyToolTitle, isProcessPart, messageTime, outputTail, processActivity, processEntries, processGroupSummary, processOverview, reasoningSnippet, taskSegments } from "./conversation-timeline-model.js";
 
 const message = (id: string, workId: string, role: HistoryMessage["role"] = "assistant"): HistoryMessage => ({ id, workId, sessionId: "s", role, createdAt: 1, parts: [{ id: `${id}_text`, type: "text", text: id, hasMore: false }] });
 test("loading an earlier page extends the same task without reordering supplements or requiring the whole task", () => {
@@ -29,6 +29,8 @@ test("the process overview stays live while working and collapses to an outcome 
   expect(processOverview([tool("a", "rejected"), tool("b", "failed", { errorSummary: "exit 1" })], false).label)
     .toBe("已完成 · 2 步 · 1 次未成功 · 1 次被审查拦截：exit 1");
   expect(processOverview([{ id: "r", type: "reasoning", text: "thinking", hasMore: false }], false).label).toBe("思考过程");
+  expect(processOverview([tool("a", "completed")], false, "13 秒").label).toBe("已完成 · 1 步 · 13 秒");
+  expect(processOverview([tool("a", "failed", { errorSummary: "exit 1" })], false, "13 秒").label).toBe("已完成 · 1 步 · 13 秒 · 1 次未成功：exit 1");
 });
 test("durations and live output are compact enough for one step row", () => {
   expect(formatStepDuration(420)).toBe("0.4s");
@@ -99,4 +101,54 @@ test("a restart reads as an interruption in plain language, never as completed w
   expect(conversationStatusNote([], "s", "failed", "input_execution_interrupted")).toBe(`处理未完成：${failureReasonText("input_execution_interrupted")}`);
   expect(failureReasonText("input_execution_interrupted")).toContain("继续处理");
   expect(failureReasonText("Provider returned 529")).toBe("Provider returned 529");
+});
+
+const text = (id: string, value: string, extra: Partial<HistoryPart> = {}): HistoryPart => ({ id, type: "text", text: value, hasMore: false, ...extra });
+const thought = (id: string, value: string): HistoryPart => ({ id, type: "reasoning", text: value, hasMore: false });
+const call = (id: string, toolName: string, status: string, subject?: string): HistoryPart =>
+  ({ id, type: "tool_call", callId: id, toolName, status, text: "", hasMore: true, ...(subject ? { subject } : {}) });
+const turn = (id: string, role: HistoryMessage["role"], parts: HistoryPart[]): HistoryMessage => ({ id, workId: "w", sessionId: "s", role, createdAt: 1, parts });
+
+test("an interim reply splits the process into groups that stay in reading order", () => {
+  const segments = taskSegments([
+    turn("u", "user", [text("u1", "fix the form")]),
+    turn("a1", "assistant", [thought("r1", "look first"), call("c1", "read", "completed", "Login.tsx"), text("t1", "")]),
+    turn("t", "tool", [call("c2", "bash", "failed", "bun test")]),
+    turn("a2", "assistant", [text("p1", "Tests pass; updating docs next."), call("c3", "edit", "completed", "README.md")]),
+    turn("a3", "assistant", [text("f1", "Done.")]),
+  ]);
+  expect(segments.map((segment) => segment.kind === "public" ? segment.message.parts.map((part) => part.id).join("+")
+    : segment.messages.flatMap((message) => message.parts.map((part) => part.id)).join("+")))
+    .toEqual(["u1", "r1+c1+c2", "p1", "c3", "f1"]);
+  expect(segments[1]).toMatchObject({ kind: "process", messages: [{ id: "a1" }, { id: "t" }] });
+});
+
+test("an unloaded message keeps its place so its parts can be loaded", () => {
+  const unloaded = { ...turn("a", "assistant", []), nextPartOffset: 0 };
+  expect(taskSegments([unloaded])).toEqual([{ kind: "public", key: "public:a", message: unloaded }]);
+  expect(taskSegments([turn("b", "assistant", [])])).toEqual([]);
+});
+
+test("a group summary counts what was done, files once each", () => {
+  expect(processGroupSummary([call("a", "read", "completed", "a.ts"), call("b", "read", "completed", "a.ts"), call("c", "bash", "completed", "bun test"),
+    call("d", "grep", "completed", "validateEmail"), call("e", "bash", "failed", "bun test")])).toBe("读取了 1 个文件，执行了 2 条命令，搜索了 1 次");
+  expect(processGroupSummary([call("a", "read", "completed"), call("b", "edit", "completed"), call("c", "bash", "completed"), call("d", "web_fetch", "completed")]))
+    .toBe("读取了 1 个文件，修改了 1 个文件，执行了 1 条命令等");
+  expect(processGroupSummary([thought("r", "hmm")])).toBe("思考过程");
+});
+
+test("the live line names the current tool, else the latest thought", () => {
+  expect(processActivity([call("a", "read", "completed", "a.ts"), call("b", "bash", "running", "bun test src/pages")])).toBe("正在运行命令 · bun test src/pages");
+  expect(processActivity([call("a", "bash", "validating", "rm -rf build")])).toBe("审查中 · 运行命令 rm -rf build");
+  expect(processActivity([call("a", "mcp__docs__search", "running")])).toBe("正在调用 mcp__docs__search");
+  expect(processActivity([call("a", "read", "completed"), thought("r", "# Plan\n- **check** the `form` first\n4. then the tests")])).toBe("正在思考 · 4. then the tests");
+  expect(processActivity([thought("r", "old"), call("a", "read", "completed")])).toBe("正在思考…");
+  expect(reasoningSnippet("\n## Plan\n- **check** the form\nmore")).toBe("Plan");
+});
+
+test("message times show the clock today and the date otherwise", () => {
+  const now = new Date(2026, 10, 24, 15, 0).getTime();
+  expect(messageTime(new Date(2026, 10, 24, 9, 5).getTime(), now)).toBe("09:05");
+  expect(messageTime(new Date(2026, 10, 2, 13, 58).getTime(), now)).toBe("11月2日 13:58");
+  expect(messageTime(new Date(2025, 0, 3, 8, 0).getTime(), now)).toBe("2025年1月3日 08:00");
 });

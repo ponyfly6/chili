@@ -1486,7 +1486,7 @@ export function App({ transport: hostTransport }: { transport: ControlTransport 
           {transport.conversationPage && selectedId && !emptyConversation ? <ConversationTimeline key={conversationScope} transport={projectTransport(desktop)} sessionId={selectedId} revision={snapshot} workspace={desktop.workspace} projectId={desktop.projectId}
             inputQueue={snapshot?.inputQueue} statusNote={conversationStatusNote(snapshot?.events ?? [], selectedId, presentation?.chat.status, presentation?.chat.statusReason)}
             agents={agentChips(descendantAgents)} onOpenAgents={() => openPanel("progress")}
-            running={sessionBusy} liveTool={liveTool} onOpenResult={(path) => openPanel("files", path)}
+            running={sessionBusy} liveTool={liveTool} expandWork={preferences.expandWork} onOpenResult={(path) => openPanel("files", path)}
             changeCard={changeTarget && turnChanges?.files.length ? { turnId: changeTarget.turnId,
               node: <ChangeSummaryCard summary={turnChanges} onOpen={() => openPanel("changes")} /> } : undefined} /> : <>
             {historyPage ? <div className="conversation-history" role="navigation" aria-label="会话历史">

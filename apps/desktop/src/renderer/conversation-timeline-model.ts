@@ -38,13 +38,15 @@ export function conversationTasks(messages: readonly HistoryMessage[]): Conversa
   return tasks;
 }
 
+const TOOL_TITLES: Record<string, string> = { read: "读取文件", read_file: "读取文件", read_image: "查看图片", glob: "查找文件", grep: "搜索内容", search: "搜索内容",
+  write: "写入文件", write_file: "写入文件", edit: "修改文件", apply_patch: "修改文件", git_apply_patch: "修改文件", bash: "运行命令", exec_command: "运行命令",
+  write_stdin: "查看命令进展", code_mode: "执行操作", present_file: "展示文件", web_search: "搜索资料", web_fetch: "读取网页",
+  mcp_status: "查看 MCP 服务状态", mcp_resources_list: "查看 MCP 资源", mcp_resource_read: "读取 MCP 资源", request_user_input: "等待你的回复",
+  agent_spawn: "安排子任务", agent_send: "补充子任务", agent_wait: "等待子任务", agent_list: "查看子任务", agent_stop: "停止子任务", agent_resume: "继续子任务",
+  delegation_status: "查看分工设置", delegation_set: "调整分工设置", tool_search: "查找工具", process: "查看进程", activate_skill: "启用技能" };
+
 export function historyToolTitle(name: string): string {
-  const labels: Record<string, string> = { read: "读取文件", read_file: "读取文件", glob: "查找文件", grep: "搜索内容", search: "搜索内容",
-    write: "写入文件", write_file: "写入文件", edit: "修改文件", apply_patch: "修改文件", bash: "运行命令", exec_command: "运行命令",
-    write_stdin: "查看命令进展", code_mode: "执行操作", present_file: "展示文件", web_search: "搜索资料", web_fetch: "读取网页",
-    mcp_status: "查看 MCP 服务状态", request_user_input: "等待你的回复", agent_spawn: "安排子任务", agent_send: "补充子任务", agent_wait: "等待子任务", agent_list: "查看子任务",
-    agent_stop: "停止子任务", agent_resume: "继续子任务", tool_search: "查找工具", process: "查看进程", activate_skill: "启用技能" };
-  return labels[name] ?? name;
+  return TOOL_TITLES[name] ?? name;
 }
 
 export function historyToolStatus(status: string): string {
@@ -54,10 +56,11 @@ export function historyToolStatus(status: string): string {
 export type ProcessState = "running" | "completed" | "warning" | "stopped";
 export interface ProcessOverview { state: ProcessState; steps: number; label: string }
 
-/** One line describing a task's tool work: live while active, then a compact outcome. */
-export function processOverview(parts: readonly HistoryPart[], active: boolean): ProcessOverview {
+/** One line describing a task's tool work: live while active, then a compact outcome with its duration. */
+export function processOverview(parts: readonly HistoryPart[], active: boolean, duration?: string): ProcessOverview {
   const tools = parts.filter((part) => part.callId);
   const steps = tools.length;
+  const took = duration ? ` · ${duration}` : "";
   const current = tools.findLast((part) => part.status === "running" || part.status === "waiting_for_approval" || part.status === "pending" || part.status === "validating");
   if (active || current) {
     const subject = visibleToolSubject(current?.subject);
@@ -65,18 +68,18 @@ export function processOverview(parts: readonly HistoryPart[], active: boolean):
     return { state: "running", steps, label: steps ? `工作中 · ${steps} 步${detail}` : "正在思考…" };
   }
   if (!steps) return { state: "completed", steps, label: parts.some((part) => part.type === "compaction") ? "整理上下文" : "思考过程" };
-  if (tools.at(-1)?.status === "cancelled") return { state: "stopped", steps, label: `已停止 · ${steps} 步` };
+  if (tools.at(-1)?.status === "cancelled") return { state: "stopped", steps, label: `已停止 · ${steps} 步${took}` };
   // A restart cut the work off; it neither completed nor failed on its own.
-  if (tools.some((part) => part.status === "interrupted")) return { state: "stopped", steps, label: `已中断 · ${steps} 步` };
+  if (tools.some((part) => part.status === "interrupted")) return { state: "stopped", steps, label: `已中断 · ${steps} 步${took}` };
   // Automated review blocking a step is a decision, not a failure; count the two apart.
   const failed = tools.filter((part) => part.status === "failed").length;
   const blocked = tools.filter((part) => part.status === "rejected").length;
   if (failed || blocked) {
     const notes = [failed ? `${failed} 次未成功` : "", blocked ? `${blocked} 次被审查拦截` : ""].filter(Boolean).join(" · ");
     const failure = tools.findLast((part) => (part.status === "failed" || part.status === "rejected") && part.errorSummary)?.errorSummary;
-    return { state: "warning", steps, label: `已完成 · ${steps} 步 · ${notes}${failure ? `：${failure.slice(0, 100)}` : ""}` };
+    return { state: "warning", steps, label: `已完成 · ${steps} 步${took} · ${notes}${failure ? `：${failure.slice(0, 100)}` : ""}` };
   }
-  return { state: "completed", steps, label: `已完成 · ${steps} 步` };
+  return { state: "completed", steps, label: `已完成 · ${steps} 步${took}` };
 }
 
 export function formatElapsed(ms: number): string {
@@ -171,4 +174,117 @@ export function codeModeHeadline(children: readonly HistoryTool[]): { title: str
     return { title: historyToolTitle(name), ...(subjects.length ? { subject: subjects.join("、") } : {}) };
   }
   return undefined;
+}
+
+export type TaskSegment =
+  | { kind: "public"; key: string; message: HistoryMessage }
+  | { kind: "process"; key: string; messages: HistoryMessage[] };
+
+/**
+ * Thinking and tool steps between two replies form one process group; any reply or user text
+ * starts the next one, so interim answers stay in reading order between the groups.
+ */
+export function taskSegments(messages: readonly HistoryMessage[]): TaskSegment[] {
+  const segments: TaskSegment[] = [];
+  let group: Extract<TaskSegment, { kind: "process" }> | undefined;
+  for (const message of messages) {
+    let visible: HistoryPart[] = [];
+    const flush = () => {
+      if (!visible.length) return;
+      segments.push({ kind: "public", key: `public:${message.id}:${visible[0]!.id}`, message: { ...message, parts: visible } });
+      visible = [];
+      group = undefined;
+    };
+    for (const part of message.parts) {
+      if (!isProcessPart(part)) {
+        // Providers sometimes store empty text between tool calls; it should not split a group.
+        if (part.type !== "text" || part.text.trim() || part.hasMore || part.completion) visible.push(part);
+        continue;
+      }
+      flush();
+      if (!group) { group = { kind: "process", key: `process:${part.id}`, messages: [] }; segments.push(group); }
+      const last = group.messages.at(-1);
+      if (last?.id === message.id) last.parts.push(part);
+      else group.messages.push({ ...message, parts: [part] });
+    }
+    flush();
+    if (!message.parts.length && message.nextPartOffset !== undefined) segments.push({ kind: "public", key: `public:${message.id}`, message });
+  }
+  return segments;
+}
+
+export type StepCategory = "think" | "read" | "search" | "edit" | "command" | "web" | "agent" | "other";
+
+const TOOL_CATEGORIES: Record<string, StepCategory> = {
+  read: "read", read_file: "read", read_image: "read", mcp_resource_read: "read",
+  glob: "search", grep: "search", search: "search", tool_search: "search",
+  write: "edit", write_file: "edit", edit: "edit", apply_patch: "edit", git_apply_patch: "edit",
+  bash: "command", exec_command: "command", write_stdin: "command", process: "command",
+  web_search: "web", web_fetch: "web",
+  agent_spawn: "agent", agent_send: "agent", agent_wait: "agent", agent_list: "agent", agent_stop: "agent", agent_resume: "agent",
+};
+
+export function stepCategory(part: Pick<HistoryPart, "type" | "toolName">): StepCategory {
+  if (part.type === "reasoning") return "think";
+  return TOOL_CATEGORIES[part.toolName ?? ""] ?? "other";
+}
+
+const CATEGORY_PHRASES: Record<Exclude<StepCategory, "think">, (count: number) => string> = {
+  read: (count) => `读取了 ${count} 个文件`, search: (count) => `搜索了 ${count} 次`, edit: (count) => `修改了 ${count} 个文件`,
+  command: (count) => `执行了 ${count} 条命令`, web: (count) => `查阅了 ${count} 个网页`, agent: (count) => `协调了 ${count} 次子任务`,
+  other: (count) => `调用了 ${count} 次工具`,
+};
+
+/** A finished group reads as what it did, in order of first appearance: 读取了 2 个文件，执行了 3 条命令。 */
+export function processGroupSummary(parts: readonly HistoryPart[]): string {
+  const counts = new Map<Exclude<StepCategory, "think">, { calls: number; files: Set<string>; unnamed: number }>();
+  for (const part of parts) {
+    if (!part.callId) continue;
+    const category = stepCategory(part) as Exclude<StepCategory, "think">;
+    const entry = counts.get(category) ?? { calls: 0, files: new Set<string>(), unnamed: 0 };
+    entry.calls += 1;
+    const subject = visibleToolSubject(part.subject);
+    if (subject) entry.files.add(subject); else entry.unnamed += 1;
+    counts.set(category, entry);
+  }
+  if (!counts.size) return parts.some((part) => part.type === "compaction") ? "整理上下文" : "思考过程";
+  // Reading or editing one file twice is still one file.
+  const phrases = [...counts].map(([category, entry]) => CATEGORY_PHRASES[category](
+    category === "read" || category === "edit" ? entry.files.size + entry.unnamed : entry.calls));
+  return phrases.length > 3 ? `${phrases.slice(0, 3).join("，")}等` : phrases.join("，");
+}
+
+const ACTIVE_TOOL_STATUSES = new Set(["running", "pending", "validating", "waiting_for_approval"]);
+
+/** The single live line for the group being worked on: the current tool, else the latest thought. */
+export function processActivity(parts: readonly HistoryPart[]): string {
+  const current = parts.findLast((part) => part.callId && ACTIVE_TOOL_STATUSES.has(part.status ?? ""));
+  if (current) {
+    const name = current.toolName ?? "tool";
+    const title = historyToolTitle(name);
+    const subject = visibleToolSubject(current.subject);
+    if (current.status === "validating" || current.status === "waiting_for_approval") return `审查中 · ${title}${subject ? ` ${subject}` : ""}`;
+    const action = TOOL_TITLES[name] ? `正在${title}` : `正在调用 ${title}`;
+    return subject ? `${action} · ${subject}` : action;
+  }
+  const latest = parts.findLast((part) => part.callId || (part.type === "reasoning" && part.text.trim()));
+  const snippet = latest?.type === "reasoning" ? reasoningSnippet(latest.text, "last") : undefined;
+  return snippet ? `正在思考 · ${snippet}` : "正在思考…";
+}
+
+/** One plain line of thinking: the first line as a preview, or the latest line while it streams. */
+export function reasoningSnippet(text: string, which: "first" | "last" = "first"): string | undefined {
+  const lines = text.split(/\r?\n/u).map((line) => line.replace(/^\s*(?:#{1,6}\s+|>\s*|[-*+]\s+)/u, "").replace(/\*\*|__|`/gu, "").trim()).filter(Boolean);
+  const line = which === "first" ? lines[0] : lines.at(-1);
+  return line ? line.slice(0, 160) : undefined;
+}
+
+/** Clock time for today, with the date otherwise. */
+export function messageTime(timestamp: number, now = Date.now()): string {
+  const date = new Date(timestamp);
+  const today = new Date(now);
+  const clock = `${String(date.getHours()).padStart(2, "0")}:${String(date.getMinutes()).padStart(2, "0")}`;
+  if (date.toDateString() === today.toDateString()) return clock;
+  const day = `${date.getMonth() + 1}月${date.getDate()}日`;
+  return date.getFullYear() === today.getFullYear() ? `${day} ${clock}` : `${date.getFullYear()}年${day} ${clock}`;
 }
