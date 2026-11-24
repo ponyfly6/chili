@@ -22,6 +22,11 @@ const FILESYSTEM_LOCK_FILENAME = ".sidecar.lock";
 const LOCK_EXCLUSIVE = 2;
 const LOCK_NONBLOCKING = 4;
 const LOCK_UNLOCK = 8;
+/**
+ * macOS O_EXLOCK takes the same BSD flock lock atomically at open. It needs no FFI, whose
+ * generated trampolines trap in the hardened-runtime sidecar.
+ */
+const DARWIN_O_EXLOCK = 0x20;
 const trustedPersistedOutputs = new WeakSet<object>();
 
 export interface PersistedOutput {
@@ -420,18 +425,17 @@ function isTemporaryOutputName(name: string): boolean {
 
 async function withFilesystemDirectoryLock<T>(directory: string, operation: () => Promise<T>): Promise<T> {
   const path = join(directory, FILESYSTEM_LOCK_FILENAME);
-  const handle = await open(
-    path,
-    fsConstants.O_RDWR | fsConstants.O_CREAT | (fsConstants.O_NOFOLLOW ?? 0),
-    0o600,
-  );
+  const lockedAtOpen = process.platform === "darwin";
+  const handle = lockedAtOpen
+    ? await openLockedFile(path, directory)
+    : await open(path, fsConstants.O_RDWR | fsConstants.O_CREAT | (fsConstants.O_NOFOLLOW ?? 0), 0o600);
   try {
     const [handleInfo, pathInfo] = await Promise.all([handle.stat(), lstat(path)]);
     validatePrivateRegularFile(handleInfo, "Tool output directory lock");
     if (pathInfo.dev !== handleInfo.dev || pathInfo.ino !== handleInfo.ino) {
       throw new Error("Tool output directory lock changed while opening");
     }
-    await acquireFilesystemLock(handle.fd, directory);
+    if (!lockedAtOpen) await acquireFilesystemLock(handle.fd, directory);
     try {
       const lockedInfo = await lstat(path);
       if (lockedInfo.dev !== handleInfo.dev || lockedInfo.ino !== handleInfo.ino) {
@@ -439,10 +443,26 @@ async function withFilesystemDirectoryLock<T>(directory: string, operation: () =
       }
       return await operation();
     } finally {
-      nativeFlock(handle.fd, LOCK_UNLOCK);
+      // Closing the descriptor releases an O_EXLOCK lock.
+      if (!lockedAtOpen) nativeFlock(handle.fd, LOCK_UNLOCK);
     }
   } finally {
     await handle.close().catch(() => undefined);
+  }
+}
+
+async function openLockedFile(path: string, directory: string): Promise<FileHandle> {
+  const flags = fsConstants.O_RDWR | fsConstants.O_CREAT | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK | DARWIN_O_EXLOCK;
+  const deadline = Date.now() + FILESYSTEM_LOCK_TIMEOUT_MS;
+  for (;;) {
+    try {
+      return await open(path, flags, 0o600);
+    } catch (error) {
+      const code = typeof error === "object" && error !== null && "code" in error ? error.code : undefined;
+      if (code !== "EAGAIN" && code !== "EWOULDBLOCK") throw error;
+      if (Date.now() >= deadline) throw new Error(`Timed out waiting for tool output directory lock: ${directory}`);
+      await delay(FILESYSTEM_LOCK_RETRY_MS);
+    }
   }
 }
 
@@ -475,11 +495,7 @@ function loadNativeFileLockBackend(): NativeFileLockBackend {
     };
   }
 
-  const candidates = process.platform === "darwin"
-    ? ["/usr/lib/libSystem.B.dylib"]
-    : process.platform === "linux"
-      ? linuxLibcCandidates()
-      : [];
+  const candidates = process.platform === "linux" ? linuxLibcCandidates() : [];
   for (const path of candidates) {
     try {
       const library = dlopen(path, {

@@ -30,6 +30,11 @@ const ELECTRON_HARDENED_RUNTIME_ENTITLEMENTS = [
   "com.apple.security.cs.allow-unsigned-executable-memory",
   "com.apple.security.cs.disable-library-validation",
 ] as const;
+/** JavaScriptCore's JIT and bun:ffi trampolines; nothing else. */
+const SIDECAR_HARDENED_RUNTIME_ENTITLEMENTS = [
+  "com.apple.security.cs.allow-jit",
+  "com.apple.security.cs.allow-unsigned-executable-memory",
+] as const;
 const KNOWN_FUSES = [
   ["RunAsNode", false],
   ["EnableCookieEncryption", false],
@@ -275,7 +280,7 @@ try {
 
     successMessage = `desktop smoke passed: fresh ${expectedMachOSlice} ad-hoc package, strict fuses, `
         + `minimal integrity-verified ASAR, renderer leak audit, `
-        + `hardened signatures with an entitlement-free sidecar, host credential audit, `
+        + `hardened signatures with a JIT-only sidecar, host credential audit, `
         + `offline packaged real-provider load, two clean launches (sidecars ${sidecarPids.join(", ")}; `
         + `shutdown exits ${shutdownExitTimes.join("ms, ")}ms; blocked Git group ${blockedGitPid}), `
         + `and parent hard-crash containment `
@@ -982,7 +987,7 @@ async function assertCodesigned(application: string, sidecar: string): Promise<v
     repositoryRoot,
     30_000,
   );
-  await assertHardenedAdHocSignature(sidecar, "Bun sidecar", []);
+  await assertHardenedAdHocSignature(sidecar, "Bun sidecar", SIDECAR_HARDENED_RUNTIME_ENTITLEMENTS);
 }
 
 async function assertHardenedAdHocSignature(

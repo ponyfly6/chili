@@ -118,16 +118,20 @@ const config: Configuration = {
     const sidecar = join(application, "Contents", "Resources", "chili-sidecar");
 
     // electron-builder applies its Electron child entitlement template to every
-    // nested executable, including extraResources. The Bun sidecar requires no
-    // such capability. Replace only its signature, then refresh the outer
-    // resource seal while preserving the already-signed Electron executable's
-    // identifier, entitlements, requirements, and hardened-runtime flags.
+    // nested executable, including extraResources. Replace the Bun sidecar's
+    // signature with its own minimal set: JavaScriptCore needs allow-jit, and
+    // bun:ffi trampolines need unsigned executable memory. Without them the
+    // runtime silently loses its JIT and traps (SIGTRAP) on the first FFI call.
+    // Then refresh the outer resource seal while preserving the already-signed
+    // Electron executable's identifier, entitlements, requirements, and flags.
     await execFileAsync("/usr/bin/codesign", [
       "--force",
       "--sign",
       "-",
       "--options",
       "runtime",
+      "--entitlements",
+      resolve(packageRoot, "sidecar.entitlements.plist"),
       "--timestamp=none",
       sidecar,
     ]);
