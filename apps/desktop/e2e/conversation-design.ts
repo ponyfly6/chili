@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { join } from "node:path";
-import type { Page } from "playwright-core";
+import type { Locator, Page } from "playwright-core";
 
 export async function openDesktopSettings(page: Page) {
   await page.keyboard.press("Meta+,");
@@ -18,6 +18,12 @@ export async function startEmptyConversation(page: Page): Promise<void> {
     const composer = document.querySelector<HTMLTextAreaElement>('[aria-label="Message composer"]');
     return Boolean(composer && !composer.disabled);
   });
+}
+
+/** Switching into full access asks for an explicit acknowledgement unless it is already the current profile. */
+export async function acknowledgeFullAccess(scope: Locator): Promise<void> {
+  const acknowledgement = scope.getByRole("checkbox", { name: "确认开启完全访问", exact: true });
+  if (await acknowledgement.count()) await acknowledgement.check();
 }
 
 export const EMPTY_CONVERSATION_HEADING = /想做点什么？$/u;
@@ -224,7 +230,19 @@ async function assertComposerChoices(page: Page): Promise<void> {
   await menu.waitFor();
   await menu.getByRole("menuitemradio", { checked: true }).waitFor();
   await page.screenshot({ path: join(artifactsDirectory, "composer-permission-menu.png") });
-  await page.keyboard.press("Escape");
+  const fullAccess = menu.getByRole("menuitemradio", { name: /^完全访问/u });
+  if (await fullAccess.getAttribute("aria-checked") === "true") {
+    await page.keyboard.press("Escape");
+  } else {
+    // Leaving automated review from the chip asks first; cancelling keeps the current profile.
+    await fullAccess.click();
+    const confirm = page.getByRole("dialog", { name: "切换到完全访问？", exact: true });
+    await confirm.waitFor();
+    await page.screenshot({ path: join(artifactsDirectory, "full-access-confirm.png") });
+    await confirm.getByRole("button", { name: "取消", exact: true }).click();
+    await confirm.waitFor({ state: "hidden" });
+    assert.notEqual((await permission.innerText()).trim(), "完全访问", "Cancelling the confirmation keeps the current profile");
+  }
   await menu.waitFor({ state: "hidden" });
 }
 

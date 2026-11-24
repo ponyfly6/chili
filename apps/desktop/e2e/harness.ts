@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { openAdvancedTaskDialog, openDesktopSettings, openSessionSearch, startEmptyConversation, waitForConversationIdle, assertConversationDesign } from "./conversation-design.js";
+import { acknowledgeFullAccess, openAdvancedTaskDialog, openDesktopSettings, openSessionSearch, startEmptyConversation, waitForConversationIdle, assertConversationDesign } from "./conversation-design.js";
 import { assertCompositionEscape, assertModelPicker, chooseDesktopModel, deepseekFixtureModel } from "./model-picker.js";
 import type { ChiliDesktopApi } from "../src/shared/contracts.js";
 import assert from "node:assert/strict";
@@ -773,6 +773,7 @@ async function createSlowProviderTaskThroughUi(page: Page): Promise<string> {
   await chooseOption(dialog.getByLabel("Reasoning", { exact: true }), /^high\b/iu);
   await assertProviderDefaultServiceTier(dialog);
   await chooseOption(dialog.getByLabel("Permission profile", { exact: true }), /^full access\b/iu);
+  await acknowledgeFullAccess(dialog);
   await chooseOption(dialog.getByLabel("Delegation", { exact: true }), /^proactive\b/iu);
   await dialog.getByRole("button", { name: "Create & run", exact: true }).click();
   await dialog.waitFor({ state: "hidden" });

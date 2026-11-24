@@ -1,4 +1,4 @@
-import { openAdvancedTaskDialog } from "./conversation-design.js";
+import { acknowledgeFullAccess, openAdvancedTaskDialog } from "./conversation-design.js";
 import { chooseDesktopModel, deepseekFixtureModel } from "./model-picker.js";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
@@ -248,6 +248,7 @@ async function createTask(page: Page, prompt: string): Promise<void> {
   const option = await permissions.locator("option").evaluateAll((options) => options.map((option) => ({ value: (option as HTMLOptionElement).value, text: option.textContent ?? "" })).find((option) => /^full access\b/iu.test(option.text))?.value);
   assert.ok(option);
   await permissions.selectOption(option);
+  await acknowledgeFullAccess(dialog);
   await dialog.getByRole("button", { name: "Create & run", exact: true }).click();
   await dialog.waitFor({ state: "hidden" });
   await page.getByRole("heading", { name: prompt, exact: true }).waitFor();

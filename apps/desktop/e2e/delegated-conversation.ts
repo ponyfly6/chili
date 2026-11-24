@@ -1,4 +1,4 @@
-import { openAdvancedTaskDialog } from "./conversation-design.js";
+import { acknowledgeFullAccess, openAdvancedTaskDialog } from "./conversation-design.js";
 import assert from "node:assert/strict";
 import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
@@ -14,6 +14,7 @@ export async function assertDelegatedConversation(page: Page, workspace: string,
   await dialog.getByLabel("Task title", { exact: true }).fill("Delegated conversation E2E");
   await dialog.getByLabel("What should Chili accomplish?", { exact: true }).fill("delegate read");
   await dialog.getByLabel("Permission profile", { exact: true }).selectOption("full-access");
+  await acknowledgeFullAccess(dialog);
   await dialog.getByLabel("Delegation", { exact: true }).selectOption("proactive");
   await dialog.getByRole("button", { name: "Create & run", exact: true }).click();
   await dialog.waitFor({ state: "hidden" });
