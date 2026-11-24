@@ -14,6 +14,7 @@ import { SidebarActivityMemory } from "./sidebar-activity-memory.js";
 import { UserInputCard } from "./UserInputCard.js";
 import { createUserInputDraft, type UserInputDraft } from "./user-input-drafts.js";
 import { ComposerAddMenu, ComposerModelChip, ComposerPermissionChip, ComposerSubmitButton } from "./ComposerControls.js";
+import { ComposerStats, useSessionStats } from "./ComposerStats.js";
 import { composerSubmitMode, FULL_ACCESS_WARNING, needsFullAccessConfirmation } from "./composer-controls-model.js";
 import { conversationActivity } from "./conversation-activity.js";
 import { ResultsPanel } from "./ResultsPanel.js";
@@ -333,6 +334,7 @@ export function App({ transport: hostTransport }: { transport: ControlTransport 
     () => timelinePresentation ? desktopTimelineItems(timelinePresentation.chat, timelinePresentation.runtime) : [],
     [timelinePresentation],
   );
+  const sessionStats = useSessionStats(projectTransport(desktop), selectedId, snapshot, presentation?.chat.status === "running");
   const sessionBusy = presentation?.chat.status === "running"
     || presentation?.chat.status === "waiting_for_approval"
     || presentation?.chat.status === "cancelling";
@@ -1624,7 +1626,8 @@ export function App({ transport: hostTransport }: { transport: ControlTransport 
                 </div>
               </div>
             </div>
-            {!emptyConversation ? <p className="composer-key-hint">{activity.hint}</p> : null}
+            {emptyConversation ? null : activity.hint ? <p className="composer-key-hint">{activity.hint}</p>
+              : sessionStats && sessionStats.turns > 0 ? <ComposerStats stats={sessionStats} /> : null}
             {emptyConversation ? <div className="conversation-examples">{[
               ["解释这个项目的结构", "先通读这个目录，解释项目的整体结构、主要模块和它们之间的关系。"],
               ["找出并修复一个失败的测试", "运行这个项目的测试，找出一个失败的测试，定位原因并修复，最后再跑一遍确认通过。"],

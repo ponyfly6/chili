@@ -1,0 +1,26 @@
+/* A quiet reading strip under the composer; details open above it on request. */
+.composer-stats {
+  anchor-name: --composer-stats;
+  display: flex; align-items: center; justify-content: center; gap: 22px; margin: 8px auto 0; padding: 3px 10px;
+  border: 0; border-radius: 8px; background: transparent; color: var(--muted); font: inherit; font-size: 12px;
+  font-variant-numeric: tabular-nums; cursor: pointer;
+}
+.composer-stats:hover, .composer-stats[aria-expanded="true"] { background: var(--panel-hover); color: var(--text-secondary); }
+.composer-stats-item { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
+.composer-stats-item svg { width: 14px; height: 14px; fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; }
+.composer-stats-ring circle { fill: none; stroke-width: 2.6; stroke-linecap: round; }
+.composer-stats-ring circle:first-child { stroke: color-mix(in srgb, currentColor 25%, transparent); }
+.composer-stats-ring circle:last-child { stroke: var(--green); }
+.composer-stats-ring[data-level="medium"] circle:last-child { stroke: var(--yellow); }
+.composer-stats-ring[data-level="high"] circle:last-child { stroke: var(--red); }
+.composer-stats-detail {
+  position: fixed; position-anchor: --composer-stats; inset: auto auto calc(anchor(top) + 8px) anchor(center); translate: -50% 0;
+  margin: 0; width: 300px; padding: 6px 14px; border: 1px solid var(--line); border-radius: 12px;
+  background: var(--panel-raised); color: var(--text); box-shadow: var(--shadow-float); font-size: 12px;
+}
+.composer-stats-detail dl { display: grid; gap: 5px; margin: 0; padding: 8px 0; }
+.composer-stats-detail dl + dl { border-top: 1px solid var(--line); }
+.composer-stats-detail dl > div { display: grid; grid-template-columns: 72px minmax(0, 1fr); gap: 12px; }
+.composer-stats-detail dt { color: var(--muted); }
+.composer-stats-detail dd { margin: 0; font-variant-numeric: tabular-nums; }
+.composer-stats-detail dd small { display: block; margin-top: 2px; color: var(--muted); font-size: 12px; }
