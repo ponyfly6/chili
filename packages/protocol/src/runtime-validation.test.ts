@@ -297,3 +297,18 @@ test("review settings updates allow reset and reject legacy grants or malformed 
     { reviewerModel: { provider: "test", model: "reviewer", rule: "allow" } },
   ]) expect(() => parseRuntimePermissionUpdateOptions(value)).toThrow();
 });
+
+test("a review denial summary is bounded and belongs to a failed finish event", () => {
+  const event = { id: "finish", sessionId: "s", time: 1, type: "tool.call_finished" };
+  for (const reviewDenialReason of ["", "Outside scope."]) {
+    const finished = { ...event, payload: { callId: "c", status: "failed", reviewDenialReason } };
+    expect(parseChiliEvent(finished)).toMatchObject({ type: "tool.call_finished", payload: { reviewDenialReason } });
+  }
+  for (const payload of [
+    { status: "failed", reviewDenialReason: 123 },
+    { status: "failed", reviewDenialReason: "x".repeat(321) },
+    { status: "completed", reviewDenialReason: "Invalid" },
+  ]) {
+    expect(() => parseChiliEvent({ ...event, payload: { callId: "c", ...payload } })).toThrow();
+  }
+});

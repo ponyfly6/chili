@@ -179,3 +179,50 @@ test("a tool cut off by a restart reads as interrupted, without the note meant f
     { status: "failed", errorSummary: "Code mode script: TypeError" },
   ]);
 }));
+
+test("history and recovery use the review reason, preserving the full model-facing error", async () => fixture(async (store) => {
+  const reason = "Outside the requested task.";
+  const modelError = `Tool denied: bash. Do not pursue the same outcome through another tool, command, or script.\n${reason}`;
+  await store.append(event("message", "message.created", { messageId: "work", role: "assistant" }));
+  await store.append(event("parent", "tool.call_started", { callId: "parent", turnId: "turn", toolName: "code_mode", input: {} }));
+  await store.append(event("start", "tool.call_started", { callId: "child", parentCallId: "parent", turnId: "turn", toolName: "bash", input: {} }));
+  await store.append(event("finish", "tool.call_finished", { callId: "child", status: "failed", error: modelError, reviewDenialReason: reason }));
+  for (const part of [
+    { type: "tool_call", toolName: "bash", input: {}, status: "failed" },
+    { type: "tool_result", output: "", error: modelError },
+  ]) {
+    await store.append(event(part.type, "message.part_added", { messageId: "work", part: {
+      ...part, id: part.type, messageId: "work", sessionId: sid, callId: "child",
+    } }));
+  }
+  const expected = { status: "rejected", errorSummary: reason };
+  const page = await store.conversationPage({ sessionId: sid });
+  expect(page.messages[0]?.parts).toMatchObject([expected, expected]);
+  expect((await store.historyTools({ sessionId: sid, parentCallId: "parent" })).tools).toMatchObject([expected]);
+  expect((await store.historyContent({ sessionId: sid, kind: "tool", id: "child", field: "error" })).text).toBe(modelError);
+  for (const controlsOnly of [false, true]) {
+    const snapshot = await store.runtimeSnapshot({ sessionId: sid, controlsOnly });
+    expect(snapshot.events).toContainEqual(expect.objectContaining({
+      type: "tool.call_finished", payload: expect.objectContaining({ callId: "child", status: "failed", reviewDenialReason: reason }),
+    }));
+  }
+}));
+
+test("history preserves legacy failures and catalog changes without inferring a review verdict from text", async () => fixture(async (store) => {
+  await store.append(event("message", "message.created", { messageId: "work", role: "assistant" }));
+  for (const [callId, error] of [
+    ["legacy", "Tool denied: bash. Do not pursue the same outcome through another tool, command, or script."],
+    ["changed", "Tool denied: bash. Tool catalog changed after preparation; prepare a new call."],
+  ] as const) {
+    await store.append(event(`${callId}_start`, "tool.call_started", { callId, turnId: "turn", toolName: "bash", input: {} }));
+    if (callId === "legacy") await store.append(event("old_review", "tool.call_updated", {
+      callId, status: "validating", metadata: { review: { decision: "deny", reason: "Legacy reviewer reason" } },
+    }));
+    await store.append(event(`${callId}_finish`, "tool.call_finished", { callId, status: "failed", error }));
+    await store.append(event(`${callId}_part`, "message.part_added", { messageId: "work", part: {
+      id: callId, messageId: "work", sessionId: sid, type: "tool_result", callId, output: "", error,
+    } }));
+    const part = (await store.historyMessage({ sessionId: sid, messageId: "work" })).parts.at(-1);
+    expect(part).toMatchObject({ callId, status: "failed", errorSummary: error });
+  }
+}));

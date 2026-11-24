@@ -11,6 +11,12 @@ export type ToolCallStatus =
   | "failed"
   | "cancelled";
 
+export const TOOL_ERROR_SUMMARY_CHARS = 320;
+
+export function toolErrorSummary(message: string): string {
+  return message.slice(0, TOOL_ERROR_SUMMARY_CHARS).replace(/[\uD800-\uDBFF]$/u, "");
+}
+
 export type ToolOutputStream = "stdout" | "stderr";
 
 export interface ToolDefinition<Input = unknown, Output extends ToolResult = ToolResult> {

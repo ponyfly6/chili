@@ -14,8 +14,10 @@ export function conversationDisplayEvents(page: ConversationPage): ChiliEvent[] 
         if (tools.has(callId)) continue;
         tools.add(callId);
         events.push({ ...base, id: `history:tool:${callId}`, type: "tool.call_started", payload: { callId, toolName: part.toolName ?? "tool", turnId: (message.turnId ?? `history:${message.id}`) as TurnId, input: {} } });
-        if (part.status === "completed" || part.status === "failed" || part.status === "cancelled") {
-          events.push({ ...base, id: `history:result:${callId}`, type: "tool.call_finished", payload: { callId, status: part.status, ...(part.toolName === "present_file" && part.text ? { output: part.text } : {}) } });
+        if (part.status === "completed" || part.status === "failed" || part.status === "cancelled" || part.status === "rejected") {
+          events.push({ ...base, id: `history:result:${callId}`, type: "tool.call_finished", payload: { callId, status: part.status === "rejected" ? "failed" : part.status,
+            ...(part.status === "rejected" ? { reviewDenialReason: part.errorSummary ?? "" } : {}),
+            ...(part.toolName === "present_file" && part.text ? { output: part.text } : {}) } });
         }
       } else if (part.text) {
         events.push({ ...base, id: `history:part:${part.id}`, type: "message.part_added", payload: { messageId,

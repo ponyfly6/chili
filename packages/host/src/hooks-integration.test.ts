@@ -117,6 +117,13 @@ test("nested workspace reads use policy and extensions can still deny each child
       ]);
       const finished = await host.store.events({ sessionId, type: "tool.call_finished" });
       expect(JSON.stringify(finished)).toContain("Ask the user if the action is still needed.");
+      const page = await host.store.conversationPage({ sessionId });
+      const parent = page.messages.flatMap((message) => message.parts).find((part) => part.type === "tool_call" && part.toolName === "code_mode");
+      expect(parent?.status).toBe("failed");
+      expect((await host.store.historyTools({ sessionId, parentCallId: parent!.callId! })).tools).toMatchObject([
+        { name: "read", status: "completed" },
+        { name: "glob", status: "rejected", errorSummary: "Inventory denied" },
+      ]);
     } finally { await host.close(); }
   });
 });

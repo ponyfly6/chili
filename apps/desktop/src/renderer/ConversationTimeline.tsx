@@ -278,7 +278,7 @@ function ToolHistory({ tool, ...props }: HistoryProps & { tool: HistoryTool }) {
         {tone !== "done" ? <small className="step-status">{historyToolStatus(tool.status)}</small>
           : live?.durationMs !== undefined ? <small className="step-duration">{formatStepDuration(live.durationMs)}</small> : null}
       </summary>
-      {tool.errorSummary ? <p className="history-tool-error">{tool.errorSummary}</p> : null}
+      {tool.errorSummary ? <p className="history-tool-error">{tool.status === "rejected" ? `拦截原因：${tool.errorSummary}` : tool.errorSummary}</p> : null}
       {open ? <>
         {(["input", "output", "error"] as const).map((field) => <details key={field}><summary>{{ input: "调用参数", output: "执行结果", error: "错误详情" }[field]}</summary><ContentOnOpen {...props} revision={tool.status} kind="tool" id={tool.id} field={field} /></details>)}
         <ToolChildren {...props} parentCallId={tool.id} />

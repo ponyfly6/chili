@@ -48,7 +48,7 @@ export function historyToolTitle(name: string): string {
 }
 
 export function historyToolStatus(status: string): string {
-  return ({ pending: "准备中", validating: "检查中", running: "执行中", waiting_for_approval: "等待审查", completed: "已完成", failed: "未成功", cancelled: "已停止", rejected: "已拒绝", interrupted: "已中断" } as Record<string, string>)[status] ?? status;
+  return ({ pending: "准备中", validating: "检查中", running: "执行中", waiting_for_approval: "等待审查", completed: "已完成", failed: "未成功", cancelled: "已停止", rejected: "审查拦截", interrupted: "已中断" } as Record<string, string>)[status] ?? status;
 }
 
 export type ProcessState = "running" | "completed" | "warning" | "stopped";
@@ -68,10 +68,13 @@ export function processOverview(parts: readonly HistoryPart[], active: boolean):
   if (tools.at(-1)?.status === "cancelled") return { state: "stopped", steps, label: `已停止 · ${steps} 步` };
   // A restart cut the work off; it neither completed nor failed on its own.
   if (tools.some((part) => part.status === "interrupted")) return { state: "stopped", steps, label: `已中断 · ${steps} 步` };
-  const failed = tools.filter((part) => part.status === "failed" || part.status === "rejected");
-  if (failed.length) {
-    const failure = failed.findLast((part) => part.errorSummary)?.errorSummary;
-    return { state: "warning", steps, label: `已完成 · ${steps} 步 · ${failed.length} 次未成功${failure ? `：${failure.slice(0, 100)}` : ""}` };
+  // Automated review blocking a step is a decision, not a failure; count the two apart.
+  const failed = tools.filter((part) => part.status === "failed").length;
+  const blocked = tools.filter((part) => part.status === "rejected").length;
+  if (failed || blocked) {
+    const notes = [failed ? `${failed} 次未成功` : "", blocked ? `${blocked} 次被审查拦截` : ""].filter(Boolean).join(" · ");
+    const failure = tools.findLast((part) => (part.status === "failed" || part.status === "rejected") && part.errorSummary)?.errorSummary;
+    return { state: "warning", steps, label: `已完成 · ${steps} 步 · ${notes}${failure ? `：${failure.slice(0, 100)}` : ""}` };
   }
   return { state: "completed", steps, label: `已完成 · ${steps} 步` };
 }

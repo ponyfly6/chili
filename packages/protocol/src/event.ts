@@ -135,7 +135,17 @@ export type ToolEvent =
   | EventEnvelope<"tool.call_started", { turnId: TurnId; callId: ToolCallId; providerCallId?: string; parentCallId?: ToolCallId; toolName: string; input: unknown }>
   | EventEnvelope<"tool.call_updated", { callId: ToolCallId; providerCallId?: string; status: ToolCallStatus; toolName?: string; input?: unknown; metadata?: Record<string, unknown> }>
   | EventEnvelope<"tool.output_delta", { callId: ToolCallId; stream: ToolOutputStream; delta: string; bytes?: number; truncated?: boolean; sequence?: number }>
-  | EventEnvelope<"tool.call_finished", { callId: ToolCallId; providerCallId?: string; status: "completed" | "failed" | "cancelled"; output?: string; error?: string; errorDetails?: PersistedErrorDetails; synthetic?: boolean }>;
+  | EventEnvelope<"tool.call_finished", {
+    callId: ToolCallId;
+    providerCallId?: string;
+    status: "completed" | "failed" | "cancelled";
+    output?: string;
+    error?: string;
+    errorDetails?: PersistedErrorDetails;
+    synthetic?: boolean;
+    /** Only an explicit review deny sets this bounded summary. Empty when the reviewer supplied no reason. */
+    reviewDenialReason?: string;
+  }>;
 
 /** Historical manual approvals. New tool execution uses automatic review metadata. */
 export type ApprovalEvent =

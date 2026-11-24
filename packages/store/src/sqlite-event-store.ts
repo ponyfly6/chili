@@ -23,6 +23,7 @@ import type {
 import {
   isTransientEvent,
   parseSessionAgentMetadata,
+  toolErrorSummary,
   ROOT_AGENT_PATH,
 } from "@chili/protocol";
 import { decodeJson, encodeJson } from "./json.js";
@@ -1694,15 +1695,17 @@ export class SqliteEventStore
     }
 
     if (event.type === "tool.call_finished") {
-      this.db.query("update tool_calls set display_error = ? where id = ?").run(event.payload.error?.slice(0, 320) || null, event.payload.callId);
+      const denial = event.payload.status === "failed" ? event.payload.reviewDenialReason : undefined;
+      const displayError = denial ?? event.payload.error;
       this.db
         .query(
           `update tool_calls
-           set status = ?, output = ?, error = ?, synthetic = ?, updated_at = ?, output_content_version = 1
+           set status = ?, display_error = ?, output = ?, error = ?, synthetic = ?, updated_at = ?, output_content_version = 1
            where id = ?`,
         )
         .run(
-          event.payload.status,
+          denial !== undefined ? "rejected" : event.payload.status,
+          displayError ? toolErrorSummary(displayError) : null,
           event.payload.output === undefined ? null : this.content.storeText(event.payload.output, event.sessionId),
           event.payload.error === undefined ? null : this.content.storeText(event.payload.error, event.sessionId),
           event.payload.synthetic ? 1 : 0,

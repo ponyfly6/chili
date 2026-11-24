@@ -13,6 +13,7 @@ import type {
   ToolResultExecutionContext,
   TurnId,
 } from "@chili/protocol";
+import { conversationDisplayEvents } from "./conversation-history.js";
 import { HttpRuntimeClient } from "./client.js";
 import {
   applyRuntimeEvent,
@@ -2364,4 +2365,42 @@ test("opening a saved session acquires ownership through its mutation endpoint",
   }) as typeof fetch });
   await client.openSession(sessionId, controller.signal);
   expect(requests).toEqual([{ url: "http://runtime.test/api/sessions/session%2Fopen/open", method: "POST", body: {}, signal: controller.signal }]);
+});
+
+test("live tool rows and inline parts distinguish a review rejection from an ordinary failed call", () => {
+  const sessionId = "review_session" as SessionId;
+  const messageId = "review_message" as MessageId;
+  const time = 1 as TimestampMs;
+  const reason = "Outside the requested task.";
+  for (const [callId, review, error] of [
+    ["denied", { reviewDenialReason: reason }, `Tool denied: bash. Do not pursue the same outcome.\n${reason}`],
+    ["catalog", {}, "Tool denied: bash. Tool catalog changed after preparation; prepare a new call."],
+  ] as const) {
+    const base = { sessionId, time };
+    const part = { sessionId, messageId, callId };
+    const view = reduceRuntimeEvents([
+      { ...base, id: "msg", type: "message.created", payload: { messageId, role: "assistant" } },
+      { ...base, id: "call_part", type: "message.part_added", payload: { messageId, part: { ...part, id: "call_part", type: "tool_call", toolName: "bash", input: {}, status: "pending" } } },
+      { ...base, id: "start", type: "tool.call_started", payload: { callId, turnId: "turn", toolName: "bash", input: {} } },
+      { ...base, id: "finish", type: "tool.call_finished", payload: { callId, status: "failed", error, ...review } },
+      { ...base, id: "result", type: "message.part_added", payload: { messageId, part: { ...part, id: "result", type: "tool_result", output: "", error } } },
+    ]);
+    const displayStatus = callId === "denied" ? "rejected" : "failed";
+    const displayError = callId === "denied" ? reason : error;
+    const chat = chatSessionView(view, { sessionId });
+    expect(chat.items.find((item) => item.kind === "tool")).toMatchObject({ displayStatus, error: displayError });
+    expect(chat.items.find((item) => item.kind === "message")?.parts).toMatchObject([
+      { type: "tool_call", displayStatus }, { type: "tool_result", error: displayError },
+    ]);
+    expect(view.messages[messageId]?.parts.at(-1)).toMatchObject({ type: "tool_result", error });
+  }
+});
+
+test("a history page restores a rejected call as terminal with its reason", () => {
+  const events = conversationDisplayEvents({ sessionId: "s", messages: [{ id: "m", sessionId: "s", role: "assistant", createdAt: 1,
+    parts: [{ id: "p", callId: "call", toolName: "bash", type: "tool_call", text: "", hasMore: true,
+      status: "rejected", errorSummary: "Outside scope." }] }] });
+  const chat = chatSessionView(reduceRuntimeEvents(events));
+  expect(chat.items.find((item) => item.kind === "tool")).toMatchObject({ displayStatus: "rejected", error: "Outside scope." });
+  expect(chat.activeTools).toEqual([]);
 });

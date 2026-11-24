@@ -5,6 +5,7 @@ import { isResultPreviewUrl, MAX_RESULT_IMAGE_BYTES, MAX_RESULT_TEXT_BYTES, resu
 import {
   parseRuntimeAgentProgress, parseConversationPage, parseHistoryMessage, parseHistoryContent, parseHistoryToolPage,
   type ConversationPage, type HistoryMessage, type HistoryContent, type HistoryToolPage,
+  TOOL_ERROR_SUMMARY_CHARS,
   normalizeSessionTitle,
   parseChiliEvent,
   parseRuntimeExecutionIdentity,
@@ -1457,6 +1458,10 @@ function assertRuntimePayloadSchema(type: string, payload: Record<string, unknow
     requireEnum(payload.status, ["completed", "failed", "cancelled"], "event.payload.status");
     optionalPayloadString(payload.output, "event.payload.output", true);
     optionalPayloadString(payload.error, "event.payload.error", true);
+    if (payload.reviewDenialReason !== undefined) {
+      requireEnum(payload.status, ["failed"], "event.payload.status");
+      requireString(payload.reviewDenialReason, "event.payload.reviewDenialReason", TOOL_ERROR_SUMMARY_CHARS, true);
+    }
     optionalBoolean(payload.synthetic, "event.payload.synthetic");
     if (payload.errorDetails !== undefined) assertPersistedErrorDetails(requireRecord(payload.errorDetails, "event.payload.errorDetails"));
     return;

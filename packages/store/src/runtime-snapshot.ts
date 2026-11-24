@@ -229,11 +229,11 @@ export function readRuntimeStateSnapshot(
         case when output_content_version = 1 then
           case when length(cast(error as blob)) <= ${JSON_BYTES} then error end
           else substr(error, 1, ${FIELD_CHARS}) end as error, length(error) as error_length,
-        synthetic, started_at, updated_at,
+        display_error, synthetic, started_at, updated_at,
         (select min(seq) from events where type = 'tool.call_started' and events.session_id = tool_calls.session_id
           and case when length(cast(payload_json as blob)) <= ${MAX_NATIVE_JSON_BYTES}
             then json_extract(payload_json, '$.callId') end = tool_calls.id) as seq
-        from tool_calls where session_id = ? and (status not in ('completed', 'failed', 'cancelled') ${turnId ? "or turn_id = ?" : ""}
+        from tool_calls where session_id = ? and (status not in ('completed', 'failed', 'cancelled', 'rejected') ${turnId ? "or turn_id = ?" : ""}
           or id in (select call_id from approvals where session_id = tool_calls.session_id and status = 'pending')
           or id = (select id from tool_calls where session_id = ? order by updated_at desc, rowid desc limit 1))
         order by started_at, id limit ${MAX_REQUIRED_ROWS + 1}`, sessionId, ...(turnId ? [turnId] : []), sessionId);
@@ -249,8 +249,10 @@ export function readRuntimeStateSnapshot(
           ...(row.provider_call_id ? { providerCallId: row.provider_call_id } : {}),
           ...(row.parent_call_id ? { parentCallId: row.parent_call_id } : {}),
         }, sessionId, Number(row.started_at), Number(row.seq ?? 0));
-        if (["completed", "failed", "cancelled"].includes(String(row.status))) {
-          add("tool.call_finished", { callId, status: row.status,
+        if (["completed", "failed", "cancelled", "rejected"].includes(String(row.status))) {
+          const rejected = row.status === "rejected";
+          add("tool.call_finished", { callId, status: rejected ? "failed" : row.status,
+            ...(rejected ? { reviewDenialReason: row.display_error ?? "" } : {}),
             ...(!options.controlsOnly && row.output !== null ? { output: storedText(row.output, row.output_length, row.output_content_version === 1) } : {}),
             ...(!options.controlsOnly && row.error !== null ? { error: storedText(row.error, row.error_length, row.output_content_version === 1) } : {}),
             ...(row.synthetic ? { synthetic: true } : {}),

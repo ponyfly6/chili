@@ -55,7 +55,7 @@ export function workToolSubject(tool: ChatToolCallRow): string | undefined {
 
 export function workToolStatus(status: ChatToolDisplayStatus): string {
   return ({ queued: "排队中", checking: "检查中", waiting_permission: "等待授权", running: "执行中",
-    succeeded: "已完成", failed: "未成功", rejected: "已拒绝", cancelled: "已取消" })[status];
+    succeeded: "已完成", failed: "未成功", rejected: "审查拦截", cancelled: "已取消" })[status];
 }
 
 export function workHeadline(work: DesktopWorkItem): string {

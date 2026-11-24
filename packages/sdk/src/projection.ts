@@ -117,6 +117,7 @@ export interface RuntimeToolCallView {
   output?: string;
   error?: string;
   synthetic?: boolean;
+  reviewDenialReason?: string;
   metadata?: Record<string, unknown>;
   liveOutput?: RuntimeToolOutputDelta[];
 }
@@ -638,6 +639,11 @@ export function applyRuntimeEvent(view: ChiliRuntimeView, inputEvent: EventEnvel
       const toolCall = upsertToolCall(view, event.payload.callId, event.time);
       toolCall.status = event.payload.status;
       toolCall.updatedAt = event.time;
+      if (event.payload.status === "failed" && event.payload.reviewDenialReason !== undefined) {
+        toolCall.reviewDenialReason = event.payload.reviewDenialReason;
+      } else {
+        delete toolCall.reviewDenialReason;
+      }
       assignOptional(toolCall, "output", event.payload.output);
       assignOptional(toolCall, "error", event.payload.error);
       assignOptional(toolCall, "synthetic", event.payload.synthetic);
@@ -857,7 +863,7 @@ export function chatSessionView(view: ChiliRuntimeView, input: ChatSessionInput 
     ? session.messageIds.flatMap((messageId) => {
       const message = view.messages[messageId];
       if (!message || (message.turnId && hiddenTurnIds.has(message.turnId))) return [];
-      return [chatMessageRow(message)];
+      return [chatMessageRow(message, view.toolCalls)];
     })
     : [];
   const executionContexts = session
@@ -1073,19 +1079,19 @@ function isFiniteNumber(value: number | undefined): value is number {
   return typeof value === "number" && Number.isFinite(value);
 }
 
-function chatMessageRow(message: RuntimeMessageView): ChatMessageRow {
+function chatMessageRow(message: RuntimeMessageView, toolCalls: ChiliRuntimeView["toolCalls"]): ChatMessageRow {
   const row: ChatMessageRow = {
     id: message.id,
     kind: "message",
     role: message.role,
-    parts: message.parts.map((part) => chatMessagePart(part)),
+    parts: message.parts.map((part) => chatMessagePart(part, toolCalls)),
     createdAt: message.createdAt,
   };
   assignOptional(row, "completedAt", message.completedAt);
   return row;
 }
 
-function chatMessagePart(part: MessagePart): ChatMessagePart {
+function chatMessagePart(part: MessagePart, toolCalls: ChiliRuntimeView["toolCalls"]): ChatMessagePart {
   if (part.type === "text") {
     const output: ChatMessagePart = { type: "text", id: part.id, text: part.displayText ?? part.text };
     if (part.displayText && part.displayText !== part.text) output.rawText = part.text;
@@ -1115,13 +1121,13 @@ function chatMessagePart(part: MessagePart): ChatMessagePart {
       toolName: part.toolName,
       status: part.status,
       input: part.input,
-      displayStatus: chatToolDisplayStatus(part.status),
+      displayStatus: chatToolDisplayStatus(part.status, toolCalls[part.callId]?.reviewDenialReason),
     };
   }
   if (part.type === "tool_result") {
     const output: ChatMessagePart = { type: "tool_result", id: part.id, callId: part.callId, output: part.output };
     assignOptional(output, "content", part.content);
-    assignOptional(output, "error", part.error);
+    assignOptional(output, "error", toolCalls[part.callId]?.reviewDenialReason ?? part.error);
     assignOptional(output, "executionContext", chatToolExecutionContext(part.executionContext));
     assignOptional(output, "synthetic", part.synthetic);
     return output;
@@ -1148,7 +1154,7 @@ function chatToolCallRow(
     status,
     displayStatus: status === "completed" && chatToolExecutionFailed(executionContext)
       ? "failed"
-      : chatToolDisplayStatus(status, latestApproval),
+      : chatToolDisplayStatus(status, toolCall.reviewDenialReason, latestApproval),
     waitingForApproval: Boolean(pendingApproval),
     updatedAt: toolCall.updatedAt,
     inputSummary: chatToolInputSummary(toolCall.toolName, toolCall.input, pendingApproval?.patterns ?? latestApproval?.patterns ?? []),
@@ -1156,7 +1162,7 @@ function chatToolCallRow(
   assignOptional(row, "input", toolCall.input);
   assignOptional(row, "parentCallId", toolCall.parentCallId);
   assignOptional(row, "output", toolCall.output);
-  assignOptional(row, "error", toolCall.error);
+  assignOptional(row, "error", toolCall.reviewDenialReason ?? toolCall.error);
   assignOptional(row, "executionContext", executionContext);
   assignOptional(row, "liveOutput", toolCall.liveOutput ? toolCall.liveOutput.map((delta) => ({ ...delta })) : undefined);
   assignOptional(row, "sessionId", toolCall.sessionId);
@@ -1225,7 +1231,7 @@ function chatApprovalRow(view: ChiliRuntimeView, approval: RuntimeApprovalView):
   assignOptional(row, "toolName", toolName);
   assignOptional(row, "toolInput", toolCall?.input);
   assignOptional(row, "toolStatus", toolStatus);
-  assignOptional(row, "toolDisplayStatus", toolStatus ? chatToolDisplayStatus(approval.status === "pending" ? "waiting_for_approval" : toolStatus, approval) : undefined);
+  assignOptional(row, "toolDisplayStatus", toolStatus ? chatToolDisplayStatus(approval.status === "pending" ? "waiting_for_approval" : toolStatus, toolCall?.reviewDenialReason, approval) : undefined);
   assignOptional(row, "metadata", approval.metadata);
   assignOptional(row, "decision", approval.decision);
   assignOptional(row, "feedback", approval.feedback);
@@ -1249,8 +1255,10 @@ function approvalTime(approval: RuntimeApprovalView): number {
 
 function chatToolDisplayStatus(
   status: RuntimeToolCallView["status"] | ToolPartStatus,
+  reviewDenialReason?: string,
   approval?: RuntimeApprovalView,
 ): ChatToolDisplayStatus {
+  if (reviewDenialReason !== undefined) return "rejected";
   if (approval?.status === "pending") return "waiting_permission";
   if (approval?.decision === "deny" && (status === "waiting_for_approval" || status === "cancelled" || status === "failed")) {
     return "rejected";

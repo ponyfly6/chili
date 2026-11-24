@@ -15,6 +15,7 @@ import {
   normalizeToolCallId,
   PERSISTED_JSON_LIMITS,
   timestampNow,
+  toolErrorSummary,
 } from "@chili/protocol";
 import { randomUUID } from "node:crypto";
 import { ToolDeniedError, ToolResourceError, ToolValidationError, UnknownToolError, isAbortError, toError } from "./errors.js";
@@ -203,6 +204,7 @@ export class ToolExecutor {
       }),
       phase: "starting", status: "failed", handlerEntered: false, executionSucceeded: false,
     };
+    let reviewDenialReason: string | undefined;
     let ownsCallId = false;
     let release: (() => void) | undefined;
 
@@ -258,6 +260,10 @@ export class ToolExecutor {
 
         lifecycle.phase = "reviewing";
         const review = await this.review(tool, validated, input, callId, spec);
+        if (review.decision === "deny") {
+          reviewDenialReason = review.reason ? toolErrorSummary(toError(review.reason).message) : "";
+          throw ToolDeniedError.fromReview(tool.name, review.reason);
+        }
         const assertCurrentAuthorization = () => this.assertExecutionAuthorized(
           prepared, input, review, workerAuthorization,
         );
@@ -350,12 +356,12 @@ export class ToolExecutor {
         if (lifecycle.phase === "processing_result" && lifecycle.executionSucceeded) {
           lifecycle.resultProcessingError ??= normalizedError;
         }
-        if (input.signal?.aborted || isAbortError(normalizedError)) {
+        if (input.signal?.aborted || (lifecycle.phase !== "reviewing" && isAbortError(normalizedError))) {
           lifecycle.status = "cancelled";
           return await this.cancel(input, callId, normalizedError);
         }
         lifecycle.status = normalizedError.name === "ToolDeniedError" ? "blocked" : "failed";
-        return await this.fail(input, callId, normalizedError);
+        return await this.fail(input, callId, normalizedError, reviewDenialReason);
       }
     } catch (error) {
       // Audit failures escape the ordinary tool-result path and retain their
@@ -544,11 +550,8 @@ export class ToolExecutor {
       callId, status: "validating",
       metadata: boundToolEventMetadata({ review: { decision, ...(result.source ? { source: result.source } : {}), ...(reason ? { reason } : {}) } }),
     });
-    if (decision === "deny") {
-      throw ToolDeniedError.fromReview(tool.name, reason);
-    }
     // Copy the permit so a mutable gate result cannot replace its check later.
-    return Object.freeze({ decision: "allow", ...(reason ? { reason } : {}),
+    return Object.freeze({ decision, ...(reason !== undefined ? { reason } : {}),
       ...(assertCurrent ? { assertCurrent } : {}) });
   }
 
@@ -981,12 +984,13 @@ export class ToolExecutor {
     await this.publish("tool.call_updated", input, { callId, status });
   }
 
-  private async fail(input: ExecuteToolInput, callId: ToolCallId, error: Error): Promise<ExecuteToolResult> {
+  private async fail(input: ExecuteToolInput, callId: ToolCallId, error: Error, reviewDenialReason?: string): Promise<ExecuteToolResult> {
     const normalizedError = toError(error);
     await this.publish("tool.call_finished", input, {
       callId,
       ...(input.providerCallId === undefined ? {} : { providerCallId: input.providerCallId }),
       status: "failed",
+      ...(reviewDenialReason !== undefined ? { reviewDenialReason } : {}),
       error: normalizedError.message,
       ...errorDetailsPayload(normalizedError),
       synthetic: true,

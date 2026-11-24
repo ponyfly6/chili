@@ -1,3 +1,4 @@
+import { TOOL_ERROR_SUMMARY_CHARS } from "./tool.js";
 import {
   parseUserInputAnswers,
   parseUserInputQuestions,
@@ -1024,6 +1025,10 @@ function validateRuntimeEventPayload(
       parseRuntimeEnum(payload.status, ["completed", "failed", "cancelled"] as const, `${path}.status`);
       optionalEventString(payload.output, `${path}.output`);
       optionalEventString(payload.error, `${path}.error`);
+      if (payload.reviewDenialReason !== undefined) {
+        if (payload.status !== "failed") throw new RuntimeValidationError(path, "review denial requires a failed tool call");
+        parseRuntimeString(payload.reviewDenialReason, `${path}.reviewDenialReason`, { allowEmpty: true, maxChars: TOOL_ERROR_SUMMARY_CHARS });
+      }
       if (payload.errorDetails !== undefined) parseRuntimeRecord(payload.errorDetails, `${path}.errorDetails`);
       optionalEventBoolean(payload.synthetic, `${path}.synthetic`);
       return;

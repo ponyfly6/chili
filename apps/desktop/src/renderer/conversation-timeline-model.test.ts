@@ -24,6 +24,10 @@ test("the process overview stays live while working and collapses to an outcome 
   expect(processOverview([tool("a", "completed"), tool("b", "completed")], false)).toEqual({ state: "completed", steps: 2, label: "已完成 · 2 步" });
   expect(processOverview([tool("a", "completed"), tool("b", "cancelled")], false).state).toBe("stopped");
   expect(processOverview([tool("a", "failed", { errorSummary: "exit 1" }), tool("b", "completed")], false).label).toBe("已完成 · 2 步 · 1 次未成功：exit 1");
+  expect(processOverview([tool("a", "rejected", { errorSummary: "会删除用户目录" }), tool("b", "completed")], false).label)
+    .toBe("已完成 · 2 步 · 1 次被审查拦截：会删除用户目录");
+  expect(processOverview([tool("a", "rejected"), tool("b", "failed", { errorSummary: "exit 1" })], false).label)
+    .toBe("已完成 · 2 步 · 1 次未成功 · 1 次被审查拦截：exit 1");
   expect(processOverview([{ id: "r", type: "reasoning", text: "thinking", hasMore: false }], false).label).toBe("思考过程");
 });
 test("durations and live output are compact enough for one step row", () => {

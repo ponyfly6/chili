@@ -28,6 +28,40 @@ test("a denial returns its reason to the agent without executing", async () => {
   expect(fixture.effects).toEqual([]);
 });
 
+test("only explicit denials attach a bounded display reason to the failed event", async () => {
+  const prefix = "a".repeat(319);
+  const reason = `${prefix}🙂 outside scope`;
+  const fixture = setup({ review: async () => ({ decision: "deny", reason }) });
+  const result = await fixture.executor.execute(call({}));
+  expect(result).toMatchObject({ status: "failed", error: { message: expect.stringContaining(reason) } });
+  expect(fixture.events.at(-1)).toMatchObject({ type: "tool.call_finished", payload: {
+    status: "failed", reviewDenialReason: prefix, error: expect.stringContaining("Do not pursue the same outcome"),
+  } });
+
+  const noReason = setup({ review: async () => ({ decision: "deny" }) });
+  await noReason.executor.execute(call({}));
+  expect(noReason.events.at(-1)?.payload).toMatchObject({
+    status: "failed", reviewDenialReason: "", error: expect.stringContaining("Execution review rejected this operation."),
+  });
+});
+
+test("a catalog change after preparation is a failed tool, even though it throws ToolDeniedError", async () => {
+  const fixture = setup({ review: async () => ({ decision: "allow" }) });
+  const input = call({});
+  const prepared = await fixture.executor.prepare(input);
+  fixture.registry.register({ ...fixture.registry.get("effect")! }, { replace: true });
+  const result = await fixture.executor.execute({ ...input, prepared });
+  expect(result).toMatchObject({ status: "failed", error: { name: "ToolDeniedError", message: expect.stringContaining("catalog changed") } });
+  expect(fixture.events.at(-1)).toMatchObject({ type: "tool.call_finished", payload: { status: "failed" } });
+  expect(fixture.events.at(-1)?.payload).not.toHaveProperty("reviewDenialReason");
+});
+
+test("a reviewer abort without cancellation of the tool call is an infrastructure failure", async () => {
+  const fixture = setup({ review: async () => { throw new DOMException("Review aborted", "AbortError"); } });
+  expect(await fixture.executor.execute(call({}))).toMatchObject({ status: "failed" });
+  expect(fixture.events.at(-1)?.payload).not.toHaveProperty("reviewDenialReason");
+});
+
 test("review receives the prepared, deeply frozen input and execution uses the same object", async () => {
   let reviewed: unknown;
   let executed: unknown;
