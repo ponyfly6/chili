@@ -31,6 +31,20 @@ test("persisted tool output registration validates path existence and size", asy
   }
 });
 
+test("a capped sidecar contains a contiguous UTF-8 prefix across stream chunks", async () => {
+  const cwd = await mkdtemp(join(tmpdir(), "chili-stream-prefix-"));
+  try {
+    const writer = await StreamingToolOutputFile.open(cwd, "prefix" as ToolCallId, { maxBytes: 4 });
+    await writer.append("ab🙂");
+    await writer.append("cd");
+    const saved = await writer.close();
+    expect(saved).toMatchObject({ bytes: 2, originalBytes: 8, truncated: true });
+    expect(await readFile(saved.absolutePath, "utf8")).toBe("ab");
+  } finally {
+    await rm(cwd, { recursive: true, force: true });
+  }
+});
+
 test("streaming tool output publishes one complete writer for duplicate call ids", async () => {
   const workspace = await mkdtemp(join(tmpdir(), "chili-output-duplicate-call-"));
   try {

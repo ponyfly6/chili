@@ -188,7 +188,8 @@ test("program data survives display truncation without leaking into tool events"
     expect(result.status).toBe("completed");
     if (result.status === "completed") {
       expect(result.result.structuredData).toEqual({ values: [1, 2, 3] });
-      expect(result.result.output).toContain("truncated");
+      expect(Buffer.byteLength(result.result.output)).toBeLessThanOrEqual(10);
+      expect(result.result.metadata?.outputTruncated).toBe(true);
     }
     expect(JSON.stringify(events)).not.toContain('"values"');
   } finally { await rm(cwd, { recursive: true, force: true }); }

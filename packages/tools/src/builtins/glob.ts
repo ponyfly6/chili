@@ -1,4 +1,4 @@
-import { assertReadableFileResources, readableFileResources } from "../file-resource-access.js";
+import { assertReadableFileResources, isToolOutputPath, readableFileResources } from "../file-resource-access.js";
 import { opendir, stat } from "node:fs/promises";
 import { resolve } from "node:path";
 import type { ChiliToolDefinition, ValidationResult } from "../types.js";
@@ -106,7 +106,7 @@ export function createGlobTool(): ChiliToolDefinition<GlobInput> {
         candidates = [];
       };
 
-      for await (const file of walkFiles(root.absolutePath)) {
+      for await (const file of walkFiles(root.absolutePath, workspace)) {
         context.signal.throwIfAborted();
         const relativeToRoot = toPosixRelative(root.absolutePath, file);
         if (!matcher(relativeToRoot)) continue;
@@ -135,13 +135,14 @@ export function createGlobTool(): ChiliToolDefinition<GlobInput> {
   };
 }
 
-async function* walkFiles(root: string): AsyncGenerator<string> {
+async function* walkFiles(root: string, workspace: string): AsyncGenerator<string> {
+  if (isToolOutputPath(toPosixRelative(workspace, root))) return;
   const dir = await opendir(root);
   for await (const entry of dir) {
     if (entry.name === ".git" || entry.name === "node_modules") continue;
     const absolutePath = resolve(root, entry.name);
     if (entry.isDirectory()) {
-      yield* walkFiles(absolutePath);
+      yield* walkFiles(absolutePath, workspace);
     } else if (entry.isFile()) {
       yield absolutePath;
     }

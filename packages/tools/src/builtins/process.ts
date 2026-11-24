@@ -31,7 +31,7 @@ export function createProcessTool(processes: ManagedProcessManager): ChiliToolDe
     },
     resourcePolicy: "process",
     searchHint: "Read logs and status, list, or stop this task's managed background commands.",
-    description: "Inspect or stop background commands started by bash(background=true) in this task. read returns the latest bounded stdout/stderr tail and actual status; waitMs optionally waits for exit before taking the snapshot (maximum 30000 ms). Repeated reads can contain the same output. list finds this task's handles. stop terminates the owned command and its process group. Handles and logs are local to this host lifetime; no stdin or arbitrary PID control is available. Managed commands can outlive a code-mode script; JavaScript work itself is not kept alive between scripts.",
+    description: "Inspect or stop background commands started by bash(background=true) in this task. read returns the bounded stdout/stderr preview and actual status; waitMs optionally waits for exit before taking the snapshot (maximum 30000 ms). Repeated reads can contain the same output. list finds this task's handles. stop terminates the owned command and its process group. Handles and logs are local to this host lifetime; no stdin or arbitrary PID control is available. Managed commands can outlive a code-mode script; JavaScript work itself is not kept alive between scripts.",
     risk: "execute",
     isReadOnly: (input) => input.action !== "stop",
     isConcurrencySafe: (input) => input.action !== "stop",
@@ -110,7 +110,6 @@ export function managedProcessToolResult(snapshot: ManagedProcessSnapshot): Tool
     ...(result ? [`Exit code: ${result.exitCode ?? "signal"}${result.timedOut ? " (timed out)" : ""}`] : []),
     ...(error ? [`Error: ${error}`] : []),
     ...(status === "running" ? ["The command is still running. Inspect its logs or check the service before assuming it is ready."] : []),
-    ...(output.truncated ? [`[Earlier output omitted; latest ${output.previewBytes} bytes shown from ${output.totalBytes} bytes.]`] : []),
     ...(output.preview ? ["", output.preview] : []),
   ];
   return {

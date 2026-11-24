@@ -281,7 +281,8 @@ test("model preview truncation leaves program data exact and oversize data fails
   if (result.status !== "completed") throw result.error;
   expect(result.status).toBe("completed");
   if (result.status === "completed") {
-    expect(result.result.output).toContain("truncated");
+    expect(Buffer.byteLength(result.result.output)).toBeLessThanOrEqual(8);
+    expect(result.result.metadata?.outputTruncated).toBe(true);
     expect(result.result.structuredData).toEqual(structuredData);
   }
   const tooLarge = fixture(effectTool(async () => ({ title: "data", output: "preview", structuredData: "x".repeat(4 * 1024 * 1024 + 1) })));

@@ -3,6 +3,10 @@ import { resolve, sep } from "node:path";
 import { canonicalResourcePattern } from "./resource-policy.js";
 import type { ChiliToolExecutionContext } from "./types.js";
 
+export function isToolOutputPath(relativePath: string): boolean {
+  return relativePath === ".chili/tool-results" || relativePath.startsWith(".chili/tool-results/");
+}
+
 /** Discovery may see names internally; only authorized canonical names may escape. */
 export async function readableFileResources(context: ChiliToolExecutionContext, paths: readonly string[]): Promise<string[]> {
   context.signal.throwIfAborted();
@@ -15,6 +19,7 @@ export async function readableFileResources(context: ChiliToolExecutionContext, 
   for (const path of paths) {
     context.signal.throwIfAborted();
     const relativePath = await canonicalResourcePattern(context.cwd, path, true);
+    if (isToolOutputPath(relativePath)) continue;
     const physicalPath = resolve(workspace, relativePath);
     if (denials?.readPaths.some((denied) => physicalPath === denied || physicalPath.startsWith(denied.endsWith(sep) ? denied : `${denied}${sep}`))) continue;
     permitted.push(resolve(context.cwd, relativePath));

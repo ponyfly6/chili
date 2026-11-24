@@ -43,10 +43,10 @@ test("live snapshots leave the output sidecar open for subsequent output", async
       maxLines: 2,
     });
     await accumulator.append({ stream: "stdout", chunk: Buffer.from("one\ntwo\nthree\n") });
-    expect((await accumulator.snapshot()).preview).toBe("two\nthree\n");
+    expect((await accumulator.snapshot()).preview).toMatch(/^one.*bytes omitted.*three\n$/s);
 
     await accumulator.append({ stream: "stdout", chunk: Buffer.from("four\n") });
-    expect((await accumulator.snapshot()).preview).toBe("three\nfour\n");
+    expect((await accumulator.snapshot()).preview).toMatch(/^one.*bytes omitted.*four\n$/s);
     const finished = await accumulator.finish();
     expect(await readFile(join(workspace, finished.outputPath!), "utf8")).toBe("one\ntwo\nthree\nfour\n");
   } finally {
@@ -54,14 +54,14 @@ test("live snapshots leave the output sidecar open for subsequent output", async
   }
 });
 
-test("disabled output persistence keeps only a bounded live tail without creating files", async () => {
+test("disabled output persistence keeps bounded head and tail output without creating files", async () => {
   const workspace = await mkdtemp(join(tmpdir(), "chili-output-live-bounded-"));
   try {
     const accumulator = new ProcessOutputAccumulator({
       cwd: workspace,
       callId: "toolcall_live_bounded" as ToolCallId,
       maxLines: 2,
-      maxBytes: 16,
+      maxBytes: 80,
       persistOutput: false,
     });
     for (let index = 0; index < 100; index += 1) {
@@ -69,13 +69,13 @@ test("disabled output persistence keeps only a bounded live tail without creatin
       const snapshot = await accumulator.snapshot();
       expect(snapshot.preview).toEndWith(`line ${index}\n`);
       expect(snapshot.previewLines).toBeLessThanOrEqual(2);
-      expect(snapshot.previewBytes).toBeLessThanOrEqual(16);
+      expect(snapshot.previewBytes).toBeLessThanOrEqual(80);
       expect(snapshot.outputPath).toBeUndefined();
       expect(snapshot.persistedOutput).toBeUndefined();
     }
 
     const snapshot = await accumulator.finish();
-    expect(snapshot.preview).toBe("line 98\nline 99\n");
+    expect(snapshot.preview).toMatch(/^line 0.*bytes omitted.*line 99\n$/s);
     expect(snapshot.truncatedBy).toBe("lines_and_bytes");
     expect(snapshot.totalLines).toBe(100);
     expect(snapshot.outputPath).toBeUndefined();
@@ -122,7 +122,7 @@ test("snapshots and finish are ordered with queued appends and finish is idempot
   }
 });
 
-test("process output accumulator keeps the final 2000 of 3000 lines and persists all output", async () => {
+test("process output accumulator previews both ends of 3000 lines and persists all output", async () => {
   const workspace = await mkdtemp(join(tmpdir(), "chili-output-lines-"));
   try {
     const accumulator = new ProcessOutputAccumulator({
@@ -143,9 +143,10 @@ test("process output accumulator keeps the final 2000 of 3000 lines and persists
     expect(snapshot.truncatedBy).toBe("lines");
     expect(snapshot.totalLines).toBe(3_000);
     expect(snapshot.totalBytes).toBe(bytes.byteLength);
-    expect(snapshot.preview).toStartWith("1001\n");
+    expect(snapshot.preview).toStartWith("1\n2\n");
     expect(snapshot.preview).toEndWith("2999\n3000\n");
-    expect(snapshot.previewLines).toBe(2_000);
+    expect(snapshot.preview).toContain("bytes omitted");
+    expect(snapshot.previewLines).toBeLessThanOrEqual(2_000);
     expect(snapshot.outputPath).toBe(join(".chili", "tool-results", "toolcall_lines.txt"));
     expect(await readFile(join(workspace, snapshot.outputPath!), "utf8")).toBe(output);
   } finally {
@@ -160,10 +161,10 @@ test("process output accumulator keeps a UTF-8-safe interleaved tail and caps it
       cwd: workspace,
       callId: "toolcall_utf8" as ToolCallId,
       maxLines: 100,
-      maxBytes: 24,
+      maxBytes: 80,
       maxPersistedBytes: 12,
     });
-    const stdout = Buffer.from("开头\n中间\n结尾🙂\n");
+    const stdout = Buffer.from("开头\n" + "中".repeat(150) + "\n结尾🙂\n");
     await accumulator.append({ stream: "stdout", chunk: stdout.subarray(0, 2) });
     await accumulator.append({ stream: "stderr", chunk: Buffer.from("错误\n") });
     await accumulator.append({ stream: "stdout", chunk: stdout.subarray(2, 11) });
@@ -173,7 +174,7 @@ test("process output accumulator keeps a UTF-8-safe interleaved tail and caps it
 
     expect(snapshot.truncated).toBe(true);
     expect(snapshot.truncatedBy).toBe("bytes");
-    expect(snapshot.previewBytes).toBeLessThanOrEqual(24);
+    expect(snapshot.previewBytes).toBeLessThanOrEqual(80);
     expect(snapshot.preview).toContain("结尾🙂");
     expect(snapshot.preview).not.toContain("�");
     expect(snapshot.persistedBytes).toBeLessThanOrEqual(12);
@@ -217,16 +218,16 @@ test("process output accumulator removes partial internal stream markers", async
       cwd: workspace,
       callId: "toolcall_partial_stream_marker" as ToolCallId,
       maxLines: 100,
-      maxBytes: 15,
+      maxBytes: 56,
     });
-    await accumulator.append({ stream: "stdout", chunk: Buffer.from("x".repeat(20)) });
+    await accumulator.append({ stream: "stdout", chunk: Buffer.from("x".repeat(100)) });
     await accumulator.append({ stream: "stderr", chunk: Buffer.from("TAIL") });
 
     const snapshot = await accumulator.finish();
 
-    expect(snapshot.preview).toBe("[stderr]\nTAIL");
+    expect(snapshot.preview).toEndWith("[stderr]\nTAIL");
     expect(snapshot.preview).not.toContain("[stderr]\nderr]\n");
-    expect(snapshot.previewBytes).toBeLessThanOrEqual(15);
+    expect(snapshot.previewBytes).toBeLessThanOrEqual(56);
   } finally {
     await rm(workspace, { recursive: true, force: true });
   }
@@ -259,7 +260,7 @@ test("process output accumulator keeps stderr identity when the preview starts m
       cwd: workspace,
       callId: "toolcall_stderr_tail" as ToolCallId,
       maxLines: 100,
-      maxBytes: 32,
+      maxBytes: 88,
     });
     await accumulator.append({
       stream: "stderr",
@@ -270,7 +271,7 @@ test("process output accumulator keeps stderr identity when the preview starts m
 
     expect(snapshot.preview).toStartWith("[stderr]\n");
     expect(snapshot.preview).toContain("FINAL_STDERR_MARKER");
-    expect(snapshot.previewBytes).toBeLessThanOrEqual(32);
+    expect(snapshot.previewBytes).toBeLessThanOrEqual(88);
   } finally {
     await rm(workspace, { recursive: true, force: true });
   }
@@ -283,7 +284,7 @@ test("literal stream markers in payload do not change preview identity", async (
       cwd: workspace,
       callId: "toolcall_literal_stream_marker" as ToolCallId,
       maxLines: 100,
-      maxBytes: 32,
+      maxBytes: 88,
     });
     await accumulator.append({
       stream: "stderr",
@@ -292,8 +293,8 @@ test("literal stream markers in payload do not change preview identity", async (
 
     const snapshot = await accumulator.finish();
 
-    expect(snapshot.preview).toBe("[stderr]\n[stdout]\nTAIL_MARKER_12");
-    expect(snapshot.previewBytes).toBeLessThanOrEqual(32);
+    expect(snapshot.preview).toContain("[stdout]\nTAIL_MARKER_12");
+    expect(snapshot.previewBytes).toBeLessThanOrEqual(88);
   } finally {
     await rm(workspace, { recursive: true, force: true });
   }
@@ -306,7 +307,7 @@ test("literal stderr markers in stdout remain payload", async () => {
       cwd: workspace,
       callId: "toolcall_literal_stderr_marker" as ToolCallId,
       maxLines: 100,
-      maxBytes: 24,
+      maxBytes: 68,
     });
     await accumulator.append({
       stream: "stdout",
@@ -317,7 +318,7 @@ test("literal stderr markers in stdout remain payload", async () => {
 
     expect(snapshot.preview).toEndWith("[stderr]\nSTDOUT_TAIL");
     expect(snapshot.preview).not.toStartWith("[stderr]\n");
-    expect(snapshot.previewBytes).toBeLessThanOrEqual(24);
+    expect(snapshot.previewBytes).toBeLessThanOrEqual(68);
   } finally {
     await rm(workspace, { recursive: true, force: true });
   }

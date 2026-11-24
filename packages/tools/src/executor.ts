@@ -17,6 +17,7 @@ import {
   timestampNow,
   toolErrorSummary,
 } from "@chili/protocol";
+import { encodedPreview, previewText } from "./output-preview.js";
 import { randomUUID } from "node:crypto";
 import { ToolDeniedError, ToolResourceError, ToolValidationError, UnknownToolError, isAbortError, toError } from "./errors.js";
 import { validateToolSchema } from "./input-schema.js";
@@ -28,7 +29,7 @@ import { ToolDispatchScope } from "./dispatch-scope.js";
 import { authorizeToolByPolicy, filterToolsByPolicy, executionPolicyFor, toolPolicyContext } from "./tool-policy.js";
 import {
   persistToolOutput,
-  truncateUtf8,
+  describePersistedOutput,
   validatePersistedToolOutput,
   type PersistedOutput,
 } from "./tool-output-storage.js";
@@ -685,12 +686,9 @@ export class ToolExecutor {
       throwIfAborted(signal);
       const presentation = validateToolResultPresentation(transformed);
       const limit = effectiveToolResultOutputLimit(tool.maxResultOutputBytes ?? this.options.maxResultOutputBytes);
-      const preview = truncateUtf8(presentation.output, limit);
       const bounded = boundToolResult({
         title: presentation.title,
-        output: boundToolWireOutput(preview.truncated
-          ? `${preview.text}\n[processed tool output truncated after ${limit} bytes]`
-          : presentation.output),
+        output: boundToolWireOutput(presentation.output, limit),
         ...(presentation.content === undefined ? {} : { content: presentation.content }),
       });
       // These fields describe the executed operation and its canonical artifacts,
@@ -747,82 +745,57 @@ export class ToolExecutor {
     const maxBytes = effectiveToolResultOutputLimit(
       tool.maxResultOutputBytes ?? this.options.maxResultOutputBytes,
     );
-    const truncated = truncateUtf8(normalizedResult.output, maxBytes);
-    if (invalidRegisteredOutputError) {
-      const unavailable = `registered output artifact unavailable: ${invalidRegisteredOutputError.message}`;
+    const output = normalizedResult.output;
+    const bytes = Buffer.byteLength(output);
+    const fits = bytes <= maxBytes && wireBytes(output) <= maxBytes;
+    let persisted = registeredOutput;
+    let persistenceError = invalidRegisteredOutputError;
+    if (!fits && !persisted && !persistenceError) {
+      try {
+        persisted = await this.persistLargeOutput(input.cwd, outputArtifactId, output);
+      } catch (error) {
+        persistenceError = toError(error);
+      }
+    }
+    const isPartialPreview = !registeredOutput && (normalizedResult.metadata?.truncated === true
+      || normalizedResult.metadata?.outputTruncated === true || normalizedResult.metadata?.stdoutTruncated === true
+      || normalizedResult.metadata?.stderrTruncated === true);
+    const detail = persisted ? describePersistedOutput(persisted, isPartialPreview)
+      : invalidRegisteredOutputError ? `registered output artifact unavailable: ${invalidRegisteredOutputError.message}`
+      : persistenceError ? "output could not be safely persisted" : "";
+    if (fits) {
+      if (!detail || (persisted && output.includes(`; ${detail}]`))) return normalizedResult;
+      const withNotice = `${output}${output ? "\n" : ""}[${detail}]`;
+      if (wireBytes(withNotice) <= maxBytes) {
+        return {
+          ...normalizedResult, output: withNotice,
+          ...(persistenceError ? { metadata: { ...normalizedResult.metadata, outputPersistenceError: persistenceError.message } } : {}),
+        };
+      }
+    }
+    const { head, marker, tail, omittedBytes } = encodedPreview(output, maxBytes, wireBytes, detail);
+    if (fits && !omittedBytes && !marker.includes(detail)) {
       return {
         ...normalizedResult,
-        output: truncated.truncated
-          ? `${truncated.text}\n[tool output truncated after ${maxBytes} bytes; ${unavailable}]`
-          : `${normalizedResult.output}${normalizedResult.output ? "\n" : ""}[${unavailable}]`,
-        metadata: {
-          ...normalizedResult.metadata,
-          ...(truncated.truncated
-            ? {
-                outputTruncated: true,
-                outputBytes: truncated.bytes,
-                outputLimitBytes: maxBytes,
-              }
-            : {}),
-          outputPersistenceError: invalidRegisteredOutputError.message,
-        },
+        ...(persistenceError ? { metadata: { ...normalizedResult.metadata, outputPersistenceError: persistenceError.message } } : {}),
       };
     }
-    if (!truncated.truncated) {
-      return registeredOutput
-        ? appendRegisteredOutputNotice(normalizedResult, registeredOutput)
-        : normalizedResult;
-    }
-
-    if (registeredOutput) {
-      const savedDescription = registeredOutput.truncated
-        ? `first ${registeredOutput.bytes} of ${registeredOutput.originalBytes} bytes saved to ${registeredOutput.relativePath}`
-        : `full output saved to ${registeredOutput.relativePath}`;
-      return {
-        ...normalizedResult,
-        output: `${truncated.text}\n[tool output truncated after ${maxBytes} bytes; ${savedDescription}]`,
-        metadata: {
-          ...normalizedResult.metadata,
-          outputTruncated: true,
-          outputBytes: registeredOutput.originalBytes,
-          outputLimitBytes: maxBytes,
-        },
-      };
-    }
-
-    let persisted: PersistedOutput;
-    try {
-      persisted = await this.persistLargeOutput(input.cwd, outputArtifactId, normalizedResult.output);
-    } catch (error) {
-      const persistenceError = toError(error);
-      return {
-        ...normalizedResult,
-        output: `${truncated.text}\n[tool output truncated after ${maxBytes} bytes; remaining output could not be safely persisted]`,
-        metadata: {
-          ...normalizedResult.metadata,
-          outputTruncated: true,
-          outputBytes: truncated.bytes,
-          outputLimitBytes: maxBytes,
-          outputPersistenceError: persistenceError.message,
-        },
-      };
-    }
-    const savedDescription = persisted.truncated
-      ? `first ${persisted.bytes} of ${persisted.originalBytes} bytes saved to ${persisted.relativePath}`
-      : `full output saved to ${persisted.relativePath}`;
-
     return {
       ...normalizedResult,
-      output: `${truncated.text}\n[tool output truncated after ${maxBytes} bytes; ${savedDescription}]`,
+      output: head + marker + tail,
       metadata: {
         ...normalizedResult.metadata,
         outputTruncated: true,
-        outputBytes: truncated.bytes,
+        outputBytes: registeredOutput?.originalBytes ?? bytes,
         outputLimitBytes: maxBytes,
-        outputPath: persisted.relativePath,
-        outputPersistedBytes: persisted.bytes,
-        outputPersistedLimitBytes: persisted.limitBytes,
-        outputPersistedTruncated: persisted.truncated,
+        outputOmittedBytes: omittedBytes,
+        ...(persisted ? {
+          outputPath: persisted.relativePath,
+          outputPersistedBytes: persisted.bytes,
+          outputPersistedLimitBytes: persisted.limitBytes,
+          outputPersistedTruncated: persisted.truncated,
+        } : {}),
+        ...(persistenceError ? { outputPersistenceError: persistenceError.message } : {}),
       },
     };
   }
@@ -1291,7 +1264,11 @@ function boundToolResultContent(content: unknown[] | undefined): {
       const textValue = typeof rawText === "string" ? rawText : safeString(rawText);
       const emptyItemBytes = boundedJsonBytes({ type: "text", text: "" });
       const stringBudget = Math.max(2, itemBudget - (emptyItemBytes - 2));
-      const text = fitJsonString(textValue, stringBudget, "tool text content");
+      let text = textValue;
+      if (boundedJsonBytes(text) > stringBudget) {
+        const { head, marker, tail } = encodedPreview(text, stringBudget - 2, (s) => boundedJsonBytes(s) - 2, "", true);
+        text = head + marker + tail;
+      }
       const value: ToolResultContent = { type: "text", text };
       const bytes = boundedJsonBytes(value);
       if (bytes > itemBudget) {
@@ -1653,7 +1630,7 @@ function boundToolOutputUpdate(
   if (!rawDelta) return undefined;
   if (remainingBytes <= 0) return undefined;
   const limit = Math.min(remainingBytes, MAX_TOOL_STREAM_DELTA_BYTES);
-  const delta = truncateWithNotice(rawDelta, limit, "tool stream delta");
+  const delta = previewText(rawDelta, limit);
   const actualBytes = Buffer.byteLength(delta, "utf8");
   return {
     stream,
@@ -1679,12 +1656,18 @@ function effectiveToolResultOutputLimit(configured: number | undefined): number 
   return Math.min(Math.trunc(configured), MAX_TOOL_RESULT_OUTPUT_PREVIEW_BYTES);
 }
 
-function boundToolWireOutput(value: string): string {
-  const escapedControls = value.replace(
-    /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/gu,
-    (character) => `\\u${character.charCodeAt(0).toString(16).padStart(4, "0")}`,
-  );
-  return truncateWithNotice(escapedControls, MAX_TOOL_RESULT_WIRE_OUTPUT_BYTES, "tool output wire preview");
+const WIRE_CONTROLS = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/gu;
+
+function wireBytes(value: string): number {
+  return Buffer.byteLength(value) + (value.match(WIRE_CONTROLS)?.length ?? 0) * 5;
+}
+
+function boundToolWireOutput(value: string, limit = MAX_TOOL_RESULT_WIRE_OUTPUT_BYTES): string {
+  if (Buffer.byteLength(value) > limit || wireBytes(value) > limit) {
+    const { head, marker, tail } = encodedPreview(value, limit, wireBytes);
+    value = head + marker + tail;
+  }
+  return value.replace(WIRE_CONTROLS, (character) => `\\u${character.charCodeAt(0).toString(16).padStart(4, "0")}`);
 }
 
 function truncateUtf8WithoutFullCopy(value: string, maxBytes: number): string {
@@ -1732,19 +1715,6 @@ function withRegisteredOutput(
       outputPersistedLimitBytes: registeredOutput.limitBytes,
       outputPersistedTruncated: registeredOutput.truncated,
     },
-  };
-}
-
-function appendRegisteredOutputNotice(
-  result: ToolResult,
-  registeredOutput: PersistedOutput,
-): ToolResult {
-  const savedDescription = registeredOutput.truncated
-    ? `first ${registeredOutput.bytes} of ${registeredOutput.originalBytes} bytes saved to ${registeredOutput.relativePath}`
-    : `full output saved to ${registeredOutput.relativePath}`;
-  return {
-    ...result,
-    output: `${result.output}${result.output ? "\n" : ""}[${savedDescription}]`,
   };
 }
 

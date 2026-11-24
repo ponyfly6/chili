@@ -369,6 +369,7 @@ async function smokeContextAndOutputTruncation(workspace: string): Promise<void>
     cwd: workspace,
   });
   assert.equal(toolResult.status, "completed");
-  assert.ok(toolResult.result.output.includes("tool output truncated"));
+  assert.match(toolResult.result.output, /^1.*\[-\d+B\].*0$/);
+  assert.ok(Buffer.byteLength(toolResult.result.output) <= 12);
   store.close();
 }

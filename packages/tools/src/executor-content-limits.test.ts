@@ -1085,7 +1085,7 @@ test("bounds artifact ids by type, UTF-8 bytes, count, and serialized aggregate 
 });
 
 test("bounds content by actual serialized JSON bytes for escape-heavy text", async () => {
-  const escapedText = "\u0000".repeat(4_000_000);
+  const escapedText = "START" + "\u0000".repeat(4_000_000) + "END";
   const escapedOutput = "\\".repeat(256_000);
   const escapedArtifactId = "\\\"".repeat(256);
   const executor = createExecutor({
@@ -1106,6 +1106,8 @@ test("bounds content by actual serialized JSON bytes for escape-heavy text", asy
   expect(result.status).toBe("completed");
   if (result.status !== "completed") return;
   expect(result.result.output).toBe(escapedOutput);
+  const block = result.result.content?.[0];
+  expect(block?.type === "text" && block.text).toMatch(/^START.*bytes omitted.*END$/s);
   expect(Buffer.byteLength(JSON.stringify(result.result.content), "utf8")).toBeLessThanOrEqual(1_250_000);
   expect(Buffer.byteLength(JSON.stringify(result.result.content?.[0]), "utf8")).toBeLessThanOrEqual(1_250_000);
   expect(Buffer.byteLength(JSON.stringify(result.result.artifactIds), "utf8")).toBeLessThanOrEqual(64_000);
@@ -1227,7 +1229,8 @@ test("hard-caps and persists escape-heavy activate_skill output despite its Infi
     });
     expect(result.status).toBe("completed");
     if (result.status !== "completed") return;
-    expect(Buffer.byteLength(result.result.output, "utf8")).toBeLessThanOrEqual(280_000);
+    expect(Buffer.byteLength(result.result.output, "utf8")).toBeLessThanOrEqual(256_000);
+    expect(result.result.output).toContain(`full output saved to ${result.result.metadata?.outputPath}`);
     expect(result.result.output).not.toMatch(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/u);
     expect(result.result.output).toContain("\\u0000");
     expect(result.result.metadata).toMatchObject({

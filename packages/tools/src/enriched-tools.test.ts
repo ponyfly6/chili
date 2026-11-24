@@ -433,6 +433,7 @@ test("read_image returns image content for vision-capable models", async () => {
 test("tool executor applies per-tool output limits and persists full output", async () => {
   const workspace = await mkdtemp(join(tmpdir(), "chili-tools-output-"));
   try {
+    const output = "start🙂" + "中".repeat(200) + "🙂end";
     const registry = new InMemoryToolRegistry();
     registry.register({
       name: "large",
@@ -440,20 +441,24 @@ test("tool executor applies per-tool output limits and persists full output", as
       risk: "read",
       inputSchema: { type: "object" },
       resources: () => false,
-      maxResultOutputBytes: 4,
+      maxResultOutputBytes: 200,
       isReadOnly: true,
       isConcurrencySafe: true,
-      execute: async () => ({ title: "large", output: "abcdefgh" }),
+      execute: async () => ({ title: "large", output }),
     });
     const executor = createExecutor(registry);
 
     const result = await executor.execute(toolInput("large", {}, workspace, "toolcall_large" as never));
     expect(result.status).toBe("completed");
     if (result.status !== "completed") return;
-    expect(result.result.output).toContain("full output saved");
+    expect(result.result.output).toStartWith("start🙂");
+    expect(result.result.output).toEndWith("🙂end");
+    expect(result.result.output).not.toContain("�");
+    expect(Buffer.byteLength(result.result.output)).toBeLessThanOrEqual(200);
+    expect(result.result.output).toContain(`bytes omitted; full output saved to ${result.result.metadata?.outputPath}]`);
     expect(result.result.metadata?.outputTruncated).toBe(true);
     const outputPath = String(result.result.metadata?.outputPath);
-    expect(await readFile(join(workspace, outputPath), "utf8")).toBe("abcdefgh");
+    expect(await readFile(join(workspace, outputPath), "utf8")).toBe(output);
   } finally {
     await rm(workspace, { recursive: true, force: true });
   }
@@ -634,7 +639,7 @@ test("tool executor never persists a preview after rejecting a sidecar with a lo
       risk: "read",
       inputSchema: { type: "object" },
       resources: () => false,
-      maxResultOutputBytes: 4,
+      maxResultOutputBytes: 300,
       execute: async (_input, context) => {
         const writer = await StreamingToolOutputFile.open(
           workspace,
@@ -687,7 +692,7 @@ test("tool executor rejects untrusted accessor-backed registrations without eval
       risk: "read",
       inputSchema: { type: "object" },
       resources: () => false,
-      maxResultOutputBytes: 4,
+      maxResultOutputBytes: 300,
       execute: async (_input, context) => {
         await context.registerPersistedOutput({
           get relativePath() {
@@ -730,7 +735,7 @@ test("tool executor revalidates a registered sidecar immediately before reuse", 
       risk: "read",
       inputSchema: { type: "object" },
       resources: () => false,
-      maxResultOutputBytes: 4,
+      maxResultOutputBytes: 300,
       execute: async (_input, context) => {
         const writer = await StreamingToolOutputFile.open(
           workspace,
@@ -810,12 +815,12 @@ test("tool executor rejects forged persisted output metadata", async () => {
       risk: "read",
       inputSchema: { type: "object" },
       resources: () => false,
-      maxResultOutputBytes: 4,
+      maxResultOutputBytes: 200,
       isReadOnly: true,
       isConcurrencySafe: true,
       execute: async () => ({
         title: "forged output",
-        output: "abcdefgh",
+        output: "abcdefgh".repeat(100),
         metadata: {
           outputPath: "../../not-created.txt",
           outputPersistedBytes: 8,
@@ -836,7 +841,7 @@ test("tool executor rejects forged persisted output metadata", async () => {
     expect(result.result.output).toContain(`full output saved to ${safePath}`);
     expect(result.result.output).not.toContain("../../not-created.txt");
     expect(result.result.metadata?.outputPath).toBe(safePath);
-    expect(await readFile(join(workspace, safePath), "utf8")).toBe("abcdefgh");
+    expect(await readFile(join(workspace, safePath), "utf8")).toBe("abcdefgh".repeat(100));
   } finally {
     await rm(workspace, { recursive: true, force: true });
   }
@@ -863,7 +868,7 @@ test("tool executor caps persisted large output sidecars", async () => {
 
     expect(result.status).toBe("completed");
     if (result.status !== "completed") return;
-    expect(result.result.output).toContain("first 6 of 10 bytes saved");
+    expect(result.result.output).toBe("a~ij");
     expect(result.result.metadata).toMatchObject({
       outputTruncated: true,
       outputBytes: 10,
@@ -978,7 +983,7 @@ test("tool executor preserves a completed side effect when sidecar persistence i
     expect(result.status).toBe("completed");
     if (result.status !== "completed") return;
     expect(await readFile(sideEffectMarker, "utf8")).toBe("completed\n");
-    expect(result.result.output).toStartWith("abcd\n[tool output truncated after 4 bytes;");
+    expect(result.result.output).toBe("a~ER");
     expect(result.result.output).not.toContain("SECRET_REMAINDER");
     expect(result.result.metadata?.outputTruncated).toBe(true);
     expect(result.result.metadata?.outputPersistenceError).toContain("stay inside the workspace");
@@ -1309,11 +1314,11 @@ test("bash limits verbose output by line count and persists complete output", as
 
     expect(result.status).toBe("completed");
     if (result.status !== "completed") return;
-    expect(result.result.output).toStartWith("[command output truncated:");
-    expect(result.result.output).toContain("1001\n");
-    expect(result.result.output).toContain("2999\n3000\n");
-    expect(result.result.output).not.toContain("\n1\n2\n3\n");
-    expect(result.result.output.split("\n").length).toBeLessThanOrEqual(2_010);
+    expect(result.result.output).toStartWith("1\n2\n3\n");
+    expect(result.result.output).toContain("bytes omitted; full output saved to ");
+    expect(result.result.output).not.toContain("\n1001\n");
+    expect(result.result.output).toEndWith("2999\n3000\n");
+    expect(Number(result.result.metadata?.outputPreviewLines)).toBeLessThanOrEqual(2_000);
     const outputPath = String(result.result.metadata?.outputPath);
     expect(outputPath).toStartWith(join(".chili", "tool-results"));
     const sidecar = await readFile(join(workspace, outputPath), "utf8");
@@ -1322,7 +1327,6 @@ test("bash limits verbose output by line count and persists complete output", as
     expect(result.result.metadata).toMatchObject({
       outputTruncated: true,
       outputLines: 3_000,
-      outputPreviewLines: 2_000,
       outputPersistedTruncated: false,
     });
   } finally {

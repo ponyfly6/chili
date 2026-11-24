@@ -1,11 +1,12 @@
 import { expect, test } from "bun:test";
-import { mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ChiliToolExecutionContext } from "../types.js";
 import { FileReadStateStore } from "../file-read-state.js";
 import { InMemoryToolRegistry } from "../registry.js";
 import { ManagedProcessManager } from "../managed-process.js";
+import { persistToolOutput } from "../tool-output-storage.js";
 import { runProcess } from "../process.js";
 import { createApplyPatchTool } from "./apply-patch.js";
 import { createBashTool } from "./bash.js";
@@ -24,8 +25,10 @@ test("read exposes selected text without truncation notices and identifies the r
     await writeFile(join(cwd, "notes.txt"), "first\nsecond\nthird\n");
     const tool = createReadFileTool();
     const prefix = await tool.execute({ filePath: "notes.txt", maxBytes: 4 }, context(cwd));
-    expect(prefix.output).toContain("[truncated");
+    expect(prefix.output).toBe("firs\n[truncated after 4 bytes]");
     expect(prefix.structuredData).toEqual({ path: "notes.txt", content: "firs", bytes: 19, truncated: true, offset: 1, limit: null });
+    const partialRange = await tool.execute({ filePath: "notes.txt", offset: 2, limit: 2, maxBytes: 4 }, context(cwd));
+    expect(partialRange.output).toBe("seco\n[truncated after 4 bytes]");
     const range = await tool.execute({ filePath: "notes.txt", offset: 2, limit: 1 }, context(cwd));
     expect(range.structuredData).toEqual({ path: "notes.txt", content: "second", bytes: 19, truncated: false, offset: 2, limit: 1 });
   } finally {
@@ -43,10 +46,43 @@ test("glob preserves complete unusual filenames while grep reports text lines an
     await writeFile(join(cwd, "plain.txt"), "needle one\nneedle two\n");
     const grep = await createGrepTool().execute({ pattern: "needle", path: "plain.txt", headLimit: 1 }, context(cwd));
     expect(grep.structuredData).toEqual({ lines: ["plain.txt:1:needle one"], outputMode: "content", truncated: true, maxColumns: 500 });
-    expect(grep.output).toContain("[truncated after 1 line(s)]");
+    expect(grep.output).toBe("plain.txt:1:needle one\n[truncated after 1 line(s)]");
     const none = await createGrepTool().execute({ pattern: "missing", path: "plain.txt" }, context(cwd));
     expect(none.structuredData).toMatchObject({ lines: [], truncated: false });
     expect(none.output).toBe("(no matches)");
+  } finally {
+    await rm(cwd, { recursive: true, force: true });
+  }
+});
+
+test("spills ignore themselves in Git and ripgrep, remain readable, and stay out of discovery", async () => {
+  const cwd = await mkdtemp(join(tmpdir(), "chili-spill-search-"));
+  try {
+    const ctx = context(cwd);
+    await mkdir(join(cwd, ".chili"));
+    await writeFile(join(cwd, ".chili/config.toml"), "needle");
+    const saved = await persistToolOutput(cwd, ctx.outputArtifactId, "needle in spill");
+    const dir = join(cwd, ".chili/tool-results");
+    for (const name of [".gitignore", ".ignore"]) expect(await readFile(join(dir, name), "utf8")).toBe("*\n");
+    // Check .ignore on its own, before initializing Git.
+    const files = await runProcess("rg", ["--files", "--hidden"], { cwd });
+    expect(files.stdout.trim()).toBe(".chili/config.toml");
+    expect((await runProcess("git", ["init", "-q"], { cwd })).exitCode).toBe(0);
+    const status = await runProcess("git", ["status", "--porcelain", "--untracked-files=all"], { cwd });
+    expect(status.stdout.trim()).toBe("?? .chili/config.toml");
+
+    for (const name of [".gitignore", ".ignore"]) await writeFile(join(dir, name), "# custom\n");
+    await persistToolOutput(cwd, ctx.outputArtifactId, "needle in spill");
+    for (const name of [".gitignore", ".ignore"]) expect(await readFile(join(dir, name), "utf8")).toBe("# custom\n");
+    const glob = createGlobTool();
+    expect((await glob.execute({ pattern: "**/*" }, ctx)).structuredData).toMatchObject({ paths: [".chili/config.toml"] });
+    expect((await glob.execute({ path: ".chili/tool-results", pattern: "**/*" }, ctx)).structuredData).toMatchObject({ paths: [] });
+    const grep = createGrepTool();
+    for (const path of [".chili/tool-results", saved.relativePath]) {
+      expect((await grep.execute({ pattern: "needle", path }, ctx)).structuredData).toMatchObject({ lines: [] });
+    }
+    expect((await grep.execute({ pattern: "needle", path: ".chili", glob: "**/*" }, ctx)).output).toContain("config.toml:1:needle");
+    expect((await createReadFileTool().execute({ filePath: saved.relativePath }, ctx)).output).toBe("needle in spill");
   } finally {
     await rm(cwd, { recursive: true, force: true });
   }
@@ -62,6 +98,27 @@ test("bash returns separate unformatted streams, nonzero status, and capture tru
     });
     expect(result.title).toBe("exit 7");
     expect(result.output).toContain("[stderr]");
+  } finally {
+    await rm(cwd, { recursive: true, force: true });
+  }
+});
+
+test("bash retains UTF-8 diagnostics on both truncated streams", async () => {
+  const cwd = await mkdtemp(join(tmpdir(), "chili-bash-preview-"));
+  try {
+    const payload = "START" + "缺".repeat(100) + "END";
+    const result = await createBashTool().execute({
+      command: `printf '%s' '${payload}'; printf '%s' '${payload}' >&2`,
+      maxOutputBytes: 92,
+    }, context(cwd));
+    const streams = result.output.split("\n\n[stderr]\n");
+    expect(streams).toHaveLength(2);
+    for (const value of streams) {
+      const match = /^(START缺*)\n\[(\d+) bytes omitted\]\n(缺*END)$/u.exec(value);
+      expect(match).not.toBeNull();
+      expect(Number(match![2])).toBe(Buffer.byteLength(payload) - Buffer.byteLength(match![1]! + match![3]!));
+      expect(Buffer.byteLength(value)).toBeLessThanOrEqual(92);
+    }
   } finally {
     await rm(cwd, { recursive: true, force: true });
   }

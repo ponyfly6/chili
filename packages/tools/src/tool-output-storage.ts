@@ -3,7 +3,7 @@ import { dlopen, FFIType } from "bun:ffi";
 import { createHash, randomUUID } from "node:crypto";
 import { constants as fsConstants } from "node:fs";
 import type { FileHandle } from "node:fs/promises";
-import { lstat, mkdir, open, readdir, rename, unlink } from "node:fs/promises";
+import { lstat, mkdir, open, readdir, realpath, rename, unlink, writeFile } from "node:fs/promises";
 import { basename, join } from "node:path";
 import {
   assertExistingPathInsideWorkspace,
@@ -36,6 +36,12 @@ export interface PersistedOutput {
   originalBytes: number;
   limitBytes: number;
   truncated: boolean;
+}
+
+export function describePersistedOutput(output: PersistedOutput, preview = false): string {
+  return output.truncated
+    ? `first ${output.bytes} of ${output.originalBytes} ${preview ? "preview bytes" : "bytes"} saved to ${output.relativePath}`
+    : `${preview ? "tool preview" : "full output"} saved to ${output.relativePath}`;
 }
 
 export interface ToolOutputStorageOptions {
@@ -174,8 +180,8 @@ export class StreamingToolOutputFile {
     if (this.closed) return Promise.reject(new Error("Cannot append to a closed tool output file"));
     this.writeQueue = this.writeQueue.then(async () => {
       const bytes = Buffer.byteLength(text, "utf8");
+      const remaining = Math.max(0, this.limitBytes - this.originalBytes);
       this.originalBytes += bytes;
-      const remaining = Math.max(0, this.limitBytes - this.persistedBytes);
       if (remaining === 0 || bytes === 0) return;
       const bounded = truncateUtf8(text, remaining).text;
       if (bounded.length === 0) return;
@@ -249,6 +255,18 @@ async function prepareOutputTarget(cwd: string, callId: ToolCallId): Promise<Out
     relativePath: target.relativePath,
   }, target.relativePath);
   await mkdir(target.directoryPath, { recursive: true });
+  // Ignore rules must never land in an aliased project directory.
+  const workspace = await realpath(cwd);
+  if (await realpath(target.directoryPath) !== join(workspace, ".chili", "tool-results")) {
+    throw new Error("Tool output directory must be inside the workspace at .chili/tool-results");
+  }
+  for (const name of [".gitignore", ".ignore"]) {
+    try {
+      await writeFile(join(target.directoryPath, name), "*\n", { flag: "wx", mode: 0o600 });
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+    }
+  }
   return target;
 }
 

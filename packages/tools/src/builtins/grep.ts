@@ -1,4 +1,4 @@
-import { assertReadableFileResources, readableFileResources } from "../file-resource-access.js";
+import { assertReadableFileResources, readableFileResources, isToolOutputPath } from "../file-resource-access.js";
 import { withFileOperationLocks } from "../file-operation-lock.js";
 import { stat } from "node:fs/promises";
 import { relative, resolve } from "node:path";
@@ -171,6 +171,7 @@ export function createGrepTool(): ChiliToolDefinition<GrepInput> {
       // be denied). Never hand a directory to the content-reading process.
       const listArgs = ["--no-config", "--files", "--null", "--no-ignore", "--glob", "!.git/**", "--glob", "!**/node_modules/**"];
       if (input.glob) listArgs.push("--glob", input.glob);
+      listArgs.push("--glob", "!/.chili/tool-results/**");
       if (input.type) listArgs.push("--type", input.type);
       listArgs.push("--", ...searchPaths.map((path) => path.relativePath));
       const listed = await runProcess("rg", listArgs, {
@@ -180,7 +181,7 @@ export function createGrepTool(): ChiliToolDefinition<GrepInput> {
       if (listed.timedOut || (listed.exitCode !== 0 && listed.exitCode !== 1) || listed.stdoutTruncated || listed.stderrTruncated) {
         throw new Error("Cannot safely enumerate this search. Narrow its paths or file filters.");
       }
-      const candidates = [...new Set(listed.stdout.split("\0").filter(Boolean))];
+      const candidates = [...new Set(listed.stdout.split("\0").filter((name) => name && !isToolOutputPath(name.replace(/^\.\//, ""))))];
       if (candidates.length > 20_000) throw new Error("Search has too many candidate files. Narrow its paths or file filters.");
       const permitted: string[] = [];
       for (let offset = 0; offset < candidates.length; offset += 128) {

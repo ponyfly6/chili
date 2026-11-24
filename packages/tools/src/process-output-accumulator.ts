@@ -1,5 +1,6 @@
 import { normalizePersistedError, type ToolCallId } from "@chili/protocol";
 import { StringDecoder } from "node:string_decoder";
+import { formatOmission, headBudget, utf8Head } from "./output-preview.js";
 import type { RunProcessOutputStream, RunProcessRawOutputChunk } from "./process.js";
 import { StreamingToolOutputFile, type PersistedOutput } from "./tool-output-storage.js";
 
@@ -14,6 +15,7 @@ export interface ProcessOutputSnapshot {
   totalBytes: number;
   previewLines: number;
   previewBytes: number;
+  omittedBytes?: number;
   outputPath?: string;
   persistedBytes?: number;
   persistedTruncated?: boolean;
@@ -61,6 +63,10 @@ export class ProcessOutputAccumulator {
     stderr: { seen: false, newlines: 0, endsWithNewline: false },
   };
   private pending = "";
+  private head = "";
+  private headTransitions: TailTransition[] = [];
+  private renderedBytes = 0;
+  private renderedNewlines = 0;
   private tail = "";
   private tailTransitions: TailTransition[] = [];
   private totalBytes = 0;
@@ -118,11 +124,10 @@ export class ProcessOutputAccumulator {
   }
 
   private buildSnapshot(): ProcessOutputSnapshot {
-    const preview = this.isTruncated() ? this.boundedPreview() : this.pending;
-    const linesExceeded = this.totalLines() > this.maxLines;
-    const bytesExceeded = this.totalBytes > this.maxBytes;
+    const linesExceeded = this.linesExceeded();
+    const bytesExceeded = this.bytesExceeded();
     return {
-      preview,
+      ...this.previewWithNotice(),
       truncated: linesExceeded || bytesExceeded,
       truncatedBy: linesExceeded && bytesExceeded
         ? "lines_and_bytes"
@@ -133,8 +138,6 @@ export class ProcessOutputAccumulator {
             : null,
       totalLines: this.totalLines(),
       totalBytes: this.totalBytes,
-      previewLines: countLines(preview),
-      previewBytes: Buffer.byteLength(preview, "utf8"),
       ...(this.persisted
         ? {
             outputPath: this.persisted.relativePath,
@@ -157,6 +160,15 @@ export class ProcessOutputAccumulator {
   private async processText(stream: RunProcessOutputStream, text: string): Promise<void> {
     updateLineState(this.lineStates[stream], text);
     const rendered = this.renderText(stream, text);
+    this.renderedBytes += Buffer.byteLength(rendered.text);
+    this.renderedNewlines += countLines(rendered.text) - (rendered.text.endsWith("\n") ? 0 : 1);
+    if (!this.persistenceAttempted && rendered.transitionOffset !== undefined) {
+      this.headTransitions.push({
+        offset: this.pending.length + rendered.transitionOffset,
+        endOffset: this.pending.length + rendered.transitionEndOffset!,
+        stream,
+      });
+    }
     const combinedTail = this.tail + rendered.text;
     const combinedTransitions = rendered.transitionOffset === undefined
       ? this.tailTransitions
@@ -226,37 +238,54 @@ export class ProcessOutputAccumulator {
       : { text: rendered };
   }
 
-  private boundedPreview(): string {
-    if (this.maxLines === 0 || this.maxBytes === 0) return "";
-    let body = takeLastBytes(takeLastLines(this.tail, this.maxLines), this.maxBytes);
+  // Format again after registration so only a validated artifact is advertised.
+  previewWithNotice(detail = "", limit = this.maxBytes) {
+    const { preview, omittedBytes } = this.isTruncated()
+      ? this.boundedPreview(detail, Math.min(this.maxBytes, limit))
+      : { preview: this.pending, omittedBytes: 0 };
+    return { preview, omittedBytes, previewBytes: Buffer.byteLength(preview), previewLines: countLines(preview) };
+  }
+
+  private boundedPreview(detail: string, maxBytes: number) {
+    if (this.maxLines === 0 || maxBytes === 0) return { preview: "", omittedBytes: this.renderedBytes };
+    const inline = this.maxLines < 4;
+    const { head, marker, tail, omittedBytes } = formatOmission(this.renderedBytes, maxBytes, (budget) => {
+      // Reserve two line breaks for the omission notice.
+      const lines = inline ? this.maxLines : this.maxLines - 2;
+      const headLines = lines === Infinity ? Infinity : Math.round(lines * 0.4);
+      const headBytes = headBudget(budget);
+      let head = utf8Head(Buffer.from(this.head), headBytes);
+      if (countLines(head) > headLines) head = head.split("\n").slice(0, headLines).join("\n");
+      const partial = this.headTransitions.find((t) => t.offset < head.length && t.endOffset > head.length);
+      if (partial) head = head.slice(0, partial.offset);
+      const tail = this.boundedTail(budget - Buffer.byteLength(head), lines === Infinity ? Infinity : lines - headLines);
+      return { head, tail: tail.text, addedBytes: tail.addedBytes };
+    }, detail, inline);
+    return { preview: head + marker + tail, omittedBytes };
+  }
+
+  private boundedTail(maxBytes: number, maxLines: number): { text: string; addedBytes: number } {
+    let body = takeLastBytes(takeLastLines(this.tail, maxLines), maxBytes);
     body = removePartialMarkerPrefix(this.tail, this.tailTransitions, body);
     let stream = streamAtOffset(
       this.tailStartStream ?? this.lastRenderedStream ?? "stdout",
-      this.tailTransitions,
-      this.tail.length - body.length,
+      this.tailTransitions, this.tail.length - body.length,
     );
-    if (stream === "stdout" && !this.sawStreamTransition) return body;
+    if (stream === "stdout" && !this.sawStreamTransition) return { text: body, addedBytes: 0 };
 
-    const bodyLines = subtractLimit(this.maxLines, 1);
-    const markerBytes = Buffer.byteLength(`[${stream}]\n`, "utf8");
-    if (this.maxBytes < markerBytes) return "";
-    body = takeLastBytes(takeLastLines(this.tail, bodyLines), subtractLimit(this.maxBytes, markerBytes));
+    const markerBytes = Buffer.byteLength(`[${stream}]\n`);
+    if (maxBytes < markerBytes || maxLines < 2) return { text: "", addedBytes: 0 };
+    body = takeLastBytes(takeLastLines(this.tail, maxLines - 1), maxBytes - markerBytes);
     body = removePartialMarkerPrefix(this.tail, this.tailTransitions, body);
     const bodyStart = this.tail.length - body.length;
-    stream = streamAtOffset(
-      this.tailStartStream ?? stream,
-      this.tailTransitions,
-      bodyStart,
-    );
-    const marker = `[${stream}]\n`;
-    const startsAtInternalMarker = this.tailTransitions.some(
-      (transition) => transition.offset === bodyStart && transition.stream === stream,
-    );
-    return startsAtInternalMarker ? body : marker + body;
+    stream = streamAtOffset(this.tailStartStream ?? stream, this.tailTransitions, bodyStart);
+    const startsAtMarker = this.tailTransitions.some((t) => t.offset === bodyStart && t.stream === stream);
+    return startsAtMarker ? { text: body, addedBytes: 0 } : { text: `[${stream}]\n${body}`, addedBytes: markerBytes };
   }
 
   private async startPersistence(): Promise<void> {
     this.persistenceAttempted = true;
+    this.head = utf8Head(Buffer.from(this.pending), Math.min(this.renderedBytes, this.maxBytes));
     if (this.options.persistOutput === false) {
       this.pending = "";
       return;
@@ -279,7 +308,15 @@ export class ProcessOutputAccumulator {
   }
 
   private isTruncated(): boolean {
-    return this.totalBytes > this.maxBytes || this.totalLines() > this.maxLines;
+    return this.bytesExceeded() || this.linesExceeded();
+  }
+
+  private bytesExceeded(): boolean {
+    return Math.max(this.renderedBytes, this.totalBytes) > this.maxBytes;
+  }
+
+  private linesExceeded(): boolean {
+    return Math.max(this.totalLines(), this.renderedNewlines + (this.renderedEndsWithNewline ? 0 : 1)) > this.maxLines;
   }
 
   private totalLines(): number {
@@ -339,10 +376,6 @@ function normalizeLimit(value: number): number {
 
 function multiplyLimit(value: number, multiplier: number): number {
   return value === Infinity ? Infinity : value * multiplier;
-}
-
-function subtractLimit(value: number, amount: number): number {
-  return value === Infinity ? Infinity : Math.max(0, value - amount);
 }
 
 function streamAtOffset(

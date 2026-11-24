@@ -192,8 +192,8 @@ test("processed output is bounded without replacing canonical program data, meta
   const result = await h.executor.execute(call({}));
   expect(result.status).toBe("completed");
   if (result.status !== "completed") throw result.error;
-  expect(result.result.output.length).toBeLessThan(200);
-  expect(result.result.output).toContain("processed tool output truncated");
+  expect(result.result.output.length).toBeLessThanOrEqual(80);
+  expect(result.result.output).toMatch(/^x+\n\[\d+ bytes omitted\]\nx+$/);
   expect(Buffer.byteLength(result.result.title)).toBeLessThanOrEqual(8_192);
   expect(result.result.structuredData).toEqual({ value: 3 });
   expect(result.result.metadata).toEqual({ source: "handler" });

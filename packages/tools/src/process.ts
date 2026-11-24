@@ -1,3 +1,4 @@
+import { OutputWindow, previewBuffers } from "./output-preview.js";
 import { spawn } from "node:child_process";
 import { AsyncLocalStorage } from "node:async_hooks";
 import type { EventEmitter } from "node:events";
@@ -97,6 +98,11 @@ export interface RunProcessResult {
   signal: NodeJS.Signals | null;
   stdout: string;
   stderr: string;
+  /** Display windows for truncated streams. Raw stdout/stderr remain contiguous prefixes. */
+  stdoutPreview?: string;
+  stderrPreview?: string;
+  stdoutOmittedBytes?: number;
+  stderrOmittedBytes?: number;
   stdoutTruncated: boolean;
   stderrTruncated: boolean;
   stdoutBytes: number;
@@ -244,6 +250,8 @@ export async function runProcess(
       signal: status.signal,
       stdout: stdout.text,
       stderr: stderr.text,
+      ...(stdout.preview === undefined ? {} : { stdoutPreview: stdout.preview, stdoutOmittedBytes: stdout.omittedBytes! }),
+      ...(stderr.preview === undefined ? {} : { stderrPreview: stderr.preview, stderrOmittedBytes: stderr.omittedBytes! }),
       stdoutTruncated: stdout.truncated,
       stderrTruncated: stderr.truncated,
       stdoutBytes: stdout.bytes,
@@ -316,34 +324,19 @@ async function collect(
   outputStream: RunProcessOutputStream,
   outputDispatcher: OutputDeltaDispatcher | undefined,
   onRawOutput: RunProcessOptions["onRawOutput"],
-): Promise<{ text: string; bytes: number; truncated: boolean }> {
-  const chunks: Buffer[] = [];
-  let storedBytes = 0;
-  let bytes = 0;
-  let truncated = false;
-
+): Promise<{ text: string; bytes: number; truncated: boolean; preview?: string; omittedBytes?: number }> {
+  const window = new OutputWindow(maxBytes);
   for await (const chunk of stream) {
     outputDispatcher?.push(outputStream, chunk, false);
     await onRawOutput?.({ stream: outputStream, chunk });
-    bytes += chunk.byteLength;
-    if (storedBytes >= maxBytes) {
-      truncated = true;
-      continue;
-    }
-
-    const remaining = maxBytes - storedBytes;
-    const next = chunk.byteLength > remaining ? chunk.subarray(0, remaining) : chunk;
-    chunks.push(next);
-    storedBytes += next.byteLength;
-    if (chunk.byteLength > remaining) truncated = true;
+    window.append(chunk);
   }
   outputDispatcher?.finish(outputStream);
-
-  return {
-    text: Buffer.concat(chunks).toString("utf8"),
-    bytes,
-    truncated,
-  };
+  const { first, last, total } = window.snapshot();
+  const text = first.toString("utf8");
+  if (total <= maxBytes) return { text, bytes: total, truncated: false };
+  const { head, marker, tail, omittedBytes } = previewBuffers(first, last, total, maxBytes);
+  return { text, bytes: total, truncated: true, omittedBytes, preview: head + marker + tail };
 }
 
 class OutputDeltaDispatcher {

@@ -2,6 +2,8 @@ import { normalizePersistedError } from "@chili/protocol";
 import type { ChiliToolDefinition, ChiliToolExecutionContext, ToolAccessPolicy, ToolResourceDenials, ValidationResult } from "../types.js";
 import { stat } from "node:fs/promises";
 import { resolve } from "node:path";
+import { formatOmission, utf8Head } from "../output-preview.js";
+import { describePersistedOutput } from "../tool-output-storage.js";
 import { bashArguments } from "../bash-invocation.js";
 import { runProcess, type RunProcessOptions, type RunProcessResult } from "../process.js";
 import { ProcessOutputAccumulator, type ProcessOutputSnapshot } from "../process-output-accumulator.js";
@@ -109,7 +111,7 @@ export function createBashTool(options: BashToolOptions = {}): ChiliToolDefiniti
           properties: {
             background: { const: true }, processId: { type: "string" },
             status: { type: "string", enum: ["running", "exited", "stopped", "failed"] },
-            outputTail: { type: "string", description: "Bounded combined output tail. A running status does not imply readiness." },
+            outputTail: { type: "string", description: "Bounded combined output preview. A running status does not imply readiness." },
             truncated: { type: "boolean" },
           },
         },
@@ -330,6 +332,11 @@ export function createBashTool(options: BashToolOptions = {}): ChiliToolDefiniti
       const readOnly = runRequest.readOnly === true && sandbox !== "none" && result.readOnly === true;
       await context.metadata({ metadata: { sandbox, sandboxPermissions, executionMode, readOnly } });
 
+      if (outputSnapshot.truncated) {
+        const detail = outputSnapshot.persistedOutput ? describePersistedOutput(outputSnapshot.persistedOutput)
+          : outputSnapshot.persistenceError ? `output could not be persisted: ${outputSnapshot.persistenceError}` : "";
+        Object.assign(outputSnapshot, outputAccumulator.previewWithNotice(detail, maxOutputBytes));
+      }
       const output = outputSnapshot.truncated
         ? formatTruncatedCommandOutput(outputSnapshot, result, timeoutMs)
         : formatCommandOutput(result, timeoutMs);
@@ -369,12 +376,15 @@ export function createBashTool(options: BashToolOptions = {}): ChiliToolDefiniti
           stdoutBytes: result.stdoutBytes,
           stderrBytes: result.stderrBytes,
           outputLimitBytes: result.outputLimitBytes,
+          ...(result.stdoutOmittedBytes === undefined ? {} : { stdoutOmittedBytes: result.stdoutOmittedBytes }),
+          ...(result.stderrOmittedBytes === undefined ? {} : { stderrOmittedBytes: result.stderrOmittedBytes }),
           ...(outputSnapshot.truncated
             ? {
                 outputTruncated: true,
                 outputBytes: outputSnapshot.totalBytes,
                 outputLines: outputSnapshot.totalLines,
                 outputPreviewBytes: outputSnapshot.previewBytes,
+                outputOmittedBytes: outputSnapshot.omittedBytes,
                 outputPreviewLines: outputSnapshot.previewLines,
                 outputTruncatedBy: outputSnapshot.truncatedBy,
                 ...(outputSnapshot.outputPath ? { outputPath: outputSnapshot.outputPath } : {}),
@@ -437,12 +447,7 @@ function formatTruncatedCommandOutput(
   result: RunProcessResult,
   timeoutMs: number,
 ): string {
-  const persistenceFailure = snapshot.persistenceError
-    ? `; output could not be persisted: ${snapshot.persistenceError}`
-    : "";
-  const sections = [
-    `[command output truncated: showing ${snapshot.previewLines} preview lines from ${snapshot.totalLines} output lines / ${snapshot.totalBytes} raw bytes${persistenceFailure}]\n${snapshot.preview}`,
-  ];
+  const sections = [snapshot.preview];
   if (result.timedOut) {
     sections.push(`[process timed out after ${timeoutMs}ms and was terminated]`);
   }
@@ -451,14 +456,18 @@ function formatTruncatedCommandOutput(
 
 function formatCommandOutput(result: RunProcessResult, timeoutMs: number): string {
   const sections: string[] = [];
-  if (result.stdout) sections.push(result.stdout);
-  if (result.stdoutTruncated) {
-    sections.push(`[stdout truncated after ${result.outputLimitBytes} byte(s); process wrote ${result.stdoutBytes} byte(s)]`);
+  function streamText(text: string, total: number, truncated: boolean, preview?: string): string {
+    if (!truncated || preview !== undefined) return preview ?? text;
+    // Older injected runners may provide just the captured prefix.
+    const bytes = Buffer.from(text);
+    const { head, marker } = formatOmission(total, result.outputLimitBytes,
+      (budget) => ({ head: utf8Head(bytes, budget), tail: "" }));
+    return head + marker;
   }
-  if (result.stderr) sections.push(`[stderr]\n${result.stderr}`);
-  if (result.stderrTruncated) {
-    sections.push(`[stderr truncated after ${result.outputLimitBytes} byte(s); process wrote ${result.stderrBytes} byte(s)]`);
-  }
+  const stdout = streamText(result.stdout, result.stdoutBytes, result.stdoutTruncated, result.stdoutPreview);
+  const stderr = streamText(result.stderr, result.stderrBytes, result.stderrTruncated, result.stderrPreview);
+  if (stdout) sections.push(stdout);
+  if (stderr) sections.push(`[stderr]\n${stderr}`);
   if (result.timedOut) {
     sections.push(`[process timed out after ${timeoutMs}ms and was terminated]`);
   }
