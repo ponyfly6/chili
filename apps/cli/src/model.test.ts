@@ -1,8 +1,18 @@
 import { afterEach, expect, test } from "bun:test";
+import { mkdir, mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import type { ModelStreamInput } from "@chili/core";
+import { createHostMcpRuntime } from "@chili/host";
 import type { SessionId, TurnId } from "@chili/protocol";
-import { FileAuthStorage, type OAuthCredential } from "@chili/providers";
+import { FileAuthStorage, OPENAI_CODEX_DEFAULT_MODEL, type OAuthCredential } from "@chili/providers";
+import { parseArgs } from "./args.js";
+import { applyCliEnvironmentDefaults, type CliEnvironmentDefaultSelection } from "./environment-defaults.js";
+import { createCliHarness } from "./harness.js";
 import { createCliModel, resolveCliRuntimeModelSelection } from "./model.js";
+import { runSessionPrompt } from "./runner.js";
+import { resolveRunSession } from "./session.js";
+import { readUserModelSelection } from "./user-model-state.js";
 
 const savedEnv = {
   DEEPSEEK_API_KEY: process.env.DEEPSEEK_API_KEY,
@@ -63,6 +73,106 @@ afterEach(() => {
   restoreEnv("ANTHROPIC_BASE_URL", savedEnv.ANTHROPIC_BASE_URL);
   restoreEnv("ANTHROPIC_MODEL", savedEnv.ANTHROPIC_MODEL);
 });
+
+const minimax = { provider: "minimax", model: "MiniMax-M3.1-Flash-Preview" };
+const codex = { provider: "openai-codex", model: "gpt-6.2-astra" };
+const priorSession = "session_prior_minimax" as SessionId;
+for (const { name, flags, expected } of [
+  {
+    name: "new session with explicit model",
+    flags: ["--model", `${codex.provider}/${codex.model}`, "--thinking", "high"],
+    expected: codex,
+  },
+  {
+    name: "new session with explicit provider only",
+    flags: ["--provider", codex.provider],
+    expected: { provider: codex.provider, model: OPENAI_CODEX_DEFAULT_MODEL },
+  },
+  { name: "new session without provider or model flags", flags: [], expected: minimax },
+  {
+    name: "resume replayable history with provider and model",
+    flags: ["--resume", priorSession, "--provider", codex.provider, "--model", `${codex.model}:high`],
+    expected: codex,
+  },
+]) {
+  test(`CLI provider request with saved MiniMax history: ${name}`, async () => {
+    const root = await mkdtemp(join(tmpdir(), "chili-cli-model-"));
+    const cwd = join(root, "repo");
+    const chiliHome = join(root, "profile");
+    const minimaxUrl = "https://minimax.test/v1/responses";
+    const codexUrl = "https://chatgpt.com/backend-api/codex/responses";
+    const args = parseArgs(["--cwd", cwd, "--chili-home", chiliHome, "--json", ...flags, "next task"]);
+    const requests: { url: string; model: string; effort?: string }[] = [];
+    const transport = (async (url, init) => {
+      const body = JSON.parse(String(init?.body)) as { model: string; reasoning?: { effort: string } };
+      requests.push({ url: String(url), model: body.model, ...(body.reasoning ? { effort: body.reasoning.effort } : {}) });
+      // The Codex serializer requires an explicit phase on replayed assistant text.
+      const phase = args.resume || String(url) === codexUrl ? "final_answer" : undefined;
+      return responsesResponse(body.model, phase);
+    }) as typeof fetch;
+    const openHarness = async (defaults: CliEnvironmentDefaultSelection) => createCliHarness({
+      cwd, chiliHome, quiet: true, ...defaults,
+      modelRouter: await createCliModel(defaults, {
+        fetch: transport, authStorage: oauthStorage(),
+        env: { MINIMAX_API_KEY: "fixture-key", MINIMAX_BASE_URL: "https://minimax.test/v1" },
+      }),
+      mcpConnectMode: "manual",
+      mcpRuntimeFactory: (options, commands) => createHostMcpRuntime({
+        ...options, createClient: () => { throw new Error("No MCP servers in this fixture"); },
+      }, commands),
+    });
+    try {
+      await mkdir(cwd);
+      const seed = await openHarness(minimax);
+      try {
+        await seed.service.createSession({ sessionId: priorSession });
+        await seed.service.setModel({ sessionId: priorSession, modelSelection: minimax });
+        expect((await seed.service.submitPrompt({ sessionId: priorSession, text: "first task" })).status).toBe("completed");
+      } finally {
+        await seed.close();
+      }
+      expect(requests.splice(0)).toMatchObject([{ url: minimaxUrl, model: minimax.model }]);
+      expect(await readUserModelSelection({ chiliHome })).toEqual(minimax);
+
+      // Environment defaults yield to history when neither selection flag is present.
+      const harness = await openHarness(applyCliEnvironmentDefaults(args, codex));
+      let runSessionId: SessionId;
+      try {
+        const { sessionId, isNew } = await resolveRunSession(harness, args);
+        runSessionId = sessionId;
+        expect(isNew).toBe(!args.resume);
+        if (args.resume) expect(sessionId).toBe(priorSession);
+        const result = await runSessionPrompt({
+          harness, sessionId, prompt: args.prompt!, maxTurns: args.maxTurns, quiet: true,
+        });
+        expect(result).toMatchObject({ status: "completed" });
+        expect(requests).toMatchObject([{
+          url: expected.provider === "minimax" ? minimaxUrl : codexUrl, model: expected.model,
+          ...(args.reasoningLevel ? { effort: args.reasoningLevel } : {}),
+        }]);
+        expect(await readUserModelSelection({ chiliHome })).toEqual(minimax);
+        const changes = await harness.store.events({ sessionId, type: "session.model_changed" });
+        expect(changes.map((event) => event.payload)).toEqual([
+          ...(args.resume ? [{ sessionId, modelSelection: minimax }] : []),
+          ...(flags.includes("--provider") || flags.includes("--model")
+            ? [{ sessionId, modelSelection: expected, sessionOnly: true }] : []),
+        ]);
+      } finally {
+        await harness.close();
+      }
+      const reopened = await openHarness({});
+      try {
+        const fresh = await resolveRunSession(reopened, {});
+        expect((await reopened.service.getModelConfig(fresh.sessionId)).modelSelection).toEqual(minimax);
+        expect((await reopened.service.getModelConfig(runSessionId)).modelSelection).toEqual(expected);
+      } finally {
+        await reopened.close();
+      }
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+}
 
 test("CLI DeepSeek env resolution uses official V4 Responses endpoint and model", async () => {
   process.env.DEEPSEEK_API_KEY = "env-key";
@@ -832,8 +942,8 @@ function streamText(text: string): ReadableStream<Uint8Array> {
   });
 }
 
-function responsesResponse(model: string): Response {
-  const item = { id: "msg_cli", type: "message", role: "assistant", status: "completed", content: [{ type: "output_text", text: "ok" }] };
+function responsesResponse(model: string, phase?: "final_answer"): Response {
+  const item = { id: "msg_cli", type: "message", role: "assistant", ...(phase ? { phase } : {}), status: "completed", content: [{ type: "output_text", text: "ok" }] };
   return new Response(streamText([
     data({ type: "response.created", response: { id: "resp_cli", model } }),
     data({ type: "response.output_item.added", output_index: 0, item: { ...item, status: "in_progress", content: [] } }),

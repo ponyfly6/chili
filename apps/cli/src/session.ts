@@ -1,10 +1,34 @@
 import type { SessionId } from "@chili/protocol";
 import type { RuntimeService } from "@chili/core";
 import type { EventStore } from "@chili/store";
+import type { CliArgs } from "./args.js";
+import type { CliHarness } from "./harness.js";
 
 export interface SessionRef {
   sessionId: SessionId;
   isNew: boolean;
+}
+
+export async function resolveRunSession(
+  harness: CliHarness,
+  args: Pick<CliArgs, "resume" | "provider" | "model">,
+): Promise<SessionRef> {
+  const session = await resolveSession({
+    service: harness.service,
+    store: harness.store,
+    cwd: harness.cwd,
+    ...(args.resume ? { resume: args.resume } : {}),
+  });
+  // Only a command-line selection should supersede the session's saved history.
+  const explicitModelSelection = args.provider !== undefined || args.model !== undefined;
+  if (explicitModelSelection && harness.defaultModelSelection) {
+    await harness.service.setModel({
+      sessionId: session.sessionId,
+      modelSelection: harness.defaultModelSelection,
+      sessionOnly: true,
+    });
+  }
+  return session;
 }
 
 export async function resolveSession(input: {

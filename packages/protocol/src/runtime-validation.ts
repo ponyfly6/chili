@@ -904,6 +904,7 @@ function validateRuntimeEventPayload(
     case "session.model_changed":
       matchingEventSessionId(payload.sessionId, envelopeSessionId, `${path}.sessionId`);
       parseRuntimeModelSelection(payload.modelSelection, `${path}.modelSelection`);
+      optionalEventBoolean(payload.sessionOnly, `${path}.sessionOnly`);
       return;
     case "session.reasoning_changed":
       matchingEventSessionId(payload.sessionId, envelopeSessionId, `${path}.sessionId`);

@@ -30,7 +30,7 @@ import { createCliHarness } from "./harness.js";
 import { formatPromptDebugJson, formatPromptDebugText, type CliPromptDebugOutput } from "./prompt-debug.js";
 import { createCliReplCommandRegistry, dispatchCliReplCommand, type CliReplCommandContext } from "./repl-commands.js";
 import { runSessionCommand, runSessionPrompt } from "./runner.js";
-import { resolveSession } from "./session.js";
+import { resolveRunSession, resolveSession } from "./session.js";
 import { revertSessionSnapshot } from "./session-recovery.js";
 import { formatStoreDoctorText } from "./store-doctor.js";
 
@@ -192,12 +192,7 @@ async function runCli(args: CliArgs, output?: CliTaskOutput): Promise<void> {
       return;
     }
 
-    const sessionInput = {
-      service: harness.service,
-      store: harness.store,
-      cwd: harness.cwd,
-    };
-    const session = await resolveSession(args.resume ? { ...sessionInput, resume: args.resume } : sessionInput);
+    const session = await resolveRunSession(harness, args);
 
     output?.setSession(session.sessionId);
     if (!output) console.log(`[session] ${session.sessionId}${session.isNew ? " (new)" : " (resumed)"}`);

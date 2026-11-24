@@ -405,6 +405,7 @@ export async function createChiliHost(options: ChiliHostOptions): Promise<ChiliH
       }, reviewModule, {
         id: "chili.model-selection",
         modelSelection: { changed: async (input) => {
+          if (input.sessionOnly) return;
           const write = writeUserModelSelection(input.modelSelection, { chiliHome });
           pendingModelSelectionWrites.add(write);
           try { await write; } finally { pendingModelSelectionWrites.delete(write); }

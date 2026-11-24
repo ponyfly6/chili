@@ -143,10 +143,7 @@ export interface RuntimeServiceOptions {
   now?: () => TimestampMs;
 }
 
-export interface RuntimeModelChangedInput {
-  sessionId: SessionId;
-  modelSelection: ModelSelection;
-}
+export type RuntimeModelChangedInput = SetRuntimeModelInput;
 
 export type RuntimePromptFragmentsProvider = (input: {
   sessionId: SessionId;
@@ -217,6 +214,8 @@ export interface CompactSessionInput {
 export interface SetRuntimeModelInput {
   sessionId: SessionId;
   modelSelection: ModelSelection;
+  /** Keep this selection on the session and preserve workspace and user defaults. */
+  sessionOnly?: boolean;
 }
 
 export interface SetRuntimeReasoningInput {
@@ -723,11 +722,13 @@ export class RuntimeService {
       state.modelSelection = modelSelection;
       await this.normalizeModelStateForCapabilities(state);
       this.sessionModelState.set(input.sessionId, cloneSessionModelState(state));
-      this.globalModelState = cloneSessionModelState(state);
-      await this.append(input, "session.model_changed", {
+      if (!input.sessionOnly) this.globalModelState = cloneSessionModelState(state);
+      const change = {
         sessionId: input.sessionId,
         modelSelection,
-      });
+        ...(input.sessionOnly ? { sessionOnly: true } : {}),
+      };
+      await this.append(input, "session.model_changed", change);
       if (state.reasoningLevel !== undefined && state.reasoningLevel !== previousReasoningLevel) {
         await this.append(input, "session.reasoning_changed", {
           sessionId: input.sessionId,
@@ -735,7 +736,7 @@ export class RuntimeService {
         });
       }
       await this.options.onModelChanged?.({
-        sessionId: input.sessionId,
+        ...change,
         modelSelection: cloneModelSelection(modelSelection),
       });
       return this.buildModelConfig(input.sessionId, state);
@@ -1818,7 +1819,7 @@ export class RuntimeService {
       limit: 10_000,
     });
     for (const event of modelEvents) {
-      if (event.type === "session.model_changed" && isModelSelectionPayload(event.payload)) {
+      if (event.type === "session.model_changed" && isModelSelectionPayload(event.payload) && !event.payload.sessionOnly) {
         const selection = normalizeModelSelection(event.payload.modelSelection);
         if (!isRetiredModel(selection.provider, selection.model)) state.modelSelection = selection;
       }
@@ -2725,8 +2726,10 @@ function isServiceTier(value: unknown): value is ServiceTier {
   return typeof value === "string" && (SERVICE_TIERS as readonly string[]).includes(value);
 }
 
-function isModelSelectionPayload(payload: unknown): payload is { modelSelection: ModelSelection } {
-  return isRecord(payload) && isRecord(payload.modelSelection) && typeof payload.modelSelection.provider === "string" && typeof payload.modelSelection.model === "string";
+function isModelSelectionPayload(payload: unknown): payload is { modelSelection: ModelSelection; sessionOnly?: boolean } {
+  return isRecord(payload) && isRecord(payload.modelSelection)
+    && typeof payload.modelSelection.provider === "string" && typeof payload.modelSelection.model === "string"
+    && (payload.sessionOnly === undefined || typeof payload.sessionOnly === "boolean");
 }
 
 function isReasoningPayload(payload: unknown): payload is { reasoningLevel: ReasoningLevel } {
