@@ -30,7 +30,14 @@ describe("local macOS package security", () => {
     const sidecarStep = source.slice(sidecarSign, outerSign);
     expect(sidecarStep).toContain('"--options",\n      "runtime"');
     expect(sidecarStep).toContain("sidecar");
-    expect(sidecarStep).not.toContain("--entitlements");
+    // JavaScriptCore's JIT and bun:ffi trampolines need exactly these; without them the sidecar traps.
+    expect(sidecarStep).toContain('"--entitlements",\n      resolve(packageRoot, "sidecar.entitlements.plist")');
+    const entitlements = await readFile(resolve(packageRoot, "sidecar.entitlements.plist"), "utf8");
+    expect([...entitlements.matchAll(/<key>([^<]+)<\/key>\s*<true\/>/gu)].map((match) => match[1]).sort()).toEqual([
+      "com.apple.security.cs.allow-jit",
+      "com.apple.security.cs.allow-unsigned-executable-memory",
+    ]);
+    expect(entitlements.match(/<key>/gu)).toHaveLength(2);
 
     const outerStep = source.slice(outerSign, deepVerify);
     expect(outerStep).toContain(
@@ -50,7 +57,11 @@ describe("local macOS package security", () => {
     const rendererNeedles = source.slice(rendererNeedlesStart, hostNeedlesStart);
     expect(source).toContain("assertCodesigned(application, packagedSidecar)");
     expect(source).toContain("ELECTRON_HARDENED_RUNTIME_ENTITLEMENTS");
-    expect(source).toContain('assertHardenedAdHocSignature(sidecar, "Bun sidecar", [])');
+    expect(source).toContain('assertHardenedAdHocSignature(sidecar, "Bun sidecar", SIDECAR_HARDENED_RUNTIME_ENTITLEMENTS)');
+    expect(source).toContain(`const SIDECAR_HARDENED_RUNTIME_ENTITLEMENTS = [
+  "com.apple.security.cs.allow-jit",
+  "com.apple.security.cs.allow-unsigned-executable-memory",
+] as const;`);
     expect(source).toContain('["/bin/ps", "-Eww", "-p", String(candidate.pid), "-o", "command="]');
     expect(source).toContain('redactFailureOutput ? " (captured output redacted)"');
     expect(source).toContain('{ label: "desktop token environment variable", value: "CHILI_DESKTOP_TOKEN=" }');
