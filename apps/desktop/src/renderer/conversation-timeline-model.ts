@@ -48,7 +48,7 @@ export function historyToolTitle(name: string): string {
 }
 
 export function historyToolStatus(status: string): string {
-  return ({ pending: "准备中", validating: "检查中", running: "执行中", waiting_for_approval: "等待审查", completed: "已完成", failed: "未成功", cancelled: "已停止", rejected: "已拒绝" } as Record<string, string>)[status] ?? status;
+  return ({ pending: "准备中", validating: "检查中", running: "执行中", waiting_for_approval: "等待审查", completed: "已完成", failed: "未成功", cancelled: "已停止", rejected: "已拒绝", interrupted: "已中断" } as Record<string, string>)[status] ?? status;
 }
 
 export type ProcessState = "running" | "completed" | "warning" | "stopped";
@@ -66,6 +66,8 @@ export function processOverview(parts: readonly HistoryPart[], active: boolean):
   }
   if (!steps) return { state: "completed", steps, label: parts.some((part) => part.type === "compaction") ? "整理上下文" : "思考过程" };
   if (tools.at(-1)?.status === "cancelled") return { state: "stopped", steps, label: `已停止 · ${steps} 步` };
+  // A restart cut the work off; it neither completed nor failed on its own.
+  if (tools.some((part) => part.status === "interrupted")) return { state: "stopped", steps, label: `已中断 · ${steps} 步` };
   const failed = tools.filter((part) => part.status === "failed" || part.status === "rejected");
   if (failed.length) {
     const failure = failed.findLast((part) => part.errorSummary)?.errorSummary;
@@ -95,8 +97,22 @@ export function partTool(part: HistoryPart): HistoryTool {
     ...(visibleToolSubject(part.subject) ? { subject: visibleToolSubject(part.subject)! } : {}), ...(part.errorSummary ? { errorSummary: part.errorSummary } : {}) };
 }
 
+const INTERRUPTED = "Chili 的后台进程中途重启，这次处理被中断了。点「继续处理」可以接着做。";
+const TOO_LONG = "内容超出了模型能处理的长度。";
+const FAILURE_REASONS: Record<string, string> = {
+  input_execution_interrupted: INTERRUPTED, session_reopened: INTERRUPTED, operation_interrupted: INTERRUPTED,
+  max_turns: "已达到单次处理的步数上限。", tool_call_limit: "工具调用次数达到上限。", repeated_tool_call: "模型反复调用同一个工具，已自动停下。",
+  fixed_input_exceeds_window: TOO_LONG, current_message_too_large: TOO_LONG, message_or_tool_result_budget: TOO_LONG,
+  tool_schema_budget: TOO_LONG, source_fragment_budget: TOO_LONG, event_transport_limit: "单次输出太大，已停下。",
+};
+
+/** Runtime reason codes read as plain language; provider messages pass through unchanged. */
+export function failureReasonText(reason: string): string {
+  return FAILURE_REASONS[reason] ?? reason;
+}
+
 export function conversationStatusNote(events: readonly ChiliEvent[], sessionId: string | undefined, status: string | undefined, reason?: string): string | undefined {
-  if (status === "failed") return reason ? `处理未完成：${reason}` : "处理未完成，可以继续发送消息。";
+  if (status === "failed") return reason ? `处理未完成：${failureReasonText(reason)}` : "处理未完成，可以继续发送消息。";
   if (status !== "running") return undefined;
   const compact = events.findLast((event) => event.sessionId === sessionId && ["turn.compaction_started", "turn.compaction_completed", "turn.compaction_failed"].includes(event.type));
   const turn = events.findLast((event) => event.sessionId === sessionId && event.type === "turn.started");

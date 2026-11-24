@@ -2,6 +2,7 @@ import type { Database } from "bun:sqlite";
 import { agentInputSender, modernizeFailureCheckpointText } from "@chili/protocol";
 import type { ConversationPage, HistoryMessage, HistoryContent, HistoryToolPage, HistoryPart, MessageRole } from "@chili/protocol";
 import type { StoredContentCodec } from "./content-store.js";
+import { INTERRUPTED_TOOL_ERROR } from "./session-inputs.js";
 
 export interface ConversationQuery { sessionId: string; beforeMessageId?: string; limit?: number; }
 export interface HistoryMessageQuery { sessionId: string; messageId: string; partOffset?: number; }
@@ -65,8 +66,8 @@ export class ConversationHistoryReader {
     const rows = this.db.query<{ id: string; tool_name: string; status: string; started_at: number; updated_at: number; display_subject: string | null; display_error: string | null }, [string, string, number]>(
       "select id, tool_name, status, started_at, updated_at, display_subject, display_error from tool_calls where session_id = ? and parent_call_id = ? and rowid > ? order by rowid limit 51")
       .all(query.sessionId, query.parentCallId, cursor);
-    const tools = rows.slice(0, 50).map((row) => ({ id: row.id, name: row.tool_name, status: row.status, startedAt: row.started_at, updatedAt: row.updated_at,
-      ...(row.display_subject ? { subject: row.display_subject } : {}), ...(row.display_error ? { errorSummary: row.display_error } : {}) }));
+    const tools = rows.slice(0, 50).map((row) => ({ id: row.id, name: row.tool_name, startedAt: row.started_at, updatedAt: row.updated_at,
+      ...displayToolOutcome(row.status, row.display_error), ...(row.display_subject ? { subject: row.display_subject } : {}) }));
     return { sessionId: query.sessionId, parentCallId: query.parentCallId, tools,
       ...(rows.length > 50 ? { nextAfterToolId: tools.at(-1)!.id } : {}) };
   }
@@ -150,8 +151,9 @@ export class ConversationHistoryReader {
         }
         remaining -= Buffer.byteLength(delivery);
         return { id: part.id, type: part.type, text: delivery, hasMore: true, callId,
-          toolName: tool?.tool_name ?? String(stored.toolName ?? "tool"), status: tool?.status ?? String(stored.status ?? "completed"),
-          ...(tool?.display_subject ? { subject: tool.display_subject } : {}), ...(tool?.display_error ? { errorSummary: tool.display_error } : {}) };
+          toolName: tool?.tool_name ?? String(stored.toolName ?? "tool"),
+          ...displayToolOutcome(tool?.status ?? String(stored.status ?? "completed"), tool?.display_error ?? null),
+          ...(tool?.display_subject ? { subject: tool.display_subject } : {}) };
       }
       const chunk = this.partChunk(row.session_id, part, 0, remaining);
       remaining -= Buffer.byteLength(chunk.text);
@@ -184,4 +186,13 @@ export class ConversationHistoryReader {
       ...(row.turn_id ? { turnId: row.turn_id } : {}), parts,
       ...(rows.length > 32 ? { nextPartOffset: offset + 32 } : {}) };
   }
+}
+
+/**
+ * A tool cut off by a runtime restart reads as interrupted, not as a failure; its error is a
+ * note to the model, not a summary for the person.
+ */
+function displayToolOutcome(status: string, displayError: string | null): { status: string; errorSummary?: string } {
+  if (status === "failed" && displayError === INTERRUPTED_TOOL_ERROR.slice(0, 320)) return { status: "interrupted" };
+  return { status, ...(displayError ? { errorSummary: displayError } : {}) };
 }

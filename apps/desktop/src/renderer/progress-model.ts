@@ -223,7 +223,7 @@ export function agentChips(agents: readonly RuntimeAgentRecord[]): AgentChip[] {
     const state = agent.progress?.state ?? (agent.state === "idle" ? "waiting" : agent.state);
     const [label, tone]: [string, AgentChip["tone"]] = state === "failed" ? ["未完成", "warning"] : state === "completed" ? ["已完成", "done"]
       : state === "attention" ? ["需回应", "warning"] : state === "running" || state === "queued" ? ["进行中", "running"]
-      : state === "paused" || state === "stopped" ? ["已停止", "idle"] : ["待安排", "idle"];
+      : state === "paused" ? ["已暂停", "idle"] : state === "stopped" ? ["已停止", "idle"] : ["待安排", "idle"];
     return { id: agent.agentId, name: agent.name.trim() || agent.path.split("/").at(-1) || agent.agentId, label, tone,
       ...(agent.createdAt !== undefined ? { createdAt: agent.createdAt } : {}) };
   });

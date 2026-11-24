@@ -308,7 +308,7 @@ function stepTone(status: string): "done" | "running" | "review" | "failed" | "s
   if (status === "completed") return "done";
   if (status === "waiting_for_approval") return "review";
   if (status === "failed" || status === "rejected") return "failed";
-  if (status === "cancelled") return "stopped";
+  if (status === "cancelled" || status === "interrupted") return "stopped";
   return "running";
 }
 

@@ -14,3 +14,8 @@ test("delegated agents are listed by name with a readable state", () => {
   expect(agentChipSummary(agentChips(agents))).toBe("子任务 · 1 进行中 · 1 已完成");
   expect(agentChipSummary([])).toBeUndefined();
 });
+
+test("paused agents read as paused, matching the progress panel", () => {
+  const paused: RuntimeAgentRecord = { agentId: "agent_p", name: "cc-kernel", path: "/root/cc-kernel", state: "paused", progress: { state: "paused" } };
+  expect(agentChips([paused])[0]).toMatchObject({ label: "已暂停", tone: "idle" });
+});

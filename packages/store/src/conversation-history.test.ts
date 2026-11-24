@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import type { RuntimeEvent, SessionId } from "@chili/protocol";
 import { SqliteEventStore } from "./sqlite-event-store.js";
 import { ObservableEventStore } from "./observable-event-store.js";
+import { INTERRUPTED_TOOL_ERROR } from "./session-inputs.js";
 
 const sid = "history" as SessionId;
 const event = (id: string, type: string, payload: unknown, sessionId = sid): RuntimeEvent => ({ id, type, payload, time: 1, sessionId }) as RuntimeEvent;
@@ -162,4 +163,19 @@ test("compaction stays within its original task and all summary content is proce
   expect(page.messages.map((m) => m.workStartedAt)).toEqual([original.createdAt, original.createdAt]);
   expect(page.messages[0]?.parts.every((part) => part.process)).toBe(true);
   expect(page.messages[1]?.parts[0]?.process).toBeUndefined();
+}));
+
+test("a tool cut off by a restart reads as interrupted, without the note meant for the model", async () => fixture(async (store) => {
+  await store.append(event("work", "message.created", { messageId: "work", role: "assistant" }));
+  for (const [callId, error] of [["cut", INTERRUPTED_TOOL_ERROR], ["broken", "Code mode script: TypeError"]] as const) {
+    await store.append(event(`${callId}_part`, "message.part_added", { messageId: "work",
+      part: { id: `${callId}_part`, messageId: "work", sessionId: sid, type: "tool_call", callId, toolName: "code_mode", input: {}, status: "running" } }));
+    await store.append(event(`${callId}_start`, "tool.call_started", { callId, turnId: "turn", toolName: "code_mode", input: {} }));
+    await store.append(event(`${callId}_done`, "tool.call_finished", { callId, status: "failed", synthetic: true, error }));
+  }
+  const parts = (await store.conversationPage({ sessionId: sid })).messages[0]!.parts;
+  expect(parts.map(({ status, errorSummary }) => ({ status, errorSummary }))).toEqual([
+    { status: "interrupted", errorSummary: undefined },
+    { status: "failed", errorSummary: "Code mode script: TypeError" },
+  ]);
 }));

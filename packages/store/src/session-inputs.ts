@@ -308,7 +308,7 @@ export class SessionInputRepository {
             const tools = this.db.query<{ id: string }, [string]>("select id from tool_calls where session_id = ? and status in ('pending', 'running', 'waiting_for_approval')").all(sessionId);
             for (const tool of tools) events.push({ id: crypto.randomUUID(), type: "tool.call_finished", sessionId, time: time as TimestampMs, payload: {
               callId: tool.id as import("@chili/protocol").ToolCallId, status: "failed", synthetic: true,
-              error: "Execution interrupted; the external outcome is unknown. Inspect current state before retrying this operation.",
+              error: INTERRUPTED_TOOL_ERROR,
             } });
             const approvals = this.db.query<{ id: string }, [string]>("select id from approvals where session_id = ? and status = 'pending'").all(sessionId);
             for (const approval of approvals) events.push({ id: crypto.randomUUID(), type: "approval.resolved", sessionId, time: time as TimestampMs, payload: {
@@ -356,6 +356,9 @@ export class SessionInputRepository {
       .run(time, sessionId, inputId);
   }
 }
+
+/** Recorded on tool calls whose execution a runtime restart interrupted; the model reads it as the tool result. */
+export const INTERRUPTED_TOOL_ERROR = "Execution interrupted; the external outcome is unknown. Inspect current state before retrying this operation.";
 
 function publicInput(row: InputRow): RuntimeSessionInput {
   const senderAgentPath = agentInputSender(row.source, row.text);

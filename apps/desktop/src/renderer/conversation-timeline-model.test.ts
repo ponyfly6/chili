@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import type { HistoryMessage } from "@chili/protocol";
 import type { HistoryPart } from "@chili/protocol";
-import { agentsByTask, codeModeHeadline, mergeHistoryParts, conversationTasks, formatElapsed, formatStepDuration, historyToolStatus, historyToolTitle, isProcessPart, outputTail, processEntries, processOverview } from "./conversation-timeline-model.js";
+import { agentsByTask, codeModeHeadline, conversationStatusNote, failureReasonText, mergeHistoryParts, conversationTasks, formatElapsed, formatStepDuration, historyToolStatus, historyToolTitle, isProcessPart, outputTail, processEntries, processOverview } from "./conversation-timeline-model.js";
 
 const message = (id: string, workId: string, role: HistoryMessage["role"] = "assistant"): HistoryMessage => ({ id, workId, sessionId: "s", role, createdAt: 1, parts: [{ id: `${id}_text`, type: "text", text: id, hasMore: false }] });
 test("loading an earlier page extends the same task without reordering supplements or requiring the whole task", () => {
@@ -87,4 +87,12 @@ test("each round shows only the agents it started, so later questions do not inh
   // The loaded page starts after the agents were created, but the task itself began earlier.
   const midTask = conversationTasks([{ ...message("reply", "first"), createdAt: 4_000, workStartedAt: 1_000 }, at("second", 5_000)]);
   expect(agentsByTask(agents, midTask).map((group) => group.map((agent) => agent.id))).toEqual([["early"], ["late", "legacy"]]);
+});
+
+test("a restart reads as an interruption in plain language, never as completed work or a raw code", () => {
+  expect(processOverview([tool("a", "completed"), tool("b", "interrupted")], false)).toEqual({ state: "stopped", steps: 2, label: "已中断 · 2 步" });
+  expect(historyToolStatus("interrupted")).toBe("已中断");
+  expect(conversationStatusNote([], "s", "failed", "input_execution_interrupted")).toBe(`处理未完成：${failureReasonText("input_execution_interrupted")}`);
+  expect(failureReasonText("input_execution_interrupted")).toContain("继续处理");
+  expect(failureReasonText("Provider returned 529")).toBe("Provider returned 529");
 });

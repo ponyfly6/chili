@@ -27,7 +27,7 @@ import { ChangeSummaryCard } from "./ChangeSummaryCard.js";
 import { discoverDesktopResults } from "./result-model.js";
 import { TimelineViewport } from "./TimelineViewport.js";
 import { ConversationTimeline, ReasoningDisclosure, type LiveToolState } from "./ConversationTimeline.js";
-import { conversationStatusNote } from "./conversation-timeline-model.js";
+import { conversationStatusNote, failureReasonText } from "./conversation-timeline-model.js";
 import { HistoryNavigation, type HistoryNavigationState } from "./history-navigation.js";
 import { sessionDescendantAgents } from "./agent-details-model.js";
 import { formatWorkDuration, workCurrentDetail, workHeadline, workStages, workToolStatus, workToolSubject, workToolTitle, type WorkStage } from "./work-presentation.js";
@@ -2113,7 +2113,7 @@ function WorkSummary({ item, expandWork }: { item: DesktopWorkItem; expandWork: 
         <span className="work-headline" aria-live="polite">{workHeadline(item)}</span>
         <span className="work-metrics">{item.toolCount > 0 ? `${item.toolCount} 次操作 · ` : ""}{formatWorkDuration(elapsed)}</span>
         {detail ? <span className="work-current-detail" title={detail}>{detail}</span> : null}
-        {item.statusReason && item.status === "failed" ? <span className="work-terminal-detail" title={item.statusReason}>{item.statusReason}</span> : null}
+        {item.statusReason && item.status === "failed" ? <span className="work-terminal-detail" title={failureReasonText(item.statusReason)}>{failureReasonText(item.statusReason)}</span> : null}
       </summary>
       <div className="work-details">
         {open || hasOpened ? stages.map((stage) => <WorkStageDetail key={stage.id} stage={stage} />) : null}
