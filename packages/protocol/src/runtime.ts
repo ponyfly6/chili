@@ -351,7 +351,16 @@ export interface ModelUsage {
   raw?: unknown;
 }
 
+export interface ModelStepTiming {
+  requestStartedAt: number;
+  firstTokenAt?: number;
+  streamEndedAt: number;
+}
+
 export interface ModelMetadataPayload {
+  /** Present on the successful terminal stream observation. */
+  timing?: ModelStepTiming;
+  contextBreakdown?: NonNullable<import("./session-usage.js").SessionUsageStats["context"]>["breakdown"];
   turnId: TurnId;
   provider?: string;
   model?: string;

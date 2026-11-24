@@ -28,6 +28,7 @@ export function createElectronTransport(api: ChiliDesktopApi, projectId?: string
     return invoke(request);
   };
   return {
+    sessionStats: (input) => invokeAfterWorkspaceSelection({ type: "session.stats", ...input }),
     conversationPage: (input) => invokeAfterWorkspaceSelection({ type: "conversation.page", ...input }),
     historyMessage: (input) => invokeAfterWorkspaceSelection({ type: "conversation.message", ...input }),
     historyContent: (input) => invokeAfterWorkspaceSelection({ type: "conversation.content", ...input }),

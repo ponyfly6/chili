@@ -372,9 +372,9 @@ export function createRuntimeHttpHandler(options: RuntimeHttpHandlerOptions): (r
         return json((await options.store.messages(route.sessionId)).map(compactRuntimeMessage));
       }
 
-      if (route.name === "conversationHistory") {
+      if (route.name === "conversationHistory" || route.name === "sessionStats") {
         await options.service.assertSessionReadAllowed(route.sessionId);
-        rejectUnknownQueryParameters(url, ["targetSessionId", "beforeMessageId", "limit", "messageId", "partOffset", "kind", "id", "field", "offset", "parentCallId", "afterToolId"]);
+        rejectUnknownQueryParameters(url, route.name === "sessionStats" ? ["targetSessionId"] : ["targetSessionId", "beforeMessageId", "limit", "messageId", "partOffset", "kind", "id", "field", "offset", "parentCallId", "afterToolId"]);
         const id = (name: string) => url.searchParams.has(name) ? parseRuntimeIdentifier(url.searchParams.get(name), name) : undefined;
         const integer = (name: string, fallback: number, max: number) => {
           const raw = url.searchParams.get(name);
@@ -395,6 +395,10 @@ export function createRuntimeHttpHandler(options: RuntimeHttpHandlerOptions): (r
           target = target.agent?.parentSessionId ? await readSession(target.agent.parentSessionId) : undefined;
         }
         if (!target || target.id !== route.sessionId) return jsonError(403, "History is outside this conversation");
+        if (route.name === "sessionStats") {
+          if (!options.store.sessionStats) return jsonError(501, "Session stats are unavailable");
+          return json(await options.store.sessionStats({ sessionId }));
+        }
         if (!options.store.conversationPage || !options.store.historyMessage || !options.store.historyContent || !options.store.historyTools) return jsonError(501, "Message history is unavailable");
         const kind = url.searchParams.get("kind");
         if (kind) {
@@ -895,6 +899,7 @@ type Route =
   | { name: "createSession" }
   | { name: "openSession"; sessionId: SessionId }
   | { name: "messages"; sessionId: SessionId }
+  | { name: "sessionStats"; sessionId: SessionId }
   | { name: "conversationHistory"; sessionId: SessionId }
   | { name: "sessionEvents"; sessionId: SessionId }
   | { name: "eventSnapshot" }
@@ -1120,6 +1125,7 @@ function routeRequest(method: string, pathname: string): Route {
   const sessionId = requestSessionId(decodeURIComponent(sessionRoute[1] ?? ""));
   const action = sessionRoute[2];
   if (method === "GET" && action === "messages") return { name: "messages", sessionId };
+  if (method === "GET" && action === "stats") return { name: "sessionStats", sessionId };
   if (method === "GET" && action === "history") return { name: "conversationHistory", sessionId };
   if (method === "GET" && action === "events") return { name: "sessionEvents", sessionId };
   if ((method === "POST" || method === "PATCH") && action === "rename") return { name: "renameSession", sessionId };

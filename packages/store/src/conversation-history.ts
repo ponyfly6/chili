@@ -166,8 +166,20 @@ export class ConversationHistoryReader {
     });
     // A page may start in the middle of a task. Find only its nearest user
     // anchor using the message index; never load preceding conversation bodies.
-    const anchor = this.db.query<{ work_id: string; work_started_at: number }, [string, number, number, string]>(`select coalesce(i.parent_input_id, i.input_id, m.id) as work_id,
-      coalesce(parent.accepted_at, i.accepted_at, m.created_at) as work_started_at
+    const anchor = this.db.query<{ work_id: string; work_started_at: number; work_ended_at: number | null }, [string, number, number, string]>(`select coalesce(i.parent_input_id, i.input_id, m.id) as work_id,
+      coalesce(parent.accepted_at, i.accepted_at, m.created_at) as work_started_at,
+      case when coalesce(parent.state, i.state) = 'settled' then coalesce(parent.updated_at, i.updated_at)
+        when i.input_id is null then (
+          select e.time from events e where e.session_id = m.session_id and e.type = 'session.status_changed'
+            and e.seq > m.created_event_seq and json_extract(e.payload_json, '$.status') in ('idle', 'cancelled', 'failed')
+            and e.seq < coalesce((select min(n.created_event_seq) from messages n where n.session_id = m.session_id
+              and n.role = 'user' and n.created_event_seq > m.created_event_seq and not exists
+              (select 1 from message_parts p where p.message_id = n.id and p.type = 'compaction')), 9223372036854775807)
+            and exists (select 1 from messages step where step.turn_id = json_extract(e.payload_json, '$.turnId')
+              and step.session_id = m.session_id and step.created_event_seq between m.created_event_seq and e.seq
+              and (step.role = 'assistant' or step.id = m.id))
+          order by e.seq limit 1)
+        end as work_ended_at
       from messages m left join session_inputs i on i.session_id = m.session_id and i.message_id = m.id
       left join session_inputs parent on parent.session_id = m.session_id and parent.input_id = i.parent_input_id
       where m.session_id = ? and m.role = 'user' and not exists (select 1 from message_parts p where p.message_id = m.id and p.type = 'compaction') and (m.created_event_seq, m.created_at, m.id) <= (?, ?, ?) order by m.created_event_seq desc, m.created_at desc, m.id desc limit 1`)
@@ -181,6 +193,7 @@ export class ConversationHistoryReader {
     const partCount = this.db.query<{ count: number }, [string]>("select count(*) as count from message_parts where message_id = ?").get(row.id)!.count;
     return { id: row.id, partCount, sessionId: row.session_id, role: row.role, createdAt: row.created_at,
       ...(workId ? { workId } : {}), ...(workStartedAt !== undefined ? { workStartedAt } : {}), ...(receipt ? { inputId: receipt.input_id, submissionId: receipt.submission_id } : {}),
+      ...(anchor?.work_ended_at != null ? { workEndedAt: anchor.work_ended_at } : {}),
       ...(receipt?.read_at != null ? { readAt: receipt.read_at } : {}),
       ...(senderAgentPath ? { senderAgentPath } : {}),
       ...(row.turn_id ? { turnId: row.turn_id } : {}), parts,

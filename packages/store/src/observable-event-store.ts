@@ -43,6 +43,7 @@ export class ObservableEventStore
   readonly canRecoverSession?: NonNullable<EventStore["canRecoverSession"]>;
   readonly sessionInputForMessage?: NonNullable<EventStore["sessionInputForMessage"]>;
   readonly deleteSession?: NonNullable<EventStore["deleteSession"]>;
+  readonly sessionStats?: NonNullable<EventStore["sessionStats"]>;
   readonly conversationPage?: NonNullable<EventStore["conversationPage"]>;
   readonly historyMessage?: NonNullable<EventStore["historyMessage"]>;
   readonly historyContent?: NonNullable<EventStore["historyContent"]>;
@@ -52,6 +53,7 @@ export class ObservableEventStore
     private readonly inner: EventStore,
     private readonly options: ObservableEventStoreOptions = {},
   ) {
+    if (inner.sessionStats) this.sessionStats = (query) => inner.sessionStats!(query);
     if (inner.conversationPage) this.conversationPage = async (query) => {
       const page = await inner.conversationPage!(query);
       for (const message of page.messages) {

@@ -71,6 +71,11 @@ test("message provenance comes from durable input source and survives settlement
   const reopened = new SqliteEventStore(path);
   const wrapped = new ObservableEventStore(new ObservableEventStore(reopened));
   try {
+    expect((await wrapped.sessionStats!({ sessionId })).steps).toBe(0);
+    await store.append({ type: "turn.model_metadata", id: "agent_step", sessionId, time: 42 as TimestampMs,
+      payload: { turnId: claimed.turnId!, timing: { requestStartedAt: 40, streamEndedAt: 42 } } });
+    // Work the agent sent still consumes a model step in the receiving session.
+    expect(await wrapped.sessionStats!({ sessionId })).toMatchObject({ turns: 0, steps: 1, modelTimeMs: 2 });
     expect(wrapped.sessionInputForMessage?.(sessionId, messageId)).toMatchObject({ inputId, state: "settled", source: "agent:worker", payload, identity });
     expect(wrapped.sessionInputForMessage?.("other_session" as SessionId, messageId)).toBeUndefined();
     expect(wrapped.sessionInputForMessage?.(sessionId, "unknown_message" as MessageId)).toBeUndefined();
@@ -335,9 +340,12 @@ test("unread joined supplements recover with their original execution and revoke
     reopened.mutateSessionInputs({ kind: "read", sessionId, claimId: "next" });
     expect(reopened.sessionInput(sessionId, "local")?.readAt).toBeNumber();
     expect((await reopened.messages(sessionId)).filter((m) => m.id === extra.messageId)).toHaveLength(1);
+    const beforeSettlement = await reopened.conversationPage({ sessionId });
+    expect(beforeSettlement.messages.every((message) => message.workEndedAt === undefined)).toBe(true);
+    const settlement = reopened.mutateSessionInputs({ kind: "settle", sessionId, inputId: next.inputId, claimId: "next", outcome: "completed" }).input!;
     // A joined supplement belongs to, and dates from, the task it joined.
     const page = await reopened.conversationPage!({ sessionId });
-    expect(page.messages.find((m) => m.id === extra.messageId)).toMatchObject({ workId: original.inputId, workStartedAt: original.acceptedAt });
+    expect(page.messages.find((m) => m.id === extra.messageId)).toMatchObject({ workId: original.inputId, workStartedAt: original.acceptedAt, workEndedAt: settlement.updatedAt });
   } finally { reopened.close(); }
 });
 

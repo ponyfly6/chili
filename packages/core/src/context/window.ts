@@ -64,6 +64,7 @@ export interface ContextUsage {
   omittedMessages: number;
   contextTokens?: number;
   fixedInputTokens?: number;
+  toolSchemaTokens?: number;
   budgetTokens?: number;
   outputReserveTokens?: number;
   framingSafetyTokens?: number;
@@ -389,6 +390,7 @@ export class ContextWindowBuilder {
     };
     if (input.contextTokens !== undefined) usage.contextTokens = input.contextTokens;
     if (input.surfaceBudget) {
+      usage.toolSchemaTokens = input.surfaceBudget.toolSchemaTokens;
       usage.fixedInputTokens = input.surfaceBudget.fixedInputTokens;
       usage.budgetTokens = input.surfaceBudget.historyBudgetTokens;
       usage.outputReserveTokens = input.surfaceBudget.outputReserveTokens;
@@ -1027,6 +1029,7 @@ export function estimateMessagesTokens(messages: readonly Message[]): number {
 interface ResolvedSurfaceBudget {
   contextWindowTokens: number;
   fixedInputTokens: number;
+  toolSchemaTokens: number;
   outputReserveTokens: number;
   framingSafetyTokens: number;
   historyBudgetTokens: number;
@@ -1107,14 +1110,16 @@ function resolveSurfaceBudget(
     contextWindowTokens,
     positiveInteger(surface.requestMaxOutputTokens) ?? 0,
   );
+  const toolSchemaTokens = estimateToolsTokens(surface.tools ?? []);
   const fixedInputTokens = estimateStringsTokens([
     ...(surface.system ?? []),
     ...(surface.developer ?? []),
     ...(surface.contextualUser ?? []),
-  ]) + estimateToolsTokens(surface.tools ?? []);
+  ]) + toolSchemaTokens;
   return {
     contextWindowTokens,
     fixedInputTokens,
+    toolSchemaTokens,
     outputReserveTokens,
     framingSafetyTokens,
     historyBudgetTokens: Math.max(

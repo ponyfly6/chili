@@ -27,6 +27,8 @@ export interface HistoryMessage {
   workId?: string;
   /** When the task this message belongs to was accepted, even if its first message is on an earlier page. */
   workStartedAt?: number;
+  /** Settlement time of the same task, available after it finishes. */
+  workEndedAt?: number;
   inputId?: string;
   submissionId?: string;
   readAt?: number;
@@ -83,6 +85,7 @@ export function parseHistoryMessage(value: unknown): HistoryMessage {
   if (message.turnId !== undefined) string(message.turnId);
   if (message.workId !== undefined) string(message.workId);
   if (message.workStartedAt !== undefined) number(message.workStartedAt);
+  if (message.workEndedAt !== undefined) number(message.workEndedAt);
   if (message.inputId !== undefined) string(message.inputId);
   if (message.submissionId !== undefined) string(message.submissionId);
   if (message.readAt !== undefined) number(message.readAt);

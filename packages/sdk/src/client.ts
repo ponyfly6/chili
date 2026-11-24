@@ -1,5 +1,5 @@
 import { parseRuntimeAgentProgress } from "@chili/protocol";
-import { parseConversationPage, parseHistoryMessage, parseHistoryContent, parseHistoryToolPage,
+import { parseSessionUsageStats, type SessionUsageStats, parseConversationPage, parseHistoryMessage, parseHistoryContent, parseHistoryToolPage,
   type ConversationPage, type HistoryMessage, type HistoryContent, type HistoryToolPage } from "@chili/protocol";
 import type {
   ChiliEvent,
@@ -86,6 +86,7 @@ import type { RuntimeAgentRecord, RuntimeAgentSubmission, RuntimeAgentWaitResult
 export type { RuntimeAgentRecord, RuntimeAgentSubmission, RuntimeAgentWaitResult } from "@chili/protocol";
 
 export interface RuntimeClient {
+  sessionStats?(input: SessionStatsRequest): Promise<SessionUsageStats>;
   conversationPage?(input: ConversationPageRequest): Promise<ConversationPage>;
   historyMessage?(input: HistoryMessageRequest): Promise<HistoryMessage>;
   historyContent?(input: HistoryContentRequest): Promise<HistoryContent>;
@@ -332,6 +333,7 @@ export interface SessionEventsRequest {
   signal?: AbortSignal;
 }
 
+export type SessionStatsRequest = Pick<ConversationPageRequest, "sessionId" | "targetSessionId" | "signal">;
 export interface ConversationPageRequest { sessionId: SessionId; targetSessionId?: string; beforeMessageId?: string; limit?: number; signal?: AbortSignal; }
 export interface HistoryMessageRequest { sessionId: SessionId; targetSessionId?: string; messageId: string; partOffset?: number; signal?: AbortSignal; }
 export interface HistoryContentRequest { sessionId: SessionId; targetSessionId?: string; kind: "part" | "tool"; id: string; field: HistoryContent["field"]; offset?: number; signal?: AbortSignal; }
@@ -759,6 +761,7 @@ export class HttpRuntimeClient implements RuntimeClient {
     return this.get(`sessions/${encodeURIComponent(sessionId)}/messages`, signal, parseRuntimeMessageArray);
   }
 
+  sessionStats(input: SessionStatsRequest): Promise<SessionUsageStats> { return this.get(historyPath(input, "stats"), input.signal, parseSessionUsageStats); }
   conversationPage(input: ConversationPageRequest): Promise<ConversationPage> { return this.get(historyPath(input), input.signal, parseConversationPage); }
   historyMessage(input: HistoryMessageRequest): Promise<HistoryMessage> { return this.get(historyPath(input), input.signal, parseHistoryMessage); }
   historyContent(input: HistoryContentRequest): Promise<HistoryContent> { return this.get(historyPath(input), input.signal, parseHistoryContent); }
@@ -1089,12 +1092,12 @@ function sessionScopedRequestPath(path: string, sessionId: SessionId | undefined
   return `${path}?sessionId=${encodeURIComponent(commandCatalogSessionId(sessionId))}`;
 }
 
-function historyPath(input: ConversationPageRequest | HistoryMessageRequest | HistoryContentRequest | HistoryToolsRequest): string {
+function historyPath(input: ConversationPageRequest | HistoryMessageRequest | HistoryContentRequest | HistoryToolsRequest, action: "history" | "stats" = "history"): string {
   const params = new URLSearchParams();
   for (const [key, value] of Object.entries(input)) {
     if (key !== "sessionId" && key !== "signal" && value !== undefined) params.set(key, String(value));
   }
-  return `sessions/${encodeURIComponent(input.sessionId)}/history?${params}`;
+  return `sessions/${encodeURIComponent(input.sessionId)}/${action}?${params}`;
 }
 
 type ParsedSseFrame =

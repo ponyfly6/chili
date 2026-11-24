@@ -9,4 +9,5 @@ export * from "./types.js";
 export * from "./runtime-snapshot.js";
 export * from "./conversation-history.js";
 export * from "./session-inputs.js";
+export { aggregateSessionUsage } from "./session-usage.js";
 export * from "./host-owner.js";

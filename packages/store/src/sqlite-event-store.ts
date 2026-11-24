@@ -1,5 +1,6 @@
 import { readAgentProgress } from "./agent-progress.js";
 import { Database } from "bun:sqlite";
+import { SessionUsageReader } from "./session-usage.js";
 import { ConversationHistoryReader, type ConversationQuery, type HistoryMessageQuery, type HistoryContentQuery, type HistoryToolsQuery } from "./conversation-history.js";
 import { hostOwnerBlockingPid } from "./host-owner.js";
 import { StoredContentCodec } from "./content-store.js";
@@ -197,6 +198,7 @@ export class SqliteEventStore
 {
   private readonly db: Database;
   private readonly content: StoredContentCodec;
+  private readonly usage: SessionUsageReader;
   private readonly ownedCreationClaims = new Map<SessionId, string>();
   private readonly ownedRunClaims = new Map<SessionId, string>();
   private readonly journalMode: string;
@@ -207,6 +209,7 @@ export class SqliteEventStore
   constructor(path = ".chili/chili.sqlite", private readonly options: SqliteEventStoreOptions = {}) {
     this.content = new StoredContentCodec(path);
     this.db = new Database(path, { create: true, strict: true });
+    this.usage = new SessionUsageReader(this.db);
     try {
       this.db.exec(`pragma busy_timeout = ${Math.max(0, Math.trunc(options.busyTimeoutMs ?? 10_000))}`);
       const sqliteVersion = this.db
@@ -985,6 +988,7 @@ export class SqliteEventStore
     });
   }
 
+  async sessionStats({ sessionId }: { sessionId: string }) { return this.usage.read(sessionId); }
   async conversationPage(query: ConversationQuery) { return new ConversationHistoryReader(this.db, this.content).page(query); }
   async historyMessage(query: HistoryMessageQuery) { return new ConversationHistoryReader(this.db, this.content).messagePage(query); }
   async historyContent(query: HistoryContentQuery) { return new ConversationHistoryReader(this.db, this.content).read(query); }

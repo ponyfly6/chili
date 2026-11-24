@@ -184,6 +184,7 @@ test("consumes rich model streams and executes tool calls after the stream finis
   const store = new MemoryEventStore();
   const registry = new InMemoryToolRegistry();
   let streamFinished = false;
+  let now = 10;
   const toolInputs: unknown[] = [];
   registry.register({
     name: "echo",
@@ -198,7 +199,9 @@ test("consumes rich model streams and executes tool calls after the stream finis
     },
   });
   const model: ModelRouter = {
+    resolveRequestLimits: async () => ({ contextWindowTokens: 64000 }),
     async *stream(): AsyncIterable<ModelStreamEvent> {
+      now = 12;
       yield {
         type: "metadata",
         provider: "test",
@@ -206,6 +209,7 @@ test("consumes rich model streams and executes tool calls after the stream finis
         responseId: "resp_1",
         contextWindowTokens: 64000,
       };
+      now = 42;
       yield { type: "reasoning_delta", text: "think" };
       yield { type: "text_delta", text: "hel" };
       yield { type: "text_delta", text: "lo" };
@@ -219,6 +223,7 @@ test("consumes rich model streams and executes tool calls after the stream finis
         partialInput: { value: "ok" },
       };
       yield { type: "tool_call_end", toolCallId: "tool_provider_1", name: "echo", input: { value: "ok" } };
+      now = 110;
       streamFinished = true;
       yield { type: "finish", reason: "tool_use" };
     },
@@ -233,7 +238,7 @@ test("consumes rich model streams and executes tool calls after the stream finis
       gate: { review: async () => ({ decision: "allow" }) },
     }),
     createId: createSequentialId(),
-    now: () => 1 as TimestampMs,
+    now: () => now as TimestampMs,
   });
 
   const result = await runtime.runTurn({
@@ -257,6 +262,15 @@ test("consumes rich model streams and executes tool calls after the stream finis
       model: "rich",
       responseId: "resp_1",
       contextWindowTokens: 64000,
+    },
+    {
+      turnId: "turn_1" as never,
+      contextWindowTokens: 64000,
+      provider: "test",
+      model: "rich",
+      responseId: "resp_1",
+      timing: { requestStartedAt: 10, firstTokenAt: 42, streamEndedAt: 110 },
+      contextBreakdown: { system: expect.any(Number), tools: expect.any(Number), messages: expect.any(Number) },
     },
   ]);
   expect(textParts(store).map((part) => part.text)).toEqual(["hello"]);

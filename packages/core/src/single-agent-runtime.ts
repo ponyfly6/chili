@@ -7,6 +7,7 @@ import type {
   MessagePart,
   TextPart,
   ReasoningPart,
+  ModelMetadataPayload,
   ModelSelection,
   ModelUsage,
   PreparedModelRequest,
@@ -732,6 +733,8 @@ export class SingleAgentRuntime implements AgentRunner {
       let providerFailure: { error: unknown } | undefined;
       let identityCallbackFailed = false;
       let latestUsage: ModelUsage | undefined;
+      const attemptMetadata: ModelMetadataPayload = { turnId };
+      if (request.budget.contextWindowTokens) attemptMetadata.contextWindowTokens = request.budget.contextWindowTokens;
       const state: AssistantStreamState = {
         textParts: new Map(),
         reasoningParts: new Map(),
@@ -758,8 +761,11 @@ export class SingleAgentRuntime implements AgentRunner {
             }
           },
         };
+        const requestStartedAt = this.now();
+        let firstTokenAt: number | undefined;
         for await (const event of observeProviderFailures(this.options.model, executionInput, (error) => { providerFailure = { error }; })) {
           if (input.signal?.aborted) throw abortError("Turn aborted");
+          if (firstTokenAt === undefined && isModelOutput(event)) firstTokenAt = Math.max(requestStartedAt, this.now());
           if (event.type === "text_delta") {
             assistantMutated = true;
             await this.appendTextDelta(input, assistantMessageId, state, event.text, event.index, event.phase);
@@ -879,31 +885,32 @@ export class SingleAgentRuntime implements AgentRunner {
           }
 
           if (event.type === "finish") {
-            if (event.usage) latestUsage = persistedModelUsage(event.usage);
-            if (event.responseId || event.usage) {
-              await this.appendModelMetadata(input, turnId, event);
+            const streamEndedAt = Math.max(firstTokenAt ?? requestStartedAt, this.now());
+            const metadata = modelMetadataPayload(turnId, event);
+            if (metadata.usage) latestUsage = { ...latestUsage, ...metadata.usage };
+            let finishReason: string;
+            try {
+              throwIfTurnAborted(input.signal);
+              finishReason = validatedFinishReason(event.reason);
+              if (state.streamingToolCalls.size > 0) {
+                const error = incompleteModelStreamError("Tool call stream ended before tool_call_end", true);
+                providerFailure = { error };
+                throw error;
+              }
+            } catch (error) {
+              if (event.responseId || event.usage) await this.append(input, "turn.model_metadata", metadata);
+              throw error;
             }
-            throwIfTurnAborted(input.signal);
-            if (typeof event.reason !== "string" || !event.reason.trim()) {
-              throw incompleteModelStreamError("Model finish event did not include a finish reason");
-            }
-            const finishReason = normalizePersistedError(event.reason).message.trim();
-            if (finishReason.toLowerCase() === "content_filter") {
-              throw incompleteModelStreamError("Model response was interrupted by content filtering; tool calls were not executed.");
-            }
-            if (isOutputLimitFinishReason(finishReason)) {
-              throw Object.assign(
-                new Error(`Model response hit output token limit (finish reason: ${finishReason}); response is incomplete and tool calls were not executed.`),
-                { name: "ModelOutputLimitError", retryable: false },
-              );
-            }
-            if (state.streamingToolCalls.size > 0) {
-              // A provider can publish a terminal event before closing its
-              // tool calls. Nothing from this attempt has executed yet.
-              const providerError = incompleteModelStreamError("Tool call stream ended before tool_call_end", true);
-              providerFailure = { error: providerError };
-              throw providerError;
-            }
+            const { fixedInputTokens, toolSchemaTokens, contextTokens } = request.budget;
+            await this.append(input, "turn.model_metadata", {
+              ...attemptMetadata,
+              ...metadata,
+              timing: { requestStartedAt, ...(firstTokenAt !== undefined ? { firstTokenAt } : {}), streamEndedAt },
+              ...(latestUsage ? { usage: latestUsage } : {}),
+              ...(fixedInputTokens !== undefined && toolSchemaTokens !== undefined && contextTokens !== undefined
+                ? { contextBreakdown: { system: fixedInputTokens - toolSchemaTokens, tools: toolSchemaTokens, messages: contextTokens } }
+                : {}),
+            });
             await this.commitPendingContent(input, assistantMessageId, state, "completed");
             const usage = addModelUsage(previousAttemptUsage, latestUsage);
             return {
@@ -914,14 +921,16 @@ export class SingleAgentRuntime implements AgentRunner {
           }
 
           if (event.type === "metadata") {
-            if (event.usage) latestUsage = persistedModelUsage(event.usage);
-            await this.appendModelMetadata(input, turnId, event);
+            const metadata = modelMetadataPayload(turnId, event);
+            if (metadata.usage) latestUsage = { ...latestUsage, ...metadata.usage };
+            Object.assign(attemptMetadata, metadata);
+            await this.append(input, "turn.model_metadata", metadata);
             continue;
           }
 
           if (event.usage) latestUsage = persistedModelUsage(event.usage);
           if (event.responseId || event.usage) {
-            await this.appendModelMetadata(input, turnId, event);
+            await this.append(input, "turn.model_metadata", modelMetadataPayload(turnId, event));
           }
           const providerError = toError(event.error);
           providerFailure = { error: providerError };
@@ -1574,36 +1583,6 @@ export class SingleAgentRuntime implements AgentRunner {
     });
   }
 
-  private async appendModelMetadata(
-    input: EventContext,
-    turnId: TurnId,
-    metadata: Extract<ModelStreamEvent, { type: "metadata" | "finish" | "error" }>,
-  ): Promise<void> {
-    const provider = isModelMetadataEvent(metadata)
-      ? boundedModelMetadataText(unknownErrorField(metadata, "provider"), "model provider")
-      : undefined;
-    const model = isModelMetadataEvent(metadata)
-      ? boundedModelMetadataText(unknownErrorField(metadata, "model"), "model name")
-      : undefined;
-    const responseId = persistedModelResponseId(unknownErrorField(metadata, "responseId"));
-    const usage = persistedModelUsage(unknownErrorField(metadata, "usage"));
-    const contextWindowTokens = isModelMetadataEvent(metadata)
-      ? persistedModelMetadataNumber(unknownErrorField(metadata, "contextWindowTokens"))
-      : undefined;
-    const maxOutputTokens = isModelMetadataEvent(metadata)
-      ? persistedModelMetadataNumber(unknownErrorField(metadata, "maxOutputTokens"))
-      : undefined;
-    await this.append(input, "turn.model_metadata", {
-      turnId,
-      ...(provider ? { provider } : {}),
-      ...(model ? { model } : {}),
-      ...(responseId ? { responseId } : {}),
-      ...(usage ? { usage } : {}),
-      ...(contextWindowTokens !== undefined ? { contextWindowTokens } : {}),
-      ...(maxOutputTokens !== undefined ? { maxOutputTokens } : {}),
-    });
-  }
-
   private async append<TType extends RuntimeEvent["type"], TPayload>(
     input: EventContext,
     type: TType,
@@ -2015,6 +1994,65 @@ function persistedModelMetadataNumber(value: unknown): number | undefined {
 
 function toolCallKey(toolCallId: string, index: number | undefined): string {
   return `${normalizeToolCallId(toolCallId, index)}:${index ?? ""}`;
+}
+
+function modelMetadataPayload(
+  turnId: TurnId,
+  metadata: Extract<ModelStreamEvent, { type: "metadata" | "finish" | "error" }>,
+): ModelMetadataPayload {
+  const provider = isModelMetadataEvent(metadata)
+    ? boundedModelMetadataText(unknownErrorField(metadata, "provider"), "model provider")
+    : undefined;
+  const model = isModelMetadataEvent(metadata)
+    ? boundedModelMetadataText(unknownErrorField(metadata, "model"), "model name")
+    : undefined;
+  const responseId = persistedModelResponseId(unknownErrorField(metadata, "responseId"));
+  const usage = persistedModelUsage(unknownErrorField(metadata, "usage"));
+  const contextWindowTokens = isModelMetadataEvent(metadata)
+    ? persistedModelMetadataNumber(unknownErrorField(metadata, "contextWindowTokens"))
+    : undefined;
+  const maxOutputTokens = isModelMetadataEvent(metadata)
+    ? persistedModelMetadataNumber(unknownErrorField(metadata, "maxOutputTokens"))
+    : undefined;
+  return {
+    turnId,
+    ...(provider ? { provider } : {}),
+    ...(model ? { model } : {}),
+    ...(responseId ? { responseId } : {}),
+    ...(usage ? { usage } : {}),
+    ...(contextWindowTokens !== undefined ? { contextWindowTokens } : {}),
+    ...(maxOutputTokens !== undefined ? { maxOutputTokens } : {}),
+  };
+}
+
+function isModelOutput(event: ModelStreamEvent): boolean {
+  switch (event.type) {
+    case "text_delta":
+    case "reasoning_delta": return event.text.length > 0;
+    case "tool_call_delta": return event.delta.length > 0 || Boolean(event.name);
+    case "tool_call_start": return Boolean(event.name);
+    case "tool_call":
+    case "tool_call_end":
+    case "reasoning_item": return true;
+    default: return false;
+  }
+}
+
+function validatedFinishReason(reason: string): string {
+  if (typeof reason !== "string" || !reason.trim()) {
+    throw incompleteModelStreamError("Model finish event did not include a finish reason");
+  }
+  const finishReason = normalizePersistedError(reason).message.trim();
+  if (finishReason.toLowerCase() === "content_filter") {
+    throw incompleteModelStreamError("Model response was interrupted by content filtering; tool calls were not executed.");
+  }
+  if (isOutputLimitFinishReason(finishReason)) {
+    throw Object.assign(
+      new Error(`Model response hit output token limit (finish reason: ${finishReason}); response is incomplete and tool calls were not executed.`),
+      { name: "ModelOutputLimitError", retryable: false },
+    );
+  }
+  return finishReason;
 }
 
 function isOutputLimitFinishReason(reason: string | undefined): boolean {

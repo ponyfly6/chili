@@ -17,6 +17,7 @@ import type {
   RuntimePermissionProfileId,
   RuntimePermissionUpdateOptions,
   ServiceTier,
+  SessionUsageStats,
 } from "@chili/protocol";
 
 /**
@@ -24,6 +25,7 @@ import type {
  * this interface without changing React components or importing Electron.
  */
 export interface ControlTransport {
+  sessionStats?(input: { sessionId: string; targetSessionId?: string }): Promise<SessionUsageStats>;
   conversationPage?(input: Omit<Extract<import("../shared/contracts.js").DesktopRequest, { type: "conversation.page" }>, "type">): Promise<DesktopResponseMap["conversation.page"]>;
   historyMessage?(input: Omit<Extract<import("../shared/contracts.js").DesktopRequest, { type: "conversation.message" }>, "type">): Promise<DesktopResponseMap["conversation.message"]>;
   historyContent?(input: Omit<Extract<import("../shared/contracts.js").DesktopRequest, { type: "conversation.content" }>, "type">): Promise<DesktopResponseMap["conversation.content"]>;

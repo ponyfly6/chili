@@ -813,3 +813,21 @@ test("permission client sends review settings and preserves cancellation outside
   expect("rejectApproval" in client).toBe(false);
   expect("resolveApproval" in client).toBe(false);
 });
+
+test("sessionStats scopes and validates a cancellable read", async () => {
+  const controller = new AbortController();
+  const empty = { turns: 0, steps: 0, tokens: { input: 0, cacheRead: 0, cacheWrite: 0, output: 0, total: 0 } };
+  let response: unknown = empty;
+  const client = new HttpRuntimeClient({
+    baseUrl: "http://chili.test/api",
+    fetch: (async (url, init) => {
+      expect(String(url)).toBe("http://chili.test/api/sessions/root/stats?targetSessionId=child%2F1");
+      expect(init?.signal).toBe(controller.signal);
+      return Response.json(response);
+    }) as typeof fetch,
+  });
+  const request = { sessionId: "root" as SessionId, targetSessionId: "child/1", signal: controller.signal };
+  expect(await client.sessionStats(request)).toEqual(empty);
+  response = { turns: 1 };
+  await expect(client.sessionStats(request)).rejects.toThrow();
+});

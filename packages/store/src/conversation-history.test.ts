@@ -226,3 +226,41 @@ test("history preserves legacy failures and catalog changes without inferring a 
     expect(part).toMatchObject({ callId, status: "failed", errorSummary: error });
   }
 }));
+
+test("receipt-less history ends at the terminal task status across steps and pages", async () => fixture(async (store) => {
+  await store.append(event("user", "message.created", { role: "user", messageId: "u", turnId: "t1" }));
+  await store.append(event("done1", "turn.completed", { turnId: "t1", status: "completed" }));
+  await store.append(event("answer", "message.created", { role: "assistant", messageId: "a", turnId: "t2" }));
+  expect((await store.historyMessage({ sessionId: sid, messageId: "a" })).workEndedAt).toBeUndefined();
+  await store.append({ ...event("idle", "session.status_changed", { sessionId: sid, turnId: "t2", status: "idle" }), time: 77 as RuntimeEvent["time"] });
+  await store.append(event("next_user", "message.created", { role: "user", messageId: "u2", turnId: "t3" }));
+  expect((await store.conversationPage({ sessionId: sid, limit: 1, beforeMessageId: "u2" })).messages[0]).toMatchObject({ workId: "u", workEndedAt: 77 });
+  expect((await store.historyMessage({ sessionId: sid, messageId: "u2" })).workEndedAt).toBeUndefined();
+}));
+
+test("stats collapse cumulative metadata, ignore incomplete requests and count finished parent tools once", async () => fixture(async (store) => {
+  const append = (id: string, type: string, payload: unknown, time = 1) =>
+    store.append({ ...event(id, type, payload), time: time as RuntimeEvent["time"] });
+  await append("u1", "message.created", { role: "user", messageId: "u1", turnId: "a" });
+  await append("a1", "turn.model_metadata", { turnId: "a", contextWindowTokens: 1000, usage: { inputTokens: 10, outputTokens: 1 } });
+  await append("a2", "turn.model_metadata", { turnId: "a", usage: { inputTokens: 10, outputTokens: 2 } });
+  await append("a3", "turn.completed", { turnId: "a", status: "completed" });
+  await append("summary", "message.created", { role: "user", messageId: "summary", turnId: "compact" });
+  await append("boundary", "message.part_added", { messageId: "summary", part: { sessionId: sid, messageId: "summary", id: "p", type: "compaction" } });
+  await append("compacted", "turn.completed", { turnId: "compact", status: "completed" });
+  await append("timed", "turn.model_metadata", { turnId: "b", contextWindowTokens: 500, usage: { inputTokens: 3, outputTokens: 1 },
+    timing: { requestStartedAt: 10, firstTokenAt: 20, streamEndedAt: 70 }, contextBreakdown: { system: 1, tools: 1, messages: 4 } });
+  await append("b3", "turn.completed", { turnId: "b", status: "cancelled" }); // Tool interruption after the model finished.
+  await append("u2", "message.created", { role: "user", messageId: "u2", turnId: "c" });
+  await append("incomplete", "turn.model_metadata", { turnId: "c", usage: { outputTokens: 900 } });
+  await append("tool", "tool.call_started", { turnId: "b", callId: "parent", toolName: "code_mode", input: {} }, 100);
+  await append("child", "tool.call_started", { turnId: "b", callId: "child", parentCallId: "parent", toolName: "read", input: {} }, 110);
+  await append("childDone", "tool.call_finished", { callId: "child", status: "completed" }, 140);
+  expect((await store.sessionStats({ sessionId: sid })).toolTimeMs).toBeUndefined();
+  await append("toolDone", "tool.call_finished", { callId: "parent", status: "completed" }, 150);
+  expect(await store.sessionStats({ sessionId: sid })).toEqual({
+    turns: 1, steps: 2, cacheHitRate: 0, tokens: { input: 13, cacheRead: 0, cacheWrite: 0, output: 3, total: 16 },
+    context: { usedTokens: 3, windowTokens: 500, breakdown: { system: 1, tools: 1, messages: 4 } },
+    averageFirstTokenMs: 10, modelTimeMs: 60, toolTimeMs: 50, outputTokensPerSecond: 20,
+  });
+}));

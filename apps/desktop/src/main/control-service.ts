@@ -550,11 +550,12 @@ export class DesktopControlService {
     if (request.type === "session.snapshot") {
       return this.sessionSnapshot(request.sessionId as SessionId, this.captureClientLease());
     }
-    if (request.type === "conversation.page" || request.type === "conversation.message" || request.type === "conversation.content" || request.type === "conversation.tools") {
+    if (request.type === "session.stats" || request.type === "conversation.page" || request.type === "conversation.message" || request.type === "conversation.content" || request.type === "conversation.tools") {
       const lease = this.captureClientLease();
       const sessionId = request.sessionId as SessionId;
       const common = { sessionId, ...(request.targetSessionId ? { targetSessionId: request.targetSessionId } : {}) };
-      const result = await boundedControlRead<import("@chili/protocol").ConversationPage | import("@chili/protocol").HistoryMessage | import("@chili/protocol").HistoryContent | import("@chili/protocol").HistoryToolPage>(lease, (signal) => {
+      const result = await boundedControlRead<DesktopResponse<typeof request>>(lease, (signal) => {
+        if (request.type === "session.stats" && lease.client.sessionStats) return lease.client.sessionStats({ ...common, signal });
         if (request.type === "conversation.page" && lease.client.conversationPage) return lease.client.conversationPage({ ...common, signal, ...(request.beforeMessageId ? { beforeMessageId: request.beforeMessageId } : {}) });
         if (request.type === "conversation.message" && lease.client.historyMessage) return lease.client.historyMessage({ ...common, signal, messageId: request.messageId, ...(request.partOffset !== undefined ? { partOffset: request.partOffset } : {}) });
         if (request.type === "conversation.content" && lease.client.historyContent) return lease.client.historyContent({ ...common, signal, kind: request.kind, id: request.id, field: request.field, ...(request.offset !== undefined ? { offset: request.offset } : {}) });

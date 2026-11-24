@@ -157,6 +157,7 @@ export interface EventAppendOptions {
 }
 
 export interface EventStore {
+  sessionStats?(query: { sessionId: string }): Promise<import("@chili/protocol").SessionUsageStats>;
   conversationPage?(query: import("./conversation-history.js").ConversationQuery): Promise<import("@chili/protocol").ConversationPage>;
   historyMessage?(query: import("./conversation-history.js").HistoryMessageQuery): Promise<import("@chili/protocol").HistoryMessage>;
   historyContent?(query: import("./conversation-history.js").HistoryContentQuery): Promise<import("@chili/protocol").HistoryContent>;

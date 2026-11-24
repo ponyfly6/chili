@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import type { RuntimePermissionConfig } from "./runtime.js";
 import {
   parseChiliEvent,
+  parseSessionUsageStats,
   parseRuntimeModelDescriptor,
   parseRuntimePermissionConfig,
   parseRuntimePermissionUpdateOptions,
@@ -311,4 +312,15 @@ test("a review denial summary is bounded and belongs to a failed finish event", 
   ]) {
     expect(() => parseChiliEvent({ ...event, payload: { callId: "c", ...payload } })).toThrow();
   }
+});
+
+test("session stats and model timing reject invalid counts, rates and unordered timestamps", () => {
+  const stats = { turns: 1, steps: 1, tokens: { input: 5, cacheRead: 2, cacheWrite: 0, output: 3, total: 10 } };
+  expect(parseSessionUsageStats(stats)).toEqual(stats);
+  expect(() => parseSessionUsageStats({ ...stats, cacheHitRate: 2 })).toThrow();
+  expect(() => parseSessionUsageStats({ ...stats, modelTimeMs: NaN })).toThrow();
+  expect(() => parseSessionUsageStats({ ...stats, context: { usedTokens: 7, windowTokens: 0 } })).toThrow();
+  expect(() => parseSessionUsageStats({ ...stats, tokens: { ...stats.tokens, total: 9 } })).toThrow();
+  const event = { type: "turn.model_metadata", id: "meta", sessionId: "root", time: 5 };
+  expect(() => parseChiliEvent({ ...event, payload: { turnId: "t", timing: { requestStartedAt: 1, firstTokenAt: 0, streamEndedAt: 5 } } })).toThrow();
 });

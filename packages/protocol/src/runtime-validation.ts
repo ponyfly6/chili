@@ -14,6 +14,7 @@ import {
   RUNTIME_PERMISSION_PROFILE_IDS,
   SERVICE_TIERS,
   type ModelSelection,
+  type ModelStepTiming,
   type RuntimeDelegationConfig,
   type RuntimeInterruptResult,
   type RuntimeMcpAuthResponse,
@@ -32,6 +33,7 @@ import {
   type RuntimePromptResult,
   type RuntimeSessionRef,
 } from "./runtime.js";
+import type { SessionUsageStats } from "./session-usage.js";
 import type { Message } from "./message.js";
 import type { RuntimeInputQueue, RuntimeSessionInput } from "./session-input.js";
 import type { ExecutionIdentity } from "./execution-identity.js";
@@ -149,6 +151,54 @@ export function parseRuntimeNonNegativeInteger(value: unknown, path = "value"): 
     throw new RuntimeValidationError(path, "must be a non-negative integer");
   }
   return number;
+}
+
+export function parseModelStepTiming(value: unknown, path = "timing"): ModelStepTiming {
+  const record = parseRuntimeRecord(value, path);
+  const requestStartedAt = parseRuntimeNonNegativeInteger(record.requestStartedAt, `${path}.requestStartedAt`);
+  const streamEndedAt = parseRuntimeNonNegativeInteger(record.streamEndedAt, `${path}.streamEndedAt`);
+  const firstTokenAt = record.firstTokenAt === undefined ? undefined : parseRuntimeNonNegativeInteger(record.firstTokenAt, `${path}.firstTokenAt`);
+  if (streamEndedAt < requestStartedAt || (firstTokenAt !== undefined && (firstTokenAt < requestStartedAt || firstTokenAt > streamEndedAt))) {
+    throw new RuntimeValidationError(path, "timestamps must be in request order");
+  }
+  return { requestStartedAt, streamEndedAt, ...(firstTokenAt !== undefined ? { firstTokenAt } : {}) };
+}
+
+export function parseContextBreakdown(value: unknown, path = "breakdown") {
+  const record = parseRuntimeRecord(value, path);
+  return {
+    system: parseRuntimeNonNegativeInteger(record.system, `${path}.system`),
+    tools: parseRuntimeNonNegativeInteger(record.tools, `${path}.tools`),
+    messages: parseRuntimeNonNegativeInteger(record.messages, `${path}.messages`),
+  };
+}
+
+export function parseSessionUsageStats(value: unknown, path = "session.stats"): SessionUsageStats {
+  const record = parseRuntimeRecord(value, path);
+  const tokens = parseRuntimeRecord(record.tokens, `${path}.tokens`);
+  const count = (key: string) => parseRuntimeNonNegativeInteger(tokens[key], `${path}.tokens.${key}`);
+  const stats: SessionUsageStats = {
+    turns: parseRuntimeNonNegativeInteger(record.turns, `${path}.turns`),
+    steps: parseRuntimeNonNegativeInteger(record.steps, `${path}.steps`),
+    tokens: { input: count("input"), cacheRead: count("cacheRead"), cacheWrite: count("cacheWrite"), output: count("output"), total: count("total") },
+  };
+  const { input, cacheRead, cacheWrite, output, total } = stats.tokens;
+  if (stats.turns > stats.steps || total !== input + cacheRead + cacheWrite + output) throw new RuntimeValidationError(path, "inconsistent session totals");
+  for (const key of ["cacheHitRate", "outputTokensPerSecond", "modelTimeMs", "toolTimeMs", "averageFirstTokenMs"] as const) {
+    if (record[key] === undefined) continue;
+    const number = parseRuntimeFiniteNumber(record[key], `${path}.${key}`);
+    if (number < 0 || (key === "cacheHitRate" && number > 1)) throw new RuntimeValidationError(`${path}.${key}`, "out of range");
+    stats[key] = number;
+  }
+  if (record.context !== undefined) {
+    const context = parseRuntimeRecord(record.context, `${path}.context`);
+    stats.context = {
+      usedTokens: parseRuntimeNonNegativeInteger(context.usedTokens, `${path}.context.usedTokens`),
+      windowTokens: parseRuntimePositiveInteger(context.windowTokens, `${path}.context.windowTokens`),
+      ...(context.breakdown !== undefined ? { breakdown: parseContextBreakdown(context.breakdown, `${path}.context.breakdown`) } : {}),
+    };
+  }
+  return stats;
 }
 
 export function parseRuntimePositiveInteger(value: unknown, path = "value"): number {
@@ -909,6 +959,8 @@ function validateRuntimeEventPayload(
       parseRuntimePreparedModelIdentity(payload.identity, `${path}.identity`);
       return;
     case "turn.model_metadata":
+      if (payload.timing !== undefined) parseModelStepTiming(payload.timing, `${path}.timing`);
+      if (payload.contextBreakdown !== undefined) parseContextBreakdown(payload.contextBreakdown, `${path}.contextBreakdown`);
       parseRuntimeIdentifier(payload.turnId, `${path}.turnId`);
       optionalEventString(payload.provider, `${path}.provider`);
       optionalEventString(payload.model, `${path}.model`);

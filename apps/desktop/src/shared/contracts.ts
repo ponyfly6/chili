@@ -3,6 +3,7 @@ import type { ReadingPreferences } from "./reading-preferences.js";
 import { DESKTOP_FONTS, DESKTOP_PALETTES, DESKTOP_TEXT_SIZES, type DesktopAppearance } from "./appearance.js";
 import { isResultPreviewUrl, MAX_RESULT_IMAGE_BYTES, MAX_RESULT_TEXT_BYTES, resultFileType, type DesktopResultRead } from "./result-preview.js";
 import {
+  parseSessionUsageStats, parseModelStepTiming, parseContextBreakdown, type SessionUsageStats,
   parseRuntimeAgentProgress, parseConversationPage, parseHistoryMessage, parseHistoryContent, parseHistoryToolPage,
   type ConversationPage, type HistoryMessage, type HistoryContent, type HistoryToolPage,
   TOOL_ERROR_SUMMARY_CHARS,
@@ -182,6 +183,7 @@ export interface DesktopSessionConfig {
 export type DesktopMcpConnectionState = Pick<RuntimeMcpServerDescriptor, "name" | "status" | "enabled" | "transport" | "toolCount">;
 
 type DesktopOperation =
+  | { type: "session.stats"; sessionId: string; targetSessionId?: string }
   | { type: "conversation.page"; sessionId: string; targetSessionId?: string; beforeMessageId?: string }
   | { type: "conversation.message"; sessionId: string; targetSessionId?: string; messageId: string; partOffset?: number }
   | { type: "conversation.content"; sessionId: string; targetSessionId?: string; kind: "part" | "tool"; id: string; field: HistoryContent["field"]; offset?: number }
@@ -229,6 +231,7 @@ type DesktopOperation =
 export type DesktopRequest = DesktopOperation & { projectId?: string };
 
 export interface DesktopResponseMap {
+  "session.stats": SessionUsageStats;
   "conversation.page": ConversationPage;
   "conversation.message": HistoryMessage;
   "conversation.content": HistoryContent;
@@ -350,9 +353,10 @@ function parseDesktopOperation(value: unknown): DesktopOperation {
     return { type, sessionId: requireIdentifier(record.sessionId, "sessionId"),
       ...(record.beforeEventId === undefined ? {} : { beforeEventId: requireHistoryCursor(record.beforeEventId, "beforeEventId") }) };
   }
-  if (type.startsWith("conversation.")) {
+  if (type === "session.stats" || type.startsWith("conversation.")) {
     const common = { sessionId: requireIdentifier(record.sessionId, "sessionId"),
       ...(record.targetSessionId === undefined ? {} : { targetSessionId: requireIdentifier(record.targetSessionId, "targetSessionId") }) };
+    if (type === "session.stats") return { type, ...common };
     const offset = (key: string) => {
       const value = record[key];
       if (value !== undefined && (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0)) throw new TypeError(`Invalid ${key}`);
@@ -666,6 +670,8 @@ export function parseDesktopResponse<Request extends DesktopRequest>(
   } else if (request.type === "models.list") {
     if (!Array.isArray(value) || value.length > 1_000) throw new TypeError("Invalid model list");
     response = value.map((item, index) => parseRuntimeModelDescriptor(item, `models[${index}]`));
+  } else if (request.type === "session.stats") {
+    response = parseSessionUsageStats(value);
   } else if (request.type === "conversation.page") {
     response = parseConversationPage(value);
   } else if (request.type === "conversation.message") {
@@ -1221,6 +1227,7 @@ function requestKeys(type: string): readonly string[] {
     ];
   }
   if (type === "models.list") return ["type", "provider"];
+  if (type === "session.stats") return ["type", "sessionId", "targetSessionId"];
   if (type === "conversation.page") return ["type", "sessionId", "targetSessionId", "beforeMessageId"];
   if (type === "conversation.message") return ["type", "sessionId", "targetSessionId", "messageId", "partOffset"];
   if (type === "conversation.content") return ["type", "sessionId", "targetSessionId", "kind", "id", "field", "offset"];
@@ -1362,6 +1369,8 @@ function assertRuntimePayloadSchema(type: string, payload: Record<string, unknow
     return;
   }
   if (type === "turn.model_metadata") {
+    if (payload.timing !== undefined) parseModelStepTiming(payload.timing, "event.payload.timing");
+    if (payload.contextBreakdown !== undefined) parseContextBreakdown(payload.contextBreakdown, "event.payload.contextBreakdown");
     requirePayloadString(payload.turnId, "event.payload.turnId");
     optionalPayloadString(payload.provider, "event.payload.provider", true);
     optionalPayloadString(payload.model, "event.payload.model", true);

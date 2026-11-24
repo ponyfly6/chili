@@ -3,9 +3,10 @@ import type { ChiliEvent, SessionId } from "@chili/protocol";
 import { HttpRuntimeClient } from "@chili/sdk";
 import { createRuntimeHttpHandler, type RuntimeHttpService } from "@chili/server";
 import { ObservableEventStore, SqliteEventStore } from "@chili/store";
+import { createElectronTransport } from "../renderer/electron-transport.js";
 import { DesktopControlService } from "./control-service.js";
 import { emptyInputQueue } from "./testing/input-receipts.js";
-import { parseDesktopResponse } from "../shared/contracts.js";
+import { parseDesktopRequest, parseDesktopResponse } from "../shared/contracts.js";
 import { appendRuntimeEvent, presentSession } from "../renderer/view-model.js";
 
 test("opening a streaming root restores its bounded preview and reads child prefixes only on demand", async () => {
@@ -81,6 +82,27 @@ test("a block committed between active capture and history read replaces its cap
     const snapshot = await service.invoke({ type: "session.snapshot", sessionId: "root" });
     expect(presentSession(snapshot).runtime.messages.message_root?.parts[0]).toMatchObject({ text: "hello world" });
     expect(snapshot.events.some((row) => row.type === "message.part_stream_snapshot" && row.sessionId === "root")).toBe(false);
+  } finally { base.close(); }
+});
+
+test("the Electron stats transport reads only the selected session through the sidecar", async () => {
+  const { base, store, service } = await streamingFixture();
+  try {
+    await store.appendMany([
+      event("other_root", "session.created", "other", { sessionId: "other", cwd: "/other" }, 1),
+      event("request_child", "message.created", "child", { messageId: "user_child", role: "user" }, 21),
+      event("meta_child", "turn.model_metadata", "child", { turnId: "t", usage: { inputTokens: 15, outputTokens: 5 } }, 22),
+      event("done_child", "turn.completed", "child", { turnId: "t", status: "completed" }, 23),
+    ]);
+    const transport = createElectronTransport({
+      invoke: async (request) => parseDesktopResponse(request, await service.invoke(parseDesktopRequest(request))),
+      subscribe: () => () => {},
+    });
+    expect(await transport.sessionStats!({ sessionId: "root", targetSessionId: "child" })).toEqual({
+      steps: 1, turns: 1, cacheHitRate: 0, tokens: { input: 15, cacheRead: 0, cacheWrite: 0, output: 5, total: 20 },
+    });
+    expect((await transport.sessionStats!({ sessionId: "root" })).steps).toBe(0);
+    await expect(transport.sessionStats!({ sessionId: "root", targetSessionId: "other" })).rejects.toThrow();
   } finally { base.close(); }
 });
 
