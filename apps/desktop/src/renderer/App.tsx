@@ -200,6 +200,8 @@ export function App({ transport: hostTransport }: { transport: ControlTransport 
   const selectedRef = useRef<string | undefined>(undefined);
   const projectionRef = useRef(projection);
   const projectionRefreshes = useMemo(() => new IndependentRefreshScheduler(), []);
+  // Deleting the open conversation emits its last events before the reply; they must not reload it.
+  const deletingSessions = useRef(new Set<string>());
   const configRefreshTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const resyncRetryTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const resyncRetryAttempts = useRef(0);
@@ -583,7 +585,7 @@ export function App({ transport: hostTransport }: { transport: ControlTransport 
 
   const reloadSelected = useCallback(async () => {
     const current = selectedRef.current;
-    if (current) await openSession(current, { background: true });
+    if (current && !deletingSessions.current.has(current)) await openSession(current, { background: true });
   }, [openSession]);
 
   // Message-page views refresh from the store; their intentionally shortened display
@@ -1022,12 +1024,18 @@ export function App({ transport: hostTransport }: { transport: ControlTransport 
   };
 
   const deleteSession = async (session: RuntimeSessionSummary) => {
-    await runAction(async () => {
-      const owner = projectionRef.current.state;
-      await transport.deleteSession(String(session.id));
-      setDeleteTarget(undefined);
-      if (removeSessionFromView(String(session.id), "delete", owner)) await refreshSessions();
-    });
+    const sessionId = String(session.id);
+    deletingSessions.current.add(sessionId);
+    try {
+      await runAction(async () => {
+        const owner = projectionRef.current.state;
+        await transport.deleteSession(sessionId);
+        setDeleteTarget(undefined);
+        if (removeSessionFromView(sessionId, "delete", owner)) await refreshSessions();
+      });
+    } finally {
+      deletingSessions.current.delete(sessionId);
+    }
   };
 
   const removeSessionFromView = (sessionId: string, action: "archive" | "delete", owner: DesktopState): boolean => {

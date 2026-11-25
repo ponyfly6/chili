@@ -1023,7 +1023,8 @@ function parseRuntimeEvent(value: unknown): ChiliEvent {
     if (parsed.type === "session.input_queue_changed") assertInputQueueIdentifiers(parsed.payload);
     return parsed;
   }
-  if (type === "model.request_prepared" || type === "model.request_identity" || type === "session.identity_bound" || type === "session.forked") {
+  if (type === "model.request_prepared" || type === "model.request_identity" || type === "session.identity_bound" || type === "session.forked"
+    || type === "process.started" || type === "process.settled" || type === "process.snapshot") {
     return parseChiliEvent(value);
   }
   if (type === "message.part_stream_delta" || type === "message.part_stream_snapshot" || type === "message.part_committed") {

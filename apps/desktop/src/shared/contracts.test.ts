@@ -59,6 +59,19 @@ describe("desktop IPC contracts", () => {
     } })).toThrow("unsupported field");
   });
 
+  test("accepts background process events through protocol validation", () => {
+    const running = { sessionId: "session_1", processId: "process_1", command: "bun test", cwd: "/repo", startedAt: 1, status: "running" };
+    const settled = { ...running, status: "exited", finishedAt: 2, exitCode: 0 };
+    for (const event of [
+      runtimeEnvelope("process.started", running, "process_started"),
+      runtimeEnvelope("process.settled", settled, "process_settled"),
+      runtimeEnvelope("process.snapshot", { processes: [running, settled] }, "process_snapshot"),
+    ]) {
+      expect(parseDesktopEvent({ type: "runtime.event", event })).toMatchObject({ type: "runtime.event", event });
+    }
+    expect(() => parseDesktopEvent({ type: "runtime.event", event: runtimeEnvelope("process.settled", { ...running, status: "exited" }, "bad_settled") })).toThrow("finishedAt");
+  });
+
   test("validates execution identity for both new and legacy session binding events", () => {
     const identity = {
       profileId: "profile-a", profilePath: "/tmp/profile-a", authPath: "/tmp/profile-a/auth.json",
