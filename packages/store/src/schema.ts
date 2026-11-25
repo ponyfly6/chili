@@ -169,4 +169,29 @@ export const SQLITE_SCHEMA = [
     source text not null,
     primary key(session_id, source)
   )`,
+  // Model denials the user may correct once, with their one-time fingerprint and its consumption (design §6.2).
+  `create table if not exists denial_corrections (
+    root_session_id text not null,
+    denied_call_id text not null,
+    actor_session_id text not null,
+    tool_name text not null,
+    summary text not null,
+    fingerprint text not null,
+    status text not null,
+    approval_id text unique,
+    idempotency_key text,
+    consumed_by_call_id text,
+    note_session_id text,
+    note_input_id text,
+    created_at integer not null,
+    corrected_at integer,
+    consumed_at integer,
+    primary key(root_session_id, denied_call_id)
+  )`,
+  `create index if not exists denial_corrections_fingerprint on denial_corrections(root_session_id, fingerprint, status)`,
+  // Host-held keys shared by every Host on this store (e.g. the correction fingerprint key).
+  `create table if not exists host_secrets (
+    name text primary key,
+    value blob not null
+  )`,
 ];

@@ -155,6 +155,11 @@ export class ObservableEventStore
     this.emit(event);
   }
 
+  /** Delivers events another store transaction already committed (e.g. a denial correction) to subscribers. */
+  announceCommitted(events: readonly RuntimeEvent[]): void {
+    for (const event of events) this.emit(event);
+  }
+
   async append(event: RuntimeEvent, options?: EventAppendOptions): Promise<void> {
     await this.appendCommitted(event, options);
   }

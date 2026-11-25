@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { realpathSync } from "node:fs";
 import { userInfo } from "node:os";
 import type { SessionId, ToolCallId, TurnId } from "@chili/protocol";
+import type { DenialCorrectionRow } from "@chili/store";
 import {
   ActionKeyer,
   assessExecution,
@@ -38,15 +39,20 @@ export const AUTO_REVIEW_MAX_RECENT_DENIALS = 10;
 export const AUTO_REVIEW_DENIAL_WINDOW = 50;
 
 const MAX_DELEGATED_TURNS = 4_096;
-const MAX_CORRECTABLE_DENIALS = 1_024;
-
-interface CorrectableDenial {
-  actorSessionId: SessionId;
-  toolName: string;
-  summary: string;
-  fingerprint: string;
-  state: "denied" | "pending" | "used";
-  idempotencyKey?: string;
+/**
+ * Durable denial corrections (design §6.2, §10 Store); the Host adapts its
+ * SQLite store and announces the committed events. Without one, nothing is
+ * correctable.
+ */
+export interface DenialCorrectionStore {
+  recordModelDenial(input: { rootSessionId: SessionId; deniedCallId: ToolCallId; actorSessionId: SessionId; toolName: string; summary: string; fingerprint: string; time: number }): void;
+  correctableDenials(rootSessionId: SessionId): DenialCorrectionRow[];
+  beginDenialCorrection(input: { rootSessionId: SessionId; deniedCallId: ToolCallId; approvalId: string; idempotencyKey?: string }):
+    | { status: "corrected" | "replayed"; row: DenialCorrectionRow } | { status: "not_found" | "used" };
+  attachCorrectionNote(input: { rootSessionId: SessionId; approvalId: string; noteSessionId: SessionId; noteInputId: string }): void;
+  withdrawDenialCorrection(input: { rootSessionId: SessionId; approvalId: string }): void;
+  consumeDenialCorrection(input: { rootSessionId: SessionId; actorSessionId: SessionId; fingerprint: string; callId: ToolCallId }):
+    { status: "consumed" | "expired" } | undefined;
 }
 /** Recent root turns kept per root session; interleaved decisions of older turns still count correctly. */
 const TURNS_PER_ROOT = 16;
@@ -80,6 +86,9 @@ export interface PermissionCoordinatorOptions {
   onDenyWithFeedback?: (input: { rootSessionId: SessionId; rootTurnId: TurnId; callId: ToolCallId; feedback: string }) => void | Promise<void>;
   permits?: ExecutionPermitIssuer;
   actionKeys?: ActionKeyer;
+  /** Durable correction records; their fingerprints use `correctionKeys` (shared by every Host on the store). */
+  corrections?: DenialCorrectionStore;
+  correctionKeys?: ActionKeyer;
   createId?: (prefix: string) => string;
 }
 
@@ -101,6 +110,7 @@ interface RememberedAction {
 export class PermissionCoordinator {
   readonly permits: ExecutionPermitIssuer;
   readonly actionKeys: ActionKeyer;
+  private readonly correctionKeys: ActionKeyer;
   /** Which root turns are still running work; only idle turns may be pruned. */
   readonly activity = new TurnActivity();
   readonly breaker = new ReviewDenialBreaker(this.activity);
@@ -108,9 +118,6 @@ export class PermissionCoordinator {
   private readonly memory = new Map<SessionId, Map<string, RememberedAction>>();
   private readonly pendingInterruptions = new Map<string, Error>();
   private readonly delegatedTurns = new Map<string, TurnId>();
-  /** Model denials by `root\0callId`; corrections by `root\0fingerprint` (in memory: a Host restart forgets both). */
-  private readonly modelDenials = new Map<string, CorrectableDenial>();
-  private readonly corrections = new Map<string, { denial: CorrectableDenial }>();
   private readonly launches = new Set<{ rootSessionId: SessionId; profile: RuntimePermissionProfileId; controller: AbortController;
     settled: Promise<void>; loopbackPorts: readonly number[] }>();
   private readonly pendingLoopback = new Map<string, { permit: ExecutionPermit; ports: readonly number[] }>();
@@ -119,6 +126,7 @@ export class PermissionCoordinator {
   constructor(private readonly options: PermissionCoordinatorOptions = {}) {
     this.permits = options.permits ?? new ExecutionPermitIssuer();
     this.actionKeys = options.actionKeys ?? new ActionKeyer();
+    this.correctionKeys = options.correctionKeys ?? this.actionKeys;
     this.hardDeny = options.hardDeny ?? hostHardDenyContext();
   }
 
@@ -303,73 +311,63 @@ export class PermissionCoordinator {
 
   /** A call the complete review model explicitly denied: the only kind the user may correct (design §6.2). */
   recordModelDenial(plan: ExecutionPlan, increments: PermissionTargets): void {
+    const store = this.options.corrections;
+    if (!store) return;
     const { rootSessionId, actorSessionId, callId } = plan.identity;
     const summary = plan.action.shell ? `${plan.action.shell.command}\n(cwd: ${plan.action.cwd})`
       : JSON.stringify(redactToolInputEnv(plan.action.input)) ?? plan.action.toolName;
-    this.modelDenials.set(`${rootSessionId}\0${callId}`, { actorSessionId, toolName: plan.action.toolName, summary,
-      fingerprint: this.actionKeys.correctionKeyFor(plan, increments), state: "denied" });
-    if (this.modelDenials.size > MAX_CORRECTABLE_DENIALS) this.modelDenials.delete(this.modelDenials.keys().next().value!);
+    store.recordModelDenial({ rootSessionId, deniedCallId: callId, actorSessionId, toolName: plan.action.toolName,
+      summary: summary.slice(0, 4_000), fingerprint: this.correctionKeys.correctionKeyFor(plan, increments), time: Date.now() });
   }
 
   /**
-   * The user approves one model-denied action once (design §6.2). Records the
-   * one-time fingerprint, linked to the denial, and returns the note to put in
-   * the actor's context; it never runs the tool. `rollback` undoes the record
-   * when the note cannot be delivered, so the two happen together or not at all.
+   * The user approves one model-denied action once (design §6.2). Durably records
+   * the one-time fingerprint, linked to the denial and an approval id, and returns
+   * the note to put in the actor's context; it never runs the tool. `attachNote`
+   * binds the delivered note input, `rollback` undoes the record when the note
+   * cannot be delivered, so the two happen together or not at all.
    */
   beginCorrection(rootSessionId: SessionId, callId: string, idempotencyKey?: string):
-    | { status: "ready"; actorSessionId: SessionId; note: string; rollback(): void }
+    | { status: "ready"; actorSessionId: SessionId; approvalId: string; note: string; attachNote(input: { sessionId: SessionId; inputId: string }): void; rollback(): void }
     | { status: "replayed"; actorSessionId: SessionId }
     | { status: "not_found" | "used"; message: string } {
-    const denial = this.modelDenials.get(`${rootSessionId}\0${callId}`);
-    if (!denial) {
-      return { status: "not_found", message: "Only a call the automatic reviewer explicitly denied in this conversation, since this Chili host started, can be approved once." };
+    const store = this.options.corrections;
+    const notFound = { status: "not_found" as const, message: "Only a call the automatic reviewer explicitly denied in this conversation can be approved once." };
+    if (!store) return notFound;
+    const approvalId = `approval_correction_${randomUUID()}`;
+    const begun = store.beginDenialCorrection({ rootSessionId, deniedCallId: callId as ToolCallId, approvalId, ...(idempotencyKey !== undefined ? { idempotencyKey } : {}) });
+    if (!("row" in begun)) {
+      return begun.status === "used" ? { status: "used", message: "This denial was already corrected and the approved action has run once." } : notFound;
     }
-    if (denial.state === "pending") return { status: "replayed", actorSessionId: denial.actorSessionId };
-    // A retried click (same key) gets its original outcome even after the approval was used.
-    if (idempotencyKey !== undefined && denial.idempotencyKey === idempotencyKey) return { status: "replayed", actorSessionId: denial.actorSessionId };
-    if (denial.state === "used") return { status: "used", message: "This denial was already corrected and the approved action has run once." };
-    const key = `${rootSessionId}\0${denial.fingerprint}`;
-    const previous = this.corrections.get(key);
-    // Two denials of the same action share one outstanding approval.
-    if (previous) return { status: "replayed", actorSessionId: denial.actorSessionId };
-    this.corrections.set(key, { denial });
-    denial.state = "pending";
-    if (idempotencyKey !== undefined) denial.idempotencyKey = idempotencyKey;
-    const note = `The user reviewed the automatic reviewer's denial of your ${denial.toolName} call ${callId} and approved that exact action once:\n`
-      + `${denial.summary.slice(0, 2_000)}\n`
+    if (begun.status === "replayed") return { status: "replayed", actorSessionId: begun.row.actorSessionId };
+    const row = begun.row;
+    const note = `The user reviewed the automatic reviewer's denial of your ${row.toolName} call ${callId} and approved that exact action once:\n`
+      + `${row.summary.slice(0, 2_000)}\n`
       + "Only a call identical in every argument, environment, working directory, justification and requested permission is approved, "
-      + "and only once; any other call is reviewed as usual. Repeat it only if it is still needed.";
-    return { status: "ready", actorSessionId: denial.actorSessionId, note, rollback: () => {
-      if (this.corrections.get(key)?.denial === denial) this.corrections.delete(key);
-      if (denial.state === "pending") denial.state = "denied";
-      delete denial.idempotencyKey;
-    } };
+      + "only once and only in this turn; any other call is reviewed as usual. Repeat it only if it is still needed.";
+    return { status: "ready", actorSessionId: row.actorSessionId, approvalId, note,
+      attachNote: ({ sessionId, inputId }) => store.attachCorrectionNote({ rootSessionId, approvalId, noteSessionId: sessionId, noteInputId: inputId }),
+      rollback: () => store.withdrawDenialCorrection({ rootSessionId, approvalId }) };
   }
 
-  /** Model denials of this root conversation not corrected yet, oldest first. */
+  /** Model denials of this root conversation that can still be corrected, oldest first. */
   correctableDenials(rootSessionId: SessionId): Array<{ callId: string; actorSessionId: SessionId; toolName: string; summary: string }> {
-    const prefix = `${rootSessionId}\0`;
-    return [...this.modelDenials].filter(([key, denial]) => key.startsWith(prefix) && denial.state === "denied")
-      .map(([key, denial]) => ({ callId: key.slice(prefix.length), actorSessionId: denial.actorSessionId, toolName: denial.toolName, summary: denial.summary }));
+    return (this.options.corrections?.correctableDenials(rootSessionId) ?? [])
+      .map((row) => ({ callId: row.deniedCallId, actorSessionId: row.actorSessionId, toolName: row.toolName, summary: row.summary }));
   }
 
-  /** Atomically consumes the one-time correction for this exact action and actor, if any. */
+  /** Atomically consumes the one-time correction for this exact action and actor, while it executes the note, if any. */
   consumeCorrection(plan: ExecutionPlan, increments: PermissionTargets): boolean {
-    const key = `${plan.identity.rootSessionId}\0${this.actionKeys.correctionKeyFor(plan, increments)}`;
-    const correction = this.corrections.get(key);
-    if (!correction || correction.denial.actorSessionId !== plan.identity.actorSessionId) return false;
-    this.corrections.delete(key);
-    correction.denial.state = "used";
-    return true;
+    const store = this.options.corrections;
+    if (!store) return false;
+    const result = store.consumeDenialCorrection({ rootSessionId: plan.identity.rootSessionId, actorSessionId: plan.identity.actorSessionId,
+      fingerprint: this.correctionKeys.correctionKeyFor(plan, increments), callId: plan.identity.callId });
+    return result?.status === "consumed";
   }
 
   /** Session end, archive or deletion clears its approvals and unused permits. */
   forgetSession(rootSessionId: SessionId): void {
     this.memory.delete(rootSessionId);
-    for (const map of [this.modelDenials, this.corrections]) {
-      for (const key of map.keys()) if (key.startsWith(`${rootSessionId}\0`)) map.delete(key);
-    }
     this.permits.revokeRoot(rootSessionId, "the session ended");
   }
 

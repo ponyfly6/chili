@@ -60,3 +60,18 @@ test("the event validator accepts only known denial sources on review denials", 
   expect(() => parseRuntimeEvent(event({ reviewDenialReason: "no", reviewDenialSource: "reviewer" }))).toThrow();
   expect(() => parseRuntimeEvent(event({ reviewDenialSource: "model" }))).toThrow();
 });
+
+test("a recorded correction hides the button until it expires", () => {
+  const view = createRuntimeView();
+  applyRuntimeEvent(view, { id: "s", type: "session.created", time: 1 as TimestampMs, sessionId, payload: { sessionId, cwd: "/repo" } });
+  for (const event of denied("call_model", { decision: "deny", source: "model", reason: "no" })) applyRuntimeEvent(view, event);
+  const row = () => chatSessionView(view, { sessionId }).items.find((item) => item.kind === "tool");
+  expect(row()).toMatchObject({ correctable: true });
+  const correction = { approvalId: "approval_correction_1" as never, deniedCallId: "call_model" as ToolCallId };
+  applyRuntimeEvent(view, { id: "c1", type: "approval.correction_recorded", time: 6 as TimestampMs, sessionId,
+    payload: { ...correction, rootSessionId: sessionId, actorSessionId: sessionId, toolName: "bash" } });
+  expect(row()).toMatchObject({ correction: "pending" });
+  expect(row()).not.toHaveProperty("correctable");
+  applyRuntimeEvent(view, { id: "c2", type: "approval.correction_closed", time: 7 as TimestampMs, sessionId, payload: { ...correction, reason: "expired" } });
+  expect(row()).toMatchObject({ correctable: true, correction: "expired" });
+});

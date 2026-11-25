@@ -22,7 +22,7 @@ import {
   type RuntimePromptFragmentsProvider,
   type RuntimePromptTurnContext,
 } from "@chili/core";
-import type { ChiliEvent, ExecutionIdentity, ModelSelection, RuntimeDeniedCallCorrectionResult, RuntimeEvent, RuntimePermissionProfileId, RuntimeSandboxBackendStatus, ServiceTier, SessionId } from "@chili/protocol";
+import type { ApprovalId, ChiliEvent, ExecutionIdentity, ModelSelection, RuntimeDeniedCallCorrectionResult, RuntimeEvent, RuntimePermissionProfileId, RuntimeSandboxBackendStatus, ServiceTier, SessionId } from "@chili/protocol";
 import { compactRuntimeEvent, processNoticeSource } from "@chili/protocol";
 import { HostOwnerClaim, ObservableEventStore, SqliteEventStore } from "@chili/store";
 import {
@@ -67,6 +67,7 @@ import {
   createRequestUserInputTool,
   createToolSearchTool,
   createWriteFileTool,
+  ActionKeyer,
   type BashRunner,
   type ExecutionGrant,
   type SandboxBackend,
@@ -100,7 +101,7 @@ import { createEgressProxyManager, type EgressProxyManagerOptions } from "./egre
 import { HostClassifier, type DecisionsFetch } from "./classifier/host-classifier.js";
 import { ProcessLeaseRecords, processLeaseDirectory } from "./process-leases.js";
 import { resolveClassifierApiKey } from "./classifier/credentials.js";
-import { PermissionCoordinator } from "./permission-coordinator.js";
+import { PermissionCoordinator, type DenialCorrectionStore } from "./permission-coordinator.js";
 import { createPlanIdentityResolver, resolveSessionDelegation } from "./plan-identity.js";
 import { chiliStatePaths, compileMcpSandboxPolicy } from "./sandbox-policy.js";
 import { loadHostConfig, type HostAgentConfig } from "./config.js";
@@ -439,9 +440,31 @@ export async function createChiliHost(options: ChiliHostOptions): Promise<ChiliH
         ...(capabilities.disabledReason ? { disabledReason: capabilities.disabledReason } : {}) };
     };
     void permissions.refreshBackendStatus();
+    // Durable corrections: committed with their events in one store transaction, then announced to subscribers.
+    const corrections: DenialCorrectionStore = {
+      recordModelDenial: (input) => sqliteStore.recordModelDenial(input),
+      correctableDenials: (rootSessionId) => sqliteStore.correctableDenials(rootSessionId),
+      beginDenialCorrection: (input) => {
+        const result = sqliteStore.beginDenialCorrection({ ...input, approvalId: input.approvalId as ApprovalId, time: Date.now() });
+        eventStore.announceCommitted(result.events);
+        return result;
+      },
+      attachCorrectionNote: (input) => sqliteStore.attachCorrectionNote({ ...input, approvalId: input.approvalId as ApprovalId }),
+      withdrawDenialCorrection: (input) => {
+        eventStore.announceCommitted(sqliteStore.withdrawDenialCorrection({ ...input, approvalId: input.approvalId as ApprovalId, time: Date.now() }));
+      },
+      consumeDenialCorrection: (input) => {
+        const result = sqliteStore.consumeDenialCorrection({ ...input, time: Date.now() });
+        if (result) eventStore.announceCommitted(result.events);
+        return result;
+      },
+    };
     const permissionCoordinator = new PermissionCoordinator({
       // The real human broker: cards reach attached clients; without one the call is refused.
       broker: approvals,
+      corrections,
+      // Shared by every Host on this store, so a correction survives restarts and other Hosts can match it.
+      correctionKeys: new ActionKeyer(sqliteStore.hostSecret("denial-correction")),
       mcp: () => mcpRuntime,
       capabilities: async (probe) => sandboxBackend ? await sandboxBackend.probe(probe) : undefined,
       // Every proxy port is Chili's own: a loopback grant must never borrow a lease.
@@ -900,9 +923,12 @@ export async function createChiliHost(options: ChiliHostOptions): Promise<ChiliH
         try {
           const session = await eventStore.session(begun.actorSessionId);
           if (hostClosing || session?.status !== "active") throw new Error("The conversation that made this call is no longer active.");
-          // The note is the actor's next input, from the user; the click itself runs nothing.
-          (session.agent ? childService : service).submitPromptAsync({ sessionId: begun.actorSessionId, text: begun.note, mode: "queue",
-            submissionId: `approval-correction:${callId}`, inputSource: "approval:correction" });
+          // The note is the actor's next input, from the user; the click itself runs nothing. Only a call in the
+          // turn this note starts can use the correction, so it is bound to the note input before that turn calls a tool.
+          const receipt = (session.agent ? childService : service).submitPromptAsync({ sessionId: begun.actorSessionId, text: begun.note,
+            mode: "queue", submissionId: `approval-correction:${begun.approvalId}`, inputSource: "approval:correction" });
+          if (!receipt.input) throw new Error("This conversation cannot receive the approval note.");
+          begun.attachNote({ sessionId: begun.actorSessionId, inputId: receipt.input.inputId });
         } catch (error) {
           begun.rollback();
           return { status: "unavailable", callId, message: error instanceof Error ? error.message : String(error) };

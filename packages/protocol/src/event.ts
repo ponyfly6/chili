@@ -233,6 +233,28 @@ export type ApprovalEvent =
     closure?: ApprovalClosureReason;
     /** Client idempotency key of the winning submission. */
     requestKey?: string;
+  }>
+  /**
+   * The user approved once an action the automatic reviewer denied (design §6.2).
+   * Nothing ran; only an identical later call of the same actor may use it, once.
+   */
+  | EventEnvelope<"approval.correction_recorded", {
+    approvalId: ApprovalId;
+    rootSessionId: SessionId;
+    actorSessionId: SessionId;
+    deniedCallId: ToolCallId;
+    toolName: string;
+  }>
+  /**
+   * A correction was used by an identical call (`consumed`), undone before use
+   * (`withdrawn`), or voided by new human input or the end of its turn (`expired`).
+   */
+  | EventEnvelope<"approval.correction_closed", {
+    approvalId: ApprovalId;
+    deniedCallId: ToolCallId;
+    reason: "consumed" | "withdrawn" | "expired";
+    /** The call that used it, when consumed. */
+    callId?: ToolCallId;
   }>;
 
 export const USER_INPUT_LIMITS = {
