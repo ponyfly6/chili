@@ -3584,13 +3584,13 @@ test("/model labels identical Codex models as ChatGPT or Api and selects the rig
         {
           provider: "codex-api",
           providerDisplayName: "Api",
-          model: "gpt-6-sol",
+          model: "gpt-6.2-sol",
           connectionLabel: "Third-party API",
         },
         {
           provider: "openai-codex",
           providerDisplayName: "ChatGPT",
-          model: "gpt-6-sol",
+          model: "gpt-6.2-sol",
           connectionLabel: "ChatGPT OAuth",
         },
       ],
@@ -3606,8 +3606,8 @@ test("/model labels identical Codex models as ChatGPT or Api and selects the rig
     await press(app, () => app.mockInput.pressEnter());
 
     let frame = app.captureCharFrame();
-    const chatGptIndex = frame.indexOf("gpt-6-sol [ChatGPT]");
-    const apiIndex = frame.indexOf("gpt-6-sol [Api]");
+    const chatGptIndex = frame.indexOf("gpt-6.2-sol [ChatGPT]");
+    const apiIndex = frame.indexOf("gpt-6.2-sol [Api]");
     expect(chatGptIndex).toBeGreaterThanOrEqual(0);
     expect(apiIndex).toBeGreaterThan(chatGptIndex);
     expect(frame).not.toContain("[ChatGPT Codex]");
@@ -3615,28 +3615,28 @@ test("/model labels identical Codex models as ChatGPT or Api and selects the rig
 
     await typeText(app, "chatgpt");
     frame = app.captureCharFrame();
-    expect(frame).toContain("gpt-6-sol [ChatGPT]");
-    expect(frame).not.toContain("gpt-6-sol [Api]");
+    expect(frame).toContain("gpt-6.2-sol [ChatGPT]");
+    expect(frame).not.toContain("gpt-6.2-sol [Api]");
 
     await backspace(app, "chatgpt".length);
     await typeText(app, "api");
     frame = app.captureCharFrame();
     expect(frame).toContain("Source  All · 1 match  tab switch");
-    expect(frame).toContain("gpt-6-sol [Api]");
-    expect(frame).not.toContain("gpt-6-sol [ChatGPT]");
+    expect(frame).toContain("gpt-6.2-sol [Api]");
+    expect(frame).not.toContain("gpt-6.2-sol [ChatGPT]");
 
     await press(app, () => app.mockInput.pressEnter());
-    expect(selected).toEqual([{ provider: "codex-api", model: "gpt-6-sol" }]);
+    expect(selected).toEqual([{ provider: "codex-api", model: "gpt-6.2-sol" }]);
   } finally {
     app.renderer.destroy();
   }
 });
 
 test("/model search highlights the best match instead of keeping a weaker current model", async () => {
-  const current = { provider: "openai-codex", model: "gpt-6-sol" };
+  const current = { provider: "openai-codex", model: "gpt-6.2-sol" };
   const candidates: RuntimeModelDescriptor[] = [
     { ...current, providerDisplayName: "ChatGPT", default: true },
-    { provider: "codex-api", providerDisplayName: "Api", model: "gpt-6-sol", default: true },
+    { provider: "codex-api", providerDisplayName: "Api", model: "gpt-6.2-sol", default: true },
     { provider: "openai-codex", providerDisplayName: "ChatGPT", model: "gpt-6-luna" },
     { provider: "codex-api", providerDisplayName: "Api", model: "gpt-6-luna" },
   ];
@@ -3907,7 +3907,7 @@ test("/session delegation updates and reads the session delegation policy throug
 });
 
 test("/status preserves effective reasoning and fast tier for OpenAI Codex", async () => {
-  const selection = { provider: "openai-codex", model: "gpt-6-sol" };
+  const selection = { provider: "openai-codex", model: "gpt-6.2-sol" };
   const models: ModelCandidate[] = [{
     ...selection,
     connectionLabel: "ChatGPT OAuth",
@@ -3944,7 +3944,7 @@ test("/status preserves effective reasoning and fast tier for OpenAI Codex", asy
     await press(app, () => app.mockInput.pressEnter());
 
     const frame = app.captureCharFrame();
-    expect(frame).toContain("model: openai-codex/gpt-6-sol");
+    expect(frame).toContain("model: openai-codex/gpt-6.2-sol");
     expect(frame).toContain("connection: ChatGPT OAuth");
     expect(frame).toContain("auth: ChatGPT OAuth");
     expect(frame).toContain("endpoint: chatgpt.com");

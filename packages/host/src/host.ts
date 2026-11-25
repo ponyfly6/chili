@@ -77,7 +77,7 @@ import {
   type SkillResourceListing,
   type SkillRegistry,
 } from "@chili/skills";
-import { defaultAuthPath, FileAuthStorage } from "@chili/providers";
+import { defaultAuthPath, FileAuthStorage, restoreOpenAIModelSelection } from "@chili/providers";
 import { resolveHostExecutionIdentity } from "./identity.js";
 import { createFilesystemPromptCommandControl, type PromptCommandControl } from "@chili/commands";
 import {
@@ -360,7 +360,8 @@ export async function createChiliHost(options: ChiliHostOptions): Promise<ChiliH
         const events = await eventStore.events({ sessionId: request.sessionId, type: "session.model_changed", tail: true, limit: 1 });
         const latest = events[0];
         return latest?.type === "session.model_changed"
-          ? (latest as Extract<RuntimeEvent, { type: "session.model_changed" }>).payload.modelSelection : serviceDefaultModelSelection;
+          ? restoreOpenAIModelSelection((latest as Extract<RuntimeEvent, { type: "session.model_changed" }>).payload.modelSelection)
+          : serviceDefaultModelSelection;
       },
       assertRequestCurrent: async (request) => { await resolveAgentAncestry(eventStore, request.sessionId); },
       ...(options.reviewTimeoutMs === undefined ? {} : { timeoutMs: options.reviewTimeoutMs }),
@@ -786,7 +787,7 @@ async function readPersistedUserModelSelection(chiliHome: string): Promise<Model
   const selection = await readUserModelSelection({ chiliHome });
   if (!selection) return undefined;
   try {
-    return resolveHostRuntimeModelSelection(selection);
+    return resolveHostRuntimeModelSelection(restoreOpenAIModelSelection(selection));
   } catch {
     return undefined;
   }

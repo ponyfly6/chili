@@ -57,7 +57,7 @@ const fixtureMcp: NonNullable<ChiliHostOptions["mcpRuntimeFactory"]> = (options,
 
 test("the shared reviewer follows the issuing task across inherited and per-prompt model selections", async () => {
   await withWorkspace(async (options) => {
-    const overrideModel = { provider: "openai-codex", model: "gpt-6-sol" };
+    const overrideModel = { provider: "openai-codex", model: "gpt-6.2-sol" };
     const minimax = { provider: "minimax", model: "MiniMax-M3.1-Flash-Preview" };
     const requests: ModelStreamInput[] = [];
     const host = await createChiliHost({ ...options, mcpRuntimeFactory: fixtureMcp, model: "openai-codex/gpt-6.2-astra", permissionProfile: "auto-review",

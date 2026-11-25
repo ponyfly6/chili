@@ -8,7 +8,7 @@ import { ProviderBackpressureCoordinator } from "./backpressure.js";
 import type { ChiliModel, ModelRequestIdentity, ModelStreamInput } from "../types.js";
 
 const adapters: Array<{ name: string; create: (fetchImpl: typeof fetch, coordinator?: ProviderBackpressureCoordinator) => ChiliModel }> = [
-  { name: "responses", create: (fetchImpl, coordinator = new ProviderBackpressureCoordinator()) => new CodexApiResponsesModel({ model: "gpt-6.1-sol", apiKey: "fake", baseUrl: "https://fake.invalid/v1", fetch: fetchImpl, backpressureCoordinator: coordinator }) },
+  { name: "responses", create: (fetchImpl, coordinator = new ProviderBackpressureCoordinator()) => new CodexApiResponsesModel({ model: "gpt-6.2-sol", apiKey: "fake", baseUrl: "https://fake.invalid/v1", fetch: fetchImpl, backpressureCoordinator: coordinator }) },
   { name: "completions", create: (fetchImpl, coordinator = new ProviderBackpressureCoordinator()) => new OpenAICompletionsModel({ model: "fake", apiKey: "fake", baseUrl: "https://fake.invalid/v1", fetch: fetchImpl, backpressureCoordinator: coordinator }) },
   { name: "anthropic", create: (fetchImpl, coordinator = new ProviderBackpressureCoordinator()) => new AnthropicCompatibleModel({ model: "fake", apiKey: "fake", baseUrl: "https://fake.invalid/v1", fetch: fetchImpl, backpressureCoordinator: coordinator }) },
 ];
@@ -109,7 +109,7 @@ test("all provider replay adapters pair internal IDs but serialize provider IDs,
   for (const body of [
     buildAnthropicRequestBody({ messages }, { model: "fake" }),
     buildOpenAICompletionsRequestBody({ messages }, { provider: "fake", model: "fake" }),
-    buildOpenAICodexResponsesRequestBody({ messages }, { model: "gpt-6.1-sol" }),
+    buildOpenAICodexResponsesRequestBody({ messages }, { model: "gpt-6.2-sol" }),
   ]) {
     const text = JSON.stringify(body);
     expect(text).not.toContain("internal_unique");

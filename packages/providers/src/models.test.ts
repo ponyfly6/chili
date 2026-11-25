@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import {
   canonicalizeCodexApiModel,
   canonicalizeOpenAICodexModel,
-  CODEX_API_DEFAULT_MODEL,
+  canonicalizeOpenAIModel,
   CODEX_API_MODELS,
   CODEX_API_PROVIDER_ID,
   DEEPSEEK_OPENAI_BASE_URL,
@@ -22,7 +22,6 @@ import {
   MINIMAX_M31_FLASH_PREVIEW_MODEL,
   MINIMAX_PROVIDER_ID,
   OPENAI_CODEX_BASE_URL,
-  OPENAI_CODEX_DEFAULT_MODEL,
   OPENAI_CODEX_MODELS,
   OPENAI_CODEX_PROVIDER_ID,
   XAI_GROK_47_MODEL,
@@ -235,74 +234,46 @@ test("catalog lookups deep-clone nested compatibility maps", () => {
   expect(fresh?.compatibility?.responses?.reasoningEffortMap?.high).toBe("high");
 });
 
-test("ChatGPT and Codex API catalogs offer GPT-6 models", () => {
-  const expectedModels: Array<(typeof OPENAI_CODEX_MODELS)[number]> = [
-    "gpt-6.1-sol",
-    "gpt-6.2-sol",
-    "gpt-6.2-astra",
-    "gpt-6-astra",
-    "gpt-6-luna",
-    "gpt-6-sol",
-  ];
-  expect([...OPENAI_CODEX_MODELS]).toEqual(expectedModels);
-  expect([...CODEX_API_MODELS]).toEqual(expectedModels);
-  expect(listKnownModels(OPENAI_CODEX_PROVIDER_ID).map((model) => model.model)).toEqual(expectedModels);
-  expect(listKnownModels(CODEX_API_PROVIDER_ID).map((model) => model.model)).toEqual(expectedModels);
-
-  expect(findDefaultKnownModel(OPENAI_CODEX_PROVIDER_ID)).toMatchObject({
-    provider: OPENAI_CODEX_PROVIDER_ID,
-    model: OPENAI_CODEX_DEFAULT_MODEL,
-    displayName: "GPT-6.1 Sol",
-    apiFamily: "openai-responses",
-    baseUrl: OPENAI_CODEX_BASE_URL,
-    default: true,
-    inputCapabilities: ["text", "image"],
-    contextWindowTokens: 1_050_000,
-    maxOutputTokens: 128_000,
-    reasoningLevels: ["low", "medium", "high", "xhigh", "max", "ultra"],
-    serviceTiers: ["standard", "fast"],
-    cost: { input: 2, output: 10, cacheRead: 0.1, cacheWrite: 2.5 },
-    capabilities: FULL_CAPABILITIES,
-  });
+test("all OpenAI connections expose the same three models, capabilities and reference prices", () => {
+  const expectedModels = ["gpt-6.2-sol", "gpt-6.2-astra", "gpt-6-luna"] as const;
+  expect(OPENAI_CODEX_MODELS).toEqual(expectedModels);
+  expect(CODEX_API_MODELS).toEqual(expectedModels);
   for (const provider of ["openai", OPENAI_CODEX_PROVIDER_ID, CODEX_API_PROVIDER_ID]) {
-    for (const [model, contextWindowTokens] of [["gpt-6.2-sol", 500_000], ["gpt-6.2-astra", 272_000]] as const) {
-      expect(findKnownModel(provider, model)).toMatchObject({
-        model, contextWindowTokens, inputCapabilities: ["text", "image"],
-        reasoningLevels: ["low", "medium", "high", "xhigh", "max", "ultra"],
+    const catalog = listKnownModels(provider);
+    expect(catalog.map(({ model }) => model)).toEqual([...expectedModels]);
+    expect(catalog.filter((entry) => entry.default).map(({ model }) => model)).toEqual(["gpt-6.2-sol"]);
+    expect(findDefaultKnownModel(provider)?.model).toBe("gpt-6.2-sol");
+    for (const descriptor of catalog) {
+      expect(descriptor).toMatchObject({
+        provider, apiFamily: "openai-responses", inputCapabilities: ["text", "image"],
+        serviceTiers: ["standard", "fast"], capabilities: FULL_CAPABILITIES,
       });
     }
+    expect(catalog[0]).toMatchObject({
+      displayName: "GPT-6.2 Sol", contextWindowTokens: 500_000,
+      reasoningLevels: ["low", "medium", "high", "xhigh", "max", "ultra"],
+    });
+    expect(catalog[1]).toMatchObject({
+      displayName: "GPT-6.2 Astra", contextWindowTokens: 272_000,
+      reasoningLevels: ["low", "medium", "high", "xhigh", "max", "ultra"],
+    });
+    for (const descriptor of [catalog[0], catalog[1]]) {
+      expect(descriptor).not.toHaveProperty("maxOutputTokens");
+      expect(descriptor).not.toHaveProperty("cost");
+    }
+    expect(catalog[2]).toMatchObject({
+      displayName: "GPT-6 Luna", contextWindowTokens: 1_050_000, maxOutputTokens: 128_000,
+      reasoningLevels: ["off", "low", "medium", "high", "xhigh", "max"],
+      cost: { input: 0.1, output: 0.5, cacheRead: 0.01, cacheWrite: 0.125 },
+    });
   }
-  expect(findKnownModel(OPENAI_CODEX_PROVIDER_ID, "gpt-6-astra")).toMatchObject({
-    displayName: "GPT-6 Astra",
-    reasoningLevels: ["low", "medium", "high", "xhigh", "max", "ultra"],
-    cost: { input: 10, output: 50, cacheRead: 1, cacheWrite: 12.5 },
-  });
-  expect(findKnownModel(OPENAI_CODEX_PROVIDER_ID, "gpt-6-luna")).toMatchObject({
-    displayName: "GPT-6 Luna",
-    reasoningLevels: ["off", "low", "medium", "high", "xhigh", "max"],
-    cost: { input: 0.1, output: 0.5, cacheRead: 0.01, cacheWrite: 0.125 },
-  });
-  expect(findKnownModel(OPENAI_CODEX_PROVIDER_ID, "gpt-6-sol")).toMatchObject({
-    displayName: "GPT-6 Sol",
-    reasoningLevels: ["off", "low", "medium", "high", "xhigh", "max", "ultra"],
-    cost: { input: 2, output: 10, cacheRead: 0.2, cacheWrite: 2.5 },
-  });
-  expect(findDefaultKnownModel(CODEX_API_PROVIDER_ID)).toMatchObject({
-    provider: CODEX_API_PROVIDER_ID,
-    model: CODEX_API_DEFAULT_MODEL,
-    apiFamily: "openai-responses",
-    default: true,
-    contextWindowTokens: 1_050_000,
-    maxOutputTokens: 128_000,
-  });
+  expect(findDefaultKnownModel(OPENAI_CODEX_PROVIDER_ID)?.baseUrl).toBe(OPENAI_CODEX_BASE_URL);
   expect(findDefaultKnownModel(CODEX_API_PROVIDER_ID)).not.toHaveProperty("baseUrl");
-
-  expect(findKnownModel(OPENAI_CODEX_PROVIDER_ID, "gpt-5.5")).toBeUndefined();
-  expect(findKnownModel(CODEX_API_PROVIDER_ID, "gpt-5.4")).toBeUndefined();
 });
 
-test("retired GPT IDs are rejected at both Codex provider boundaries", () => {
-  for (const id of ["gpt-5.5", "gpt-5.6", "gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna"]) {
+test("retired GPT IDs are rejected at all OpenAI provider boundaries", () => {
+  for (const id of ["gpt-5.5", "gpt-5.6", "gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna", "gpt-6.1-sol", "gpt-6-astra", "gpt-6-sol"]) {
+    expect(() => canonicalizeOpenAIModel(id)).toThrow("Unsupported OpenAI model");
     expect(isOpenAICodexModel(id)).toBe(false);
     expect(isCodexApiModel(id)).toBe(false);
     expect(() => canonicalizeOpenAICodexModel(id)).toThrow("Unsupported OpenAI Codex model");

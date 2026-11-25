@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import {
   defaultModelCandidates,
+  defaultOpenAICodexSelection,
   filterModelCandidates,
   findExactModelSelection,
   modelAuthLabel,
@@ -15,14 +16,14 @@ test("model search ranks relevant results and keeps ChatGPT and Api variants tog
   const candidates = [
     { provider: "codex-api", providerDisplayName: "Api", model: "gpt-6-luna" },
     { provider: "openai-codex", providerDisplayName: "ChatGPT", model: "gpt-6-luna" },
-    { provider: "codex-api", providerDisplayName: "Api", model: "gpt-6-sol", default: true },
-    { provider: "openai-codex", providerDisplayName: "ChatGPT", model: "gpt-6-sol", default: true },
+    { provider: "codex-api", providerDisplayName: "Api", model: "gpt-6.2-sol", default: true },
+    { provider: "openai-codex", providerDisplayName: "ChatGPT", model: "gpt-6.2-sol", default: true },
   ];
-  const current = { provider: "openai-codex", model: "gpt-6-sol" };
+  const current = { provider: "openai-codex", model: "gpt-6.2-sol" };
 
   expect(filterModelCandidates(candidates, "gpt-6", current).map(({ provider, model }) => `${model}:${provider}`)).toEqual([
-    "gpt-6-sol:openai-codex",
-    "gpt-6-sol:codex-api",
+    "gpt-6.2-sol:openai-codex",
+    "gpt-6.2-sol:codex-api",
     "gpt-6-luna:openai-codex",
     "gpt-6-luna:codex-api",
   ]);
@@ -54,15 +55,15 @@ test("model ordering keeps same-name providers adjacent when their default flags
   ]);
 
   expect(filterModelCandidates([
-    { provider: "codex-api", model: "gpt-6-sol", default: true },
-    { provider: "openai-codex", model: "gpt-6-sol" },
-  ], "", { provider: "openai-codex", model: "gpt-6-sol" })[0]?.provider).toBe("openai-codex");
+    { provider: "codex-api", model: "gpt-6.2-sol", default: true },
+    { provider: "openai-codex", model: "gpt-6.2-sol" },
+  ], "", { provider: "openai-codex", model: "gpt-6.2-sol" })[0]?.provider).toBe("openai-codex");
 });
 
 test("built-in model capabilities distinguish reasoning output from configurable controls", () => {
   const candidates = defaultModelCandidates();
   const minimax = { provider: "minimax", model: "MiniMax-M3.1-Flash-Preview" };
-  const codex = { provider: "openai-codex", model: "gpt-6-sol" };
+  const codex = { provider: "openai-codex", model: "gpt-6.2-sol" };
   const grok = { provider: "xai", model: "grok-4.7" };
 
   expect(modelSupportsReasoning(minimax, candidates)).toBe(true);
@@ -77,12 +78,11 @@ test("built-in model capabilities distinguish reasoning output from configurable
 test("built-in picker exposes only current model generations", () => {
   const candidates = defaultModelCandidates();
   const models = candidates.map(({ provider, model }) => `${provider}/${model}`);
-  const openAIModels = candidates
-    .filter(({ provider }) => provider === "openai-codex" || provider === "codex-api")
-    .map(({ model }) => model);
-
-  expect(openAIModels).toEqual(["gpt-6.1-sol", "gpt-6-astra", "gpt-6-luna", "gpt-6-sol", "gpt-6.2-astra", "gpt-6.2-sol",
-    "gpt-6.1-sol", "gpt-6-astra", "gpt-6-luna", "gpt-6-sol", "gpt-6.2-astra", "gpt-6.2-sol"]);
+  expect(defaultOpenAICodexSelection()).toEqual({ provider: "openai-codex", model: "gpt-6.2-sol" });
+  for (const provider of ["openai", "openai-codex", "codex-api"]) {
+    expect(candidates.filter((entry) => entry.provider === provider).map((entry) => entry.model))
+      .toEqual(["gpt-6.2-sol", "gpt-6-luna", "gpt-6.2-astra"]);
+  }
   expect(models).toContain("minimax/MiniMax-M3.1-Flash-Preview");
   expect(models).toContain("kimi/kimi-k3");
   expect(models).toContain("zai/glm-5.3");
@@ -98,8 +98,10 @@ test("built-in picker exposes only current model generations", () => {
 test("retired GPT references cannot select a model", () => {
   const candidates = defaultModelCandidates();
   for (const provider of ["codex", "codex-api", "openai"]) {
-    expect(findExactModelSelection(`${provider}/gpt-5.6`, candidates)).toBeUndefined();
-    expect(parseModelCommand(`${provider}/gpt-5.6:high`, candidates).selection).toBeUndefined();
+    for (const id of ["gpt-5.6", "gpt-6.1-sol", "gpt-6-astra", "gpt-6-sol"]) {
+      expect(findExactModelSelection(`${provider}/${id}`, candidates)).toBeUndefined();
+      expect(parseModelCommand(`${provider}/${id}:high`, candidates).selection).toBeUndefined();
+    }
   }
 });
 
@@ -148,7 +150,7 @@ test("official APIs remain distinct selectable connections in the picker", () =>
     expect(parseModelCommand(provider, candidates)).toEqual({ selection: { provider, model: selected!.model } });
     expect(findExactModelSelection(`${provider}/${selected!.model}`, candidates)).toEqual({ provider, model: selected!.model });
   }
-  expect(findExactModelSelection("gpt-6.1-sol", candidates)).toBeUndefined();
+  expect(findExactModelSelection("gpt-6.2-sol", candidates)).toBeUndefined();
   expect(parseModelCommand("openai/gpt-unsupported", candidates)).toEqual({ query: "openai/gpt-unsupported" });
 });
 

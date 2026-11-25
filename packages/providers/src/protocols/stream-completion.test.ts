@@ -77,7 +77,7 @@ const protocols: StreamProtocol[] = [
   {
     name: "Responses",
     createModel: (fetchImpl) => new CodexApiResponsesModel({
-      model: "gpt-6-sol",
+      model: "gpt-6.2-sol",
       apiKey: "test-key",
       baseUrl: "https://model.test/v1",
       fetch: fetchImpl,

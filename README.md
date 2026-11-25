@@ -273,7 +273,7 @@ OpenAI 有三条独立的连接，通过 provider 明确区分：
 ### OpenAI 官方 API (`openai`)
 
 ```bash
-OPENAI_API_KEY=... bun run chili -- --model openai/gpt-6.1-sol "总结这个仓库"
+OPENAI_API_KEY=... bun run chili -- --model openai/gpt-6.2-sol "总结这个仓库"
 ```
 
 默认 endpoint 为 `https://api.openai.com/v1`；可通过 `OPENAI_BASE_URL`、
@@ -286,19 +286,19 @@ OPENAI_API_KEY=... bun run chili -- --model openai/gpt-6.1-sol "总结这个仓�
 ChatGPT 订阅里的 Codex 可以通过 TUI 斜杠命令登录：
 
 ```bash
-bun run chili -- serve --provider openai-codex --model gpt-6.1-sol
+bun run chili -- serve --provider openai-codex --model gpt-6.2-sol
 bun run tui
 ```
 
-在 TUI 里执行 `/auth login`，浏览器完成 ChatGPT 登录后，Chili 会把 OAuth 凭据保存到 `~/.chili/auth.json`。这个文件包含 access/refresh token，应按密码处理。`openai-codex` 的默认模型为 `gpt-6.1-sol`：
+在 TUI 里执行 `/auth login`，浏览器完成 ChatGPT 登录后，Chili 会把 OAuth 凭据保存到 `~/.chili/auth.json`。这个文件包含 access/refresh token，应按密码处理。`openai-codex` 的默认模型为 `gpt-6.2-sol`：
 
 ```bash
-bun run chili -- --model openai-codex/gpt-6.1-sol "总结这个仓库"
+bun run chili -- --model openai-codex/gpt-6.2-sol "总结这个仓库"
 ```
 
-ChatGPT 与 Codex API 的默认模型为 `gpt-6.1-sol`，目录还提供 `gpt-6-astra`、`gpt-6-luna`、`gpt-6-sol`。这四款的上下文为 1,050,000，最大输出为 128,000。GPT-6.2 系列可选 `gpt-6.2-sol` 和 `gpt-6.2-astra`，默认上下文分别为 500,000 和 272,000。
+OpenAI API、ChatGPT 和 Codex API 均默认使用 `gpt-6.2-sol`，也可选择 `gpt-6.2-astra` 或 `gpt-6-luna`。Chili 为这三个模型设置的默认上下文分别为 500,000、272,000 和 1,050,000 token。目录中仅 GPT-6 Luna 标注了 128,000 token 的最大输出。升级后，读取旧版 Sol 或 Astra 的已保存选择时，Chili 会使用同一连接的默认模型。用 `--model` 显式指定已停用的型号时，CLI 会列出支持的型号。
 
-GPT-6.1 Sol 和 GPT-6 Astra 的推理档位从 `low` 开始，旧配置中的 `off` / `minimal` 会转换为 `low`；GPT-6 Sol 和 GPT-6 Luna 支持 `off`（发送 `reasoning.effort=none`）。Luna 最高支持 `max`，其余型号保留 Chili 的 `ultra` 选项（请求转换为 `max`）。GPT-6 开启推理时不发送 `temperature`。实际模型访问权限取决于 ChatGPT 账号或 API 服务商。型号与参数核对于 2026-10-01，参见 [OpenAI 模型说明](https://learn.chatgpt.com/docs/models)和 [GPT-6 接入指南](https://developers.openai.com/api/docs/guides/latest-model)。
+GPT-6.2 Sol 和 Astra 的推理档位从 `low` 开始，旧配置中的 `off` 和 `minimal` 会转换为 `low`。GPT-6 Luna 支持 `off`（发送 `reasoning.effort=none`），最高支持 `max`。两款 GPT-6.2 模型均可选择 `ultra`，请求时转换为 `max`。开启推理时不会发送 `temperature`。实际模型访问权限取决于 ChatGPT 账号或 API 服务商。参见 [OpenAI 模型目录](https://developers.openai.com/api/docs/models)和 [API 价格](https://developers.openai.com/api/docs/pricing)。
 
 也可以用 `/auth` 查看 OAuth 状态，或用 `/logout` 删除本地 ChatGPT Codex 凭据。`openai-codex` 是 OAuth-only provider，不从 API key 或自定义 base URL 取凭据。
 
@@ -309,13 +309,13 @@ GPT-6.1 Sol 和 GPT-6 Astra 的推理档位从 `low` 开始，旧配置中的 `o
 ```bash
 CODEX_API_KEY=...
 CODEX_API_BASE_URL=https://gateway.example/v1
-CODEX_API_MODEL=gpt-6.1-sol
+CODEX_API_MODEL=gpt-6.2-sol
 ```
 
 选择该 provider 时，Chili 才会使用这组 API 配置：
 
 ```bash
-bun run chili -- --model codex-api/gpt-6.1-sol "总结这个仓库"
+bun run chili -- --model codex-api/gpt-6.2-sol "总结这个仓库"
 ```
 
 为了平滑迁移，以下旧变量仍作为 `codex-api` 的兼容别名：
@@ -335,9 +335,9 @@ OPENAI_CODEX_MODEL        -> CODEX_API_MODEL
 在 TUI 中可以显式选择连接：
 
 ```text
-/model openai/gpt-6.1-sol
-/model openai-codex/gpt-6.1-sol
-/model codex-api/gpt-6.1-sol
+/model openai/gpt-6.2-sol
+/model openai-codex/gpt-6.2-sol
+/model codex-api/gpt-6.2-sol
 /status
 ```
 

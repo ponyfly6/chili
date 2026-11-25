@@ -181,7 +181,7 @@ export function supportsXHighReasoning(model: ModelDescriptor | string | undefin
   if (!modelId) return false;
   const id = modelId.toLowerCase();
   return (
-    /^gpt-6(?:\.1)?-/.test(id) ||
+    isOpenAICodexModel(id) ||
     id.includes("grok-4.7") ||
     id.includes("minimax-m3.1-flash-preview")
   );
@@ -191,7 +191,7 @@ export function supportsMaxReasoning(model: ModelDescriptor | string | undefined
   const modelId = typeof model === "string" ? model : model?.model;
   if (!modelId) return false;
   const id = modelId.toLowerCase();
-  return /^gpt-6(?:\.1)?-/.test(id)
+  return isOpenAICodexModel(id)
     || id.includes("deepseek-v4-")
     || id === "deepseek-flash"
     || id.includes("minimax-m3.1-flash-preview")
@@ -203,7 +203,7 @@ export function supportsUltraReasoning(model: ModelDescriptor | string | undefin
   const modelId = typeof model === "string" ? model : model?.model;
   if (!modelId) return false;
   const id = modelId.toLowerCase();
-  return /^gpt-6(?:\.1)?-/.test(id) && !id.endsWith("-luna");
+  return isOpenAICodexModel(id) && id !== "gpt-6-luna";
 }
 
 export function formatModelSelection(selection: Pick<ModelSelection, "provider" | "model" | "reasoning">): string {

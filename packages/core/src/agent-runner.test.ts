@@ -627,7 +627,7 @@ test("RuntimeService preserves safe model connection metadata", async () => {
     models: [
       {
         provider: "codex-api",
-        model: "gpt-6-sol",
+        model: "gpt-6.2-sol",
         connectionLabel: "Codex API",
         authSource: "environment",
         endpoint: "https://gateway.example",
@@ -638,7 +638,7 @@ test("RuntimeService preserves safe model connection metadata", async () => {
   expect(await service.listModels()).toEqual([
     {
       provider: "codex-api",
-      model: "gpt-6-sol",
+      model: "gpt-6.2-sol",
       connectionLabel: "Codex API",
       authSource: "environment",
       endpoint: "https://gateway.example",
@@ -1177,14 +1177,14 @@ test("RuntimeService reports model-specific advanced reasoning levels", async ()
     runtime: new FakeAgentRunner(),
     store,
     cwd: "/repo",
-    defaultModelSelection: { provider: "openai-codex", model: "gpt-6-sol" },
+    defaultModelSelection: { provider: "openai-codex", model: "gpt-6.2-sol" },
     defaultReasoningLevel: "ultra",
     models: [
       {
         provider: "openai-codex",
-        model: "gpt-6-sol",
+        model: "gpt-6.2-sol",
         default: true,
-        reasoningLevels: ["off", "low", "medium", "high", "xhigh", "max", "ultra"],
+        reasoningLevels: ["low", "medium", "high", "xhigh", "max", "ultra"],
       },
       {
         provider: "openai-codex",
@@ -1200,7 +1200,6 @@ test("RuntimeService reports model-specific advanced reasoning levels", async ()
 
   const solConfig = await service.getModelConfig(sessionId);
   expect(solConfig.availableReasoningLevels).toEqual([
-    "off",
     "low",
     "medium",
     "high",
@@ -1249,8 +1248,8 @@ test("RuntimeService clears and rejects controls unsupported by a known model", 
       },
       {
         provider: "openai-codex",
-        model: "gpt-6-sol",
-        reasoningLevels: ["off", "low", "medium", "high"],
+        model: "gpt-6.2-sol",
+        reasoningLevels: ["low", "medium", "high", "xhigh", "max", "ultra"],
         serviceTiers: ["standard", "fast"],
       },
     ],
@@ -1281,7 +1280,7 @@ test("RuntimeService clears and rejects controls unsupported by a known model", 
 
   await service.setModel({
     sessionId,
-    modelSelection: { provider: "openai-codex", model: "gpt-6-sol" },
+    modelSelection: { provider: "openai-codex", model: "gpt-6.2-sol" },
   });
   const reasoningConfig = await service.setReasoning({ sessionId, reasoningLevel: "high" });
   const serviceTierConfig = await service.setServiceTier({ sessionId, serviceTier: "fast" });
@@ -2104,7 +2103,7 @@ test("RuntimeService uses the last persisted model config for new sessions", asy
 
   await firstService.setModel({
     sessionId: previousSessionId,
-    modelSelection: { provider: "openai-codex", model: "gpt-6-sol" },
+    modelSelection: { provider: "openai-codex", model: "gpt-6.2-sol" },
   });
   await firstService.setReasoning({
     sessionId: previousSessionId,
@@ -2131,7 +2130,7 @@ test("RuntimeService uses the last persisted model config for new sessions", asy
   });
   store.addSession("session_next" as SessionId);
   const config = await nextService.getModelConfig("session_next" as SessionId);
-  expect(config.modelSelection).toEqual({ provider: "openai-codex", model: "gpt-6-sol" });
+  expect(config.modelSelection).toEqual({ provider: "openai-codex", model: "gpt-6.2-sol" });
   expect(config.reasoningLevel).toBe("high");
   expect(config.serviceTier).toBe("fast");
 
@@ -2141,9 +2140,31 @@ test("RuntimeService uses the last persisted model config for new sessions", asy
   });
 
   expect(result.status).toBe("completed");
-  expect(nextRunner.turnInputs[0]?.modelSelection).toEqual({ provider: "openai-codex", model: "gpt-6-sol" });
+  expect(nextRunner.turnInputs[0]?.modelSelection).toEqual({ provider: "openai-codex", model: "gpt-6.2-sol" });
   expect(nextRunner.turnInputs[0]?.reasoningLevel).toBe("high");
   expect(nextRunner.turnInputs[0]?.serviceTier).toBe("fast");
+});
+
+test.each([
+  ["openai", "gpt-6.1-sol"], ["openai-codex", "gpt-6-astra"], ["codex-api", "gpt-6-sol"],
+])("resuming %s/%s runs the next turn on the same connection", async (provider, model) => {
+  const sessionId = "session_resume_model" as SessionId;
+  const store = new MemoryEventStore();
+  store.addSession(sessionId);
+  const retired = { provider, model };
+  await store.append({
+    id: createSequentialId()("event"), sessionId, time: 1 as TimestampMs,
+    type: "session.model_changed", payload: { sessionId, modelSelection: retired },
+  });
+  const runtime = new FakeAgentRunner();
+  const service = new RuntimeService({ runtime, store, cwd: "/repo" });
+  const expected = { provider, model: "gpt-6.2-sol" };
+  expect((await service.getModelConfig(sessionId)).modelSelection).toEqual(expected);
+  expect((await service.getModelConfig("session_new" as SessionId)).modelSelection).toEqual(expected);
+  expect((await service.submitPrompt({ sessionId, text: "continue" })).status).toBe("completed");
+  expect(runtime.turnInputs[0]?.modelSelection).toEqual(expected);
+  await expect(service.setModel({ sessionId, modelSelection: retired })).rejects.toThrow("Unsupported");
+  expect(await store.events({ sessionId, type: "session.model_changed" })).toHaveLength(1);
 });
 
 test("old sessions can replace a retired model and new sessions use an active default", async () => {
@@ -2151,7 +2172,7 @@ test("old sessions can replace a retired model and new sessions use an active de
   const store = new MemoryEventStore();
   store.addSession(sessionId);
   const retired = { provider: "openai-codex", model: "gpt-5.6" };
-  const active = { provider: "openai-codex", model: "gpt-6-sol" };
+  const active = { provider: "openai-codex", model: "gpt-6.2-sol" };
   await store.append({ id: createSequentialId()("event"), sessionId, time: 1 as TimestampMs,
     type: "session.model_changed", payload: { sessionId, modelSelection: retired } });
   const service = new RuntimeService({ runtime: new FakeAgentRunner(), store, cwd: "/repo", defaultModelSelection: active });

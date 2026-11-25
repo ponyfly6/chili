@@ -3008,12 +3008,12 @@ test("serves model control routes and prompt model overrides", async () => {
   const setModelResponse = await handler(new Request(`http://chili.test/sessions/${session.sessionId}/model`, {
     method: "POST",
     body: JSON.stringify({
-      modelSelection: { provider: "openai-codex", model: "gpt-6-astra" },
+      modelSelection: { provider: "openai-codex", model: "gpt-6.2-astra" },
     }),
     headers: { "content-type": "application/json" },
   }));
   expect(setModelResponse.status).toBe(200);
-  expect(service.modelSelection).toEqual({ provider: "openai-codex", model: "gpt-6-astra" });
+  expect(service.modelSelection).toEqual({ provider: "openai-codex", model: "gpt-6.2-astra" });
 
   const setReasoningResponse = await handler(new Request(`http://chili.test/sessions/${session.sessionId}/reasoning`, {
     method: "POST",

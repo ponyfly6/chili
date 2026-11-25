@@ -27,7 +27,7 @@ import {
 import type { ModelDescriptor } from "./types.js";
 
 test("parses current provider/model patterns and optional reasoning suffixes", () => {
-  expect(parseModelSelectionPattern("openai-codex/gpt-6.1-sol:ultra")).toEqual({
+  expect(parseModelSelectionPattern("openai-codex/gpt-6.2-sol:ultra")).toEqual({
     provider: OPENAI_CODEX_PROVIDER_ID,
     model: OPENAI_CODEX_DEFAULT_MODEL,
     reasoning: "ultra",
@@ -56,16 +56,15 @@ test("parses current provider/model patterns and optional reasoning suffixes", (
 
 test("reasoning capability inference recognizes only the current advanced families", () => {
   expect(supportsXHighReasoning(OPENAI_CODEX_DEFAULT_MODEL)).toBe(true);
-  expect(supportsMaxReasoning("gpt-6.1-sol")).toBe(true);
-  expect(supportsUltraReasoning("gpt-6-astra")).toBe(true);
-  expect(supportsUltraReasoning("gpt-6-sol")).toBe(true);
+  expect(supportsMaxReasoning("gpt-6.2-sol")).toBe(true);
+  expect(supportsUltraReasoning("gpt-6.2-astra")).toBe(true);
+  expect(supportsUltraReasoning("gpt-6.2-sol")).toBe(true);
   expect(supportsUltraReasoning("gpt-6-luna")).toBe(false);
   expect(supportsXHighReasoning(XAI_GROK_47_MODEL)).toBe(true);
   expect(supportsMaxReasoning(DEEPSEEK_V4_PRO_MODEL)).toBe(true);
   expect(supportsMaxReasoning(KIMI_K3_MODEL)).toBe(true);
   expect(supportsMaxReasoning(ZAI_GLM_53_MODEL)).toBe(true);
-  expect(supportsUltraReasoning("gpt-6-astra")).toBe(true);
-  expect(supportsUltraReasoning("gpt-6-luna")).toBe(false);
+  expect(supportsUltraReasoning("gpt-6-astra")).toBe(false);
 
   expect(supportsXHighReasoning("gpt-5.5")).toBe(false);
   expect(supportsMaxReasoning("deepseek-v3.2")).toBe(false);
@@ -139,7 +138,7 @@ test("resolves current catalog models and clamps reasoning to each model contrac
   expect(resolveModelSelectionPattern("xai/grok-4.7:max", models)).toMatchObject({
     selection: { provider: XAI_PROVIDER_ID, model: XAI_GROK_47_MODEL, reasoning: "xhigh", thinking: "xhigh" },
   });
-  expect(resolveModelSelectionPattern("openai-codex/gpt-6.1-sol:ultra", models)).toMatchObject({
+  expect(resolveModelSelectionPattern("openai-codex/gpt-6.2-sol:ultra", models)).toMatchObject({
     selection: {
       provider: OPENAI_CODEX_PROVIDER_ID,
       model: OPENAI_CODEX_DEFAULT_MODEL,
@@ -152,7 +151,7 @@ test("resolves current catalog models and clamps reasoning to each model contrac
 test("GPT-6 selection clamps unsupported reasoning in both Codex providers", () => {
   const models = listKnownModels();
   for (const provider of [OPENAI_CODEX_PROVIDER_ID, CODEX_API_PROVIDER_ID]) {
-    for (const model of ["gpt-6.1-sol", "gpt-6-astra"]) {
+    for (const model of ["gpt-6.2-sol", "gpt-6.2-astra"]) {
       expect(resolveModelSelectionPattern(`${provider}/${model}:off`, models)).toMatchObject({
         selection: { provider, model, reasoning: "low", thinking: "low" },
       });
@@ -170,6 +169,9 @@ test("GPT-6 selection clamps unsupported reasoning in both Codex providers", () 
 test("retired model IDs do not resolve from the built-in catalog", () => {
   const models = listKnownModels();
   for (const retired of [
+    "openai/gpt-6-sol",
+    "codex-api/gpt-6-astra:max",
+    "openai-codex/gpt-6.1-sol",
     "openai-codex/gpt-5.5",
     "openai-codex/gpt-5.6:ultra",
     "codex-api/gpt-5.6:max",
@@ -227,7 +229,7 @@ test("catalog exposes configured xAI Grok with a sanitized endpoint", () => {
   expect(JSON.stringify(catalog)).not.toContain("hidden");
 });
 
-test("catalog exposes ChatGPT auth state and current GPT-6.1 metadata", () => {
+test("catalog exposes ChatGPT auth state and current GPT-6.2 metadata", () => {
   const status = getProviderCatalogStatus(OPENAI_CODEX_PROVIDER_ID, {
     authStatus: {
       configured: true,
@@ -249,20 +251,16 @@ test("catalog exposes ChatGPT auth state and current GPT-6.1 metadata", () => {
     authStatus: { configured: true, authPath: "/tmp/auth.json", type: "oauth" },
   });
   expect(catalog.map((model) => model.model)).toEqual([
-    "gpt-6.1-sol",
     "gpt-6.2-sol",
     "gpt-6.2-astra",
-    "gpt-6-astra",
     "gpt-6-luna",
-    "gpt-6-sol",
   ]);
   expect(catalog[0]).toMatchObject({
     providerDisplayName: "ChatGPT",
-    displayName: "GPT-6.1 Sol",
+    displayName: "GPT-6.2 Sol",
     available: true,
     authSource: "oauth",
     endpoint: "https://chatgpt.com",
-    cost: { input: 2, output: 10, cacheRead: 0.1, cacheWrite: 2.5 },
   });
 });
 

@@ -718,7 +718,10 @@ test("CLI harness keeps failed MCP status out of root and child prompt fragments
   }
 });
 
-test("CLI harness uses the user last model for new workspaces without forcing a prompt override", async () => {
+test.each([
+  ["gpt-6.2-astra", "gpt-6.2-astra"],
+  ["gpt-6.1-sol", "gpt-6.2-sol"],
+])("CLI harness restores the saved %s as %s without forcing a prompt override", async (saved, expected) => {
   const root = await mkdtempName();
   const home = join(root, "home");
   const repo = join(root, "repo");
@@ -726,7 +729,7 @@ test("CLI harness uses the user last model for new workspaces without forcing a 
   try {
     await mkdir(repo, { recursive: true });
     await writeUserModelSelection(
-      { provider: "openai-codex", model: "gpt-6-sol" },
+      { provider: "openai-codex", model: saved },
       { chiliHome: home, now: () => 1 },
     );
 
@@ -736,13 +739,16 @@ test("CLI harness uses the user last model for new workspaces without forcing a 
       quiet: true,
       yes: true,
       mcpConnectMode: "manual",
+      mcpRuntimeFactory: (options, commands) => createCliMcpRuntime({
+        ...options, createClient: () => { throw new Error("No MCP servers in this fixture"); },
+      }, commands),
     });
     const session = await harness.service.createSession({
       sessionId: "session_user_model" as SessionId,
     });
     const config = await harness.service.getModelConfig(session.sessionId);
 
-    expect(config.modelSelection).toEqual({ provider: "openai-codex", model: "gpt-6-sol" });
+    expect(config.modelSelection).toEqual({ provider: "openai-codex", model: expected });
     expect(harness.defaultModelSelection).toBeUndefined();
   } finally {
     await harness?.close();
@@ -837,12 +843,12 @@ test("CLI harness persists setModel to the user last model state", async () => {
 
     await harness.service.setModel({
       ...session,
-      modelSelection: { provider: "openai-codex", model: "gpt-6-sol" },
+      modelSelection: { provider: "openai-codex", model: "gpt-6.2-sol" },
     });
 
     expect(await readUserModelSelection({ chiliHome: home })).toEqual({
       provider: "openai-codex",
-      model: "gpt-6-sol",
+      model: "gpt-6.2-sol",
     });
   } finally {
     await harness?.close();

@@ -14,7 +14,7 @@ import { buildCodexApiResponsesRequestBody, buildOpenAICodexResponsesRequestBody
 import { buildXaiResponsesRequestBody } from "../xai/request.js";
 import { toResponsesTools } from "../../protocols/responses.js";
 
-const modelId = "gpt-6.1-sol";
+const modelId = "gpt-6.2-sol";
 
 test("official OpenAI uses its own environment and defaults independently of Codex modes", () => {
   expect(() => createOpenAIModel({
@@ -25,9 +25,9 @@ test("official OpenAI uses its own environment and defaults independently of Cod
       OPENAI_API_KEY: "official-key",
       OPENAI_MODEL: "gpt-6-luna",
       CODEX_API_KEY: "other-key",
-      CODEX_API_MODEL: "gpt-6-astra",
+      CODEX_API_MODEL: "gpt-6.2-astra",
       CODEX_API_BASE_URL: "https://other.test/v1",
-      OPENAI_CODEX_MODEL: "gpt-6-sol",
+      OPENAI_CODEX_MODEL: "gpt-6.2-sol",
     },
   });
   expect(model.provider).toBe("openai");
@@ -87,7 +87,7 @@ test("official OpenAI explicit options override only its own environment", async
     env: {
       OPENAI_API_KEY: "env-key",
       OPENAI_BASE_URL: "https://env.test/v1",
-      OPENAI_MODEL: "gpt-6-astra",
+      OPENAI_MODEL: "gpt-6.2-astra",
     },
     apiKey: "explicit-key",
     baseUrl: "https://explicit.test/v1",

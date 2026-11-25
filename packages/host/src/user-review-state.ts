@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { parseRuntimeReviewInstructions, type ModelSelection } from "@chili/protocol";
-import { defaultChiliHome } from "@chili/providers";
+import { defaultChiliHome, restoreOpenAIModelSelection } from "@chili/providers";
 
 export interface UserReviewSettings {
   profile: "full-access" | "auto-review";
@@ -30,7 +30,9 @@ export async function readUserReviewSettings(
     throw error;
   }
   try {
-    return parseReviewSettings(JSON.parse(text), path);
+    const settings = parseReviewSettings(JSON.parse(text), path);
+    if (settings.reviewerModel) settings.reviewerModel = restoreOpenAIModelSelection(settings.reviewerModel);
+    return settings;
   } catch (error) {
     throw new Error(`Invalid review settings in ${path}: ${error instanceof Error ? error.message : String(error)}`, { cause: error });
   }

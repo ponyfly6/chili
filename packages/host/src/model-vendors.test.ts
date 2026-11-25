@@ -40,9 +40,9 @@ test("Host catalog isolates credentials for vendors sharing a protocol or model 
 
 test("bare GPT references keep their ChatGPT routing while explicit OpenAI selects the official API", () => {
   expect(resolveHostRuntimeModelSelection({ model: "gpt-6.2-astra" })).toEqual({ provider: "openai-codex", model: "gpt-6.2-astra" });
-  expect(resolveHostRuntimeModelSelection({ model: "gpt-6.1-sol" })).toEqual({ provider: "openai-codex", model: "gpt-6.1-sol" });
-  expect(resolveHostRuntimeModelSelection({ model: "openai/gpt-6.1-sol" })).toEqual({ provider: "openai", model: "gpt-6.1-sol" });
-  expect(resolveHostRuntimeModelSelection({ provider: "openai", model: "gpt-6-sol" })).toEqual({ provider: "openai", model: "gpt-6-sol" });
+  expect(resolveHostRuntimeModelSelection({ model: "gpt-6.2-sol" })).toEqual({ provider: "openai-codex", model: "gpt-6.2-sol" });
+  expect(resolveHostRuntimeModelSelection({ model: "openai/gpt-6.2-sol" })).toEqual({ provider: "openai", model: "gpt-6.2-sol" });
+  expect(resolveHostRuntimeModelSelection({ provider: "openai", model: "gpt-6.2-sol" })).toEqual({ provider: "openai", model: "gpt-6.2-sol" });
 });
 
 test("switching to official APIs uses their own endpoint and credentials and keeps the original connection intact", async () => {

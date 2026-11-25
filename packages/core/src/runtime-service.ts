@@ -1,3 +1,4 @@
+import { restoreOpenAIModelSelection } from "@chili/providers";
 import { isRetiredModel, requireActiveModel } from "@chili/protocol";
 import type {
   RuntimeEvent,
@@ -1148,6 +1149,7 @@ export class RuntimeService {
     if (!record) return;
     const payload = JSON.parse(record.payload) as SubmitPromptInput;
     const input = { ...payload, ...(signal ? { signal } : {}) };
+    if (record.resumed && input.modelSelection) input.modelSelection = restoreOpenAIModelSelection(input.modelSelection);
     const controller = this.createRunController(input, "prompt", record);
     if (store.sessionInputQueue(sessionId).paused) controller.abort(abortError("dispatch_paused"));
     const execution = Promise.resolve().then(() => this.runWithSessionOperation(sessionId, async () => {
@@ -1806,7 +1808,7 @@ export class RuntimeService {
     });
     for (const event of modelEvents) {
       if (event.type === "session.model_changed" && isModelSelectionPayload(event.payload)) {
-        state.modelSelection = normalizeModelSelection(event.payload.modelSelection);
+        state.modelSelection = restoreOpenAIModelSelection(normalizeModelSelection(event.payload.modelSelection));
       }
     }
 
@@ -1847,7 +1849,7 @@ export class RuntimeService {
     });
     for (const event of modelEvents) {
       if (event.type === "session.model_changed" && isModelSelectionPayload(event.payload) && !event.payload.sessionOnly) {
-        const selection = normalizeModelSelection(event.payload.modelSelection);
+        const selection = restoreOpenAIModelSelection(normalizeModelSelection(event.payload.modelSelection));
         if (!isRetiredModel(selection.provider, selection.model)) state.modelSelection = selection;
       }
     }

@@ -714,7 +714,7 @@ test("persists incomplete Codex reasoning as failed after its SSE summary done e
     { type: "response.incomplete", response: { status: "incomplete", incomplete_details: { reason: "max_output_tokens" } } },
   ].map((payload) => `data: ${JSON.stringify(payload)}\n\n`).join("");
   const provider = new CodexApiResponsesModel({
-    model: "gpt-6-sol",
+    model: "gpt-6.2-sol",
     apiKey: "test-key",
     baseUrl: "https://gateway.test/v1",
     env: {},

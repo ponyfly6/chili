@@ -130,7 +130,13 @@ test("a newer idle Stop invalidates an in-flight Resume even when already paused
 
 test("repeated recovery preserves original request and tool policy without replaying the original message", async () => {
   const { service, store, turns } = await fixture(async (input) => ({ status: "failed", turnId: input.turnId!, error: new Error("provider unavailable") }));
-  const original = { sessionId, text: "Create my original report", toolPolicy: { allowedTools: ["read_file"] }, maxTurns: 1 };
+  const original = {
+    sessionId,
+    text: "Create my original report",
+    modelSelection: { provider: "codex-api", model: "gpt-6-sol" },
+    toolPolicy: { allowedTools: ["read_file"] },
+    maxTurns: 1,
+  };
   store.mutateSessionInputs({ kind: "accept", sessionId, inputId: "crashed", submissionId: "original", mode: "start", payload: JSON.stringify(original), text: original.text, source: "local" });
   store.mutateSessionInputs({ kind: "claim", sessionId, claimId: "dead", executionRef: "old", leaseDurationMs: 60_000 });
   store.releaseSessionRun({ sessionId, claimId: "dead" });
@@ -140,6 +146,7 @@ test("repeated recovery preserves original request and tool policy without repla
     await service.resumeInputs(sessionId);
     await until(() => turns.length === index && !service.isRunning(sessionId));
     expect(turns.at(-1)?.toolPolicy).toEqual(original.toolPolicy);
+    expect(turns.at(-1)?.modelSelection).toEqual({ provider: "codex-api", model: "gpt-6.2-sol" });
     expect(turns.at(-1)?.contextualUser?.join("\n")).toContain(original.text);
     expect(turns.at(-1)?.contextualUser?.join("\n")).toContain("Never blindly replay");
     expect(service.getInput(sessionId, "original")).toMatchObject({ inputId: "crashed", outcome: "failed" });

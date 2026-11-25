@@ -209,7 +209,7 @@ test("ChatGPT OAuth provider ignores API environment variables", () => {
   const env = {
     OPENAI_CODEX_ACCESS_TOKEN: "ignored-token",
     OPENAI_CODEX_BASE_URL: "https://ignored.test/v1",
-    OPENAI_CODEX_MODEL: "gpt-6-sol",
+    OPENAI_CODEX_MODEL: "gpt-6.2-sol",
     CODEX_API_KEY: "ignored-api-key",
   };
   expect(readOpenAICodexEnvironment(env)).toEqual({});
@@ -224,7 +224,7 @@ test("Codex API environment uses the clean variable family atomically", () => {
     CODEX_API_MODEL: "gpt-5.6",
     OPENAI_CODEX_ACCESS_TOKEN: "legacy-key",
     OPENAI_CODEX_BASE_URL: "https://legacy.test/v1",
-    OPENAI_CODEX_MODEL: "gpt-6-astra",
+    OPENAI_CODEX_MODEL: "gpt-6.2-astra",
   };
   const expected = {
     apiKey: "clean-key",
@@ -247,14 +247,14 @@ test("Codex API environment falls back to the complete legacy variable family", 
   const env = {
     OPENAI_CODEX_ACCESS_TOKEN: "legacy-key",
     OPENAI_CODEX_BASE_URL: "https://legacy.test/v1",
-    OPENAI_CODEX_MODEL: "gpt-6-sol",
+    OPENAI_CODEX_MODEL: "gpt-6.2-sol",
   };
   expect(readCodexApiEnvironment(env)).toEqual({
     apiKey: "legacy-key",
     apiKeyEnv: "OPENAI_CODEX_ACCESS_TOKEN",
     baseUrl: "https://legacy.test/v1",
     baseUrlEnv: "OPENAI_CODEX_BASE_URL",
-    model: "gpt-6-sol",
+    model: "gpt-6.2-sol",
     modelEnv: "OPENAI_CODEX_MODEL",
   });
   expect(findConfiguredEnvironmentNames(CODEX_API_PROVIDER_ID, env)).toEqual([

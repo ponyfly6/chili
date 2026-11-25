@@ -31,8 +31,8 @@ import {
 const models: RuntimeModelDescriptor[] = [
   {
     provider: "openai-codex",
-    model: "gpt-6-sol",
-    displayName: "GPT-6 Sol",
+    model: "gpt-6.2-sol",
+    displayName: "GPT-6.2 Sol",
     default: true,
     reasoningLevels: ["low", "high", "xhigh"],
     serviceTiers: ["standard", "fast"],
@@ -323,6 +323,11 @@ describe("new task setup", () => {
     });
   });
 
+  test("a draft saved with a retired model hydrates with an available default", () => {
+    const saved = { ...createNewTaskDraft(), modelKey: modelKey({ provider: "openai-codex", model: "gpt-6-sol" }) };
+    expect(hydrateNewTaskChoices(saved, models, "auto-review").modelKey).toBe(modelKey(models[0]!));
+  });
+
   test("validates the required outcome", () => {
     const draft = createNewTaskDraft(models);
     expect(validateNewTaskDraft(draft, models)).toEqual({
@@ -349,7 +354,7 @@ describe("new task setup", () => {
     expect(newTaskSubmission(draft, models)).toEqual({
       title: "Overnight polish",
       prompt: "Finish the desktop control console.",
-      modelSelection: { provider: "openai-codex", model: "gpt-6-sol" },
+      modelSelection: { provider: "openai-codex", model: "gpt-6.2-sol" },
       reasoningLevel: "high",
       serviceTier: "standard",
       permissionProfile: "auto-review",

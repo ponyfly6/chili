@@ -184,7 +184,7 @@ test("maps daily-driver task controls to explicit validated IPC requests", async
   await transport.createSession({
     title: "Nightly console",
     prompt: "Finish the console",
-    modelSelection: { provider: "openai-codex", model: "gpt-6-sol" },
+    modelSelection: { provider: "openai-codex", model: "gpt-6.2-sol" },
     reasoningLevel: "high",
     serviceTier: "fast",
     permissionProfile: "auto-review",
@@ -203,7 +203,7 @@ test("maps daily-driver task controls to explicit validated IPC requests", async
       type: "sessions.create",
       title: "Nightly console",
       prompt: "Finish the console",
-      modelSelection: { provider: "openai-codex", model: "gpt-6-sol" },
+      modelSelection: { provider: "openai-codex", model: "gpt-6.2-sol" },
       reasoningLevel: "high",
       serviceTier: "fast",
       permissionProfile: "auto-review",

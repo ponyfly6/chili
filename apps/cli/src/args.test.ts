@@ -79,10 +79,10 @@ test("parses the separate Codex API provider", () => {
     model: "codex-api",
     prompt: "hello",
   });
-  expect(parseArgs(["--provider", "codex-api", "--model", "gpt-6-sol", "hello"])).toMatchObject({
+  expect(parseArgs(["--provider", "codex-api", "--model", "gpt-6.2-sol", "hello"])).toMatchObject({
     command: "run",
     provider: "codex-api",
-    model: "gpt-6-sol",
+    model: "gpt-6.2-sol",
     prompt: "hello",
   });
 });
@@ -109,25 +109,25 @@ test("CLI help exposes the registered vendors and their selection aliases", () =
 });
 
 test("parses provider and concrete model references", () => {
-  expect(parseArgs(["--provider", "openai-codex", "--model", "gpt-6-sol", "hello"])).toMatchObject({
+  expect(parseArgs(["--provider", "openai-codex", "--model", "gpt-6.2-sol", "hello"])).toMatchObject({
     command: "run",
     provider: "openai-codex",
-    model: "gpt-6-sol",
+    model: "gpt-6.2-sol",
     prompt: "hello",
   });
-  expect(parseArgs(["--model", "openai-codex/gpt-6-astra", "hello"])).toMatchObject({
+  expect(parseArgs(["--model", "openai-codex/gpt-6.2-astra", "hello"])).toMatchObject({
     command: "run",
-    model: "openai-codex/gpt-6-astra",
+    model: "openai-codex/gpt-6.2-astra",
     prompt: "hello",
   });
-  expect(parseArgs(["--model", "codex-api/gpt-6-astra", "hello"])).toMatchObject({
+  expect(parseArgs(["--model", "codex-api/gpt-6.2-astra", "hello"])).toMatchObject({
     command: "run",
-    model: "codex-api/gpt-6-astra",
+    model: "codex-api/gpt-6.2-astra",
     prompt: "hello",
   });
-  expect(parseArgs(["--model", "gpt-6-sol", "hello"])).toMatchObject({
+  expect(parseArgs(["--model", "gpt-6.2-sol", "hello"])).toMatchObject({
     command: "run",
-    model: "gpt-6-sol",
+    model: "gpt-6.2-sol",
     prompt: "hello",
   });
 });
@@ -144,9 +144,9 @@ test("parses thinking and reasoning levels", () => {
     reasoningLevel: "xhigh",
     prompt: "hello",
   });
-  expect(parseArgs(["--model", "gpt-6-sol:max", "hello"])).toMatchObject({
+  expect(parseArgs(["--model", "gpt-6.2-sol:max", "hello"])).toMatchObject({
     command: "run",
-    model: "gpt-6-sol",
+    model: "gpt-6.2-sol",
     reasoningLevel: "max",
     prompt: "hello",
   });

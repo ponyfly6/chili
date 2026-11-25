@@ -41,6 +41,16 @@ test("review settings persist independently of user configuration with private f
   });
 });
 
+test("saved reviewer settings restore the default model on the selected connection", async () => {
+  await withHome(async (chiliHome) => {
+    const reviewerModel = { provider: "codex-api", model: "gpt-6-astra" };
+    await writeFile(userReviewSettingsPath(chiliHome), JSON.stringify({ ...settings, reviewerModel }));
+    expect(await readUserReviewSettings({ chiliHome })).toEqual({
+      ...settings, reviewerModel: { provider: "codex-api", model: "gpt-6.2-sol" },
+    });
+  });
+});
+
 test.each([
   ["", "Invalid review settings"],
   ["{", "Invalid review settings"],

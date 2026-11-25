@@ -4,7 +4,7 @@ import { probeTool, runProbe, type ProbeWireRequest } from "./probe-tool-declara
 for (const provider of ["openai", "openai-codex"] as const) {
   test(`${provider} dry-run preserves the serialized prefix when a fresh host reopens the store`, async () => {
     const wire: string[] = [];
-    const records = await runProbe({ provider, model: "gpt-6.1-sol", dryRun: true,
+    const records = await runProbe({ provider, model: "gpt-6.2-sol", dryRun: true,
       inspectRequest: (body) => wire.push(body) });
     const bodies = wire.map((body) => JSON.parse(body) as ProbeWireRequest);
     expect(records.map((entry) => entry.functionCalls)).toEqual([
