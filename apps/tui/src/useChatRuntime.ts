@@ -1145,7 +1145,7 @@ export function useChatRuntime(input: UseChatRuntimeInput): ChatRuntimeState {
     void (async () => {
       while (!controller.signal.aborted) {
         try {
-          await client.attachApprovalClient({ rootSessionId: approvalRootSessionId, kind: "tui", signal: controller.signal });
+          await client.attachApprovalClient({ interactive: true, rootSessionId: approvalRootSessionId, kind: "tui", signal: controller.signal });
         } catch (error) {
           // Not a writable root here, or a host without approvals: stop. Otherwise reconnect.
           if (error instanceof RuntimeHttpError && [403, 404, 501].includes(error.status)) return;

@@ -21,7 +21,9 @@ export interface RuntimeApprovalController {
     feedback?: string;
     idempotencyKey?: string;
   }): Promise<RuntimeApprovalControllerResult>;
-  attachClient(registration: { rootSessionId: SessionId; kind?: string }): { readonly id: string; detach(): void };
+  attachClient(registration: { rootSessionId: SessionId; kind?: string; interactive: boolean; heartbeatTimeoutMs?: number }): { readonly id: string; detach(): void };
+  /** Liveness proof of an attached remote client; false when it is gone (the client must attach again). */
+  heartbeatClient?(input: { rootSessionId: SessionId; clientId: string }): boolean;
 }
 
 export type RuntimeApprovalControllerResult =
@@ -84,14 +86,19 @@ function failure(status: number, code: string, message: string, revision?: numbe
   return { status, body: { error: { message, code, ...(revision === undefined ? {} : { revision }) } } };
 }
 
-const ATTACHED_FRAME = (clientId: string, rootSessionId: SessionId) =>
-  new TextEncoder().encode(`event: attached\ndata: ${JSON.stringify({ clientId, rootSessionId })}\n\n`);
+const ATTACHED_FRAME = (clientId: string, rootSessionId: SessionId, heartbeatMs: number) =>
+  new TextEncoder().encode(`event: attached\ndata: ${JSON.stringify({ clientId, rootSessionId, heartbeatMs })}\n\n`);
+
+/** A remote interactive client that has not proven liveness for this long no longer decides approvals. */
+export const DEFAULT_APPROVAL_CLIENT_TIMEOUT_MS = 45_000;
 const HEARTBEAT_FRAME = new TextEncoder().encode(": heartbeat\n\n");
 
 /**
- * Server-sent presence channel: while this response is open, the root
- * conversation has an interactive approval client. Cards themselves travel on
- * the normal event stream; closing the connection detaches the client.
+ * Server-sent presence channel. A client that declared itself interactive (a
+ * person sees its cards) counts as the root conversation's approval client
+ * while this response is open and it keeps sending heartbeats (every
+ * `heartbeatMs`, announced in the `attached` frame); a silent one is detached
+ * after `clientTimeoutMs`. Cards travel on the normal event stream.
  */
 export function approvalPresenceResponse(input: {
   controller: RuntimeApprovalController;
@@ -99,8 +106,11 @@ export function approvalPresenceResponse(input: {
   request: Request;
   kind?: string;
   heartbeatMs?: number;
+  clientTimeoutMs?: number;
 }): Response {
-  const handle = input.controller.attachClient({ rootSessionId: input.rootSessionId, kind: input.kind ?? "sdk" });
+  const clientTimeoutMs = Math.max(10, input.clientTimeoutMs ?? DEFAULT_APPROVAL_CLIENT_TIMEOUT_MS);
+  const handle = input.controller.attachClient({ rootSessionId: input.rootSessionId, kind: input.kind ?? "sdk", interactive: true,
+    ...(input.controller.heartbeatClient ? { heartbeatTimeoutMs: clientTimeoutMs } : {}) });
   let heartbeat: ReturnType<typeof setInterval> | undefined;
   let finished = false;
   let stream: ReadableStreamDefaultController<Uint8Array> | undefined;
@@ -121,7 +131,7 @@ export function approvalPresenceResponse(input: {
         controller.close();
         return;
       }
-      controller.enqueue(ATTACHED_FRAME(handle.id, input.rootSessionId));
+      controller.enqueue(ATTACHED_FRAME(handle.id, input.rootSessionId, Math.max(5, Math.floor(clientTimeoutMs / 3))));
       heartbeat = setInterval(() => {
         try { controller.enqueue(HEARTBEAT_FRAME); } catch { finish(); }
       }, Math.max(10, input.heartbeatMs ?? 15_000));

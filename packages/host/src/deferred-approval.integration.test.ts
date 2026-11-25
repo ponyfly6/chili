@@ -73,7 +73,7 @@ async function fixture(options: { detachGraceMs?: number; path?: string; slowPub
 function attach(queue: DeferredApprovalQueue, rootSessionId = root) {
   const seen: PendingHumanApproval[] = [];
   const closed: string[] = [];
-  const handle = queue.attachClient({
+  const handle = queue.attachClient({ interactive: true,
     rootSessionId,
     kind: "test",
     onRequest: (approval) => seen.push(approval),
@@ -304,3 +304,24 @@ test("malformed gate requests fail before anything is shown", async () => {
 function settle<T>(promise: Promise<T>): Promise<T | unknown> {
   return promise.then((value) => value, (error: unknown) => error);
 }
+
+test("a background (non-interactive) client never makes a card decidable", async () => {
+  const { queue } = await fixture();
+  const background = queue.attachClient({ interactive: false, rootSessionId: root, kind: "sdk" });
+  expect(queue.hasInteractiveClient(root)).toBe(false);
+  expect(await queue.request(request(), new AbortController().signal)).toEqual({ status: "unavailable", reason: NO_INTERACTIVE_APPROVAL_CLIENT_REASON });
+  background.detach();
+});
+
+test("a silent remote client stops counting after its heartbeat timeout and its card closes with the reason", async () => {
+  const { queue } = await fixture({ detachGraceMs: 0 });
+  const client = queue.attachClient({ interactive: true, rootSessionId: root, kind: "tui", heartbeatTimeoutMs: 60 });
+  const waiting = queue.request(request(), new AbortController().signal);
+  // Heartbeats keep it decidable…
+  for (let index = 0; index < 4; index++) { await Bun.sleep(30); expect(queue.heartbeatClient({ rootSessionId: root, clientId: client.id })).toBe(true); }
+  expect(queue.hasInteractiveClient(root)).toBe(true);
+  // …silence does not: the card closes as unavailable and the caller learns why.
+  expect(await waiting).toEqual({ status: "unavailable", reason: NO_INTERACTIVE_APPROVAL_CLIENT_REASON });
+  expect(queue.hasInteractiveClient(root)).toBe(false);
+  expect(queue.heartbeatClient({ rootSessionId: root, clientId: client.id })).toBe(false);
+});

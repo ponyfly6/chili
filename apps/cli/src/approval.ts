@@ -145,7 +145,7 @@ export function attachCliApprovalPrompter(options: CliApprovalPrompterOptions): 
     for (const waiter of idleWaiters.splice(0)) waiter();
   };
 
-  const handle = options.approvals.attachClient({
+  const handle = options.approvals.attachClient({ interactive: true,
     rootSessionId: options.rootSessionId,
     kind: "cli",
     onRequest(approval) {

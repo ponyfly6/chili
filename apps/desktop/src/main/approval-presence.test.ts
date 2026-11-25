@@ -3,7 +3,7 @@ import type { RuntimeEvent, SessionId, ToolCallId, TurnId } from "@chili/protoco
 import { HttpRuntimeClient, RuntimeHttpError, type AttachApprovalClientRequest } from "@chili/sdk";
 import { startRuntimeHttpServer, type RuntimeHttpServer, type RuntimeHttpService } from "@chili/server";
 import { DeferredApprovalQueue, NO_INTERACTIVE_APPROVAL_CLIENT_REASON } from "@chili/tools";
-import { DesktopApprovalPresence } from "./approval-presence.js";
+import { DesktopApprovalPresence, type ApprovalPresenceClient } from "./approval-presence.js";
 
 const root = "session_root" as SessionId;
 const archived = "session_archived" as SessionId;
@@ -109,5 +109,36 @@ test("a bounded number of roots stay attached and clients without approvals are 
   // A new sidecar client replaces every connection held through the old one.
   await presence.ensure({ ...fake }, "e");
   await until(() => live.size === 1 && live.has("e"));
+  presence.reset();
+});
+
+test("a root with a pending card is never evicted, even when it is the least recently used", async () => {
+  const live = new Set<string>();
+  const fake: ApprovalPresenceClient = {
+    async attachApprovalClient(input) {
+      live.add(input.rootSessionId);
+      input.onAttached?.();
+      await new Promise<void>((resolve) => input.signal.addEventListener("abort", () => resolve(), { once: true }));
+      live.delete(input.rootSessionId);
+    },
+  };
+  const presence = new DesktopApprovalPresence({ maxRoots: 2 });
+  await presence.ensure(fake, "a");
+  presence.observe({ id: "e1", type: "approval.requested", time: 1 as never, sessionId: "a" as never,
+    payload: { approvalId: "approval_a" as never, callId: "call_a" as never, permission: "bash", patterns: [], revision: 1,
+      card: { rootSessionId: "a" as never, rootTurnId: "t" as never, actorSessionId: "a" as never, toolName: "bash", action: "x", cwd: "/", background: false,
+        grants: [], options: ["allow_once", "deny"], planDigest: "p" } } });
+  await presence.ensure(fake, "b");
+  await presence.ensure(fake, "c");
+  // "a" is the oldest but has a card waiting for the person: "b" goes instead.
+  await until(() => !live.has("b"));
+  expect(presence.heldRoots().sort()).toEqual(["a", "c"]);
+  expect(live.has("a")).toBe(true);
+  // Once decided, "a" may be evicted like any other root.
+  presence.observe({ id: "e2", type: "approval.resolved", time: 2 as never, sessionId: "a" as never,
+    payload: { approvalId: "approval_a" as never, decision: "allow_once", revision: 1 } });
+  await presence.ensure(fake, "d");
+  await until(() => !live.has("a"));
+  expect(presence.heldRoots().sort()).toEqual(["c", "d"]);
   presence.reset();
 });

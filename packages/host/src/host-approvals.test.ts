@@ -48,7 +48,7 @@ test("the host broker persists a decision in the issuing session and exposes it 
   try {
     const { sessionId } = await host.service.createSession();
     const seen: PendingHumanApproval[] = [];
-    const client = host.approvals.attachClient({ rootSessionId: sessionId, kind: "test", onRequest: (approval) => seen.push(approval) });
+    const client = host.approvals.attachClient({ interactive: true, rootSessionId: sessionId, kind: "test", onRequest: (approval) => seen.push(approval) });
     const outcome = host.approvals.request(gateRequest(sessionId), new AbortController().signal);
     const card = await waitFor(() => seen[0], "card");
     expect((await host.events.pendingApprovals(sessionId)).map((row) => [row.id, row.revision, row.card?.background])).toEqual([["approval_host", 1, true]]);
@@ -70,7 +70,7 @@ test("archiving the conversation closes its pending approvals", async () => {
   const host = await createChiliHost(await workspace());
   try {
     const { sessionId } = await host.service.createSession();
-    host.approvals.attachClient({ rootSessionId: sessionId, kind: "test" });
+    host.approvals.attachClient({ interactive: true, rootSessionId: sessionId, kind: "test" });
     const outcome = host.approvals.request(gateRequest(sessionId), new AbortController().signal)
       .then(() => undefined, (error: unknown) => error);
     await waitFor(() => host.approvals.list()[0], "pending");
@@ -85,7 +85,7 @@ test("closing the host closes pending approvals durably before the store closes"
   const options = await workspace();
   const host = await createChiliHost(options);
   const { sessionId } = await host.service.createSession();
-  host.approvals.attachClient({ rootSessionId: sessionId, kind: "test" });
+  host.approvals.attachClient({ interactive: true, rootSessionId: sessionId, kind: "test" });
   const outcome = host.approvals.request(gateRequest(sessionId), new AbortController().signal)
     .then(() => undefined, (error: unknown) => error);
   await waitFor(() => host.approvals.list()[0], "pending");
