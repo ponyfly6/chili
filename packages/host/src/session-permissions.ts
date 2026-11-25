@@ -29,6 +29,8 @@ export async function createPermissionProfileControl(chiliHome: string, store: S
   install: { priorInstall?: boolean; onChanged?: (change?: PermissionModeChange) => Promise<void> } = {}) {
   await initializePermissionDefaults(chiliHome, { priorInstall: install.priorInstall === true });
   const defaults = () => currentDefaults(chiliHome);
+  /** The tightening (process cleanup) of each root's latest mode change, while it runs. */
+  const changesInFlight = new Map<SessionId, Promise<void>>();
   const config = (file: ReturnType<typeof defaults>): RuntimePermissionDefaults => ({
     ...runtimePermissionConfig(file), revision: file.revision, globalRevision: file.globalRevision,
     classifier: file.classifier, migrationNoticePending: !file.migrationNoticeShown,
@@ -108,7 +110,8 @@ export async function createPermissionProfileControl(chiliHome: string, store: S
         return prior;
       };
       const receipt = replay();
-      if (receipt) return sessionConfig(receipt);
+      // A retried request reports success only after the original change's tightening completed.
+      if (receipt) { await changesInFlight.get(rootSessionId); return sessionConfig(receipt); }
       const payload = { sessionId: rootSessionId, sessionOnly: true as const, mode: profile, source: "session" as const,
         snapshot: { ...current.snapshot, profile }, ...condition, revision: condition.expectedRevision + 1 };
       try {
@@ -117,10 +120,13 @@ export async function createPermissionProfileControl(chiliHome: string, store: S
         if (!(error instanceof SessionInputConflictError)) throw error;
         const prior = replay();
         if (!prior) throw error;
+        await changesInFlight.get(rootSessionId);
         return sessionConfig(prior);
       }
       // Awaited: a tightening is only reported after processes beyond the new boundary are gone.
-      await install.onChanged?.({ rootSessionId, previous: current.snapshot.profile, next: profile });
+      const change = Promise.resolve(install.onChanged?.({ rootSessionId, previous: current.snapshot.profile, next: profile }));
+      changesInFlight.set(rootSessionId, change);
+      try { await change; } finally { if (changesInFlight.get(rootSessionId) === change) changesInFlight.delete(rootSessionId); }
       return sessionConfig(payload);
     },
   };
