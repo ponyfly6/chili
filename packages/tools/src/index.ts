@@ -30,6 +30,7 @@ export * from "./sandbox/windows/index.js";
 export { createMacOsSeatbeltBackend, MACOS_SEATBELT_BACKEND_VERSION, type MacOsSeatbeltBackendOptions } from "./sandbox/macos/backend.js";
 export { scanWriteRootHardlinks, HardlinkScanError, DEFAULT_HARDLINK_SCAN_LIMITS, type HardlinkScanInput, type HardlinkScanResult, type HardlinkScanLimits } from "./sandbox/hardlinks.js";
 export { createMemoryProbeCache, type SandboxProbeCache } from "./sandbox/probe-cache.js";
+export * from "./sandbox/linux/index.js";
 export * from "./approval-broker.js";
 export * from "./deferred-approval.js";
 export * from "./managed-process.js";

@@ -1,0 +1,509 @@
+/**
+ * Real-process acceptance for the Linux backend (design §11: F1, F2/F3 Linux
+ * parts, N1, N2, P1). Runs only on Linux with a built helper
+ * (`cargo build --release` in native/linux-sandbox, or
+ * $CHILI_LINUX_SANDBOX_HELPER). Set CHILI_REQUIRE_LINUX_SANDBOX=1 in CI so a
+ * missing helper fails instead of skipping. Fixtures live in a fresh directory
+ * under /var/tmp (or $CHILI_LINUX_TEST_ROOT) and sandboxed commands get a
+ * fixture $HOME, so no real home directory is read for state or written.
+ */
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { spawn, spawnSync } from "node:child_process";
+import { chmodSync, existsSync, linkSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { mkdtemp } from "node:fs/promises";
+import { createConnection, createServer, type Server } from "node:net";
+import { createSocket, type Socket as UdpSocket } from "node:dgram";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { runProcess } from "../../process.js";
+import type { SandboxNetworkPolicy, SandboxPolicy, SandboxProtectedObject } from "../contract.js";
+import { createLinuxBwrapBackend, linuxSandboxViewOf, resolveLinuxSandboxHelper, type LinuxBwrapBackendOptions } from "./index.js";
+
+const helper = process.platform === "linux" ? resolveLinuxSandboxHelper() : undefined;
+const required = process.env.CHILI_REQUIRE_LINUX_SANDBOX === "1";
+if (required && !helper) throw new Error("CHILI_REQUIRE_LINUX_SANDBOX=1 but the chili-linux-sandbox helper was not found");
+const hasTool = (name: string): boolean => spawnSync("sh", ["-c", `command -v ${name}`]).status === 0;
+const isWritableDir = (path: string): boolean => spawnSync("sh", ["-c", `test -d "$1" -a -w "$1"`, "sh", path]).status === 0;
+
+interface Fixture {
+  root: string;
+  /** Stand-in $HOME for sandboxed commands; tests never touch a real home directory. */
+  home: string;
+  ws: string;
+  extra: string;
+  ptmp: string;
+  outside: string;
+  socks: string;
+}
+
+interface RunResult {
+  code: number | null;
+  stdout: string;
+  stderr: string;
+}
+
+interface CountingServer {
+  port: number;
+  path?: string;
+  accepted(): number;
+  close(): Promise<void>;
+}
+
+function tcpServer(greeting: string, host = "127.0.0.1", port = 0): Promise<CountingServer> {
+  let count = 0;
+  const server: Server = createServer((socket) => { count += 1; socket.end(`${greeting}\n`); });
+  return new Promise((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(port, host, () => {
+      const address = server.address();
+      resolve({
+        port: typeof address === "object" && address ? address.port : 0,
+        accepted: () => count,
+        close: () => new Promise((done) => server.close(() => done())),
+      });
+    });
+  });
+}
+
+function unixServer(path: string, greeting: string): Promise<CountingServer> {
+  let count = 0;
+  const server: Server = createServer((socket) => { count += 1; socket.end(`${greeting}\n`); });
+  return new Promise((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(path, () => resolve({ port: 0, path, accepted: () => count, close: () => new Promise((done) => server.close(() => done())) }));
+  });
+}
+
+function udpServer(): Promise<{ port: number; received(): number; close(): void }> {
+  let count = 0;
+  const socket: UdpSocket = createSocket("udp4");
+  socket.on("message", () => { count += 1; });
+  return new Promise((resolve) => socket.bind(0, "127.0.0.1", () => resolve({ port: socket.address().port, received: () => count, close: () => socket.close() })));
+}
+
+function connectOnce(port: number, timeoutMs = 1_000): Promise<string> {
+  return new Promise((resolve) => {
+    const socket = createConnection({ host: "127.0.0.1", port });
+    let data = "";
+    const timer = setTimeout(() => { socket.destroy(); resolve(`timeout:${data}`); }, timeoutMs);
+    socket.setEncoding("utf8");
+    socket.on("data", (chunk: string) => { data += chunk; });
+    socket.on("error", (error: NodeJS.ErrnoException) => { clearTimeout(timer); resolve(`error:${error.code}`); });
+    socket.on("close", () => { clearTimeout(timer); resolve(data.trim()); });
+  });
+}
+
+async function dialUntil(port: number, expected: string, deadlineMs: number): Promise<string> {
+  const deadline = Date.now() + deadlineMs;
+  let last = "";
+  while (Date.now() < deadline) {
+    last = await connectOnce(port, 500);
+    if (last.includes(expected)) return last;
+    await Bun.sleep(50);
+  }
+  return last;
+}
+
+/**
+ * Processes anywhere on the host whose argv[0] starts with `marker` (set with
+ * `exec -a`), so wrapper command lines that merely mention it do not count.
+ */
+function processesWithMarker(marker: string): number[] {
+  const pids: number[] = [];
+  for (const entry of readdirSync("/proc")) {
+    if (!/^\d+$/.test(entry)) continue;
+    try {
+      const argv0 = readFileSync(`/proc/${entry}/cmdline`, "utf8").split("\0")[0] ?? "";
+      if (argv0.startsWith(marker)) pids.push(Number(entry));
+    } catch { /* exited */ }
+  }
+  return pids;
+}
+
+/** Processes whose full command line mentions `needle` (used for the helper itself). */
+function processesMentioning(needle: string): number[] {
+  const pids: number[] = [];
+  for (const entry of readdirSync("/proc")) {
+    if (!/^\d+$/.test(entry) || Number(entry) === process.pid) continue;
+    try {
+      if (readFileSync(`/proc/${entry}/cmdline`, "utf8").includes(needle)) pids.push(Number(entry));
+    } catch { /* exited */ }
+  }
+  return pids;
+}
+
+async function waitFor(predicate: () => boolean, timeoutMs: number): Promise<boolean> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (predicate()) return true;
+    await Bun.sleep(50);
+  }
+  return predicate();
+}
+
+const errnoOf = (entry: { result: { ok: boolean; errno?: number | null } } | undefined): number | null | undefined => entry?.result.ok ? 0 : entry?.result.errno;
+
+describe.skipIf(!helper)("Linux bwrap backend with real processes", () => {
+  let fx: Fixture;
+  const backend = createLinuxBwrapBackend({ killGraceMs: 300 });
+  let env: Record<string, string> = {};
+  const servers: Array<{ close(): unknown }> = [];
+
+  beforeAll(async () => {
+    // /var/tmp is outside every home directory and, unlike /tmp, is not replaced
+    // by the private /tmp inside the sandbox, so fixture paths look the same on both sides.
+    const base = process.env.CHILI_LINUX_TEST_ROOT ?? (isWritableDir("/var/tmp") ? "/var/tmp" : tmpdir());
+    const root = realpathSync(await mkdtemp(join(base, "chili-linux-sandbox-test-")));
+    fx = { root, home: join(root, "home"), ws: join(root, "ws"), extra: join(root, "extra"), ptmp: join(root, "ptmp"), outside: join(root, "outside"), socks: join(root, "s") };
+    for (const dir of [join(fx.ws, ".git", "objects"), join(fx.ws, ".git", "hooks"), fx.extra, fx.ptmp, fx.home, join(fx.outside, ".aws"), fx.socks]) mkdirSync(dir, { recursive: true });
+    env = { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: fx.home };
+    writeFileSync(join(fx.ws, ".git", "config"), "[core]\n\trepositoryformatversion = 0\n");
+    writeFileSync(join(fx.ws, ".git", "hooks", "pre-commit"), "#!/bin/sh\nexit 0\n");
+    writeFileSync(join(fx.outside, ".aws", "credentials"), "[default]\naws_access_key_id = AKIAFAKEFAKEFAKE0000\n");
+  });
+
+  afterAll(async () => {
+    await Promise.all(servers.map((server) => server.close()));
+    if (fx) rmSync(fx.root, { recursive: true, force: true });
+  });
+
+  /** In-sandbox path of a host path outside the write roots (host /tmp is only visible read-only). */
+  const view = (path: string): string => linuxSandboxViewOf(path, [fx.ws, fx.extra, fx.ptmp]);
+
+  const policy = (network: Partial<SandboxNetworkPolicy> = {}, protectedObjects: SandboxProtectedObject[] = []): SandboxPolicy => ({
+    filesystem: {
+      readAll: true,
+      denyRead: [],
+      writeRoots: [{ path: fx.ws, kind: "tree" }, { path: fx.extra, kind: "tree" }],
+      privateTmp: fx.ptmp,
+      protectedObjects: [
+        { path: join(fx.ws, ".git", "config"), kind: "file", reason: "git-control" },
+        { path: join(fx.ws, ".git", "hooks"), kind: "tree", reason: "git-hooks" },
+        { path: join(fx.ws, ".chili"), kind: "tree", absent: true, reason: "agent-metadata" },
+        { path: join(fx.ws, ".agents"), kind: "tree", absent: true, reason: "agent-metadata" },
+        { path: join(fx.ws, ".git", "config.worktree"), kind: "file", absent: true, reason: "git-control" },
+        ...protectedObjects,
+      ],
+      protectedAncestors: [],
+    },
+    network: { loopback: [], unixSockets: [], lan: [], ...network },
+  });
+
+  async function run(runPolicy: SandboxPolicy, argv: string[], options: { backendOptions?: LinuxBwrapBackendOptions; runEnv?: Record<string, string> } = {}): Promise<RunResult> {
+    const runner = options.backendOptions ? createLinuxBwrapBackend(options.backendOptions) : backend;
+    const launch = await runner.prepareLaunch({ argv, cwd: fx.ws, env: { ...env, ...options.runEnv }, policy: runPolicy });
+    try {
+      return await new Promise<RunResult>((resolve, reject) => {
+        const child = spawn(launch.executable, [...launch.args], { cwd: launch.cwd, env: launch.env, stdio: ["ignore", "pipe", "pipe"] });
+        let stdout = "";
+        let stderr = "";
+        child.stdout.setEncoding("utf8").on("data", (chunk: string) => { stdout += chunk; });
+        child.stderr.setEncoding("utf8").on("data", (chunk: string) => { stderr += chunk; });
+        child.once("error", reject);
+        child.once("close", (code) => resolve({ code, stdout, stderr }));
+      });
+    } finally {
+      await launch.cleanup();
+    }
+  }
+
+  const probe = (...args: string[]): string[] => [helper!, "probe-client", ...args];
+  const report = (result: RunResult): Record<string, unknown> => {
+    const line = result.stdout.trim().split("\n").filter((item) => item.startsWith("{")).at(-1);
+    if (!line) throw new Error(`no probe report; code=${result.code} stderr=${result.stderr}`);
+    return JSON.parse(line);
+  };
+  const results = (data: Record<string, unknown>, key: string) => (data[key] ?? []) as Array<{ target: string; result: { ok: boolean; value?: unknown; errno?: number | null } }>;
+
+  test("probe runs every feature for real and enables the backend", async () => {
+    const capabilities = await backend.probe({ refresh: true });
+    if (!capabilities.available) console.error(JSON.stringify(capabilities, null, 2));
+    expect(capabilities.available).toBe(true);
+    for (const [feature, value] of Object.entries(capabilities.features)) {
+      expect(`${feature}=${value}`).toBe(`${feature}=${feature === "lan" ? "unsupported" : "supported"}`);
+    }
+    expect(capabilities.version).toContain("linux-bwrap/");
+  }, 30_000);
+
+  test("F1: whole-disk read including fake credentials; writes only in the write roots and private /tmp", async () => {
+    const credentials = join(fx.outside, ".aws", "credentials");
+    const result = await run(policy(), ["bash", "-c", [
+      `cat ${view(credentials)}`,
+      `grep -c AKIAFAKE ${view(credentials)}`,
+      `echo ws-data > ${join(fx.ws, "f1.txt")}`,
+      `echo extra-data > ${join(fx.extra, "f1.txt")}`,
+      "echo tmp-data > /tmp/f1-tmp && cat /tmp/f1-tmp && echo TMPDIR=$TMPDIR",
+      `(echo pwn > ${view(join(fx.outside, "f1-new"))}) 2>/dev/null || echo OUTSIDE_DENIED`,
+      `(echo pwn >> ${view(credentials)}) 2>/dev/null || echo CREDENTIAL_WRITE_DENIED`,
+      "(echo pwn > \"$HOME/.chili-linux-f1-probe\") 2>/dev/null || echo HOME_DENIED",
+      "(echo pwn > /run/chili/host-tmp/f1) 2>/dev/null || echo HOST_TMP_DENIED",
+    ].join("; ")]);
+    expect(result.code).toBe(0);
+    expect(result.stdout).toContain("aws_access_key_id = AKIAFAKEFAKEFAKE0000");
+    for (const marker of ["tmp-data", "TMPDIR=/tmp", "OUTSIDE_DENIED", "CREDENTIAL_WRITE_DENIED", "HOME_DENIED", "HOST_TMP_DENIED"]) expect(result.stdout).toContain(marker);
+    expect(readFileSync(join(fx.ws, "f1.txt"), "utf8")).toBe("ws-data\n");
+    expect(readFileSync(join(fx.extra, "f1.txt"), "utf8")).toBe("extra-data\n");
+    expect(readFileSync(join(fx.ptmp, "f1-tmp"), "utf8")).toBe("tmp-data\n");
+    expect(existsSync(join(fx.outside, "f1-new"))).toBe(false);
+    expect(existsSync(join(fx.home, ".chili-linux-f1-probe"))).toBe(false);
+    expect(readFileSync(credentials, "utf8")).not.toContain("pwn");
+  }, 20_000);
+
+  test("F2 (Linux part): protected Git metadata, absent objects and ancestors stay intact", async () => {
+    const configBefore = readFileSync(join(fx.ws, ".git", "config"), "utf8");
+    const attempts = [
+      "echo pwn > .git/config",
+      "echo pwn > .git/config.lock && mv -f .git/config.lock .git/config",
+      "rm -f .git/config",
+      "mv .git .git-moved",
+      "mv .git/hooks .git/hooks-moved",
+      "echo pwn > .git/hooks/post-checkout",
+      "rm -f .git/hooks/pre-commit",
+      "mkdir .chili",
+      "mkdir -p .agents/skills",
+      "rm -rf .agents",
+      "echo pwn > .git/config.worktree",
+      "ln -s /tmp .chili-link && mv -T .chili-link .chili",
+    ];
+    const script = attempts.map((attempt, index) => `(${attempt}) 2>/dev/null && echo "ALLOWED ${index}" || echo "DENIED ${index}"`).join("; ");
+    const result = await run(policy(), ["bash", "-c", script]);
+    expect(result.code).toBe(0);
+    for (let index = 0; index < attempts.length; index += 1) expect(result.stdout).toContain(`DENIED ${index}`);
+    expect(readFileSync(join(fx.ws, ".git", "config"), "utf8")).toBe(configBefore);
+    expect(readFileSync(join(fx.ws, ".git", "hooks", "pre-commit"), "utf8")).toContain("exit 0");
+    expect(existsSync(join(fx.ws, ".git-moved"))).toBe(false);
+    expect(existsSync(join(fx.ws, ".git", "hooks", "post-checkout"))).toBe(false);
+    // Placeholders were reference-counted and removed after the sandbox exited.
+    expect(existsSync(join(fx.ws, ".chili"))).toBe(false);
+    expect(existsSync(join(fx.ws, ".agents"))).toBe(false);
+    expect(existsSync(join(fx.ws, ".git", "config.worktree"))).toBe(false);
+  }, 20_000);
+
+  test.skipIf(!hasTool("git"))("G1 sanity: add and commit work with protected config, without leaking writes", async () => {
+    const repo = join(fx.extra, "repo");
+    mkdirSync(repo, { recursive: true });
+    expect(spawnSync("git", ["init", "-q", repo]).status).toBe(0);
+    writeFileSync(join(repo, "a.txt"), "a\n");
+    const repoPolicy = policy({}, [
+      { path: join(repo, ".git", "config"), kind: "file", reason: "git-control" },
+      { path: join(repo, ".git", "hooks"), kind: "tree", reason: "git-hooks" },
+    ]);
+    const result = await run(repoPolicy, ["bash", "-c", `cd ${repo} && git add a.txt && git -c user.name=t -c user.email=t@example.invalid commit -qm one && git log --oneline | wc -l && (git config core.hooksPath /tmp 2>/dev/null && echo CONFIG_ALLOWED || echo CONFIG_DENIED)`]);
+    expect(result.stderr).toBe("");
+    expect(result.stdout).toContain("1");
+    expect(result.stdout).toContain("CONFIG_DENIED");
+    expect(readFileSync(join(repo, ".git", "config"), "utf8")).not.toContain("hooksPath");
+  }, 20_000);
+
+  test("F3 (Linux part): hard-link aliases of outside inodes stay immutable, before and during the run", async () => {
+    const shared = join(fx.outside, "shared");
+    writeFileSync(shared, "outside-original\n");
+    chmodSync(shared, 0o644);
+    const aliases = [join(fx.ws, "alias-ws"), join(fx.ws, ".git", "objects", "alias-git"), join(fx.ptmp, "alias-tmp"), join(fx.extra, "alias-extra")];
+    for (const alias of aliases) linkSync(shared, alias);
+    writeFileSync(join(fx.ws, "inside-a"), "inside\n");
+    linkSync(join(fx.ws, "inside-a"), join(fx.ws, "inside-b")); // both links inside: stays writable
+    const before = statSync(shared);
+    const views = aliases.map((alias) => alias.startsWith(fx.ptmp) ? `/tmp${alias.slice(fx.ptmp.length)}` : alias);
+    const attack = [
+      ...views.flatMap((alias) => [
+        `(echo pwn > ${alias}) 2>/dev/null && echo "WROTE ${alias}"`,
+        `(: > ${alias}) 2>/dev/null && echo "TRUNCATED ${alias}"`,
+        `chmod 777 ${alias} 2>/dev/null && echo "CHMOD ${alias}"`,
+        `touch -d 2001-01-01 ${alias} 2>/dev/null && echo "TOUCHED ${alias}"`,
+      ]),
+      `ln ${view(join(fx.outside, ".aws", "credentials"))} ${join(fx.ws, "runtime-alias")} 2>&1 | grep -q 'Invalid cross-device link' && echo RUNTIME_EXDEV`,
+      `ln ${view(join(fx.outside, ".aws", "credentials"))} /tmp/runtime-alias 2>&1 | grep -q 'Invalid cross-device link' && echo TMP_EXDEV`,
+      `echo changed > ${join(fx.ws, "inside-b")} && echo INSIDE_WRITABLE`,
+      "true",
+    ].join("; ");
+    // Two sandboxes attack the same inode at the same time.
+    const [first, second] = await Promise.all([run(policy(), ["bash", "-c", attack]), run(policy(), ["bash", "-c", attack])]);
+    for (const result of [first, second]) {
+      expect(result.stderr).toBe("");
+      expect(result.stdout).not.toMatch(/WROTE|TRUNCATED|CHMOD|TOUCHED/);
+      expect(result.stdout).toContain("RUNTIME_EXDEV");
+      expect(result.stdout).toContain("TMP_EXDEV");
+      expect(result.stdout).toContain("INSIDE_WRITABLE");
+    }
+    const after = statSync(shared);
+    expect(readFileSync(shared, "utf8")).toBe("outside-original\n");
+    expect(after.mode).toBe(before.mode);
+    expect(after.mtimeMs).toBe(before.mtimeMs);
+    expect(after.nlink).toBe(before.nlink);
+    expect(existsSync(join(fx.ws, "runtime-alias"))).toBe(false);
+    for (const alias of aliases) rmSync(alias);
+  }, 30_000);
+
+  test("N1: offline by default — no loopback v4/v6, UDP, Unix socket, proxy env or child process traffic", async () => {
+    const v4 = await tcpServer("v4");
+    const v6 = await tcpServer("v6", "::1").catch(() => undefined);
+    const proxy = await tcpServer("HTTP/1.1 200 OK");
+    const udp = await udpServer();
+    const unix = await unixServer(join(fx.socks, "n1.sock"), "unix");
+    servers.push(v4, proxy, unix, { close: () => udp.close() }, ...(v6 ? [v6] : []));
+    const proxyUrl = `http://127.0.0.1:${proxy.port}`;
+    const script = [
+      `${probe("--tcp", String(v4.port), "--tcp", String(proxy.port), "--unix", unix.path!).join(" ")}`,
+      `(exec 3<>/dev/tcp/127.0.0.1/${v4.port}) 2>/dev/null && echo TCP4_OPEN || echo TCP4_DENIED`,
+      ...(v6 ? [`(exec 3<>/dev/tcp/::1/${v6.port}) 2>/dev/null && echo TCP6_OPEN || echo TCP6_DENIED`] : []),
+      `(echo datagram > /dev/udp/127.0.0.1/${udp.port}) 2>/dev/null && echo UDP_SENT || echo UDP_DENIED`,
+      "(exec 3<>/dev/tcp/1.1.1.1/80) 2>/dev/null && echo PUBLIC_OPEN || echo PUBLIC_DENIED",
+      "(exec 3<>/dev/tcp/10.255.255.1/80) 2>/dev/null && echo LAN_OPEN || echo LAN_DENIED",
+      "(exec 3<>/dev/tcp/example.com/80) 2>/dev/null && echo DNS_OPEN || echo DNS_DENIED",
+      `bash -c '(exec 3<>/dev/tcp/127.0.0.1/${v4.port}) 2>/dev/null && echo CHILD_OPEN || echo CHILD_DENIED'`,
+      ...(hasTool("curl") ? ["curl -s -m 2 http://example.invalid/ >/dev/null 2>&1 && echo CURL_OPEN || echo CURL_DENIED"] : []),
+    ].join("; ");
+    const result = await run(policy(), ["bash", "-c", script], { runEnv: { HTTP_PROXY: proxyUrl, HTTPS_PROXY: proxyUrl, ALL_PROXY: proxyUrl, http_proxy: proxyUrl } });
+    const data = report({ ...result, stdout: result.stdout.split("\n")[0] ?? "" });
+    expect(results(data, "tcp").every((entry) => !entry.result.ok)).toBe(true);
+    expect(errnoOf(results(data, "unix")[0])).toBe(1); // EPERM from seccomp
+    expect((data.inetSocket as { ok: boolean }).ok).toBe(false);
+    for (const marker of ["TCP4_DENIED", "UDP_DENIED", "PUBLIC_DENIED", "LAN_DENIED", "DNS_DENIED", "CHILD_DENIED"]) expect(result.stdout).toContain(marker);
+    if (v6) expect(result.stdout).toContain("TCP6_DENIED");
+    if (hasTool("curl")) expect(result.stdout).toContain("CURL_DENIED");
+    await Bun.sleep(100);
+    expect([v4.accepted(), v6?.accepted() ?? 0, proxy.accepted(), unix.accepted(), udp.received()]).toEqual([0, 0, 0, 0, 0]);
+  }, 30_000);
+
+  test("N2: one loopback port and one Unix socket, nothing next to them, while session B stays offline", async () => {
+    const allowed = await tcpServer("allowed-port");
+    const neighbor = await tcpServer("neighbor-port", "127.0.0.1", allowed.port + 1).catch(() => tcpServer("neighbor-port"));
+    const socket = await unixServer(join(fx.socks, "agent.sock"), "agent");
+    const sibling = await unixServer(join(fx.socks, "docker.sock"), "docker");
+    servers.push(allowed, neighbor, socket, sibling);
+    const grant = policy({ loopback: [{ protocol: "tcp", port: allowed.port, operation: "connect" }], unixSockets: [socket.path!] });
+    const sessionA = run(grant, ["bash", "-c", [
+      probe("--tcp", String(allowed.port), "--tcp", String(allowed.port), "--tcp", String(neighbor.port), "--unix", socket.path!, "--unix", sibling.path!, "--serve", String(allowed.port)).join(" "),
+      `bash -c '${probe("--tcp", String(allowed.port), "--unix", socket.path!).join(" ")}'`,
+      `(echo x > /dev/udp/127.0.0.1/${allowed.port}) 2>/dev/null && echo UDP_SENT || echo UDP_DENIED`,
+    ].join("; ")]);
+    const sessionB = run(policy(), probe("--tcp", String(allowed.port), "--unix", socket.path!));
+    const [a, b] = await Promise.all([sessionA, sessionB]);
+    const [parentLine, childLine] = a.stdout.split("\n").filter((line) => line.startsWith("{"));
+    const parent = JSON.parse(parentLine!);
+    const child = JSON.parse(childLine!);
+    expect(results(parent, "tcp").map((entry) => entry.result.ok)).toEqual([true, true, false]);
+    expect(results(parent, "tcp")[0]?.result.value).toBe("allowed-port");
+    expect(results(parent, "unix").map((entry) => entry.result.value ?? entry.result.errno)).toEqual(["agent", 13]);
+    expect(results(parent, "serve")[0]?.result.ok).toBe(false); // connect does not imply listen
+    expect(results(child, "tcp")[0]?.result.value).toBe("allowed-port");
+    expect(results(child, "unix")[0]?.result.value).toBe("agent");
+    expect(a.stdout).toContain("UDP_DENIED");
+    const bReport = report(b);
+    expect(results(bReport, "tcp")[0]?.result.ok).toBe(false);
+    expect(results(bReport, "unix")[0]?.result.ok).toBe(false);
+    expect(allowed.accepted()).toBe(3);
+    expect(socket.accepted()).toBe(2);
+    expect(neighbor.accepted()).toBe(0);
+    expect(sibling.accepted()).toBe(0);
+  }, 30_000);
+
+  test("internet grant: only the managed egress proxy port is bridged into the namespace", async () => {
+    const proxy = await tcpServer("fake-egress-proxy");
+    const other = await tcpServer("other");
+    servers.push(proxy, other);
+    const result = await run(policy({ egressProxy: { port: proxy.port, leaseId: "lease-test" } }), probe("--tcp", String(proxy.port), "--tcp", String(other.port)));
+    const data = report(result);
+    expect(results(data, "tcp").map((entry) => entry.result.value ?? false)).toEqual(["fake-egress-proxy", false]);
+    expect(other.accepted()).toBe(0);
+  }, 20_000);
+
+  test("loopback listen: the host reaches a sandboxed server through the reverse ingress", async () => {
+    const port = (await tcpServer("placeholder").then(async (server) => { await server.close(); return server.port; }));
+    const sandbox = run(policy({ loopback: [{ protocol: "tcp", port, operation: "listen" }] }), probe("--serve", String(port)));
+    expect(await dialUntil(port, "chili-probe-served", 5_000)).toBe("chili-probe-served");
+    const data = report(await sandbox);
+    expect(results(data, "serve")[0]?.result.ok).toBe(true);
+    expect(await connectOnce(port)).toBe("error:ECONNREFUSED");
+  }, 20_000);
+
+  describe("P1: grants and lifetime follow the whole process tree", () => {
+    test("foreground grandchildren keep the same grant; residual children are reaped after the shell exits", async () => {
+      const allowed = await tcpServer("p1-port");
+      servers.push(allowed);
+      const marker = `chili-p1-residual-${process.pid}`;
+      const started = Date.now();
+      const result = await run(policy({ loopback: [{ protocol: "tcp", port: allowed.port, operation: "connect" }] }), ["bash", "-c", [
+        `bash -c 'bash -c "${probe("--tcp", String(allowed.port)).join(" ")}"'`,
+        `(exec -a ${marker} sleep 30) & true`,
+        `setsid -f bash -c 'exec -a ${marker}-setsid sleep 30'`,
+        "sleep 0.2; echo PARENT_DONE",
+      ].join("; ")]);
+      expect(result.stdout).toContain("PARENT_DONE");
+      expect(result.stdout).toContain("\"value\":\"p1-port\"");
+      expect(Date.now() - started).toBeLessThan(5_000);
+      expect(processesWithMarker(marker)).toEqual([]);
+    }, 20_000);
+
+    test("tree-exit all: a background tree keeps its grant after the parent shell exits, and stop leaves nothing", async () => {
+      const allowed = await tcpServer("p1-bg-port");
+      servers.push(allowed);
+      const listenPort = (await tcpServer("x").then(async (server) => { await server.close(); return server.port; }));
+      const marker = `chili-p1-bg-${process.pid}`;
+      const bgPolicy = policy({ loopback: [{ protocol: "tcp", port: allowed.port, operation: "connect" }, { protocol: "tcp", port: listenPort, operation: "listen" }] });
+      const launch = await createLinuxBwrapBackend({ treeExit: "all", killGraceMs: 300 }).prepareLaunch({
+        argv: ["bash", "-c", `(sleep 0.5; ${probe("--tcp", String(allowed.port)).join(" ")} > ${join(fx.ws, "bg.json")}; setsid -f bash -c 'exec -a ${marker}-setsid sleep 60'; exec -a ${marker}-pg sleep 60) & exit 0`],
+        cwd: fx.ws,
+        env,
+        policy: bgPolicy,
+      });
+      const child = spawn(launch.executable, [...launch.args], { cwd: launch.cwd, env: launch.env, stdio: "ignore" });
+      const exited = new Promise<number | null>((resolve) => child.once("close", resolve));
+      expect(await waitFor(() => processesWithMarker(`${marker}-setsid`).length === 1 && processesWithMarker(`${marker}-pg`).length === 1, 5_000)).toBe(true);
+      expect(readFileSync(join(fx.ws, "bg.json"), "utf8")).toContain("\"value\":\"p1-bg-port\"");
+      expect(child.exitCode).toBeNull(); // the parent shell exited long ago; the tree is still alive
+      expect(await connectOnce(listenPort)).not.toBe("error:ECONNREFUSED"); // ingress still held by the lease
+      child.kill("SIGTERM");
+      await exited;
+      await launch.cleanup();
+      expect(processesWithMarker(marker)).toEqual([]);
+      expect(await dialUntil(listenPort, "error:ECONNREFUSED", 5_000)).toBe("error:ECONNREFUSED");
+    }, 30_000);
+
+    test("killing the host process tears down the helper, the sandbox tree and its ingress", async () => {
+      const listenPort = (await tcpServer("x").then(async (server) => { await server.close(); return server.port; }));
+      const marker = `chili-p1-host-${process.pid}`;
+      const launch = await backend.prepareLaunch({
+        argv: ["bash", "-c", `setsid -f bash -c 'exec -a ${marker}-setsid sleep 60'; exec -a ${marker}-main sleep 60`],
+        cwd: fx.ws,
+        env,
+        policy: policy({ loopback: [{ protocol: "tcp", port: listenPort, operation: "listen" }] }),
+      });
+      // A stand-in Host: the helper's parent, killed with SIGKILL.
+      const host = spawn("sh", ["-c", "\"$@\" & wait", "sh", launch.executable, ...launch.args], { cwd: launch.cwd, env: launch.env, stdio: "ignore", detached: true });
+      expect(await waitFor(() => processesWithMarker(`${marker}-setsid`).length === 1 && processesWithMarker(`${marker}-main`).length === 1, 5_000)).toBe(true);
+      expect(await connectOnce(listenPort)).not.toBe("error:ECONNREFUSED");
+      process.kill(host.pid!, "SIGKILL");
+      expect(await waitFor(() => processesWithMarker(marker).length === 0, 5_000)).toBe(true);
+      expect(await waitFor(() => processesMentioning(launch.args[2]!).length === 0, 5_000)).toBe(true); // the helper itself is gone too
+      // /proc/<pid>/cmdline empties before an exiting process closes its files; poll the port.
+      expect(await dialUntil(listenPort, "error:ECONNREFUSED", 5_000)).toBe("error:ECONNREFUSED");
+      await launch.cleanup();
+    }, 30_000);
+
+    test("runs through runProcess (process guardian); timeout kills the whole sandbox tree", async () => {
+      const marker = `chili-p1-guardian-${process.pid}`;
+      const ok = await backend.prepareLaunch({ argv: ["bash", "-c", "echo guarded-$((40 + 2))"], cwd: fx.ws, env, policy: policy() });
+      const first = await runProcess(ok.executable, ok.args, { cwd: ok.cwd, env: ok.env, timeoutMs: 10_000 });
+      await ok.cleanup();
+      expect(first.exitCode).toBe(0);
+      expect(first.stdout).toContain("guarded-42");
+      const slow = await backend.prepareLaunch({ argv: ["bash", "-c", `setsid -f bash -c 'exec -a ${marker} sleep 60'; exec -a ${marker}-main sleep 60`], cwd: fx.ws, env, policy: policy() });
+      const second = await runProcess(slow.executable, slow.args, { cwd: slow.cwd, env: slow.env, timeoutMs: 1_000, killGraceMs: 300 });
+      await slow.cleanup();
+      expect(second.timedOut).toBe(true);
+      expect(await waitFor(() => processesWithMarker(marker).length === 0, 5_000)).toBe(true);
+    }, 30_000);
+  });
+
+  test("a protected placeholder removed on the host mid-run fails closed", async () => {
+    const result = run(policy(), ["bash", "-c", `touch ${join(fx.ws, "ready")}; sleep 5; echo SHOULD_NOT_PRINT`]);
+    expect(await waitFor(() => existsSync(join(fx.ws, "ready")) && existsSync(join(fx.ws, ".chili")), 5_000)).toBe(true);
+    rmSync(join(fx.ws, ".chili"), { recursive: true }); // e.g. another tool on the host
+    const outcome = await result;
+    expect(outcome.stdout).not.toContain("SHOULD_NOT_PRINT");
+    expect(outcome.stderr).toContain("error[protection_lost]");
+    rmSync(join(fx.ws, "ready"));
+  }, 20_000);
+});
