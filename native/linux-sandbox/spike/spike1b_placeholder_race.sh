@@ -2,7 +2,7 @@
 # Spike 1b: what happens to a running sandbox's placeholder mount when the
 # host (e.g. another helper's cleanup) unlinks the placeholder file?
 set -u
-ROOT="${SPIKE_ROOT:-$HOME/chili-spike-race}"; rm -rf "$ROOT"; mkdir -p "$ROOT/ws"
+ROOT="${SPIKE_ROOT:-$(mktemp -d /var/tmp/chili-spike-race.XXXXXX)}"; rm -rf "$ROOT"; mkdir -p "$ROOT/ws"
 WS="$ROOT/ws"
 bwrap --ro-bind / / --dev /dev --unshare-user --unshare-net --die-with-parent --cap-drop ALL \
   --bind "$WS" "$WS" --ro-bind /dev/null "$WS/.chili" \

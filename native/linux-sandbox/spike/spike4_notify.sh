@@ -2,7 +2,7 @@
 # Spike 4: seccomp user-notify proxy for one approved AF_UNIX path.
 set -u
 DIR="$(cd "$(dirname "$0")" && pwd)"
-ROOT="${SPIKE_ROOT:-$HOME/chili-spike-notify}"; rm -rf "$ROOT"; mkdir -p "$ROOT/bin" "$ROOT/socks"
+ROOT="${SPIKE_ROOT:-$(mktemp -d /var/tmp/chili-spike-notify.XXXXXX)}"; rm -rf "$ROOT"; mkdir -p "$ROOT/bin" "$ROOT/socks"
 gcc -O1 -Wall -o "$ROOT/bin/notify_spike" "$DIR/notify_spike.c" || exit 1
 BIN="$ROOT/bin/notify_spike"
 ALLOWED="$ROOT/socks/allowed.sock"; DENIED="$ROOT/socks/denied.sock"; DGRAM="$ROOT/socks/dgram.sock"

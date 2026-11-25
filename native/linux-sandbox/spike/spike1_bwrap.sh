@@ -3,7 +3,7 @@
 # absent protected objects, private /tmp and /run/chili/host-tmp.
 # Spike 2: hardlinks (EXDEV across mounts, pre-existing in-mount links).
 set -u
-ROOT="${SPIKE_ROOT:-$HOME/chili-spike}"
+ROOT="${SPIKE_ROOT:-$(mktemp -d /var/tmp/chili-spike.XXXXXX)}"
 rm -rf "$ROOT"; mkdir -p "$ROOT"
 WS="$ROOT/ws"; OUT="$ROOT/outside"; PRIV="$ROOT/private-tmp"
 mkdir -p "$WS/.git/hooks" "$WS/.git/objects" "$OUT" "$PRIV"

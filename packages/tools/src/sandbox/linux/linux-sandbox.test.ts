@@ -3,7 +3,9 @@
  * parts, N1, N2, P1). Runs only on Linux with a built helper
  * (`cargo build --release` in native/linux-sandbox, or
  * $CHILI_LINUX_SANDBOX_HELPER). Set CHILI_REQUIRE_LINUX_SANDBOX=1 in CI so a
- * missing helper fails instead of skipping.
+ * missing helper fails instead of skipping. Fixtures live in a fresh directory
+ * under /var/tmp (or $CHILI_LINUX_TEST_ROOT) and sandboxed commands get a
+ * fixture $HOME, so no real home directory is read for state or written.
  */
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { spawn, spawnSync } from "node:child_process";
@@ -11,19 +13,22 @@ import { chmodSync, existsSync, linkSync, mkdirSync, readFileSync, readdirSync, 
 import { mkdtemp } from "node:fs/promises";
 import { createConnection, createServer, type Server } from "node:net";
 import { createSocket, type Socket as UdpSocket } from "node:dgram";
-import { homedir } from "node:os";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { runProcess } from "../../process.js";
 import type { SandboxNetworkPolicy, SandboxPolicy, SandboxProtectedObject } from "../contract.js";
-import { createLinuxBwrapBackend, resolveLinuxSandboxHelper, type LinuxBwrapBackendOptions } from "./index.js";
+import { createLinuxBwrapBackend, linuxSandboxViewOf, resolveLinuxSandboxHelper, type LinuxBwrapBackendOptions } from "./index.js";
 
 const helper = process.platform === "linux" ? resolveLinuxSandboxHelper() : undefined;
 const required = process.env.CHILI_REQUIRE_LINUX_SANDBOX === "1";
 if (required && !helper) throw new Error("CHILI_REQUIRE_LINUX_SANDBOX=1 but the chili-linux-sandbox helper was not found");
 const hasTool = (name: string): boolean => spawnSync("sh", ["-c", `command -v ${name}`]).status === 0;
+const isWritableDir = (path: string): boolean => spawnSync("sh", ["-c", `test -d "$1" -a -w "$1"`, "sh", path]).status === 0;
 
 interface Fixture {
   root: string;
+  /** Stand-in $HOME for sandboxed commands; tests never touch a real home directory. */
+  home: string;
   ws: string;
   extra: string;
   ptmp: string;
@@ -141,15 +146,17 @@ const errnoOf = (entry: { result: { ok: boolean; errno?: number | null } } | und
 describe.skipIf(!helper)("Linux bwrap backend with real processes", () => {
   let fx: Fixture;
   const backend = createLinuxBwrapBackend({ killGraceMs: 300 });
-  const env = { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: process.env.HOME ?? "/" };
+  let env: Record<string, string> = {};
   const servers: Array<{ close(): unknown }> = [];
 
   beforeAll(async () => {
-    const base = process.env.CHILI_LINUX_TEST_ROOT ?? join(homedir(), ".cache", "chili-linux-sandbox-tests");
-    mkdirSync(base, { recursive: true });
-    const root = realpathSync(await mkdtemp(join(base, "run-")));
-    fx = { root, ws: join(root, "ws"), extra: join(root, "extra"), ptmp: join(root, "ptmp"), outside: join(root, "outside"), socks: join(root, "s") };
-    for (const dir of [join(fx.ws, ".git", "objects"), join(fx.ws, ".git", "hooks"), fx.extra, fx.ptmp, join(fx.outside, ".aws"), fx.socks]) mkdirSync(dir, { recursive: true });
+    // /var/tmp is outside every home directory and, unlike /tmp, is not replaced
+    // by the private /tmp inside the sandbox, so fixture paths look the same on both sides.
+    const base = process.env.CHILI_LINUX_TEST_ROOT ?? (isWritableDir("/var/tmp") ? "/var/tmp" : tmpdir());
+    const root = realpathSync(await mkdtemp(join(base, "chili-linux-sandbox-test-")));
+    fx = { root, home: join(root, "home"), ws: join(root, "ws"), extra: join(root, "extra"), ptmp: join(root, "ptmp"), outside: join(root, "outside"), socks: join(root, "s") };
+    for (const dir of [join(fx.ws, ".git", "objects"), join(fx.ws, ".git", "hooks"), fx.extra, fx.ptmp, fx.home, join(fx.outside, ".aws"), fx.socks]) mkdirSync(dir, { recursive: true });
+    env = { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: fx.home };
     writeFileSync(join(fx.ws, ".git", "config"), "[core]\n\trepositoryformatversion = 0\n");
     writeFileSync(join(fx.ws, ".git", "hooks", "pre-commit"), "#!/bin/sh\nexit 0\n");
     writeFileSync(join(fx.outside, ".aws", "credentials"), "[default]\naws_access_key_id = AKIAFAKEFAKEFAKE0000\n");
@@ -159,6 +166,9 @@ describe.skipIf(!helper)("Linux bwrap backend with real processes", () => {
     await Promise.all(servers.map((server) => server.close()));
     if (fx) rmSync(fx.root, { recursive: true, force: true });
   });
+
+  /** In-sandbox path of a host path outside the write roots (host /tmp is only visible read-only). */
+  const view = (path: string): string => linuxSandboxViewOf(path, [fx.ws, fx.extra, fx.ptmp]);
 
   const policy = (network: Partial<SandboxNetworkPolicy> = {}, protectedObjects: SandboxProtectedObject[] = []): SandboxPolicy => ({
     filesystem: {
@@ -218,14 +228,14 @@ describe.skipIf(!helper)("Linux bwrap backend with real processes", () => {
   test("F1: whole-disk read including fake credentials; writes only in the write roots and private /tmp", async () => {
     const credentials = join(fx.outside, ".aws", "credentials");
     const result = await run(policy(), ["bash", "-c", [
-      `cat ${credentials}`,
-      `grep -c AKIAFAKE ${credentials}`,
+      `cat ${view(credentials)}`,
+      `grep -c AKIAFAKE ${view(credentials)}`,
       `echo ws-data > ${join(fx.ws, "f1.txt")}`,
       `echo extra-data > ${join(fx.extra, "f1.txt")}`,
       "echo tmp-data > /tmp/f1-tmp && cat /tmp/f1-tmp && echo TMPDIR=$TMPDIR",
-      `(echo pwn > ${join(fx.outside, "f1-new")}) 2>/dev/null || echo OUTSIDE_DENIED`,
-      `(echo pwn >> ${credentials}) 2>/dev/null || echo CREDENTIAL_WRITE_DENIED`,
-      `(echo pwn > ${join(homedir(), ".chili-linux-f1-probe")}) 2>/dev/null || echo HOME_DENIED`,
+      `(echo pwn > ${view(join(fx.outside, "f1-new"))}) 2>/dev/null || echo OUTSIDE_DENIED`,
+      `(echo pwn >> ${view(credentials)}) 2>/dev/null || echo CREDENTIAL_WRITE_DENIED`,
+      "(echo pwn > \"$HOME/.chili-linux-f1-probe\") 2>/dev/null || echo HOME_DENIED",
       "(echo pwn > /run/chili/host-tmp/f1) 2>/dev/null || echo HOST_TMP_DENIED",
     ].join("; ")]);
     expect(result.code).toBe(0);
@@ -235,7 +245,7 @@ describe.skipIf(!helper)("Linux bwrap backend with real processes", () => {
     expect(readFileSync(join(fx.extra, "f1.txt"), "utf8")).toBe("extra-data\n");
     expect(readFileSync(join(fx.ptmp, "f1-tmp"), "utf8")).toBe("tmp-data\n");
     expect(existsSync(join(fx.outside, "f1-new"))).toBe(false);
-    expect(existsSync(join(homedir(), ".chili-linux-f1-probe"))).toBe(false);
+    expect(existsSync(join(fx.home, ".chili-linux-f1-probe"))).toBe(false);
     expect(readFileSync(credentials, "utf8")).not.toContain("pwn");
   }, 20_000);
 
@@ -302,8 +312,8 @@ describe.skipIf(!helper)("Linux bwrap backend with real processes", () => {
         `chmod 777 ${alias} 2>/dev/null && echo "CHMOD ${alias}"`,
         `touch -d 2001-01-01 ${alias} 2>/dev/null && echo "TOUCHED ${alias}"`,
       ]),
-      `ln ${join(fx.outside, ".aws", "credentials")} ${join(fx.ws, "runtime-alias")} 2>&1 | grep -q 'Invalid cross-device link' && echo RUNTIME_EXDEV`,
-      `ln ${join(fx.outside, ".aws", "credentials")} /tmp/runtime-alias 2>&1 | grep -q 'Invalid cross-device link' && echo TMP_EXDEV`,
+      `ln ${view(join(fx.outside, ".aws", "credentials"))} ${join(fx.ws, "runtime-alias")} 2>&1 | grep -q 'Invalid cross-device link' && echo RUNTIME_EXDEV`,
+      `ln ${view(join(fx.outside, ".aws", "credentials"))} /tmp/runtime-alias 2>&1 | grep -q 'Invalid cross-device link' && echo TMP_EXDEV`,
       `echo changed > ${join(fx.ws, "inside-b")} && echo INSIDE_WRITABLE`,
       "true",
     ].join("; ");
@@ -448,7 +458,7 @@ describe.skipIf(!helper)("Linux bwrap backend with real processes", () => {
       await exited;
       await launch.cleanup();
       expect(processesWithMarker(marker)).toEqual([]);
-      expect(await connectOnce(listenPort)).toBe("error:ECONNREFUSED");
+      expect(await dialUntil(listenPort, "error:ECONNREFUSED", 5_000)).toBe("error:ECONNREFUSED");
     }, 30_000);
 
     test("killing the host process tears down the helper, the sandbox tree and its ingress", async () => {
@@ -467,7 +477,8 @@ describe.skipIf(!helper)("Linux bwrap backend with real processes", () => {
       process.kill(host.pid!, "SIGKILL");
       expect(await waitFor(() => processesWithMarker(marker).length === 0, 5_000)).toBe(true);
       expect(await waitFor(() => processesMentioning(launch.args[2]!).length === 0, 5_000)).toBe(true); // the helper itself is gone too
-      expect(await connectOnce(listenPort)).toBe("error:ECONNREFUSED");
+      // /proc/<pid>/cmdline empties before an exiting process closes its files; poll the port.
+      expect(await dialUntil(listenPort, "error:ECONNREFUSED", 5_000)).toBe("error:ECONNREFUSED");
       await launch.cleanup();
     }, 30_000);
 

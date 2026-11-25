@@ -2,7 +2,7 @@
 # Spike 3: loopback connect bridge + reverse ingress for a listen grant.
 set -u
 DIR="$(cd "$(dirname "$0")" && pwd)"
-ROOT="${SPIKE_ROOT:-$HOME/chili-spike-bridge}"; rm -rf "$ROOT"; mkdir -p "$ROOT/ws"
+ROOT="${SPIKE_ROOT:-$(mktemp -d /var/tmp/chili-spike-bridge.XXXXXX)}"; rm -rf "$ROOT"; mkdir -p "$ROOT/ws"
 P=${P:-43100}; L=${L:-43200}
 # Host services: P on v4+v6, P+1 on v4 (must stay unreachable from the sandbox).
 python3 - "$P" <<'PY' &

@@ -12,12 +12,12 @@ export {
 export {
   BWRAP_APPARMOR_PROFILE,
   classifyLinuxFailure,
-  classifyProcVersion,
-  userNamespaceHint,
+  classifyProcVersion as classifyLinuxProcVersion,
+  userNamespaceHint as linuxUserNamespaceHint,
   type LinuxEnvironmentKind,
   type LinuxFailure,
   type LinuxFailureKind,
   type LinuxHelperInfo,
 } from "./diagnostics.js";
 export { readLinuxHelperInfo } from "./helper-process.js";
-export { HOST_TMP_VIEW, sandboxViewOf, type LinuxProbeDetails } from "./probe.js";
+export { HOST_TMP_VIEW as LINUX_HOST_TMP_VIEW, sandboxViewOf as linuxSandboxViewOf, type LinuxProbeDetails } from "./probe.js";

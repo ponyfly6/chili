@@ -4,10 +4,10 @@ import type { SandboxPolicy } from "../contract.js";
 import {
   BWRAP_APPARMOR_PROFILE,
   classifyLinuxFailure,
-  classifyProcVersion,
+  classifyLinuxProcVersion,
   createLinuxBwrapBackend,
   LinuxSandboxRefusal,
-  sandboxViewOf,
+  linuxSandboxViewOf,
   summarizeLinuxGrants,
   unsupportedLinuxTarget,
 } from "./index.js";
@@ -19,9 +19,9 @@ const basePolicy = (): SandboxPolicy => ({
 
 describe("Linux environment classification", () => {
   test("detects WSL1 and WSL2 like Codex", () => {
-    expect(classifyProcVersion("Linux version 4.4.0-19041-Microsoft (Microsoft@Microsoft.com)")).toBe("wsl1");
-    expect(classifyProcVersion("Linux version 5.15.153.1-microsoft-standard-WSL2 (root@1c602f52c2e4)")).toBe("wsl2");
-    expect(classifyProcVersion("Linux version 6.8.0-49-generic (buildd@lcy02-amd64-103) #49-Ubuntu")).toBe("native");
+    expect(classifyLinuxProcVersion("Linux version 4.4.0-19041-Microsoft (Microsoft@Microsoft.com)")).toBe("wsl1");
+    expect(classifyLinuxProcVersion("Linux version 5.15.153.1-microsoft-standard-WSL2 (root@1c602f52c2e4)")).toBe("wsl2");
+    expect(classifyLinuxProcVersion("Linux version 6.8.0-49-generic (buildd@lcy02-amd64-103) #49-Ubuntu")).toBe("native");
   });
 });
 
@@ -55,9 +55,9 @@ describe("Linux failure mapping", () => {
 
 describe("Linux plan helpers", () => {
   test("host /tmp is only visible through the read-only host-tmp view", () => {
-    expect(sandboxViewOf("/tmp/a/b", [])).toBe("/run/chili/host-tmp/a/b");
-    expect(sandboxViewOf("/tmp/ws/file", ["/tmp/ws"])).toBe("/tmp/ws/file");
-    expect(sandboxViewOf("/home/u/.aws/credentials", [])).toBe("/home/u/.aws/credentials");
+    expect(linuxSandboxViewOf("/tmp/a/b", [])).toBe("/run/chili/host-tmp/a/b");
+    expect(linuxSandboxViewOf("/tmp/ws/file", ["/tmp/ws"])).toBe("/tmp/ws/file");
+    expect(linuxSandboxViewOf("/home/u/.aws/credentials", [])).toBe("/home/u/.aws/credentials");
   });
 
   test("grant summaries describe exactly what is opened", () => {
