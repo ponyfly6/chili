@@ -13,10 +13,16 @@ import "./conversation-timeline.css";
 import { submissionOutbox } from "./submission-outbox.js";
 import { agentChipSummary, type AgentChip } from "./progress-model.js";
 import { QuoteSelection } from "./QuoteSelection.js";
+import { CORRECTION_BUTTON_LABEL, correctionMessage, type ToolCorrectionStatus } from "./tool-correction-model.js";
 import type { QuoteSource } from "./composer-quotes.js";
 
 /** Live runtime detail for a tool call that the stored history does not carry. */
-export interface LiveToolState { output?: string; durationMs?: number }
+export interface LiveToolState {
+  output?: string;
+  durationMs?: number;
+  /** Present when the person may approve a model-denied action once (design §6.2). */
+  correction?: { status: ToolCorrectionStatus; correct(): void };
+}
 
 interface HistoryProps { transport: ControlTransport; sessionId: string; targetSessionId?: string; revision?: unknown; workspace?: string | undefined; onOpenResult?: ((path: string) => void) | undefined; deliveryOwners?: ReadonlyMap<string, string>;
   inputQueue?: RuntimeInputQueue | undefined; statusNote?: string | undefined; onOpenAgents?: (() => void) | undefined; agents?: readonly AgentChip[] | undefined; projectId?: string | undefined;
@@ -428,7 +434,18 @@ function ToolHistory({ tool, ...props }: HistoryProps & { tool: HistoryTool }) {
       </div> : null}
     </details>
     {tool.errorSummary ? <p className="history-tool-error">{tool.status === "rejected" ? `拦截原因：${tool.errorSummary}` : tool.errorSummary}</p> : null}
+    {tool.status === "rejected" && live?.correction ? <ToolCorrection {...live.correction} /> : null}
     {tail ? <pre className="step-live-output" aria-label="实时输出">{tail}</pre> : null}
+  </div>;
+}
+
+/** Approve one model-denied action; the click itself never runs the tool. */
+export function ToolCorrection({ status, correct }: { status: ToolCorrectionStatus; correct(): void }) {
+  const message = correctionMessage(status);
+  return <div className="history-tool-correction">
+    {status.kind === "recorded" ? null : <button type="button" className="secondary" disabled={status.kind === "submitting"} onClick={correct}>
+      {status.kind === "submitting" ? "正在记录…" : CORRECTION_BUTTON_LABEL}</button>}
+    {message ? <p role={status.kind === "failed" ? "alert" : "status"}>{message}</p> : null}
   </div>;
 }
 

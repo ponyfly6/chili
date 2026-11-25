@@ -62,10 +62,12 @@ import type {
   DesktopCreateSessionResult,
   DesktopEvent,
   DesktopProjectOpener,
+  DesktopRuntimeFeatures,
   DesktopSessionConfig,
   DesktopState,
   RuntimeSnapshot,
 } from "../shared/contracts.js";
+import { correctionIdempotencyKey, isModelDeniedCall, type ToolCorrectionStatus } from "./tool-correction-model.js";
 import type { ControlTransport } from "./transport.js";
 import {
   RecoveryInProgressError,
@@ -392,13 +394,40 @@ export function App({ transport: hostTransport }: { transport: ControlTransport 
     ? latestFileChange(snapshot, presentation?.runtime) : undefined, [snapshot, selectedId, presentation]);
   const hasResults = results.length > 0 && Boolean(transport.readResult);
   const turnChanges = useTurnChanges(transport, changeTarget, String(projection.diffRevision), !sessionBusy);
+  const [runtimeFeatures, setRuntimeFeatures] = useState<DesktopRuntimeFeatures>();
+  useEffect(() => {
+    setRuntimeFeatures(undefined);
+    if (!healthy || !transport.runtimeFeatures) return;
+    let current = true;
+    void transport.runtimeFeatures().then((features) => { if (current) setRuntimeFeatures(features); }, () => undefined);
+    return () => { current = false; };
+  }, [healthy, transport]);
+  const [corrections, setCorrections] = useState<{ scope: string; byCall: Record<string, ToolCorrectionStatus> }>({ scope: "", byCall: {} });
+  const correctDeniedCall = useCallback(async (callId: string) => {
+    const scope = conversationScope;
+    const rootSessionId = selectedId;
+    if (!rootSessionId || !transport.correctDeniedCall) return;
+    const set = (status: ToolCorrectionStatus) => setCorrections((current) => ({ scope,
+      byCall: { ...(current.scope === scope ? current.byCall : {}), [callId]: status } }));
+    set({ kind: "submitting" });
+    try {
+      await transport.correctDeniedCall(rootSessionId, callId, correctionIdempotencyKey(callId));
+      set({ kind: "recorded" });
+    } catch (cause) {
+      set({ kind: "failed", message: messageFor(cause) });
+    }
+  }, [conversationScope, selectedId, transport]);
   const liveTool = useCallback((callId: string): LiveToolState | undefined => {
     const call = presentation?.runtime.toolCalls[callId];
     if (!call) return undefined;
     const output = visibleToolLiveOutput(call.output, call.liveOutput);
     const finished = call.status === "completed" || call.status === "failed" || call.status === "cancelled";
-    return { ...(output ? { output } : {}), ...(finished && call.startedAt ? { durationMs: Math.max(0, call.updatedAt - call.startedAt) } : {}) };
-  }, [presentation]);
+    const corrected = corrections.scope === conversationScope ? corrections.byCall[callId] : undefined;
+    // Design §6.2: only the full approval model's explicit deny is correctable, never hard denials or vetoes.
+    const correctable = runtimeFeatures?.correctDeniedCall === true && !selectedReadOnly && isModelDeniedCall(call);
+    return { ...(output ? { output } : {}), ...(finished && call.startedAt ? { durationMs: Math.max(0, call.updatedAt - call.startedAt) } : {}),
+      ...(correctable || corrected ? { correction: { status: corrected ?? { kind: "available" }, correct: () => void correctDeniedCall(callId) } } : {}) };
+  }, [conversationScope, correctDeniedCall, corrections, presentation, runtimeFeatures, selectedReadOnly]);
   const activePanel = sidePanel?.scope === conversationScope ? sidePanel : undefined;
   const narrowPanel = viewportWidth <= 1000;
   const workItems = useMemo(() => timelineItems.filter((item): item is DesktopWorkItem => item.kind === "work"), [timelineItems]);
