@@ -4,13 +4,11 @@ import type { RuntimeApprovalView } from "@chili/sdk";
 import type { DesktopApprovalDecision, DesktopApprovalResolveResult } from "../shared/contracts.js";
 import {
   APPROVAL_FEEDBACK_REQUIRED,
-  INTERNET_GRANT_WARNING,
-  INTERNET_PROXY_LIMIT,
   approvalActionText,
   approvalActor,
   approvalButtons,
   approvalGrants,
-  approvalHasInternetGrant,
+  approvalInternetWarning,
   approvalPurpose,
   createApprovalSubmitter,
   approvalValidity,
@@ -98,6 +96,7 @@ function ApprovalCardView({ approval, remaining, disabled, submit }: {
   const grants = approvalGrants(card);
   const buttons = approvalButtons(card);
   const promptMode = isMcpPromptMode(card);
+  const internetWarning = approvalInternetWarning(card);
   const busy = disabled || phase.kind === "submitting" || phase.kind === "submitted";
   useEffect(() => { if (phase.kind === "feedback") feedbackRef.current?.focus(); }, [phase.kind]);
 
@@ -131,7 +130,7 @@ function ApprovalCardView({ approval, remaining, disabled, submit }: {
       </dd></div>
       <div><dt>有效期</dt><dd>{approvalValidity(card)}</dd></div>
     </dl>
-    {approvalHasInternetGrant(card) ? <div className="approval-warning" role="note"><strong>公网授权</strong><p>{INTERNET_GRANT_WARNING}</p><p>{INTERNET_PROXY_LIMIT}</p></div> : null}
+    {internetWarning ? <div className="approval-warning" role="note"><strong>公网授权：可访问任意公网地址</strong>{internetWarning.map((line) => <p key={line}>{line}</p>)}</div> : null}
     {promptMode ? <p className="approval-policy-note" role="note">此工具设为每次都要批准。选择「本会话允许」或「总是允许」会修改此工具的策略。</p> : null}
     {phase.kind === "feedback" ? <form className="approval-feedback" onSubmit={(event) => {
       event.preventDefault();

@@ -5,7 +5,9 @@ import type { RuntimePendingApprovalRequest } from "@chili/sdk";
 import type { DesktopApprovalDecision, DesktopApprovalResolveResult, RuntimeSnapshot } from "../shared/contracts.js";
 import {
   INTERNET_GRANT_WARNING,
+  INTERNET_PROXY_LIMIT,
   MCP_PROMPT_SCOPE_NOTICE,
+  approvalInternetWarning,
   approvalActionText,
   approvalActor,
   approvalButtons,
@@ -140,4 +142,12 @@ test("live sub-agent cards reach the root snapshot and leave it when resolved", 
   expect(runtimeEventRelated(waiting, resolved)).toBe(true);
   expect(decidableApprovals(appendRuntimeEvent(waiting, resolved).pendingApprovals, "root")).toEqual([]);
   expect(INTERNET_GRANT_WARNING).toContain("可访问任意公网地址");
+});
+
+test("a public internet grant always carries the design §5 warning, without repeating the host's own label", () => {
+  const bare = { ...bashCard, grants: [{ kind: "internet" as const, label: "允许访问公网" }] };
+  expect(approvalInternetWarning(bare)).toEqual([INTERNET_GRANT_WARNING, INTERNET_PROXY_LIMIT]);
+  const labelled = { ...bashCard, grants: [{ kind: "internet" as const, label: "此命令及其子进程可访问任意公网地址（经 Chili 代理，包含依赖脚本）。" }] };
+  expect(approvalInternetWarning(labelled)).toEqual([INTERNET_PROXY_LIMIT]);
+  expect(approvalInternetWarning(bashCard)).toBeUndefined();
 });

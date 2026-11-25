@@ -81,6 +81,23 @@ export class FakeModelRouter implements ModelRouter {
       return;
     }
 
+    if (text.startsWith("desktop approval write fixture: ")) {
+      // One escalated write outside the workspace: a visible side effect only after a human allows it.
+      const fixture = JSON.parse(text.slice("desktop approval write fixture: ".length)) as { path: string; content: string };
+      yield {
+        type: "tool_call",
+        name: "bash",
+        input: {
+          command: `printf '%s' ${shellQuote(fixture.content)} > ${shellQuote(fixture.path)}`,
+          sandbox_permissions: "require_escalated",
+          justification: "Approval fixture: write one file outside the workspace",
+          permission_targets: { write: [{ path: fixture.path, kind: "file" }] },
+        },
+      };
+      yield { type: "finish", reason: "tool_use" };
+      return;
+    }
+
     if (text.startsWith("desktop delivery fixture: ")) {
       const fixture = JSON.parse(text.slice("desktop delivery fixture: ".length)) as {
         filePath: string;
@@ -123,4 +140,8 @@ function findLastUserMessageIndex(messages: ModelStreamInput["messages"]): numbe
     if (messages[index]?.role === "user") return index;
   }
   return -1;
+}
+
+function shellQuote(value: string): string {
+  return `'${value.replace(/'/g, `'\\''`)}'`;
 }

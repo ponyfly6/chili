@@ -169,6 +169,17 @@ export function approvalHasInternetGrant(card: ApprovalCard): boolean {
   return card.grants.some((grant) => grant.kind === "internet");
 }
 
+/**
+ * The prominent warning for a public internet grant. The host's grant label
+ * normally carries the design §5 text already; it is repeated here only when
+ * the label does not, so the card never omits it.
+ */
+export function approvalInternetWarning(card: ApprovalCard): string[] | undefined {
+  if (!approvalHasInternetGrant(card)) return undefined;
+  const labelled = card.grants.some((grant) => grant.kind === "internet" && grant.label.includes("可访问任意公网地址"));
+  return [...(labelled ? [] : [INTERNET_GRANT_WARNING]), INTERNET_PROXY_LIMIT];
+}
+
 export function approvalPurpose(card: ApprovalCard): string | undefined {
   return card.justification?.trim() ? escapeApprovalDisplayText(card.justification) : undefined;
 }
