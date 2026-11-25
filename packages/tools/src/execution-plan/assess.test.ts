@@ -112,3 +112,17 @@ test("explicit empty caps and narrow read scopes are honored for sub-agents", ()
   expect(write("/repo/lib/a.ts")).toMatchObject({ kind: "refused" });
   expect(write("/tmp/a")).toMatchObject({ kind: "refused" });
 });
+
+test("restricted Bash refuses a workspace that is the home directory or a system root", () => {
+  const at = (workspace: string) => {
+    const request = shell("ls");
+    const plan = createExecutionPlan({ identity: request.plan!.identity, action: { ...request.plan!.action, cwd: workspace, workspaceRoot: workspace }, authority: request.plan!.authority });
+    return assessExecution({ ...request, cwd: workspace, plan }, context());
+  };
+  for (const workspace of ["/Users/me", "/Users/me/", "/", "/Users", "/home", "/System", "/tmp", "/private/tmp"]) {
+    expect({ workspace, result: at(workspace) }).toMatchObject({ workspace, result: { kind: "refused", refusal: "not_authorizable", reason: expect.stringContaining("Full Access") } });
+  }
+  expect(at("/Users/me/project")).toMatchObject({ kind: "sandboxed" });
+  expect(at("/tmp/build-123")).toMatchObject({ kind: "sandboxed" });
+  expect(assessExecution(shell("ls"), context("full-access"))).toMatchObject({ kind: "sandboxed" });
+});

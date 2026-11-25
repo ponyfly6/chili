@@ -153,6 +153,11 @@ function assessShell(request: ToolReviewRequest, plan: ExecutionPlan | undefined
   if (command === undefined) return { kind: "refused", refusal: "not_authorizable", reason: "Bash call has no resolved command." };
   const hard = detectHardDeny(command, { ...context.hardDeny, cwd: plan?.action.cwd ?? request.cwd });
   if (hard) return { kind: "refused", refusal: "hard_deny", reason: `${hard.reason} This is never allowed in the sandboxed modes.` };
+  const broad = broadWorkspace(plan?.action.workspaceRoot ?? request.cwd, context.hardDeny);
+  if (broad) {
+    // The sandbox may delete anything unprotected inside the workspace; a home or system root is too wide.
+    return { kind: "refused", refusal: "not_authorizable", reason: `Restricted Bash does not run when the workspace is ${broad}: everything personal under it would be writable. Open a project directory instead, or explicitly switch this session to Full Access.` };
+  }
   const capabilities = context.capabilities;
   if (!capabilities?.available) {
     return { kind: "refused", refusal: "backend_unavailable", reason: `Bash is disabled: no usable shell sandbox on this machine${capabilities?.disabledReason ? ` (${capabilities.disabledReason})` : ""}. The user can switch this session to Full Access to run shell commands directly.` };
@@ -184,6 +189,22 @@ function assessShell(request: ToolReviewRequest, plan: ExecutionPlan | undefined
     requested,
     grants: permissionGrantSummaries(requested),
   };
+}
+
+const SYSTEM_ROOTS = new Set([
+  "/", "/Users", "/home", "/root", "/System", "/System/Volumes", "/System/Volumes/Data", "/Library", "/Applications", "/Volumes",
+  "/private", "/private/var", "/private/etc", "/private/tmp", "/var", "/etc", "/tmp", "/usr", "/usr/local", "/bin", "/sbin",
+  "/opt", "/boot", "/dev", "/proc", "/sys", "/srv", "/mnt", "/media", "/lib", "/lib64", "/snap", "/nix", "/cores",
+]);
+
+/** "the home directory" or "a system root" when the workspace is one of them. */
+function broadWorkspace(workspace: string, hardDeny: { homeDirectory: string; homeAliases?: readonly string[]; username?: string }): string | undefined {
+  const normalized = posix.normalize(workspace).replace(/(.)\/+$/, "$1");
+  const homes = new Set([hardDeny.homeDirectory, ...(hardDeny.homeAliases ?? []), ...(hardDeny.username ? [`/Users/${hardDeny.username}`, `/home/${hardDeny.username}`] : [])]
+    .map((home) => posix.normalize(home).replace(/(.)\/+$/, "$1")));
+  if (homes.has(normalized)) return "your home directory";
+  if (SYSTEM_ROOTS.has(normalized)) return `the system directory ${normalized}`;
+  return undefined;
 }
 
 /** A sub-agent limited to particular files or directories (design §2.1 last bullet). */
