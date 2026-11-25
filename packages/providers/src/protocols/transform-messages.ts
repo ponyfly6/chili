@@ -22,9 +22,19 @@ export function transformModelMessages(
   messages: readonly Message[],
   options: MessageTransformOptions = {},
 ): Message[] {
-  const normalized = hoistAssistantToolResults(normalizeMessageParts(messages, options));
-  if (options.insertMissingToolResults === false) return normalized;
-  return insertMissingToolResults(normalized, options);
+  return transformModelMessageGroups([messages], options)[0]!;
+}
+
+/** Retain declaration boundaries while normalizing call IDs across the entire conversation. */
+export function transformModelMessageGroups(
+  groups: readonly (readonly Message[])[],
+  options: MessageTransformOptions,
+): Message[][] {
+  const ids = { callIdMap: new Map<string, ToolCallId>(), modernCalls: new Set<string>(), wireIds: new Set<string>() };
+  return groups.map((messages) => {
+    const normalized = hoistAssistantToolResults(normalizeMessageParts(messages, options, ids));
+    return options.insertMissingToolResults === false ? normalized : insertMissingToolResults(normalized, options);
+  });
 }
 
 export function prependContextualUserMessage(
@@ -70,10 +80,11 @@ export function normalizeAnthropicToolCallId(id: string): string {
   return `${base.slice(0, maxBaseLength)}_${hash}`;
 }
 
-function normalizeMessageParts(messages: readonly Message[], options: MessageTransformOptions): Message[] {
-  const callIdMap = new Map<string, ToolCallId>();
-  const modernCalls = new Set<string>();
-  const wireIds = new Set<string>();
+function normalizeMessageParts(
+  messages: readonly Message[],
+  options: MessageTransformOptions,
+  { callIdMap, modernCalls, wireIds }: { callIdMap: Map<string, ToolCallId>; modernCalls: Set<string>; wireIds: Set<string> },
+): Message[] {
   const result: Message[] = [];
   const dropRedactedReasoning = options.dropRedactedReasoning ?? true;
 

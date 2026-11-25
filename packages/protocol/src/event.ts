@@ -19,7 +19,7 @@ import type {
   McpToolsChangedPayload,
 } from "./mcp.js";
 import type { DelegationPolicy, ModelSelection, ReasoningLevel, ServiceTier, ModelMetadataPayload, RuntimeStatusPayload } from "./runtime.js";
-import type { ApprovalDecisionAction, ApprovalScope, ToolCallStatus, ToolOutputStream } from "./tool.js";
+import type { ApprovalDecisionAction, ApprovalScope, ToolDeclaration, ToolCallStatus, ToolOutputStream } from "./tool.js";
 import type { PersistedErrorDetails } from "./persisted-error.js";
 import type { RuntimeInputQueue } from "./session-input.js";
 import type { PreparedModelIdentity, PreparedModelRequest } from "./prepared-request.js";
@@ -89,6 +89,10 @@ export function compactRuntimeMessage(message: Message): Message {
 
 /** Keep the audit record in storage while transporting only its stable reference. */
 export function compactRuntimeEvent(event: ChiliEvent): ChiliEvent {
+  if (event.type === "session.tool_order_changed" && event.payload.declaration) {
+    const { declaration, ...payload } = event.payload;
+    return { ...event, payload };
+  }
   if (event.type === "message.part_added" && event.payload.part.type === "tool_result") {
     const { structuredData, ...part } = event.payload.part;
     if (structuredData === undefined) return event;
@@ -107,7 +111,7 @@ export function compactRuntimeEvent(event: ChiliEvent): ChiliEvent {
 }
 
 export type SessionEvent =
-  | SessionScopedEventEnvelope<"session.tool_order_changed", { sessionId: SessionId; names: string[] }>
+  | SessionScopedEventEnvelope<"session.tool_order_changed", { sessionId: SessionId; names: string[]; declaration?: ToolDeclaration }>
   | SessionScopedEventEnvelope<"session.tools_loaded", { sessionId: SessionId; turnId: TurnId; callId: ToolCallId; names: string[] }>
   | SessionScopedEventEnvelope<"session.input_queue_changed", RuntimeInputQueue>
   | SessionScopedEventEnvelope<"session.created", { sessionId: SessionId; cwd: string; identity?: ExecutionIdentity; agent?: SessionAgentMetadata }>

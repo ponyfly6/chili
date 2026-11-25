@@ -47,6 +47,7 @@ import {
   type ContextUsage,
   prepareModelRequest,
 } from "./context/index.js";
+import { prepareToolDeclarations } from "./context/tool-declarations.js";
 import { messagesForContext } from "./cancelled-turn-context.js";
 import { DoomLoopError, DoomLoopGuard, type DoomLoopGuardOptions } from "./doom-loop-guard.js";
 import { addModelUsage, attachModelUsage, takeModelUsage } from "./model-usage.js";
@@ -333,12 +334,16 @@ export class SingleAgentRuntime implements AgentRunner {
         }),
       };
 
-      const visibleTools = await this.visibleTools(input, turnId);
+      const { visibleTools, directCallErrors } = await this.visibleTools(input, turnId);
       const advertisedCatalogRevision = this.options.toolRegistry.getRevision?.();
       const modelTools = await this.modelTools(input, visibleTools);
       const modelToolNames = new Set(modelTools.map((tool) => tool.name));
-      const unloadedToolNames = new Set(visibleTools.filter((tool) => !modelToolNames.has(tool.name))
-        .flatMap((tool) => [tool.name, ...(tool.aliases ?? [])]));
+      for (const tool of visibleTools) {
+        if (modelToolNames.has(tool.name)) continue;
+        for (const name of [tool.name, ...(tool.aliases ?? [])]) {
+          directCallErrors.set(name, `Tool is not loaded for direct calls. Use tool_search with query "select:${name}" first, then call it on the next turn. Code-mode-enabled tools remain callable from scripts without loading.`);
+        }
+      }
       const requestLimits = await this.options.model.resolveRequestLimits?.({
         ...(input.modelSelection ? { modelSelection: input.modelSelection } : {}),
         ...(input.reasoningLevel !== undefined ? { reasoningLevel: input.reasoningLevel } : {}),
@@ -521,6 +526,13 @@ export class SingleAgentRuntime implements AgentRunner {
       turnUsage = addModelUsage(turnUsage, streamResult.usage);
       for (const toolCall of streamResult.toolCalls) pendingToolCalls.add(toolCall);
       throwIfTurnAborted(input.signal);
+      const advertisedNames = new Set(modelInput.tools.map((tool) => tool.name));
+      for (const tool of modelTools) {
+        if (advertisedNames.has(tool.name)) continue;
+        for (const name of [tool.name, ...(tool.aliases ?? [])]) {
+          directCallErrors.set(name, "Tool was not advertised to the model because its definition exceeded the context envelope.");
+        }
+      }
       await this.executeToolCalls(
         input,
         turnId,
@@ -529,12 +541,7 @@ export class SingleAgentRuntime implements AgentRunner {
         pendingToolCalls,
         request.toolCatalogRevision,
         dispatch,
-        unloadedToolNames,
-        new Set(
-          modelTools
-            .map((tool) => tool.name)
-            .filter((toolName) => !modelInput.tools.some((tool) => tool.name === toolName)),
-        ),
+        directCallErrors,
       );
 
       throwIfTurnAborted(input.signal);
@@ -617,7 +624,8 @@ export class SingleAgentRuntime implements AgentRunner {
   }
 
   private async visibleTools(input: RunTurnInput, turnId: TurnId) {
-    if (input.toolMode === "disabled") return [];
+    const directCallErrors = new Map<string, string>();
+    if (input.toolMode === "disabled") return { visibleTools: [], directCallErrors };
     const resolvedPolicy = await this.options.toolPolicyResolver?.resolve({
       sessionId: input.sessionId,
       turnId,
@@ -630,13 +638,18 @@ export class SingleAgentRuntime implements AgentRunner {
         cwd: input.cwd,
       })
       : this.options.toolRegistry.list();
-    let tools = filterToolsByPolicies(registeredTools, input.toolPolicy, resolvedPolicy);
-    if (input.preferExternalImageTools && tools.some(isExternalImageUnderstandingTool)) {
-      tools = tools.filter((tool) => !isDirectImageBlockTool(tool));
-      return tools;
-    }
-    if (!input.suppressExternalImageTools) return tools;
-    return tools.filter((tool) => !isExternalImageUnderstandingTool(tool));
+    const tools = filterToolsByPolicies(registeredTools, input.toolPolicy, resolvedPolicy);
+    const hide = input.preferExternalImageTools && tools.some(isExternalImageUnderstandingTool)
+      ? isDirectImageBlockTool : input.suppressExternalImageTools ? isExternalImageUnderstandingTool : undefined;
+    if (!hide) return { visibleTools: tools, directCallErrors };
+    const visibleTools = tools.filter((tool) => {
+      if (!hide(tool)) return true;
+      for (const name of [tool.name, ...(tool.aliases ?? [])]) {
+        directCallErrors.set(name, "Tool is unavailable for the current image input mode.");
+      }
+      return false;
+    });
+    return { visibleTools, directCallErrors };
   }
 
   private async modelTools(input: RunTurnInput, available: readonly ChiliToolDefinition[]): Promise<ChiliToolDefinition[]> {
@@ -672,29 +685,6 @@ export class SingleAgentRuntime implements AgentRunner {
     });
   }
 
-  private async orderRequestTools(input: ModelStreamInput): Promise<void> {
-    if (!input.tools.length) return;
-    // Positions are durable per session: a tool keeps the slot it first occupied,
-    // so a later load appends instead of reordering the block the model already saw.
-    // Only definitions that fit this request keep a position. Historical names are
-    // ordering hints, so policy changes and catalog removals still take effect.
-    const { sessionId } = input;
-    const [previous] = await this.options.store.events({ sessionId, type: "session.tool_order_changed", tail: true, limit: 1 });
-    const previousNames = previous ? (previous.payload as { names: string[] }).names : [];
-    const byName = new Map(input.tools.map((tool) => [tool.name, tool]));
-    const visible = new Set(byName.keys());
-    const known = new Set(previousNames);
-    const appended = [...visible].filter((name) => !known.has(name));
-    const order = [...previousNames.filter((name) => visible.has(name)), ...appended];
-    if (appended.length > 0) {
-      await this.append(input, "session.tool_order_changed", { sessionId, names: [...previousNames, ...appended] });
-    }
-    input.tools = order.flatMap((name) => {
-      const tool = byName.get(name);
-      return tool ? [tool] : [];
-    });
-  }
-
   private async prepareRequest(
     modelInput: ModelStreamInput,
     sourceSurface: ContextRequestSurface,
@@ -703,8 +693,8 @@ export class SingleAgentRuntime implements AgentRunner {
     advertisedCatalogRevision?: number,
     compactionSource?: CompactionRequestSource,
   ): Promise<PreparedModelRequest> {
-    if (purpose === "turn" && this.options.toolExposure) {
-      await this.orderRequestTools(modelInput);
+    if (purpose === "turn") {
+      await prepareToolDeclarations(this.options.store, modelInput, (payload) => this.append(modelInput, "session.tool_order_changed", payload));
     }
     const sourceMessages = await messagesForContext(this.options.store, modelInput.sessionId);
     const lastEvent = (await this.options.store.events({ sessionId: modelInput.sessionId, tail: true, limit: 1, compactRequests: true }))[0];
@@ -1348,8 +1338,7 @@ export class SingleAgentRuntime implements AgentRunner {
     pendingToolCalls: Set<PendingToolCall>,
     advertisedCatalogRevision: number | undefined,
     dispatch: TurnToolDispatch,
-    unloadedToolNames: ReadonlySet<string>,
-    envelopeHiddenToolNames: ReadonlySet<string>,
+    directCallErrors: ReadonlyMap<string, string>,
   ): Promise<void> {
     const concurrentLimit = this.options.maxConcurrentToolCalls ?? 10;
     let batch: PendingToolCall[] = [];
@@ -1382,7 +1371,8 @@ export class SingleAgentRuntime implements AgentRunner {
 
     for (const toolCall of toolCalls) {
       if (input.signal?.aborted) throw abortError("Turn aborted");
-      if (input.toolMode === "disabled") {
+      const directCallError = input.toolMode === "disabled" ? "Tool use is disabled for this turn." : directCallErrors.get(toolCall.toolName);
+      if (directCallError) {
         await flush();
         pendingToolCalls.delete(toolCall);
         const part = await this.failToolCallWithoutExecution(
@@ -1390,24 +1380,7 @@ export class SingleAgentRuntime implements AgentRunner {
           turnId,
           assistantMessageId,
           toolCall,
-          "Tool use is disabled for this turn.",
-          "blocked",
-          "authorizing",
-        );
-        await this.appendPart(input, assistantMessageId, part);
-        continue;
-      }
-      if (unloadedToolNames.has(toolCall.toolName) || envelopeHiddenToolNames.has(toolCall.toolName)) {
-        await flush();
-        pendingToolCalls.delete(toolCall);
-        const part = await this.failToolCallWithoutExecution(
-          input,
-          turnId,
-          assistantMessageId,
-          toolCall,
-          unloadedToolNames.has(toolCall.toolName)
-            ? `Tool is not loaded for direct calls. Use tool_search with query "select:${toolCall.toolName}" first, then call it on the next turn. Code-mode-enabled tools remain callable from scripts without loading.`
-            : "Tool was not advertised to the model because its definition exceeded the context envelope.",
+          directCallError,
           "blocked",
           "authorizing",
         );

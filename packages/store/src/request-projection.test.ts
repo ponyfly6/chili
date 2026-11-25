@@ -43,3 +43,20 @@ test("SQLite removes request bodies before decoding transport rows and preserves
     await rm(directory, { recursive: true, force: true });
   }
 });
+
+test("tool declaration snapshots remain in raw storage and are omitted from bounded client replay", async () => {
+  const store = new SqliteEventStore(":memory:");
+  const sessionId = "session_declarations" as SessionId;
+  const tool = { name: "lookup", inputSchema: { type: "object" }, description: "d".repeat(9000) };
+  const event: ChiliEvent = { id: "event_order", type: "session.tool_order_changed", time: 1 as TimestampMs,
+    sessionId, payload: { sessionId, names: [tool.name], declaration: { kind: "baseline", summaryMessageId: null, tools: [tool] } } };
+  try {
+    await store.append(event);
+    expect(await store.events({ sessionId })).toEqual([event]);
+    expect(await store.events({ sessionId, compactRequests: true, maxBytes: 512 })).toEqual([
+      { ...event, payload: { sessionId, names: [tool.name] } },
+    ]);
+    expect(await store.messages(sessionId)).toEqual([]);
+    expect((await store.conversationPage({ sessionId })).messages).toEqual([]);
+  } finally { store.close(); }
+});

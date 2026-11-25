@@ -4,6 +4,7 @@ import type {
   RuntimeEvent,
   Message,
   ModelSelection,
+  ModelToolDeclarations,
   ModelUsage as ProtocolModelUsage,
   PersistedModelOutput,
   PreparedModelIdentity,
@@ -72,6 +73,7 @@ export interface ModelStreamInput {
   purpose?: ModelRequestPurpose;
   messages: Message[];
   tools: ToolDefinition[];
+  toolDeclarations?: ModelToolDeclarations;
   system: string[];
   developer?: string[];
   contextualUser?: string[];

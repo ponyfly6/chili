@@ -3,7 +3,7 @@ import { isAbsoluteHttpUrl } from "../../env.js";
 import type { ResponsesCredentials, ResponsesModelRuntimeOptions } from "../../protocols/responses.js";
 import type { CodexApiModelOptions } from "./types.js";
 import { OPENAI_BASE_URL, OPENAI_CODEX_PROVIDER_ID, OPENAI_PROVIDER_ID } from "./models.js";
-import { buildCodexApiResponsesRequestBody, buildCodexResponsesRequestBody, buildOpenAICodexResponsesRequestBody, getProviderDisplayLabel, resolveCodexStreamRequestOptions, type OpenAIProviderId } from "./request.js";
+import { buildCodexResponsesRequestBody, getProviderDisplayLabel, resolveCodexStreamRequestOptions, type OpenAIProviderId } from "./request.js";
 
 export function codexRuntimeOptions(
   provider: OpenAIProviderId,
@@ -23,11 +23,7 @@ export function codexRuntimeOptions(
     allowUnscopedReasoningReplay: provider !== OPENAI_PROVIDER_ID,
     ...(options.backpressureCoordinator === undefined ? {} : { backpressureCoordinator: options.backpressureCoordinator }),
     resolveRequestOptions: (input) => resolveCodexStreamRequestOptions(input, provider, { ...options, model }),
-    buildRequestBody: (input, requestOptions) => provider === OPENAI_CODEX_PROVIDER_ID
-      ? buildOpenAICodexResponsesRequestBody(input, requestOptions)
-      : provider === OPENAI_PROVIDER_ID
-        ? buildCodexResponsesRequestBody(input, requestOptions, true, false)
-        : buildCodexApiResponsesRequestBody(input, requestOptions),
+    buildRequestBody: (input, requestOptions) => buildCodexResponsesRequestBody(input, requestOptions, provider),
     buildHeaders: (credentials, sessionId) => openAIHeaders(credentials, options, provider, sessionId),
   };
 }

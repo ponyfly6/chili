@@ -903,6 +903,19 @@ function validateRuntimeEventPayload(
       validateProcess(payload, path);
       return;
     case "session.tool_order_changed":
+      if (payload.declaration !== undefined) {
+        const declaration = parseRuntimeRecord(payload.declaration, `${path}.declaration`);
+        const kind = parseRuntimeEnum(declaration.kind, ["baseline", "update"] as const, `${path}.declaration.kind`);
+        const anchor = kind === "baseline" ? "summaryMessageId" : "afterMessageId";
+        if (declaration[anchor] !== null) parseRuntimeIdentifier(declaration[anchor], `${path}.declaration.${anchor}`);
+        if (declaration.removed !== undefined) parseRuntimeStringArray(declaration.removed, `${path}.declaration.removed`);
+        parseRuntimeArray(declaration.tools, (value, toolPath) => {
+          const tool = parseRuntimeRecord(value, toolPath);
+          parseRuntimeString(tool.name, `${toolPath}.name`);
+          parseRuntimeString(tool.description, `${toolPath}.description`, { allowEmpty: true });
+          if (tool.inputSchema === undefined) throw new RuntimeValidationError(`${toolPath}.inputSchema`, "is required");
+        }, `${path}.declaration.tools`);
+      }
       matchingEventSessionId(payload.sessionId, envelopeSessionId, `${path}.sessionId`);
       parseRuntimeStringArray(payload.names, `${path}.names`);
       return;

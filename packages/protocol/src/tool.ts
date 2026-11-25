@@ -1,4 +1,4 @@
-import type { ArtifactId, SessionId, ToolCallId, TurnId } from "./ids.js";
+import type { ArtifactId, MessageId, SessionId, ToolCallId, TurnId } from "./ids.js";
 
 export type ToolRisk = "read" | "write" | "execute" | "network" | "dangerous";
 
@@ -25,6 +25,19 @@ export interface ToolDefinition<Input = unknown, Output extends ToolResult = Too
   risk: ToolRisk;
   inputSchema: unknown;
   execute(input: Input, context: ToolExecutionContext): Promise<Output>;
+}
+
+/** The provider-visible JSON contract, captured after context budgeting. */
+export type ModelToolDefinition = Pick<ToolDefinition, "name" | "description" | "inputSchema">;
+
+export type ToolDeclaration =
+  | { kind: "baseline"; summaryMessageId: MessageId | null; tools: ModelToolDefinition[] }
+  | { kind: "update"; afterMessageId: MessageId | null; tools: ModelToolDefinition[]; removed?: string[] };
+
+/** Positions in the selected history, before provider-specific message transforms. */
+export interface ModelToolDeclarations {
+  baseline: ModelToolDefinition[];
+  additions: Array<{ messageIndex: number; tools: ModelToolDefinition[] }>;
 }
 
 export interface ToolExecutionContext {

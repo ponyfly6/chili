@@ -931,6 +931,7 @@ export class SqliteEventStore
       ? `case when type = 'model.request_prepared' then
            json_remove(json_set(payload_json, '$.contentVersion',
              coalesce(json_extract(payload_json, '$.contentVersion'), json_extract(payload_json, '$.request.contentVersion'), json_extract(payload_json, '$.request.$chiliContent.contentVersion'))), '$.request')
+         when type = 'session.tool_order_changed' then json_remove(payload_json, '$.declaration')
          when type in ('message.part_added', 'message.part_committed') and json_extract(payload_json, '$.part.type') = 'tool_result'
            then json_remove(payload_json, '$.part.structuredData')
          else payload_json end`
@@ -1991,6 +1992,10 @@ function sleepSync(ms: number): void {
 }
 
 function compactEventPayload(event: RuntimeEvent): unknown {
+  if (event.type === "session.tool_order_changed") {
+    const { declaration, ...payload } = event.payload;
+    return payload;
+  }
   if (event.type === "model.request_prepared") {
     const { request, ...payload } = event.payload;
     return { ...payload, contentVersion: payload.contentVersion ?? request?.contentVersion ?? null };

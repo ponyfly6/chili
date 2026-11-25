@@ -1,7 +1,7 @@
-import type { ServiceTier } from "@chili/protocol";
+import type { Message, ServiceTier } from "@chili/protocol";
 import { findKnownModel } from "../../models.js";
 import { clampModelReasoningLevel, normalizeReasoningLevel, parseModelSelectionPattern } from "../../model-selection.js";
-import { prependContextualUserMessage, transformModelMessages } from "../../protocols/transform-messages.js";
+import { prependContextualUserMessage, transformModelMessageGroups } from "../../protocols/transform-messages.js";
 import { instructionText, normalizeResponsesId, toResponsesInput, toResponsesTools } from "../../protocols/responses.js";
 import type { ModelInputCapability, ModelStreamInput, ReasoningLevel } from "../../types.js";
 import { assertCodexApiModel, assertOpenAICodexModel, canonicalizeCodexApiModel, canonicalizeOpenAICodexModel, CODEX_API_PROVIDER_ID, OPENAI_CODEX_PROVIDER_ID, OPENAI_PROVIDER_ID, canonicalizeOpenAIModel } from "./models.js";
@@ -51,41 +51,55 @@ export function buildOpenAICodexResponsesRequestBody(
   input: ModelStreamInput,
   options: OpenAICodexRequestBuildOptions,
 ): Record<string, unknown> {
-  return buildCodexResponsesRequestBody(input, options, false);
+  return buildCodexResponsesRequestBody(input, options, OPENAI_CODEX_PROVIDER_ID);
 }
 
 export function buildCodexApiResponsesRequestBody(
   input: ModelStreamInput,
   options: CodexApiRequestBuildOptions,
 ): Record<string, unknown> {
-  return buildCodexResponsesRequestBody(input, options, true);
+  return buildCodexResponsesRequestBody(input, options, CODEX_API_PROVIDER_ID);
 }
 
 export function buildCodexResponsesRequestBody(
   input: ModelStreamInput,
   options: OpenAICodexRequestBuildOptions,
-  includeMaxOutputTokens: boolean,
-  requireAssistantPhase = true,
+  provider: OpenAIProviderId,
 ): Record<string, unknown> {
   const model = options.model;
-  const messages = prependContextualUserMessage(
-    transformModelMessages(input.messages, { normalizeToolCallId: normalizeResponsesId }),
-    input.contextualUser,
-  );
+  const declarations = provider === OPENAI_PROVIDER_ID || provider === OPENAI_CODEX_PROVIDER_ID ? input.toolDeclarations : undefined;
+  const additions = declarations?.additions ?? [];
+  const groups: Message[][] = [];
+  let start = 0;
+  for (const { messageIndex } of additions) {
+    groups.push(input.messages.slice(start, messageIndex));
+    start = messageIndex;
+  }
+  groups.push(input.messages.slice(start));
+
+  const transformed = transformModelMessageGroups(groups, { normalizeToolCallId: normalizeResponsesId });
+  transformed[0] = prependContextualUserMessage(transformed[0]!, input.contextualUser);
+  const images = supportsImageInput(options.inputCapabilities);
+  const responseInput = transformed.flatMap((group, index) => {
+    const items: Array<Record<string, unknown>> = toResponsesInput(group, images, provider !== OPENAI_PROVIDER_ID);
+    const addition = additions[index];
+    if (addition) items.push({ type: "additional_tools", role: "developer", tools: toResponsesTools(addition.tools) });
+    return items;
+  });
   const body: Record<string, unknown> = {
     model,
     store: false,
     stream: true,
-    input: toResponsesInput(messages, supportsImageInput(options.inputCapabilities), requireAssistantPhase),
+    input: responseInput,
     text: { verbosity: options.textVerbosity ?? "medium" },
     include: ["reasoning.encrypted_content"],
     tool_choice: "auto",
     parallel_tool_calls: true,
   };
 
-  const instructions = instructionText(messages, input.system ?? [], input.developer ?? []);
+  const instructions = instructionText(transformed.flat(), input.system ?? [], input.developer ?? []);
   if (instructions) body.instructions = instructions;
-  if (includeMaxOutputTokens && options.maxTokens !== undefined) body.max_output_tokens = options.maxTokens;
+  if (provider !== OPENAI_CODEX_PROVIDER_ID && options.maxTokens !== undefined) body.max_output_tokens = options.maxTokens;
   if (options.sessionId) body.prompt_cache_key = options.sessionId;
   const serviceTier = openAICodexWireServiceTier(options.serviceTier);
   if (serviceTier) body.service_tier = serviceTier;
@@ -108,8 +122,10 @@ export function buildCodexResponsesRequestBody(
     if (Object.keys(reasoning).length > 0) body.reasoning = reasoning;
   }
 
-  const tools = toResponsesTools(input.tools ?? []);
+  const tools = toResponsesTools(declarations?.baseline ?? input.tools ?? []);
   if (tools.length > 0) body.tools = tools;
+  // A tools-disabled final step may still replay historical declarations.
+  if (declarations && input.tools?.length === 0 && (tools.length > 0 || additions.length > 0)) body.tool_choice = "none";
   return body;
 }
 

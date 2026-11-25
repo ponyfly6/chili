@@ -10,6 +10,9 @@ import {
   resolveOpenAIResponsesUrl,
   resolveOpenAIStreamRequestOptions,
 } from "./provider.js";
+import { buildCodexApiResponsesRequestBody, buildOpenAICodexResponsesRequestBody } from "./request.js";
+import { buildXaiResponsesRequestBody } from "../xai/request.js";
+import { toResponsesTools } from "../../protocols/responses.js";
 
 const modelId = "gpt-6.1-sol";
 
@@ -224,3 +227,34 @@ function message(role: Message["role"], parts: Array<Record<string, unknown>>): 
     parts: parts.map((part, index) => ({ id: `part_${index}` as PartId, messageId: id, sessionId, ...part })) as Message["parts"],
   };
 }
+
+test("provider identity selects inline declarations independently of model and preserves normalized call IDs", () => {
+  const oldTool = { name: "lookup", description: "Initial contract", inputSchema: { type: "object" } };
+  const revised = { ...oldTool, description: "Current contract" };
+  const later = { ...oldTool, name: "last" };
+  const call = (id: string) => message("assistant", [
+    { type: "tool_call", callId: id, providerCallId: "reused", toolName: "lookup", input: {}, status: "completed" },
+    { type: "tool_result", callId: id, providerCallId: "reused", output: "A record" },
+  ]);
+  const input = {
+    messages: [call("first"), call("second")], tools: [revised, later], contextualUser: ["Background"],
+    toolDeclarations: { baseline: [oldTool], additions: [{ messageIndex: 1, tools: [revised, later] }] },
+  };
+  const options = { model: modelId };
+  for (const build of [buildOpenAIResponsesRequestBody, buildOpenAICodexResponsesRequestBody]) {
+    const wire = build(input, options);
+    const items = wire.input as Array<Record<string, unknown>>;
+    expect(wire.tools).toEqual(toResponsesTools([oldTool]));
+    expect(items[3]).toEqual({ type: "additional_tools", role: "developer", tools: toResponsesTools([revised, later]) });
+    expect(items.map((item) => item.type ?? item.role)).toEqual(["user", "function_call", "function_call_output",
+      "additional_tools", "function_call", "function_call_output"]);
+    expect(items[1]!.call_id).toBe(items[2]!.call_id);
+    expect(items[4]!.call_id).toBe(items[5]!.call_id);
+    expect(items[1]!.call_id).not.toBe(items[4]!.call_id);
+  }
+  for (const build of [buildCodexApiResponsesRequestBody, buildXaiResponsesRequestBody]) {
+    const wire = build(input, options);
+    expect(wire.tools).toMatchObject([{ name: "lookup", description: "Current contract" }, { name: "last" }]);
+    expect((wire.input as Array<{ type?: string }>).some((item) => item.type === "additional_tools")).toBe(false);
+  }
+});

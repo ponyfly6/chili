@@ -1,6 +1,6 @@
 import type { Message } from "./message.js";
 import type { ModelSelection, ReasoningLevel, ServiceTier } from "./runtime.js";
-import type { ToolDefinition } from "./tool.js";
+import type { ModelToolDeclarations, ToolDefinition } from "./tool.js";
 import type { ExecutionIdentity } from "./execution-identity.js";
 
 /** Resolved authentication identity; never includes tokens or API keys. */
@@ -31,6 +31,7 @@ export interface PreparedModelRequest {
   contextualUser: string[];
   messages: Message[];
   tools: Array<Pick<ToolDefinition, "name" | "description" | "risk" | "inputSchema">>;
+  toolDeclarations?: ModelToolDeclarations;
   sources: Array<{
     id: string;
     kind: "system" | "developer" | "contextual_user" | "message" | "tool";

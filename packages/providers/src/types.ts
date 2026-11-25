@@ -1,4 +1,4 @@
-import type { AssistantMessagePhase, Message, PersistedModelOutput, PreparedModelIdentity, ServiceTier } from "@chili/protocol";
+import type { AssistantMessagePhase, Message, ModelToolDeclarations, ModelToolDefinition, PersistedModelOutput, PreparedModelIdentity, ServiceTier } from "@chili/protocol";
 import type { ModelCompatibilityOverrides } from "./protocols/compat.js";
 
 export type ModelApiFamily = "anthropic-messages" | "openai-completions" | "openai-responses" | (string & {});
@@ -68,11 +68,7 @@ export interface ChiliModel {
   stream(input: ModelStreamInput): AsyncIterable<ModelStreamEvent>;
 }
 
-export interface ModelTool {
-  name: string;
-  description: string;
-  inputSchema: unknown;
-}
+export type ModelTool = ModelToolDefinition;
 
 export interface ModelStreamInput {
   messages: readonly Message[];
@@ -84,6 +80,7 @@ export interface ModelStreamInput {
   thinking?: ThinkingLevel;
   serviceTier?: ServiceTier;
   tools?: readonly ModelTool[];
+  toolDeclarations?: ModelToolDeclarations;
   system?: readonly string[];
   developer?: readonly string[];
   contextualUser?: readonly string[];

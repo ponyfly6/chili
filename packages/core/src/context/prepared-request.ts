@@ -150,6 +150,7 @@ export function prepareModelRequest(input: PrepareModelRequestInput): PreparedMo
     contextualUser: model.contextualUser ?? [],
     messages: model.messages,
     tools: model.tools.map(toolSchema),
+    ...(model.toolDeclarations ? { toolDeclarations: model.toolDeclarations } : {}),
     sources,
     budget,
   };

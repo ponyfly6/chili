@@ -30,17 +30,24 @@ Direct search loads matching definitions and related control tools for subsequen
 model requests. Loading appends `session.tools_loaded` with canonical names to the
 event store. These additive selections survive compaction and reopening the
 database and never leak to another session. Selecting a tool does not register it
-or authorize it. A removed or newly denied tool is absent from all current views.
+or authorize it. The executor checks current visibility and policy for each call.
 An unloaded direct call, including an alias, returns guidance to search first;
 loading and calling it in the same model response does not change that response's
 advertised tool snapshot.
 
-The model request lists its tools in first-visible order: eager tools keep their
-declared order, and every definition that becomes visible later appends to the end
-of the list. The order is persisted per session as `session.tool_order_changed`,
-so it survives compaction and restart, and a reloaded definition never lands in
-the middle of the block the provider already cached. Registry listings and search
-results stay alphabetical.
+Each session persists its first-visible tool order and definition snapshots in
+`session.tool_order_changed`. The `openai` and `openai-codex` providers send
+the first request's definitions in top-level `tools`. New or revised definitions
+appear in a developer `additional_tools` item immediately after the history
+visible at discovery. Later requests replay that item at the same position.
+A previously declared tool that becomes unavailable can still appear in that
+history. Calling it returns an error. The first request after compaction starts
+a fresh baseline from the current definitions. Sessions with older names-only
+events establish their first baseline on the next request.
+
+Other providers send currently visible definitions in top-level `tools`, ordered
+by each name's first appearance. Registry listings and search results stay
+alphabetical.
 
 Scripts may call authorized deferred tools without searching first. A script's
 search defaults to inspection (`load: false`), so querying a contract does not

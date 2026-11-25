@@ -6,7 +6,7 @@ interface ContentReference {
   $chiliContent: { key: string; bytes: number; jsonBytes: number; encoding: "text" | "json" };
 }
 interface JsonContent { value: unknown; references: Array<Array<string | number>>; }
-const CONTENT_FIELDS = new Set(["part", "text", "displayText", "data", "output", "error", "summary", "input", "structuredData", "content", "modelOutput", "files", "request"]);
+const CONTENT_FIELDS = new Set(["part", "text", "displayText", "data", "output", "error", "summary", "input", "structuredData", "content", "modelOutput", "files", "request", "declaration"]);
 const OMITTED = "\n[Snapshot display truncated; full content remains in storage.]";
 
 /** Content is immutable; SQLite publishes references only after these writes complete. */
@@ -202,6 +202,9 @@ export class StoredContentCodec {
       if (stored.input !== undefined) stored.input = this.jsonReference(stored.input, sessionId);
     } else if (type === "tool.call_finished") {
       for (const field of ["output", "error"]) if (typeof stored[field] === "string") stored[field] = this.textReference(stored[field] as string, sessionId);
+    } else if (type === "session.tool_order_changed" && stored.declaration) {
+      stored.declaration = this.jsonReference(stored.declaration, sessionId);
+      stored.__chiliContentVersion = 1;
     } else if (type === "model.request_prepared") {
       if (stored.request !== undefined) {
         const version = (stored.request as { contentVersion?: unknown })?.contentVersion;

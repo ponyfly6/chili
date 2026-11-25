@@ -71,5 +71,5 @@ export function resolveOpenAIStreamRequestOptions(input: ModelStreamInput, optio
 }
 
 export function buildOpenAIResponsesRequestBody(input: ModelStreamInput, options: OpenAIRequestBuildOptions): Record<string, unknown> {
-  return buildCodexResponsesRequestBody(input, options, true, false);
+  return buildCodexResponsesRequestBody(input, options, OPENAI_PROVIDER_ID);
 }

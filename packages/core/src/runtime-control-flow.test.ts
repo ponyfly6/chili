@@ -900,19 +900,24 @@ test("prefers MCP image understanding tools over read_image for path-only image 
   const model: ModelRouter = {
     async *stream(input: ModelStreamInput): AsyncIterable<ModelStreamEvent> {
       visibleToolNames.push(input.tools.map((tool) => tool.name));
-      yield { type: "finish", reason: "stop" };
+      if (visibleToolNames.length === 2) yield { type: "tool_call", name: "view_image", input: {} };
+      yield { type: "finish", reason: visibleToolNames.length === 2 ? "tool_use" : "stop" };
     },
   };
   const runtime = testRuntime(store, registry, model);
 
+  const sessionId = "session_prefer_external_image_tools" as SessionId;
+  await runtime.runTurn({ sessionId, cwd: "/repo" });
   const result = await runtime.runTurn({
-    sessionId: "session_prefer_external_image_tools" as SessionId,
+    sessionId,
     cwd: "/repo",
     preferExternalImageTools: true,
   });
 
   expect(result.status).toBe("completed");
-  expect(visibleToolNames).toEqual([["mcp__minimax__understand_image"]]);
+  expect(visibleToolNames[0]).toContain("read_image");
+  expect(visibleToolNames[1]).toEqual(["mcp__minimax__understand_image"]);
+  expect(toolResultParts(store)[0]?.error).toContain("unavailable for the current image input mode");
 });
 
 test("finishes live streaming tool rows as cancelled when aborted before tool_call_end", async () => {

@@ -2,7 +2,7 @@ import { afterEach, expect, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { parseChiliEvent, type SessionId } from "@chili/protocol";
+import { parseChiliEvent, type SessionId, type TurnId } from "@chili/protocol";
 import { SqliteEventStore } from "@chili/store";
 import { createCodeModeTool, createToolSearchTool, InMemoryToolRegistry, ToolExecutor, type ToolAccessPolicy } from "@chili/tools";
 import type { ModelRouter, ModelStreamEvent, ModelStreamInput } from "./runtime.js";
@@ -209,4 +209,84 @@ test("a definition that becomes eager later appends instead of jumping ahead of 
   const after = f.captured.at(-1)!.tools.map((tool) => tool.name);
   expect(after.slice(0, before.length)).toEqual(before);
   expect(after.at(-1)).toBe("aaa_early_control");
+});
+
+test("declarations replay schema revisions and visibility changes without rewriting earlier definitions", async () => {
+  const f = await fixture();
+  f.eager([]);
+  await f.run(); // An empty baseline is a real baseline.
+  f.required(["lookup"]);
+  await f.run([{ name: "legacy_lookup", input: {} }]);
+  const original = f.captured.at(-1)!.toolDeclarations!;
+  expect(original.baseline).toEqual([]);
+  expect(original.additions).toHaveLength(1);
+  const definition = f.registry.get("lookup")!;
+  f.registry.register({ ...definition, description: "Changed lookup", inputSchema: { type: "object",
+    properties: { id: { type: "number" } } } }, { replace: true });
+  f.restart();
+  await f.run();
+  const revised = f.captured.at(-1)!.toolDeclarations!;
+  expect(revised.additions[0]).toEqual(original.additions[0]!);
+  expect(revised.additions[1]).toMatchObject({ tools: [{ name: "lookup", description: "Changed lookup" }] });
+  expect(revised.additions[1]!.messageIndex).toBeGreaterThan(revised.additions[0]!.messageIndex);
+  expect(f.names()).toEqual(["lookup"]);
+  f.required([]);
+  await f.run([{ name: "legacy_lookup", input: {} }]);
+  expect(f.names()).toEqual([]);
+  expect(f.captured.at(-1)!.toolDeclarations).toEqual(revised);
+  expect(f.executed).toEqual(["lookup"]);
+  f.restart();
+  f.required(["lookup"]);
+  await f.run([{ name: "lookup", input: {} }]);
+  expect(f.captured.at(-1)!.toolDeclarations!.additions.map((entry) => entry.tools[0]!.description))
+    .toEqual([definition.description, "Changed lookup", "Changed lookup"]);
+  expect(f.executed).toEqual(["lookup", "lookup"]);
+});
+
+test("compaction starts a durable baseline of the still-visible tools in discovery order", async () => {
+  const f = await fixture();
+  await f.run([{ name: "tool_search", input: { query: "select:lookup" } }]);
+  await f.run([{ name: "lookup", input: {} }]);
+  const before = f.captured.at(-1)!.toolDeclarations!;
+  expect(before.baseline.map((tool) => tool.name)).toEqual(["read", "code_mode", "tool_search"]);
+  expect(before.additions[0]?.tools.map((tool) => tool.name)).toEqual(["followup", "lookup"]);
+  f.policy({ deniedTools: ["read"] });
+  expect((await f.runtime.compactContext({ sessionId: f.sessionId })).status).toBe("completed");
+  f.restart(); // Including a process exit between compaction and the first task request.
+  await f.run([{ name: "lookup", input: {} }]);
+  const after = f.captured.at(-1)!.toolDeclarations!;
+  expect(after.additions).toEqual([]);
+  expect(after.baseline.map((tool) => tool.name)).toEqual(["code_mode", "tool_search", "followup", "lookup"]);
+  expect(f.names()).toEqual(after.baseline.map((tool) => tool.name));
+  f.restart();
+  await f.run([{ name: "lookup", input: {} }]);
+  expect(f.captured.at(-1)!.toolDeclarations).toEqual(after);
+  expect(f.executed).toEqual(["lookup", "lookup", "lookup"]);
+});
+
+test("names-only sessions keep their reserved positions when establishing the first snapshot", async () => {
+  const f = await fixture();
+  const legacy = parseChiliEvent({ id: "event_legacy_order", time: 1, sessionId: f.sessionId,
+    type: "session.tool_order_changed", payload: { sessionId: f.sessionId, names: ["code_mode", "lookup", "read"] } });
+  await f.store.append(legacy);
+  await f.run([{ name: "tool_search", input: { query: "select:lookup" } }]);
+  expect(f.captured.at(-1)!.toolDeclarations?.baseline.map((tool) => tool.name)).toEqual(["code_mode", "read", "tool_search"]);
+  await f.run();
+  expect(f.names()).toEqual(["code_mode", "lookup", "read", "tool_search", "followup"]);
+  expect(f.captured.at(-1)!.toolDeclarations?.additions[0]?.tools.map((tool) => tool.name)).toEqual(["lookup", "followup"]);
+});
+
+test("cancelled prompts leave their declarations between the same surviving history messages", async () => {
+  const f = await fixture();
+  await f.run();
+  const turnId = "turn_cancelled_anchor" as TurnId;
+  await f.runtime.appendUserMessage({ sessionId: f.sessionId, turnId, text: "Unanswered prompt" });
+  f.required(["lookup"]);
+  await f.run();
+  expect(f.captured.at(-1)!.toolDeclarations?.additions[0]?.messageIndex).toBe(2);
+  await f.store.append(parseChiliEvent({ id: "event_cancelled_anchor", time: 5, sessionId: f.sessionId,
+    type: "turn.completed", payload: { turnId, status: "cancelled" } }));
+  f.restart();
+  await f.run();
+  expect(f.captured.at(-1)!.toolDeclarations?.additions[0]?.messageIndex).toBe(1);
 });

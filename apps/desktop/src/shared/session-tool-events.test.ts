@@ -65,3 +65,16 @@ test("every declared session event used alongside skills has a desktop transport
     ...loaded, type: "tool.call_started", payload: { turnId: "turn_1", callId: "skill_call", toolName: "activate_skill", input: { name: "design-dna" } },
   } })).toMatchObject({ event: { payload: { toolName: "activate_skill" } } });
 });
+
+test("model-only declaration events leave the desktop and SDK chat projection empty", () => {
+  const declaration = { ...loaded, type: "session.tool_order_changed", payload: { sessionId: "session_1", names: ["lookup"],
+    declaration: { kind: "update", afterMessageId: "message_1", tools: [{ name: "lookup",
+      description: "Model-only definition", inputSchema: { type: "object" } }] } } };
+  expect(parseDesktopEvent({ type: "runtime.event", event: declaration })).toMatchObject({ event: declaration });
+  const session = { id: "event_session", type: "session.created", sessionId: "session_1", time: 1,
+    payload: { sessionId: "session_1", cwd: "/repo" } };
+  const snapshot = parseDesktopResponse({ type: "session.snapshot", sessionId: "session_1" }, {
+    sessionId: "session_1", agents: [], pendingInputs: [], pendingApprovals: [], events: [session, declaration],
+  });
+  expect(presentSession(snapshot).chat).toMatchObject({ items: [], lastEventId: declaration.id });
+});

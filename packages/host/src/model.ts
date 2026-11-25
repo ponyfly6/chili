@@ -411,6 +411,7 @@ function toProviderInput(input: ModelStreamInput, profileId?: string): ProviderM
   const providerInput: ProviderModelStreamInput = {
     messages: input.messages,
     tools: input.tools,
+    ...(input.toolDeclarations ? { toolDeclarations: input.toolDeclarations } : {}),
     system: input.system,
     metadata: {
       sessionId: input.sessionId,
