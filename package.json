@@ -23,6 +23,7 @@
     "smoke:desktop-projects": "bun run scripts/smoke-desktop-projects.ts",
     "tui": "bun run apps/tui/src/index.tsx",
     "probe:minimax": "bun run scripts/probe-minimax.ts",
+    "probe:tool-order-cache": "bun run scripts/probe-tool-order-cache.ts",
     "smoke": "bun run scripts/smoke.ts",
     "smoke:all": "bun run scripts/smoke-all.ts",
     "smoke:code-mode": "bun run scripts/smoke-code-mode-compiled.ts",

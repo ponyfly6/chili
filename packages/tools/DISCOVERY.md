@@ -35,6 +35,13 @@ An unloaded direct call, including an alias, returns guidance to search first;
 loading and calling it in the same model response does not change that response's
 advertised tool snapshot.
 
+The model request lists its tools in first-visible order: eager tools keep their
+declared order, and every definition that becomes visible later appends to the end
+of the list. The order is persisted per session as `session.tool_order_changed`,
+so it survives compaction and restart, and a reloaded definition never lands in
+the middle of the block the provider already cached. Registry listings and search
+results stay alphabetical.
+
 Scripts may call authorized deferred tools without searching first. A script's
 search defaults to inspection (`load: false`), so querying a contract does not
 inflate subsequent direct model requests. `ALL_TOOLS` remains a lightweight

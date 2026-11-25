@@ -671,21 +671,24 @@ export class SingleAgentRuntime implements AgentRunner {
     });
   }
 
-  private async orderRequestTools(input: ModelStreamInput, eagerTools: readonly string[]): Promise<void> {
+  private async orderRequestTools(input: ModelStreamInput): Promise<void> {
     if (!input.tools.length) return;
-    // Only definitions that fit this request acquire a position. Historical names
-    // are ordering hints, so policy changes and catalog removals still take effect.
+    // Positions are durable per session: a tool keeps the slot it first occupied,
+    // so a later load appends instead of reordering the block the model already saw.
+    // Only definitions that fit this request keep a position. Historical names are
+    // ordering hints, so policy changes and catalog removals still take effect.
     const { sessionId } = input;
     const [previous] = await this.options.store.events({ sessionId, type: "session.tool_order_changed", tail: true, limit: 1 });
     const previousNames = previous ? (previous.payload as { names: string[] }).names : [];
-    const order = new Set([...eagerTools, ...previousNames]);
-    const previousSize = order.size;
     const byName = new Map(input.tools.map((tool) => [tool.name, tool]));
-    for (const name of byName.keys()) order.add(name);
-    if (order.size > previousSize) {
-      await this.append(input, "session.tool_order_changed", { sessionId, names: [...order] });
+    const visible = new Set(byName.keys());
+    const known = new Set(previousNames);
+    const appended = [...visible].filter((name) => !known.has(name));
+    const order = [...previousNames.filter((name) => visible.has(name)), ...appended];
+    if (appended.length > 0) {
+      await this.append(input, "session.tool_order_changed", { sessionId, names: [...previousNames, ...appended] });
     }
-    input.tools = [...order].flatMap((name) => {
+    input.tools = order.flatMap((name) => {
       const tool = byName.get(name);
       return tool ? [tool] : [];
     });
@@ -700,7 +703,7 @@ export class SingleAgentRuntime implements AgentRunner {
     compactionSource?: CompactionRequestSource,
   ): Promise<PreparedModelRequest> {
     if (purpose === "turn" && this.options.toolExposure) {
-      await this.orderRequestTools(modelInput, this.options.toolExposure.eagerTools);
+      await this.orderRequestTools(modelInput);
     }
     const sourceMessages = await messagesForContext(this.options.store, modelInput.sessionId);
     const lastEvent = (await this.options.store.events({ sessionId: modelInput.sessionId, tail: true, limit: 1, compactRequests: true }))[0];

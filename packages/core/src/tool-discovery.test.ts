@@ -23,6 +23,7 @@ async function fixture() {
   let policy: ToolAccessPolicy | undefined;
   let required: string[] = [];
   let duringExposure: (() => void) | undefined;
+  const eagerTools = ["read", "code_mode", "tool_search"];
   const resolver = { resolve: () => policy };
   for (const name of ["read", "lookup", "followup", "native_only"]) registry.register({
     name, aliases: name === "lookup" ? ["legacy_lookup"] : [], description: `Inspect ${name} records.`,
@@ -46,7 +47,7 @@ async function fixture() {
   };
   const makeRuntime = () => new SingleAgentRuntime({
     store, model, toolRegistry: registry, toolPolicyResolver: resolver,
-    toolExposure: { eagerTools: ["read", "code_mode", "tool_search"], requiredTools: async () => { duringExposure?.(); return required; } },
+    toolExposure: { eagerTools, requiredTools: async () => { duringExposure?.(); return required; } },
     toolExecutor: new ToolExecutor({ registry, events: { publish: (event) => store.append(event) },
       gate: { review: async () => ({ decision: "allow" }) }, policyResolver: resolver }),
   });
@@ -63,6 +64,7 @@ async function fixture() {
     names: () => captured.at(-1)!.tools.map((tool) => tool.name),
     policy: (value: ToolAccessPolicy) => { policy = value; },
     required: (value: string[]) => { required = value; },
+    eager: (value: string[]) => { eagerTools.splice(0, eagerTools.length, ...value); },
     duringExposure: (callback: () => void) => { duringExposure = callback; },
     restart() { store.close(); store = new SqliteEventStore(path); runtime = makeRuntime(); },
     newSession: () => runtime.createSession({ cwd }),
@@ -174,4 +176,37 @@ test("a catalog change during asynchronous exposure resolution invalidates the c
   expect(f.executed).toEqual([]);
   const parts = (await f.store.messages(f.sessionId)).flatMap((message) => message.parts);
   expect(parts.some((part) => part.type === "tool_result" && part.error?.includes("Tool catalog changed"))).toBe(true);
+});
+
+test("a loaded definition appends to the request the model already saw", async () => {
+  const f = await fixture();
+  await f.run();
+  const before = f.captured.at(-1)!.tools.map((tool) => tool.name);
+  expect(before).toEqual(["read", "code_mode", "tool_search"]);
+
+  await f.run([{ name: "tool_search", input: { query: "select:lookup" } }]);
+  await f.run();
+  const after = f.captured.at(-1)!.tools.map((tool) => tool.name);
+  expect(after.slice(0, before.length)).toEqual(before);
+  expect(after.slice(before.length)).toEqual(["followup", "lookup"]);
+
+  f.restart();
+  await f.run();
+  const restarted = f.captured.at(-1)!.tools.map((tool) => tool.name);
+  expect(restarted.slice(0, before.length)).toEqual(before);
+  expect(restarted.slice(before.length)).toEqual(["followup", "lookup"]);
+});
+
+test("a definition that becomes eager later appends instead of jumping ahead of the tools the model already saw", async () => {
+  const f = await fixture();
+  await f.run();
+  const before = f.captured.at(-1)!.tools.map((tool) => tool.name);
+  expect(before).toEqual(["read", "code_mode", "tool_search"]);
+
+  f.registry.register({ ...f.registry.get("read")!, name: "aaa_early_control" });
+  f.eager(["aaa_early_control", "read", "code_mode", "tool_search"]);
+  await f.run();
+  const after = f.captured.at(-1)!.tools.map((tool) => tool.name);
+  expect(after.slice(0, before.length)).toEqual(before);
+  expect(after.at(-1)).toBe("aaa_early_control");
 });
