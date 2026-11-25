@@ -1,0 +1,93 @@
+name: Windows spike
+
+# Runs the Windows backend selection suite (native/windows-sandbox/spike, design §8.4)
+# and uploads its JSON evidence. Manual only: the verdicts inform a human decision and
+# never gate merges or enable a backend.
+
+on:
+  workflow_dispatch:
+    inputs:
+      only:
+        description: "Comma-separated check ids (A1,A2,A3,A4,A5,A6,A7,B,W1); empty runs all"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-spike-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  spike:
+    name: Spike (${{ matrix.runner }})
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [windows-latest, windows-2022]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+
+      - name: Choose the evidence directory
+        shell: pwsh
+        run: '"SPIKE_OUT=$env:RUNNER_TEMP\windows-spike" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV'
+
+      - name: Set up Rust
+        shell: pwsh
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
+          cargo --version
+
+      - name: Rust unit tests
+        working-directory: native/windows-sandbox
+        shell: pwsh
+        run: cargo test --locked
+
+      - name: Build spike and helper
+        working-directory: native/windows-sandbox
+        shell: pwsh
+        run: cargo build --locked --release
+
+      - name: Record runner identity
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path $env:SPIKE_OUT | Out-Null
+          whoami /all | Out-File -Encoding utf8 (Join-Path $env:SPIKE_OUT "whoami.txt")
+          Get-CimInstance Win32_OperatingSystem | Select-Object Caption, Version, BuildNumber | Format-List | Out-File -Encoding utf8 (Join-Path $env:SPIKE_OUT "os.txt")
+
+      - name: Run spike suite
+        shell: pwsh
+        env:
+          SPIKE_ONLY: ${{ inputs.only }}
+        run: |
+          ./native/windows-sandbox/spike/scripts/run-spike.ps1 -SkipBuild -NoElevationPrompt -AllowProfileFixtures -OutDir $env:SPIKE_OUT -Only "$env:SPIKE_ONLY"
+
+      - name: Set up Bun
+        if: always()
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version-file: package.json
+
+      - name: Windows TypeScript tests (Git Bash lookup, tree kill, helper backend)
+        if: always()
+        shell: pwsh
+        run: |
+          bun install --frozen-lockfile
+          bun test packages/tools/src/windows-shell.test.ts packages/tools/src/windows-process-tree.test.ts packages/tools/src/sandbox/windows 2>&1 | Tee-Object -FilePath (Join-Path $env:SPIKE_OUT "bun-windows-tests.txt")
+          exit $LASTEXITCODE
+
+      - name: Upload evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # same pin as release-cli.yml
+        with:
+          name: windows-spike-${{ matrix.runner }}
+          path: ${{ env.SPIKE_OUT }}
+          if-no-files-found: error
+          retention-days: 30
