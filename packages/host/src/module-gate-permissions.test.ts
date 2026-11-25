@@ -50,6 +50,7 @@ function fixture(options: { profile?: RuntimePermissionProfileId; decisions?: Hu
   const builtinTools = new BuiltinToolCatalog();
   builtinTools.register(registry, createBashTool({ runner }));
   const executor = new ToolExecutor({ registry, builtinTools, gate, permits: coordinator.permits, events: { publish: async () => {} },
+    permissionBinding: async () => ({ profile: settings.profile, revision: settings.revision, ...(settings.globalRevision === undefined ? {} : { globalRevision: settings.globalRevision }) }),
     resolvePlanIdentity: async ({ sessionId, turnId }) => ({ rootSessionId: "session_root" as SessionId, rootTurnId: "turn_root" as TurnId,
       delegationChain: sessionId === "session_root" ? [sessionId] : ["session_root" as SessionId, sessionId],
       ...(options.actor && sessionId !== "session_root" ? { actorLabel: options.actor.label } : {}), ...(turnId ? {} : {}) }) });
@@ -129,14 +130,15 @@ test("deny_with_feedback stops the root turn at once: a call queued for the busy
   const busy = new Promise<void>((resolve) => { releaseBusy = resolve; });
   let cardShown!: () => void;
   const shown = new Promise<void>((resolve) => { cardShown = resolve; });
+  let busyReached!: () => void;
+  const reached = new Promise<void>((resolve) => { busyReached = resolve; });
   const state = fixture({ decisions: [{ action: "deny_with_feedback", feedback: "Stop and use the fixture" }], maxConcurrentCalls: 1,
     onCard: async () => { cardShown(); await cardDecided; },
-    block: (command) => command === "busy" ? busy : undefined });
+    block: (command) => { if (command !== "busy") return undefined; busyReached(); return busy; } });
   const asked = state.run(escalated("curl localhost:3000"));
   await shown;
   const holder = state.run({ command: "busy" });
-  while (!state.coordinator) await Bun.sleep(1);
-  await Bun.sleep(20);
+  await reached;
   const queued = state.run({ command: "queued sibling" });
   await Bun.sleep(20);
   releaseCard();
@@ -144,8 +146,8 @@ test("deny_with_feedback stops the root turn at once: a call queued for the busy
   expect(await asked).toMatchObject({ status: "failed", error: { message: expect.stringContaining("Stop and use the fixture") } });
   expect(state.guard.signal.aborted).toBe(true);
   releaseBusy();
-  // The busy call had not reached spawn either: its unused permit was revoked.
-  expect(await holder).toMatchObject({ status: "failed", error: { message: expect.stringContaining("revoked") } });
+  // The busy call had not reached spawn either: its unused permit is revoked and its turn interrupted.
+  expect(await holder).toMatchObject({ status: "failed" });
   expect(await queued).toMatchObject({ status: "failed" });
   expect(state.runs).toEqual([]);
 });
@@ -210,4 +212,23 @@ test("cards and model reviews show env override keys with credential-like values
   expect(review.reviewInputs).toHaveLength(1);
   expect(review.reviewInputs[0]).not.toContain("super-secret-value");
   expect(review.reviewInputs[0]).toContain("[redacted]");
+});
+
+test("a restricted call queued for a busy slot never runs after the mode switches to Full Access", async () => {
+  let releaseBusy!: () => void;
+  const busy = new Promise<void>((resolve) => { releaseBusy = resolve; });
+  let busyReached!: () => void;
+  const reached = new Promise<void>((resolve) => { busyReached = resolve; });
+  const state = fixture({ maxConcurrentCalls: 1, block: (command) => { if (command !== "busy") return undefined; busyReached(); return busy; } });
+  const holder = state.run({ command: "busy" });
+  await reached;
+  // Prepared (and bound) under request-approval, then queued behind the busy call.
+  const queued = state.run({ command: "touch ../outside-the-workspace" });
+  await Bun.sleep(20);
+  state.setSettings({ profile: "full-access", revision: 2 });
+  releaseBusy();
+  // The busy call was already running before the switch; only the queued one is void.
+  expect(await holder).toMatchObject({ status: "completed" });
+  expect(await queued).toMatchObject({ status: "failed", error: { message: expect.stringContaining("changed after this call was prepared") } });
+  expect(state.runs).toEqual(["busy [policy] "]);
 });

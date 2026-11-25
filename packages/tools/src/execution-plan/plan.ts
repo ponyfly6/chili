@@ -1,7 +1,8 @@
 import { createHash } from "node:crypto";
-import type { SessionId, ToolCallId, TurnId } from "@chili/protocol";
+import type { RuntimePermissionProfileId, SessionId, ToolCallId, TurnId } from "@chili/protocol";
 import type { BashSandboxRequest, PermissionTargets } from "../sandbox/contract.js";
 import { EMPTY_PERMISSION_TARGETS } from "../sandbox/contract.js";
+import { intersectSemanticCaps } from "./caps.js";
 import type { ToolAccessPolicy, ToolResourceDenials, ToolResourceSpecWithDefaults } from "../types.js";
 
 /**
@@ -77,8 +78,17 @@ export interface ExecutionPlanAuthority {
   readonly executionPolicy?: ToolAccessPolicy;
 }
 
+/** The permission mode and revisions a call was prepared under (design §2 `version`). */
+export interface ExecutionPermissionBinding {
+  readonly profile: RuntimePermissionProfileId;
+  readonly revision: number;
+  readonly globalRevision?: number;
+}
+
 export interface ExecutionPlanVersion {
   readonly registryRevision?: number;
+  /** Bound at preparation, before the call queues; any later mode or revision change voids the plan. */
+  readonly permission?: ExecutionPermissionBinding;
   /** Digest of `D` and `X`; any change invalidates the plan. */
   readonly delegation: string;
 }
@@ -100,6 +110,7 @@ export interface CreateExecutionPlanInput {
     denials?: ToolResourceDenials;
   };
   registryRevision?: number;
+  permission?: ExecutionPermissionBinding;
 }
 
 const EMPTY_DENIALS: ToolResourceDenials = Object.freeze({ readPaths: Object.freeze([]), writePaths: Object.freeze([]) });
@@ -116,6 +127,7 @@ export function createExecutionPlan(input: CreateExecutionPlanInput): ExecutionP
   };
   const version: ExecutionPlanVersion = {
     ...(input.registryRevision === undefined ? {} : { registryRevision: input.registryRevision }),
+    ...(input.permission ? { permission: { ...input.permission } } : {}),
     delegation: digestOf({ delegation: authority.delegation, denials: authority.denials, executionPolicy: authority.executionPolicy ?? null }),
   };
   const body = { identity: input.identity, action: input.action, authority, version };
@@ -141,6 +153,11 @@ export function intersectToolAccessPolicies(policies: readonly (ToolAccessPolicy
   for (const key of ["allowedTools", "read", "writeScope", "executeScope", "network", "extraWrite"] as const) {
     const sets = policies.flatMap((policy) => policy?.[key] === undefined ? [] : [policy[key]!.map((value) =>
       key === "allowedTools" ? value.trim().toLowerCase() : value.trim())]);
+    if (key === "read" || key === "network" || key === "extraWrite") {
+      const caps = intersectSemanticCaps(key, sets);
+      if (caps) result[key] = caps;
+      continue;
+    }
     const restricted = sets.filter((set) => !set.includes("*"));
     if (restricted.length) result[key] = [...new Set(restricted[0]!)].filter((value) => restricted.every((set) => set.includes(value))).sort();
     else if (sets.length) result[key] = ["*"];

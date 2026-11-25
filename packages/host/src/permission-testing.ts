@@ -22,6 +22,7 @@ export interface TestPermitOptions {
   env?: Record<string, string>;
   delegation?: ExecutionDelegation;
   source?: ToolReviewSource;
+  humanScope?: "once" | "session" | "memory";
   sessionId?: SessionId;
   settingsRevision?: number;
 }
@@ -48,6 +49,7 @@ export function issueTestPermit(issuer: ExecutionPermitIssuer, options: TestPerm
   });
   return issuer.issue({
     plan, profile: options.profile ?? "request-approval", source: options.source ?? "policy", approved,
+    ...(options.humanScope ? { humanScope: options.humanScope } : {}),
     settingsRevision: options.settingsRevision ?? 0,
   });
 }

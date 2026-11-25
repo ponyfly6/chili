@@ -241,7 +241,7 @@ export class SqliteEventStore
       for (const [table, columns] of Object.entries({
         events: { payload_bytes: "integer", compact_payload_bytes: "integer", content_version: "integer not null default 0" },
         message_parts: { content_version: "integer not null default 0" },
-        tool_calls: { input_content_version: "integer not null default 0", output_content_version: "integer not null default 0", display_subject: "text", display_error: "text" },
+        tool_calls: { input_content_version: "integer not null default 0", output_content_version: "integer not null default 0", display_subject: "text", display_error: "text", review_denial_source: "text" },
         session_dispatch: { notice_runs: "integer not null default 0" },
         session_inputs: { content_version: "integer not null default 0", read_at: "integer", parent_input_id: "text" },
         approvals: {
@@ -1932,12 +1932,13 @@ export class SqliteEventStore
       this.db
         .query(
           `update tool_calls
-           set status = ?, display_error = ?, output = ?, error = ?, synthetic = ?, updated_at = ?, output_content_version = 1
+           set status = ?, display_error = ?, review_denial_source = ?, output = ?, error = ?, synthetic = ?, updated_at = ?, output_content_version = 1
            where id = ?`,
         )
         .run(
           denial !== undefined ? "rejected" : event.payload.status,
           displayError ? toolErrorSummary(displayError) : null,
+          denial !== undefined ? event.payload.reviewDenialSource ?? null : null,
           event.payload.output === undefined ? null : this.content.storeText(event.payload.output, event.sessionId),
           event.payload.error === undefined ? null : this.content.storeText(event.payload.error, event.sessionId),
           event.payload.synthetic ? 1 : 0,

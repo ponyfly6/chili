@@ -1,3 +1,4 @@
+import { reserveHostOwnedPort } from "@chili/host";
 import { disposePrivateControlTlsMaterial, PrivateControlHttpsError, PrivateControlHttpsHost } from "@chili/remote-control";
 import type { DesktopState } from "../shared/contracts.js";
 import type { ChiliRemoteDesktopApi, RemoteDesktopRequest, RemoteDesktopSetupState, RemoteDesktopState } from "../shared/remote-control-contracts.js";
@@ -77,7 +78,11 @@ export class DesktopRemoteControlManager implements ChiliRemoteDesktopApi {
   }
 
   /** Revoke synchronously before waiting for socket shutdown or workspace IO. */
+  private releaseHostPort: (() => void) | undefined;
+
   disable(): Promise<void> {
+    this.releaseHostPort?.();
+    this.releaseHostPort = undefined;
     this.transition += 1;
     this.starting = false;
     this.options.settings.invalidatePending();
@@ -114,6 +119,11 @@ export class DesktopRemoteControlManager implements ChiliRemoteDesktopApi {
       this.adapter = adapter;
       this.host = host;
       await host.enable(configuration);
+      // Sandboxed commands in the Host process must never be granted this control listener's port.
+      const origin = host.snapshot().origin;
+      const port = origin ? Number(new URL(origin).port || 443) : undefined;
+      this.releaseHostPort?.();
+      this.releaseHostPort = port ? reserveHostOwnedPort(port, { purpose: "remote-control" }) : undefined;
       if (epoch !== this.transition) {
         await Promise.all([adapter.revoke(), host.disable()]);
       }

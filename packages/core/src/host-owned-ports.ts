@@ -1,24 +1,95 @@
-/**
- * Loopback ports this process listens on for Chili itself (runtime HTTP and
- * control servers, managed egress proxies). A sandboxed command granted
- * `loopback connect` to one of them would borrow the Host's authority, so the
- * execution gate refuses such increments as not authorizable.
- */
-const reserved = new Map<number, number>();
+import { mkdirSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { defaultChiliHome } from "@chili/providers";
 
-export function reserveHostOwnedPort(port: number): () => void {
+/**
+ * Loopback ports Chili itself listens on — runtime HTTP and control servers,
+ * the desktop sidecar, remote control, managed egress proxies. A sandboxed
+ * command granted `loopback connect` to one would borrow the Host's authority,
+ * so the execution gate refuses such increments as not authorizable.
+ *
+ * The registry is shared across processes under `<CHILI_HOME>/run/host-ports/`:
+ * every reservation is one file created atomically (`O_EXCL`), so writers never
+ * read-modify-write shared state and need no lock. Readers drop entries whose
+ * process has exited; a process removes its own entries on release and exit.
+ */
+
+/** `chili serve` listens here unless told otherwise; it is Chili's even when idle. */
+export const CHILI_DEFAULT_RUNTIME_PORT = 4777;
+
+const local = new Map<number, number>();
+const files = new Set<string>();
+let exitHookInstalled = false;
+
+export function hostPortRegistryDirectory(chiliHome = defaultChiliHome()): string {
+  return join(chiliHome, "run", "host-ports");
+}
+
+export function reserveHostOwnedPort(port: number, options: { chiliHome?: string; purpose?: string } = {}): () => void {
   if (!Number.isInteger(port) || port < 1 || port > 65_535) return () => undefined;
-  reserved.set(port, (reserved.get(port) ?? 0) + 1);
+  local.set(port, (local.get(port) ?? 0) + 1);
+  let file: string | undefined;
+  try {
+    const directory = hostPortRegistryDirectory(options.chiliHome);
+    mkdirSync(directory, { recursive: true, mode: 0o700 });
+    file = join(directory, `${process.pid}-${port}-${crypto.randomUUID()}.json`);
+    writeFileSync(file, JSON.stringify({ pid: process.pid, port, purpose: options.purpose ?? "runtime", createdAt: Date.now() }), { flag: "wx", mode: 0o600 });
+    files.add(file);
+    installExitHook();
+  } catch {
+    // Cross-process visibility is best effort; this process still refuses the port.
+    file = undefined;
+  }
   let released = false;
   return () => {
     if (released) return;
     released = true;
-    const count = (reserved.get(port) ?? 1) - 1;
-    if (count <= 0) reserved.delete(port);
-    else reserved.set(port, count);
+    const count = (local.get(port) ?? 1) - 1;
+    if (count <= 0) local.delete(port);
+    else local.set(port, count);
+    if (file) {
+      files.delete(file);
+      try { rmSync(file, { force: true }); } catch { /* A stale entry is pruned once this process exits. */ }
+    }
   };
 }
 
-export function hostOwnedPorts(): number[] {
-  return [...reserved.keys()].sort((left, right) => left - right);
+/** Every Host-owned port visible to this process, including other live Chili processes. */
+export function hostOwnedPorts(options: { chiliHome?: string } = {}): number[] {
+  const ports = new Set<number>([CHILI_DEFAULT_RUNTIME_PORT, ...local.keys()]);
+  const directory = hostPortRegistryDirectory(options.chiliHome);
+  let names: string[] = [];
+  try { names = readdirSync(directory); } catch { /* No other process registered a port. */ }
+  for (const name of names) {
+    const match = /^(\d+)-(\d+)-[0-9a-f-]+\.json$/.exec(name);
+    if (!match) continue;
+    const pid = Number(match[1]);
+    const port = Number(match[2]);
+    if (isAlive(pid)) ports.add(port);
+    else {
+      try { rmSync(join(directory, name), { force: true }); } catch { /* Another reader removed it. */ }
+    }
+  }
+  return [...ports].sort((left, right) => left - right);
+}
+
+function isAlive(pid: number): boolean {
+  if (pid === process.pid) return true;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    // EPERM: the process exists but belongs to someone else; keep its ports reserved.
+    return typeof error === "object" && error !== null && "code" in error && error.code === "EPERM";
+  }
+}
+
+function installExitHook(): void {
+  if (exitHookInstalled) return;
+  exitHookInstalled = true;
+  process.once("exit", () => {
+    for (const file of files) {
+      try { rmSync(file, { force: true }); } catch { /* Pruned by the next reader. */ }
+    }
+  });
 }

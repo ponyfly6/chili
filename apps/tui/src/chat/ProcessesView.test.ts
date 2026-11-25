@@ -52,6 +52,17 @@ test("process view lists the session's and its agents' processes, running first"
   expect(processesViewModel({ runtimeView: view })).toEqual({ summary: "0 running, 0 total", runningProcesses: 0, processes: [] });
 });
 
+test("process view shows the lease a process tree holds once its launch reports it", () => {
+  const view = createRuntimeView();
+  addSession(view, rootId);
+  startProcess(view, rootId, "process_dev", "bun run dev", 1_000);
+  const leaseSummary = { leaseId: "lease_dev", rootSessionId: rootId, actorSessionId: rootId, profile: "request-approval", source: "user",
+    scope: "once", backend: "macos-seatbelt", grants: ["可连接 localhost:3000"], label: "本次 · 可连接 localhost:3000" };
+  applyRuntimeEvent(view, parseChiliEvent({ id: "snapshot_dev", type: "process.snapshot", time: 1_100, sessionId: rootId,
+    payload: { processes: [{ sessionId: rootId, processId: "process_dev", command: "bun run dev", cwd: "/repo", startedAt: 1_000, status: "running", leaseSummary }] } }));
+  expect(processesViewModel({ runtimeView: view, sessionId: rootId, now: 2_000 }).processes[0]).toMatchObject({ lease: "本次 · 可连接 localhost:3000" });
+});
+
 test("process status text distinguishes signals and failures", () => {
   const base = { sessionId: rootId, processId: "process_dev", command: "bun run dev", cwd: "/repo", startedAt: 0 };
   expect(processStatusText({ ...base, status: "exited", finishedAt: 3_000, signal: "SIGTERM" }, 0)).toBe("exited on SIGTERM after 3s");

@@ -16,8 +16,8 @@ import type { DirectWriteAuthority } from "./direct-write-targets.js";
 import type { FileReadStateStore } from "./file-read-state.js";
 import type { HelperProcessLauncher } from "./helper-launcher.js";
 import type { ToolDispatchScope, ToolReviewFailureGuard } from "./dispatch-scope.js";
-import type { ExecutionPlan } from "./execution-plan/plan.js";
-import type { BashSandboxRequest, PermissionTargets } from "./sandbox/contract.js";
+import type { ExecutionPermissionBinding, ExecutionPlan } from "./execution-plan/plan.js";
+import type { BashSandboxRequest, PermissionTargets, PlanRefusalKind } from "./sandbox/contract.js";
 import type { ExecutionGrant, ExecutionPermit, ExecutionPermitIssuer, ToolReviewSource } from "./execution-plan/permit.js";
 
 export type { ToolReviewSource } from "./execution-plan/permit.js";
@@ -217,6 +217,8 @@ export interface ToolReviewResult {
   decision: "allow" | "deny";
   source?: ToolReviewSource;
   reason?: string;
+  /** Why the execution gate refused before any review (a `policy` denial), e.g. `hard_deny`. */
+  refusal?: PlanRefusalKind;
   /** Host-only digest of the prepared plan and exact increments covered by a classifier winner. */
   classifierActionKey?: string;
   /** Revalidate at each pre-effect boundary. */
@@ -227,7 +229,7 @@ export interface ToolReviewResult {
 
 /** Result of the pre-slot authorization step (human approval waits here). */
 export type ToolPreauthorization =
-  | { decision: "deny"; source?: ToolReviewSource; reason?: string }
+  | { decision: "deny"; source?: ToolReviewSource; reason?: string; refusal?: PlanRefusalKind }
   | { decision: "continue"; token?: unknown };
 
 export interface ToolPreauthorizationHooks {
@@ -338,6 +340,11 @@ export interface ToolExecutorOptions {
   resolvePlanIdentity?: (input: { sessionId: SessionId; turnId: TurnId; callId: ToolCallId; parentCallId?: ToolCallId }) => Promise<ExecutionPlanIdentityFacts>;
   /** Host permit authority shared with the gate and process backends. */
   permits?: ExecutionPermitIssuer;
+  /**
+   * The root session's permission mode and revisions, captured when a call is
+   * prepared (before it waits for a dispatch slot) and bound into its plan.
+   */
+  permissionBinding?: (sessionId: SessionId) => Promise<ExecutionPermissionBinding>;
   /** Host launcher for a call's fixed `rg`/Git helpers, compiled from its permit (restricted modes). */
   helperLauncher?: (grant: ExecutionGrant) => HelperProcessLauncher | undefined;
 }

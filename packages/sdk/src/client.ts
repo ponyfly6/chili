@@ -22,6 +22,7 @@ import type {
   ApprovalDecisionAction,
   ApprovalScope,
   RuntimeApprovalResolveResult,
+  RuntimeDeniedCallCorrectionResult,
   DelegationPolicy,
   RuntimeInterruptResult,
   RuntimeDelegationConfig,
@@ -69,6 +70,7 @@ import {
   parsePendingUserInputRequestArray,
   parseApprovalCard,
   parseRuntimeApprovalResolveResult,
+  parseRuntimeDeniedCallCorrectionResult,
   parseRuntimeArray,
   parseRuntimeBoolean,
   parseRuntimeDelegationConfig,
@@ -166,6 +168,8 @@ export interface RuntimeClient {
   pendingApprovalWindow?(input?: ListPendingApprovalsRequest): Promise<RuntimePendingApprovalWindow>;
   /** Decide one human approval of a root conversation (CAS on `approvalId + revision`). */
   resolveApproval?(input: ResolveApprovalRequest): Promise<RuntimeApprovalResolveResult>;
+  /** Approve once an action the automatic reviewer denied (design §6.2); never runs the tool. */
+  correctDeniedCall?(input: CorrectDeniedCallRequest): Promise<RuntimeDeniedCallCorrectionResult>;
   /** Hold an interactive approval presence for a root conversation until the signal aborts. */
   attachApprovalClient?(input: AttachApprovalClientRequest): Promise<void>;
   listUserInputs(input?: ListUserInputsRequest): Promise<RuntimeUserInputRequest[]>;
@@ -419,6 +423,15 @@ export interface RuntimePendingApprovalRequest {
   rootSessionId?: SessionId;
   actorSessionId?: SessionId;
   card?: ApprovalCard;
+}
+
+export interface CorrectDeniedCallRequest {
+  /** Root conversation of the denied call; sub-agent calls are corrected through their root. */
+  rootSessionId: SessionId;
+  callId: string;
+  /** Reuse the key when retrying the same click: the original outcome is returned even after the approval was used. */
+  idempotencyKey?: string;
+  signal?: AbortSignal;
 }
 
 export interface ResolveApprovalRequest {
@@ -844,6 +857,12 @@ export class HttpRuntimeClient implements RuntimeClient {
       ...(input.feedback === undefined ? {} : { feedback: input.feedback }),
       idempotencyKey: input.idempotencyKey ?? `approval_click_${crypto.randomUUID()}`,
     }, input.signal, parseRuntimeApprovalResolveResult);
+  }
+
+  correctDeniedCall(input: CorrectDeniedCallRequest): Promise<RuntimeDeniedCallCorrectionResult> {
+    const path = `sessions/${encodeURIComponent(input.rootSessionId)}/tool-calls/${encodeURIComponent(input.callId)}/correct`;
+    return this.post(path, input.idempotencyKey === undefined ? {} : { idempotencyKey: input.idempotencyKey },
+      input.signal, parseRuntimeDeniedCallCorrectionResult);
   }
 
   async attachApprovalClient(input: AttachApprovalClientRequest): Promise<void> {

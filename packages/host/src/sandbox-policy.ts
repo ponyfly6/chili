@@ -31,6 +31,12 @@ export interface CompileSandboxPolicyInput {
   resourceDenials?: ToolResourceDenials;
   /** Scheduling promised a read-only command: only the private temp directory is writable. */
   readOnly?: boolean;
+  /**
+   * The managed egress lease serving this launch's `internet` and `lan`
+   * increments (design §5.1). The sandbox may then reach only this proxy port;
+   * LAN targets are enforced by the proxy, not by the backend.
+   */
+  egressProxy?: { port: number; leaseId: string };
 }
 
 /**
@@ -67,7 +73,21 @@ export async function compileSandboxPolicy(input: CompileSandboxPolicyInput): Pr
       for (const root of topology.writeRoots) writeRoots.push({ ...root, origin: "git" });
     }
   }
-  const protectedObjects: SandboxProtectedObject[] = [...topology.protectedObjects];
+  // Approving an exact Git control or metadata object opens that object (and, for a file Git
+  // rewrites through `<file>.lock` plus a rename, its lock companion) and nothing else (design
+  // §4.1, G2/G3). Explicit denies and alias protections are never lifted by an approval.
+  const topologyPaths = new Set(topology.protectedObjects.map((object) => `${object.kind}:${object.path}`));
+  const opened = new Set<string>();
+  const lockCompanions: string[] = [];
+  for (const target of approved.write) {
+    opened.add(`${target.kind}:${target.path}`);
+    if (target.kind === "file" && topologyPaths.has(`file:${target.path}`) && topologyPaths.has(`file:${target.path}.lock`)) {
+      opened.add(`file:${target.path}.lock`);
+      lockCompanions.push(`${target.path}.lock`);
+    }
+  }
+  const protectedObjects: SandboxProtectedObject[] = topology.protectedObjects.filter((object) =>
+    object.reason === "hardlink-alias" || object.reason === "explicit-deny" || !opened.has(`${object.kind}:${object.path}`));
   for (const path of [...(input.resourceDenials?.writePaths ?? []), ...(input.resourceDenials?.readPaths ?? [])]) {
     protectedObjects.push({ path, kind: "tree", reason: "explicit-deny" });
   }
@@ -76,6 +96,7 @@ export async function compileSandboxPolicy(input: CompileSandboxPolicyInput): Pr
   for (const target of approved.write) {
     writeRoots.push({ path: target.path, kind: target.kind, origin: "grant", ...(target.identity ? { identity: target.identity } : {}) });
   }
+  for (const path of lockCompanions) writeRoots.push({ path, kind: "file", origin: "grant" });
   return {
     filesystem: {
       readAll: true,
@@ -89,8 +110,9 @@ export async function compileSandboxPolicy(input: CompileSandboxPolicyInput): Pr
       loopback: approved.network.flatMap((target) => target.kind === "loopback"
         ? [{ protocol: target.protocol, port: target.port, operation: target.operation }] : []),
       unixSockets: approved.network.flatMap((target) => target.kind === "unix_socket" ? [target.path] : []),
-      lan: approved.network.flatMap((target) => target.kind === "lan"
+      lan: input.egressProxy ? [] : approved.network.flatMap((target) => target.kind === "lan"
         ? [{ address: target.address, protocol: target.protocol, port: target.port, operation: target.operation }] : []),
+      ...(input.egressProxy ? { egressProxy: { ...input.egressProxy } } : {}),
     },
   };
 }
@@ -112,7 +134,9 @@ export async function compileMcpSandboxPolicy(
     throw new Error("A delegated Agent with a limited read scope cannot start a local MCP server: the sandbox cannot confine its reads.");
   }
   const workspaceRoot = await realpath(workspace);
-  const refusal = delegatedTargetsRefusal(parsed.value, delegation, workspaceRoot);
+  // Canonicalize first (symlinks resolved), then check the delegation against the real targets.
+  const canonicalWrites = await Promise.all(parsed.value.write.map(async (target) => ({ ...target, path: await canonicalAbsoluteResourcePath("/", target.path) })));
+  const refusal = delegatedTargetsRefusal({ network: parsed.value.network, write: canonicalWrites }, delegation, workspaceRoot);
   if (refusal) throw new Error(`This MCP server's declared permissions exceed the Agent's delegation: ${refusal}`);
   if (session.restrictedDelegation && !delegation && parsed.value.network.length + parsed.value.write.length > 0) {
     throw new Error("A delegated Agent cannot start an MCP server that declares extra permissions.");
@@ -120,7 +144,7 @@ export async function compileMcpSandboxPolicy(
   if (parsed.value.network.some((target) => target.kind === "internet" || target.kind === "lan")) {
     throw new Error("MCP servers cannot be granted internet or LAN access by this sandbox yet.");
   }
-  const write = await Promise.all(parsed.value.write.map(async (target) => ({ ...target, path: await canonicalAbsoluteResourcePath("/", target.path) })));
+  const write = canonicalWrites;
   return compileSandboxPolicy({ approved: { network: parsed.value.network, write }, workspaceRoot,
     ...(isNarrowWriteDelegation(delegation) ? { executionPolicy: { writeScope: [...delegation!.writeScope!], executeScope: ["*"] } } : {}) });
 }

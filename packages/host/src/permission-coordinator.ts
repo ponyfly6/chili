@@ -26,6 +26,7 @@ import {
 } from "@chili/tools";
 import { APPROVAL_LIMITS, type RuntimePermissionProfileId } from "@chili/protocol";
 import { delegatedAgentInput, hostOwnedPorts as registeredHostOwnedPorts } from "@chili/core";
+import { workspaceBreadth } from "./workspace-breadth.js";
 
 /** Codex guardian thresholds (`circuit_breaker.rs:3-7`). */
 export const AUTO_REVIEW_MAX_CONSECUTIVE_DENIALS = 3;
@@ -34,8 +35,20 @@ export const AUTO_REVIEW_DENIAL_WINDOW = 50;
 
 const LOOPBACK_GRANT_TTL_MS = 6 * 60 * 60_000;
 const MAX_DELEGATED_TURNS = 4_096;
+const MAX_CORRECTABLE_DENIALS = 1_024;
+
+interface CorrectableDenial {
+  actorSessionId: SessionId;
+  toolName: string;
+  summary: string;
+  fingerprint: string;
+  state: "denied" | "pending" | "used";
+  idempotencyKey?: string;
+}
 /** Recent root turns kept per root session; interleaved decisions of older turns still count correctly. */
 const TURNS_PER_ROOT = 16;
+/** A root turn without any call for this long, and nothing in flight, has ended. */
+const TURN_IDLE_MS = 30 * 60_000;
 const HUMAN_OPTIONS: readonly HumanApprovalAction[] = Object.freeze(["allow_once", "allow_session", "deny", "deny_with_feedback"]);
 
 /** The MCP runtime's approval surface (design §7.1, `packages/mcp/README.md`). */
@@ -55,6 +68,8 @@ export interface PermissionCoordinatorOptions {
   capabilities?: (options?: { writeRoots?: readonly SandboxWriteTarget[] }) => Promise<SandboxCapabilities | undefined>;
   /** Loopback ports the Host itself listens on (egress proxies, runtime HTTP). */
   hostOwnedPorts?: () => Iterable<number>;
+  /** A managed egress proxy can open leases for `internet` / `lan` increments. */
+  egressAvailable?: () => boolean;
   hardDeny?: HardDenyContext;
   /** Lazily resolved MCP runtime: session approvals and the scoped human path for MCP tools. */
   mcp?: () => McpApprovalRuntime | undefined;
@@ -83,11 +98,16 @@ interface RememberedAction {
 export class PermissionCoordinator {
   readonly permits: ExecutionPermitIssuer;
   readonly actionKeys: ActionKeyer;
-  readonly breaker = new ReviewDenialBreaker();
-  private readonly turns = new RootTurnGuards();
+  /** Which root turns are still running work; only idle turns may be pruned. */
+  readonly activity = new TurnActivity();
+  readonly breaker = new ReviewDenialBreaker(this.activity);
+  private readonly turns = new RootTurnGuards(this.activity);
   private readonly memory = new Map<SessionId, Map<string, RememberedAction>>();
   private readonly pendingInterruptions = new Map<string, Error>();
   private readonly delegatedTurns = new Map<string, TurnId>();
+  /** Model denials by `root\0callId`; corrections by `root\0fingerprint` (in memory: a Host restart forgets both). */
+  private readonly modelDenials = new Map<string, CorrectableDenial>();
+  private readonly corrections = new Map<string, { denial: CorrectableDenial }>();
   private readonly launches = new Set<{ rootSessionId: SessionId; profile: RuntimePermissionProfileId; controller: AbortController; settled: Promise<void> }>();
   private readonly loopbackGrants = new Map<number, number>();
   private readonly hardDeny: HardDenyContext;
@@ -124,7 +144,11 @@ export class PermissionCoordinator {
     const capabilities = profile === "full-access" || request.toolName !== "bash" ? undefined : await this.options.capabilities?.();
     // Every in-process Chili listener registers itself; embedders add external ones (remote control, egress).
     const hostOwnedPorts = new Set([...registeredHostOwnedPorts(), ...(this.options.hostOwnedPorts?.() ?? [])]);
-    let assessment = assessExecution(request, { profile, hardDeny: this.hardDeny, hostOwnedPorts, ...(capabilities ? { capabilities } : {}) });
+    const breadth = profile !== "full-access" && request.plan?.action.shell
+      ? await workspaceBreadth(request.plan.action.workspaceRoot, this.hardDeny) : undefined;
+    let assessment = assessExecution(request, { profile, hardDeny: this.hardDeny, hostOwnedPorts,
+      egressAvailable: this.options.egressAvailable?.() ?? false, ...(capabilities ? { capabilities } : {}),
+      ...(breadth ? { workspaceBreadth: breadth } : {}) });
     if (assessment.kind === "escalation" && !request.plan?.action.shell && assessment.requested.write.length) {
       // Direct-tool Δ.write: bind each target to its current object identity.
       const write = await withObjectIdentities(assessment.requested.write);
@@ -214,13 +238,20 @@ export class PermissionCoordinator {
    * Registers a running command so a later tightening can end it (design §2.2
    * step 5). The returned signal aborts the launch; call `end` when it settles.
    */
-  beginLaunch(input: { rootSessionId: SessionId; profile: RuntimePermissionProfileId }): { signal: AbortSignal; end(): void } {
+  beginLaunch(input: { rootSessionId: SessionId; profile: RuntimePermissionProfileId; rootTurnId?: TurnId }): { signal: AbortSignal; end(): void } {
     const controller = new AbortController();
     let settle!: () => void;
     const settled = new Promise<void>((resolve) => { settle = resolve; });
     const launch = { ...input, controller, settled };
     this.launches.add(launch);
-    return { signal: controller.signal, end: () => { this.launches.delete(launch); settle(); } };
+    // A running process keeps its root turn alive for the breaker and turn guards.
+    const leave = input.rootTurnId ? this.activity.enter(input.rootSessionId, input.rootTurnId) : () => undefined;
+    return { signal: controller.signal, end: () => { this.launches.delete(launch); leave(); settle(); } };
+  }
+
+  /** Marks a gate operation of this plan's root turn as in flight until the returned function runs. */
+  enterTurn(plan: ExecutionPlan | undefined): () => void {
+    return plan ? this.activity.enter(plan.identity.rootSessionId, plan.identity.rootTurnId) : () => undefined;
   }
 
   /**
@@ -241,9 +272,75 @@ export class PermissionCoordinator {
     ]);
   }
 
+  /** A call the complete review model explicitly denied: the only kind the user may correct (design §6.2). */
+  recordModelDenial(plan: ExecutionPlan, increments: PermissionTargets): void {
+    const { rootSessionId, actorSessionId, callId } = plan.identity;
+    const summary = plan.action.shell ? `${plan.action.shell.command}\n(cwd: ${plan.action.cwd})`
+      : JSON.stringify(redactToolInputEnv(plan.action.input)) ?? plan.action.toolName;
+    this.modelDenials.set(`${rootSessionId}\0${callId}`, { actorSessionId, toolName: plan.action.toolName, summary,
+      fingerprint: this.actionKeys.correctionKeyFor(plan, increments), state: "denied" });
+    if (this.modelDenials.size > MAX_CORRECTABLE_DENIALS) this.modelDenials.delete(this.modelDenials.keys().next().value!);
+  }
+
+  /**
+   * The user approves one model-denied action once (design §6.2). Records the
+   * one-time fingerprint, linked to the denial, and returns the note to put in
+   * the actor's context; it never runs the tool. `rollback` undoes the record
+   * when the note cannot be delivered, so the two happen together or not at all.
+   */
+  beginCorrection(rootSessionId: SessionId, callId: string, idempotencyKey?: string):
+    | { status: "ready"; actorSessionId: SessionId; note: string; rollback(): void }
+    | { status: "replayed"; actorSessionId: SessionId }
+    | { status: "not_found" | "used"; message: string } {
+    const denial = this.modelDenials.get(`${rootSessionId}\0${callId}`);
+    if (!denial) {
+      return { status: "not_found", message: "Only a call the automatic reviewer explicitly denied in this conversation, since this Chili host started, can be approved once." };
+    }
+    if (denial.state === "pending") return { status: "replayed", actorSessionId: denial.actorSessionId };
+    // A retried click (same key) gets its original outcome even after the approval was used.
+    if (idempotencyKey !== undefined && denial.idempotencyKey === idempotencyKey) return { status: "replayed", actorSessionId: denial.actorSessionId };
+    if (denial.state === "used") return { status: "used", message: "This denial was already corrected and the approved action has run once." };
+    const key = `${rootSessionId}\0${denial.fingerprint}`;
+    const previous = this.corrections.get(key);
+    // Two denials of the same action share one outstanding approval.
+    if (previous) return { status: "replayed", actorSessionId: denial.actorSessionId };
+    this.corrections.set(key, { denial });
+    denial.state = "pending";
+    if (idempotencyKey !== undefined) denial.idempotencyKey = idempotencyKey;
+    const note = `The user reviewed the automatic reviewer's denial of your ${denial.toolName} call ${callId} and approved that exact action once:\n`
+      + `${denial.summary.slice(0, 2_000)}\n`
+      + "Only a call identical in every argument, environment, working directory, justification and requested permission is approved, "
+      + "and only once; any other call is reviewed as usual. Repeat it only if it is still needed.";
+    return { status: "ready", actorSessionId: denial.actorSessionId, note, rollback: () => {
+      if (this.corrections.get(key)?.denial === denial) this.corrections.delete(key);
+      if (denial.state === "pending") denial.state = "denied";
+      delete denial.idempotencyKey;
+    } };
+  }
+
+  /** Model denials of this root conversation not corrected yet, oldest first. */
+  correctableDenials(rootSessionId: SessionId): Array<{ callId: string; actorSessionId: SessionId; toolName: string; summary: string }> {
+    const prefix = `${rootSessionId}\0`;
+    return [...this.modelDenials].filter(([key, denial]) => key.startsWith(prefix) && denial.state === "denied")
+      .map(([key, denial]) => ({ callId: key.slice(prefix.length), actorSessionId: denial.actorSessionId, toolName: denial.toolName, summary: denial.summary }));
+  }
+
+  /** Atomically consumes the one-time correction for this exact action and actor, if any. */
+  consumeCorrection(plan: ExecutionPlan, increments: PermissionTargets): boolean {
+    const key = `${plan.identity.rootSessionId}\0${this.actionKeys.correctionKeyFor(plan, increments)}`;
+    const correction = this.corrections.get(key);
+    if (!correction || correction.denial.actorSessionId !== plan.identity.actorSessionId) return false;
+    this.corrections.delete(key);
+    correction.denial.state = "used";
+    return true;
+  }
+
   /** Session end, archive or deletion clears its approvals and unused permits. */
   forgetSession(rootSessionId: SessionId): void {
     this.memory.delete(rootSessionId);
+    for (const map of [this.modelDenials, this.corrections]) {
+      for (const key of map.keys()) if (key.startsWith(`${rootSessionId}\0`)) map.delete(key);
+    }
     this.permits.revokeRoot(rootSessionId, "the session ended");
   }
 
@@ -374,6 +471,8 @@ export class PermissionCoordinator {
 export class ReviewDenialBreaker {
   private readonly turns = new Map<string, { consecutive: number; recent: boolean[]; triggered: boolean; seen: Set<string> }>();
 
+  constructor(private readonly activity = new TurnActivity()) {}
+
   /** Atomic per `(rootSessionId, rootTurnId)`; a decision id is counted once. */
   record(rootSessionId: SessionId, rootTurnId: TurnId, decisionId: string, denied: boolean): { trip: boolean; consecutive: number; recentDenials: number } {
     const key = turnKey(rootSessionId, rootTurnId);
@@ -381,8 +480,9 @@ export class ReviewDenialBreaker {
     if (!state) {
       state = { consecutive: 0, recent: [], triggered: false, seen: new Set() };
       this.turns.set(key, state);
-      pruneTurns(this.turns, rootSessionId);
+      pruneTurns(this.turns, rootSessionId, this.activity);
     }
+    this.activity.touch(rootSessionId, rootTurnId);
     if (state.seen.has(decisionId)) return { trip: false, consecutive: state.consecutive, recentDenials: state.recent.filter(Boolean).length };
     state.seen.add(decisionId);
     state.consecutive = denied ? state.consecutive + 1 : 0;
@@ -398,6 +498,8 @@ export class ReviewDenialBreaker {
 
 class RootTurnGuards {
   private readonly turns = new Map<string, { guards: Set<ToolReviewFailureGuard>; interrupted?: Error }>();
+
+  constructor(private readonly activity: TurnActivity) {}
 
   track(rootSessionId: SessionId, rootTurnId: TurnId, guard: ToolReviewFailureGuard): Error | undefined {
     const state = this.state(rootSessionId, rootTurnId);
@@ -418,17 +520,66 @@ class RootTurnGuards {
     if (!state) {
       state = { guards: new Set() };
       this.turns.set(key, state);
-      pruneTurns(this.turns, rootSessionId);
+      pruneTurns(this.turns, rootSessionId, this.activity);
     }
+    this.activity.touch(rootSessionId, rootTurnId);
     return state;
   }
 }
 
-/** Keep only the most recent turns of one root (insertion order is creation order). */
-function pruneTurns(turns: Map<string, unknown>, rootSessionId: SessionId): void {
+/**
+ * Activity of root turns: in-flight gate operations and running launches, plus
+ * the time of the last call. A turn with work in flight, or used recently by
+ * any of its calls or sub-agents, is active.
+ */
+export class TurnActivity {
+  private readonly turns = new Map<string, { inFlight: number; last: number }>();
+
+  constructor(private readonly now: () => number = Date.now) {}
+
+  touch(rootSessionId: SessionId, rootTurnId: TurnId): void {
+    const key = turnKey(rootSessionId, rootTurnId);
+    const state = this.turns.get(key) ?? { inFlight: 0, last: 0 };
+    state.last = this.now();
+    this.turns.set(key, state);
+  }
+
+  enter(rootSessionId: SessionId, rootTurnId: TurnId): () => void {
+    this.touch(rootSessionId, rootTurnId);
+    const state = this.turns.get(turnKey(rootSessionId, rootTurnId))!;
+    state.inFlight++;
+    let left = false;
+    return () => {
+      if (left) return;
+      left = true;
+      state.inFlight--;
+      state.last = this.now();
+    };
+  }
+
+  isActive(key: string): boolean {
+    const state = this.turns.get(key);
+    return state !== undefined && (state.inFlight > 0 || this.now() - state.last < TURN_IDLE_MS);
+  }
+
+  forget(key: string): void {
+    const state = this.turns.get(key);
+    if (state && state.inFlight === 0) this.turns.delete(key);
+  }
+}
+
+/** Prune only ended (idle) turns of one root beyond the newest few; active turns are never evicted. */
+function pruneTurns(turns: Map<string, unknown>, rootSessionId: SessionId, activity: TurnActivity): void {
   const prefix = `${rootSessionId}\0`;
   const keys = [...turns.keys()].filter((key) => key.startsWith(prefix));
-  for (const key of keys.slice(0, Math.max(0, keys.length - TURNS_PER_ROOT))) turns.delete(key);
+  let excess = keys.length - TURNS_PER_ROOT;
+  for (const key of keys) {
+    if (excess <= 0) break;
+    if (activity.isActive(key)) continue;
+    turns.delete(key);
+    activity.forget(key);
+    excess--;
+  }
 }
 
 /** The home directory as the Host determines it; a call's HOME override is never trusted. */

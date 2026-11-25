@@ -1,3 +1,4 @@
+import { posix } from "node:path";
 import type { BashDenial, PermissionTargets } from "../sandbox/contract.js";
 
 /**
@@ -18,6 +19,8 @@ export interface SandboxDenialInput {
    * also used as hints.
    */
   command?: string;
+  /** Working directory of the command; resolves relative paths in program output (e.g. `.git/config`). */
+  cwd?: string;
 }
 
 const NETWORK_COMMAND = /\b(?:curl|wget|nc|ncat|netcat|telnet|ssh|scp|sftp|rsync|ftp|http|https|psql|mysql|redis-cli|mongosh)\b|\bgit\s+(?:push|pull|fetch|clone|ls-remote)\b|\b(?:npm|pnpm|yarn|bun|pip|pip3|cargo|go)\s+(?:install|add|i|get|fetch|update|publish)\b/;
@@ -73,8 +76,12 @@ export function diagnoseSandboxDenial(input: SandboxDenialInput): BashDenial | u
     suggestions.push(`network {kind:"internet",purpose:"…",domains:["…"]}`);
   }
   const paths = new Set<string>();
-  for (const match of text.matchAll(/(\/[^\s:'"`]+)[^\n]{0,40}?(?:operation not permitted|permission denied|read-only file system)/gi)) {
-    if (match[1] && !match[1].startsWith("/dev/")) paths.add(match[1]);
+  // A path token starts at a word boundary: `/abs/path`, `./rel`, or `dir/file` (resolved against cwd).
+  for (const match of text.matchAll(/(?:^|[\s'"`(])((?:\/|\.{1,2}\/|[\w.-]+\/)[^\s:'"`]*)[^\n]{0,40}?(?:operation not permitted|permission denied|read-only file system)/gim)) {
+    const token = match[1];
+    if (!token) continue;
+    const path = posix.isAbsolute(token) ? posix.normalize(token) : input.cwd ? posix.resolve(input.cwd, token) : undefined;
+    if (path && !path.startsWith("/dev/")) paths.add(path);
   }
   for (const path of [...paths].slice(0, 4)) suggestions.push(`write {path:${JSON.stringify(path)},kind:"file"}`);
 

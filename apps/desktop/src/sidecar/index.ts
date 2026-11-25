@@ -192,6 +192,7 @@ try {
     // The desktop main process attaches per root conversation (main/approval-presence.ts);
     // a root without an attached client reports request-approval cards as unavailable.
     approvals: host.approvals,
+    corrections: host,
     permissions: host.permissions,
     commands: host.commands,
     mcp: host.mcp,

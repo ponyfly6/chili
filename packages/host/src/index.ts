@@ -4,6 +4,7 @@ export {
   buildHostChildPromptFragments,
   type ChiliHost,
   type ChiliHostOptions,
+  type DeniedCallCorrectionOutcome,
   type HostPermissionProfileControl,
 } from "./host.js";
 export {
@@ -76,3 +77,4 @@ export {
   type UserModelStateOptions,
 } from "./user-model-state.js";
 export { compileMcpSandboxPolicy } from "./sandbox-policy.js";
+export { CHILI_DEFAULT_RUNTIME_PORT, hostOwnedPorts, reserveHostOwnedPort } from "@chili/core";

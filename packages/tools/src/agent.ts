@@ -1,7 +1,15 @@
 import type { RuntimeSessionInput, RuntimeAgentRecord } from "@chili/protocol";
 import type { ChiliToolExecutionContext } from "./types.js";
 
-export interface AgentSpawnToolInput { name: string; prompt: string; cwd?: string; }
+export interface AgentSpawnToolInput {
+  name: string;
+  prompt: string;
+  cwd?: string;
+  /** Narrow the new agent's delegated caps (design §2.1); each may only narrow the caller's own. */
+  read?: string[];
+  network?: string[];
+  extraWrite?: string[];
+}
 export interface AgentTargetToolInput { agentId: string; }
 export interface AgentSendToolInput extends AgentTargetToolInput { text: string; mode?: "queue" | "steer"; }
 export interface AgentWaitToolInput extends AgentTargetToolInput { inputId: string; timeoutMs?: number; }

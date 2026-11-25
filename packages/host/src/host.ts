@@ -19,7 +19,7 @@ import {
   type RuntimePromptFragmentsProvider,
   type RuntimePromptTurnContext,
 } from "@chili/core";
-import type { ChiliEvent, ExecutionIdentity, ModelSelection, RuntimeEvent, RuntimePermissionProfileId, RuntimeSandboxBackendStatus, ServiceTier, SessionId } from "@chili/protocol";
+import type { ChiliEvent, ExecutionIdentity, ModelSelection, RuntimeDeniedCallCorrectionResult, RuntimeEvent, RuntimePermissionProfileId, RuntimeSandboxBackendStatus, ServiceTier, SessionId } from "@chili/protocol";
 import { compactRuntimeEvent, processNoticeSource } from "@chili/protocol";
 import { HostOwnerClaim, ObservableEventStore, SqliteEventStore } from "@chili/store";
 import {
@@ -93,7 +93,9 @@ import {
 import { buildToolReviewContext } from "./review-context.js";
 import { createPermissionProfileControl, type HostPermissionProfileControl } from "./session-permissions.js";
 import { createHostBashRunner, createSandboxedHelperLauncher, unavailableHelperLauncher } from "./bash-runner.js";
+import { createEgressProxyManager, type EgressProxyManagerOptions } from "./egress-proxy/index.js";
 import { HostClassifier, type DecisionsFetch } from "./classifier/host-classifier.js";
+import { ProcessLeaseRecords, processLeaseDirectory } from "./process-leases.js";
 import { resolveClassifierApiKey } from "./classifier/credentials.js";
 import { PermissionCoordinator } from "./permission-coordinator.js";
 import { createPlanIdentityResolver, resolveSessionDelegation } from "./plan-identity.js";
@@ -165,6 +167,8 @@ export interface ChiliHostOptions {
    * proxies); loopback increments to them are never authorizable.
    */
   hostOwnedPorts?: () => Iterable<number>;
+  /** Managed egress proxy options (tests inject a resolver/connector/address policy). */
+  egressProxy?: EgressProxyManagerOptions;
   modelRouter?: ModelRouter;
   reviewerModelRouter?: ModelRouter;
   classifierFetch?: DecisionsFetch;
@@ -197,9 +201,22 @@ export interface ChiliHost {
   defaultModelSelection?: ModelSelection;
   defaultReasoningLevel?: HostReasoningLevel;
   defaultServiceTier?: ServiceTier;
+  /**
+   * Approve once an action the automatic reviewer explicitly denied (design §6.2).
+   * Puts a trusted note in the caller's context and records a one-time
+   * fingerprint; it never runs the tool. Only an identical later call skips
+   * the model review, once.
+   */
+  correctDeniedCall(input: { rootSessionId: SessionId; callId: string; idempotencyKey?: string }): Promise<DeniedCallCorrectionOutcome>;
+  /** Model denials of a root conversation that can still be corrected, oldest first (Host memory only). */
+  correctableDenials(rootSessionId: SessionId): Array<{ callId: string; actorSessionId: SessionId; toolName: string; summary: string }>;
   waitForAgents(): Promise<void>;
   close(): Promise<void>;
 }
+
+export type DeniedCallCorrectionOutcome =
+  | RuntimeDeniedCallCorrectionResult
+  | { status: "not_found" | "used" | "unavailable"; callId: string; message: string };
 
 export type { HostPermissionProfileControl } from "./session-permissions.js";
 
@@ -393,6 +410,13 @@ export async function createChiliHost(options: ChiliHostOptions): Promise<ChiliH
       ? withModelLifecycle(options.reviewerModelRouter, modelHooks, modelScope) : model;
     // Restricted modes launch Bash only through a probed OS sandbox (design §8);
     // other platforms stay unavailable until their backend passes acceptance.
+    // One managed egress proxy per Host; a lease per approved internet/LAN launch (design §5.1).
+    const egress = createEgressProxyManager({
+      ...options.egressProxy,
+      // Never place a proxy on a port a command may already reach directly.
+      avoidPorts: () => [...(options.egressProxy?.avoidPorts?.() ?? []), ...permissionCoordinator.activeLoopbackPorts()],
+    });
+    initializationDrains.push(() => egress.close());
     const sandboxBackend = options.sandboxBackend === null ? undefined
       : options.sandboxBackend ?? (process.platform === "darwin" ? createMacOsSeatbeltBackend()
         // Probe-gated: an unavailable helper, kernel or AppArmor policy disables restricted Bash.
@@ -412,13 +436,20 @@ export async function createChiliHost(options: ChiliHostOptions): Promise<ChiliH
       broker: approvals,
       mcp: () => mcpRuntime,
       capabilities: async (probe) => sandboxBackend ? await sandboxBackend.probe(probe) : undefined,
-      ...(options.hostOwnedPorts ? { hostOwnedPorts: options.hostOwnedPorts } : {}),
+      // Every proxy port is Chili's own: a loopback grant must never borrow a lease.
+      hostOwnedPorts: () => [...(options.hostOwnedPorts?.() ?? []), ...egress.reservedPorts()],
+      egressAvailable: () => true,
       createId,
       onDenyWithFeedback: ({ rootSessionId, feedback }) => {
         // Persisted as the root session's next input once the interrupted turn settles.
         service.submitPromptAsync({ sessionId: rootSessionId, text: feedback, mode: "queue", inputSource: "approval:feedback" });
       },
     });
+    const permissionBinding = async (sessionId: SessionId) => {
+      const settings = await permissions.settings(sessionId);
+      return { profile: settings.profile, revision: settings.revision,
+        ...(settings.globalRevision === undefined ? {} : { globalRevision: settings.globalRevision }) };
+    };
     const resolvePlanIdentity = createPlanIdentityResolver(eventStore, {
       nextCallSeq: root => classifier.nextCallSeq(root),
       inheritedRootTurn: (sessionId, submissionId) => permissionCoordinator.inheritedRootTurn(sessionId, submissionId),
@@ -444,11 +475,16 @@ export async function createChiliHost(options: ChiliHostOptions): Promise<ChiliH
       assertRequestCurrent: async (request) => { await resolveAgentAncestry(eventStore, request.sessionId); },
       ...(options.reviewTimeoutMs === undefined ? {} : { timeoutMs: options.reviewTimeoutMs }),
     });
+    const processLeases = new ProcessLeaseRecords(processLeaseDirectory(chiliHome));
+    // Before any launch: release what leases of a crashed Host left behind (design §5.2).
+    await processLeases.reclaimOrphans();
     const bashRunner = createHostBashRunner({
       permits: permissionCoordinator.permits,
+      leases: processLeases,
       ...(sandboxBackend ? { backend: sandboxBackend } : {}),
       settings: (sessionId) => permissions.settings(sessionId),
       launches: permissionCoordinator,
+      egress,
       ...(options.bashRunner ? { launcher: options.bashRunner } : {}),
     });
     processes = new ManagedProcessManager({
@@ -534,6 +570,7 @@ export async function createChiliHost(options: ChiliHostOptions): Promise<ChiliH
       gate: executionGate,
       permits: permissionCoordinator.permits,
       resolvePlanIdentity,
+      permissionBinding,
       helperLauncher,
       lifecycle: hooks.toolLifecycle,
       policyResolver: combinedChildToolPolicyResolver,
@@ -616,6 +653,7 @@ export async function createChiliHost(options: ChiliHostOptions): Promise<ChiliH
       gate: executionGate,
       permits: permissionCoordinator.permits,
       resolvePlanIdentity,
+      permissionBinding,
       helperLauncher,
       lifecycle: hooks.toolLifecycle,
       policyResolver: rootToolPolicyResolver,
@@ -788,6 +826,7 @@ export async function createChiliHost(options: ChiliHostOptions): Promise<ChiliH
       startDrain(() => processes.close("runtime_closed"));
       startDrain(() => options.userInputQueue?.denyAll("Runtime closed while waiting for user input."));
       startDrain(() => approvals.closeAll("host_closed"));
+      startDrain(() => egress.close());
       startDrain(() => staleTurnRecoveryRun?.catch(() => undefined));
 
       const cleanupActor = (async (): Promise<void> => {
@@ -843,6 +882,23 @@ export async function createChiliHost(options: ChiliHostOptions): Promise<ChiliH
       ...(runtimeModelSelection ? { defaultModelSelection: runtimeModelSelection } : {}),
       ...(options.reasoningLevel !== undefined ? { defaultReasoningLevel: options.reasoningLevel } : {}),
       ...(options.serviceTier !== undefined ? { defaultServiceTier: options.serviceTier } : {}),
+      async correctDeniedCall({ rootSessionId, callId, idempotencyKey }) {
+        const begun = permissionCoordinator.beginCorrection(rootSessionId, callId, idempotencyKey);
+        if ("message" in begun) return { status: begun.status, callId, message: begun.message };
+        if (begun.status === "replayed") return { status: "replayed", callId, actorSessionId: begun.actorSessionId };
+        try {
+          const session = await eventStore.session(begun.actorSessionId);
+          if (hostClosing || session?.status !== "active") throw new Error("The conversation that made this call is no longer active.");
+          // The note is the actor's next input, from the user; the click itself runs nothing.
+          (session.agent ? childService : service).submitPromptAsync({ sessionId: begun.actorSessionId, text: begun.note, mode: "queue",
+            submissionId: `approval-correction:${callId}`, inputSource: "approval:correction" });
+        } catch (error) {
+          begun.rollback();
+          return { status: "unavailable", callId, message: error instanceof Error ? error.message : String(error) };
+        }
+        return { status: "corrected", callId, actorSessionId: begun.actorSessionId };
+      },
+      correctableDenials: (rootSessionId) => permissionCoordinator.correctableDenials(rootSessionId),
       waitForAgents: () => childService.waitForIdle(),
       close,
     };

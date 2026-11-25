@@ -1,4 +1,4 @@
-import { normalizePersistedError, type ProcessEvent, type RuntimeSessionProcess, type SessionId, type TimestampMs, type PersistedToolPolicy } from "@chili/protocol";
+import { normalizePersistedError, type ProcessEvent, type ProcessLeaseSummary, type RuntimeSessionProcess, type SessionId, type TimestampMs, type PersistedToolPolicy } from "@chili/protocol";
 import { randomUUID } from "node:crypto";
 import { realpathSync } from "node:fs";
 import { isAbsolute, relative, resolve, sep } from "node:path";
@@ -19,6 +19,8 @@ export interface ManagedProcessInfo {
   cwd: string;
   startedAt: number;
   finishedAt?: number;
+  /** The authority the process tree holds, once its launch is prepared (design §5.2). */
+  lease?: ProcessLeaseSummary;
 }
 
 export interface ManagedProcessSnapshot extends ManagedProcessInfo {
@@ -40,7 +42,7 @@ export interface ManagedProcessStartInput {
   owner: ManagedProcessOwner;
   noticeToolPolicy?: PersistedToolPolicy;
   runner: BashRunner;
-  request: Omit<BashRunRequest, "signal" | "onOutput" | "onRawOutput">;
+  request: Omit<BashRunRequest, "signal" | "onOutput" | "onRawOutput" | "onLease">;
   capture: ProcessOutputAccumulator;
 }
 
@@ -217,6 +219,12 @@ export class ManagedProcessManager {
         signal: entry.controller.signal,
         onOutput: undefined,
         onRawOutput: (chunk) => entry.capture.append(chunk),
+        onLease: (lease) => {
+          // Process lists show the lease as soon as the tree holds it.
+          if (entry.info.status !== "running") return;
+          entry.info.lease = { ...lease, grants: [...lease.grants] };
+          this.publishSnapshot(entry.owner.sessionId);
+        },
       });
     } catch (error) {
       if (!entry.controller.signal.aborted) entry.error = normalizePersistedError(error).message;
@@ -290,11 +298,12 @@ function settledProcess(entry: ManagedProcessEntry, status: Exclude<ManagedProce
 }
 
 function processIdentity(entry: ManagedProcessEntry) {
-  const { processId, command, cwd, startedAt } = entry.info;
+  const { processId, command, cwd, startedAt, lease } = entry.info;
   // Bound display data across the manager's retained handles so a reconnect
   // snapshot always fits the event stream. The tool retains the full command.
   const display = command.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/gu, "�");
-  return { sessionId: entry.owner.sessionId, processId, command: display.length > 4096 ? display.slice(0, 4095) + "…" : display, cwd, startedAt };
+  return { sessionId: entry.owner.sessionId, processId, command: display.length > 4096 ? display.slice(0, 4095) + "…" : display, cwd, startedAt,
+    ...(lease ? { leaseSummary: { ...lease, grants: [...lease.grants] } } : {}) };
 }
 
 function processNoticeText(entry: ManagedProcessEntry): string {

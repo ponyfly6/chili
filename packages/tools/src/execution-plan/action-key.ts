@@ -38,4 +38,15 @@ export class ActionKeyer {
     });
     return `action_${createHmac("sha256", this.key).update(material).digest("hex")}`;
   }
+
+  /**
+   * One-time correction fingerprint (design §6.2): the action key plus every
+   * normalized argument and the stated justification, so only a call identical
+   * in all of them matches.
+   */
+  correctionKeyFor(plan: ExecutionPlan, increments: PermissionTargets = plan.authority.requested): string {
+    const material = canonicalJson({ v: 1, action: this.keyFor(plan, increments), input: plan.action.input,
+      justification: plan.authority.justification ?? null, invocation: plan.action.invocation });
+    return `correction_${createHmac("sha256", this.key).update(material).digest("hex")}`;
+  }
 }

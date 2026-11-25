@@ -34,6 +34,10 @@ export interface EventEnvelope<TType extends string = string, TPayload = unknown
   payload: TPayload;
 }
 
+/** Origin of an explicit review denial of a tool call (design §6.2). */
+export type ToolReviewDenialSource = "model" | "hard_deny" | "policy" | "extension" | "user" | "infrastructure";
+export const TOOL_REVIEW_DENIAL_SOURCES: readonly ToolReviewDenialSource[] = ["model", "hard_deny", "policy", "extension", "user", "infrastructure"];
+
 export type SessionScopedEventEnvelope<TType extends string, TPayload> =
   EventEnvelope<TType, TPayload> & { sessionId: SessionId };
 
@@ -55,7 +59,29 @@ interface ProcessIdentity {
   command: string;
   cwd: string;
   startedAt: number;
+  /** The authority this process tree holds (design §5.2); known once its launch is prepared. */
+  leaseSummary?: ProcessLeaseSummary;
 }
+
+/** What a process tree may do, for process lists ("本次 · 可连接 localhost:3000"). Never an authorization. */
+export interface ProcessLeaseSummary {
+  leaseId: string;
+  rootSessionId: SessionId;
+  actorSessionId: SessionId;
+  profile: "request-approval" | "auto-review" | "full-access";
+  /** Who admitted the launch. */
+  source: "user" | "model" | "classifier" | "policy" | "extension";
+  /** A person's approval scope, when a person approved. */
+  scope?: "once" | "session";
+  /** `macos-seatbelt`, `linux-bwrap`, `windows-helper` or `host` (Full Access). */
+  backend: string;
+  /** Short labels of the approved increments. */
+  grants: string[];
+  /** Display label: approval scope and grants. */
+  label: string;
+}
+
+export const PROCESS_LEASE_LIMITS = Object.freeze({ grants: 32, grantChars: 512, labelChars: 2_048, backendChars: 64 });
 
 export type RuntimeSessionProcess = ProcessIdentity & (
   | { status: "running" }
@@ -176,6 +202,8 @@ export type ToolEvent =
     synthetic?: boolean;
     /** Only an explicit review deny sets this bounded summary. Empty when the reviewer supplied no reason. */
     reviewDenialReason?: string;
+    /** Who denied it; only `model` (the complete automatic reviewer) can be corrected (design §6.2). */
+    reviewDenialSource?: ToolReviewDenialSource;
   }>;
 
 /**

@@ -1,4 +1,4 @@
-import { type SessionId, normalizePersistedError } from "@chili/protocol";
+import { type ProcessLeaseSummary, type SessionId, normalizePersistedError } from "@chili/protocol";
 import type { ChiliToolDefinition, ChiliToolExecutionContext, ToolAccessPolicy, ToolResourceDenials, ToolShellDescription, ValidationResult } from "../types.js";
 import type { BashDenial, PermissionTargets, SandboxGrantSummary, SandboxPolicy } from "../sandbox/contract.js";
 import { EMPTY_PERMISSION_TARGETS } from "../sandbox/contract.js";
@@ -60,6 +60,10 @@ export interface BashRunRequest {
   permit?: ExecutionPermit;
   /** Compiled authority handed to an injected launcher after Host checks (test seam). */
   sandboxPolicy?: SandboxPolicy;
+  /** Lease identity for a managed launch (background processes show it in the process list). */
+  leaseId?: string;
+  /** Called once the launch is prepared, before spawn, with the authority the process tree holds (design §5.2). */
+  onLease?: (lease: ProcessLeaseSummary) => void;
   signal: AbortSignal;
   onOutput: RunProcessOptions["onOutput"];
   onRawOutput?: RunProcessOptions["onRawOutput"];

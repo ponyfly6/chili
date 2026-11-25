@@ -207,3 +207,43 @@ test("feedback is delivered even though the interruption aborts the call's own w
   expect(await coordinator.requestHuman(call, escalation, settings, guard.signal)).toMatchObject({ kind: "denied" });
   expect(feedback).toEqual(["Try the fixture"]);
 });
+
+test("restricted Bash refuses a workspace that is an alias of the home directory", async () => {
+  const { mkdtemp, mkdir: makeDir, realpath, rm, symlink } = await import("node:fs/promises");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const { AVAILABLE_TEST_CAPABILITIES } = await import("./permission-testing.js");
+  const root = await realpath(await mkdtemp(join(tmpdir(), "chili-home-alias-")));
+  try {
+    const home = join(root, "me");
+    await makeDir(home);
+    await symlink(home, join(root, "alias"));
+    const coordinator = new PermissionCoordinator({ capabilities: async () => AVAILABLE_TEST_CAPABILITIES, hardDeny: { homeDirectory: home } });
+    const call = request("ls");
+    const plan = createExecutionPlan({ identity: call.plan!.identity, action: { ...call.plan!.action, cwd: join(root, "alias"), workspaceRoot: join(root, "alias") },
+      authority: { ...call.plan!.authority, sandbox: "use_default" } });
+    expect(await coordinator.assess({ ...call, builtin: { staticallyReadOnly: false, resourcePolicy: "process" }, plan }, "request-approval"))
+      .toMatchObject({ kind: "refused", refusal: "not_authorizable", reason: expect.stringContaining("home directory") });
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
+
+test("an active root turn keeps its breaker counts across many newer turns; only idle turns are pruned", async () => {
+  const { TurnActivity } = await import("./permission-coordinator.js");
+  let now = 0;
+  const activity = new TurnActivity(() => now);
+  const breaker = new ReviewDenialBreaker(activity);
+  const longTurn = "turn_long" as TurnId;
+  breaker.record(root, longTurn, "l1", true);
+  breaker.record(root, longTurn, "l2", true);
+  const running = activity.enter(root, longTurn); // a sub-agent or process of this turn is still working
+  now += 60 * 60_000;
+  for (let index = 0; index < 40; index++) breaker.record(root, `turn_${index}` as TurnId, `n${index}`, false);
+  expect(breaker.record(root, longTurn, "l3", true)).toMatchObject({ trip: true, consecutive: 3 });
+  running();
+  // Once ended and idle, an old turn is pruned and starts from zero if seen again.
+  const idle = "turn_idle" as TurnId;
+  breaker.record(root, idle, "i1", true);
+  now += 60 * 60_000;
+  for (let index = 0; index < 40; index++) breaker.record(root, `turn_later_${index}` as TurnId, `m${index}`, false);
+  expect(breaker.record(root, idle, "i2", true)).toMatchObject({ consecutive: 1 });
+});

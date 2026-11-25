@@ -1,5 +1,6 @@
 import type {
   RuntimePermissionProfileId,
+  ToolReviewDenialSource,
   ApprovalCard,
   ApprovalClosureReason,
   ApprovalId,
@@ -128,6 +129,8 @@ export interface RuntimeToolCallView {
   error?: string;
   synthetic?: boolean;
   reviewDenialReason?: string;
+  /** Persisted origin of the denial; only `model` is correctable (design §6.2). */
+  reviewDenialSource?: ToolReviewDenialSource;
   metadata?: Record<string, unknown>;
   liveOutput?: RuntimeToolOutputDelta[];
 }
@@ -280,6 +283,12 @@ export interface ChatToolCallRow {
   approvalId?: ApprovalId;
   approvalStatus?: RuntimeApprovalView["status"];
   approvalDecision?: RuntimeApprovalView["decision"];
+  /**
+   * The complete automatic reviewer explicitly denied this call, so the user may
+   * approve this exact action once (`correctDeniedCall`, design §6.2). Hard
+   * denials, extension vetoes and review failures are never correctable.
+   */
+  correctable?: true;
 }
 
 export interface ChatApprovalRow {
@@ -710,8 +719,11 @@ export function applyRuntimeEvent(view: ChiliRuntimeView, inputEvent: EventEnvel
       toolCall.updatedAt = event.time;
       if (event.payload.status === "failed" && event.payload.reviewDenialReason !== undefined) {
         toolCall.reviewDenialReason = event.payload.reviewDenialReason;
+        if (event.payload.reviewDenialSource !== undefined) toolCall.reviewDenialSource = event.payload.reviewDenialSource;
+        else delete toolCall.reviewDenialSource;
       } else {
         delete toolCall.reviewDenialReason;
+        delete toolCall.reviewDenialSource;
       }
       assignOptional(toolCall, "output", event.payload.output);
       assignOptional(toolCall, "error", event.payload.error);
@@ -1254,7 +1266,17 @@ function chatToolCallRow(
   assignOptional(row, "approvalId", pendingApproval?.id ?? latestApproval?.id);
   assignOptional(row, "approvalStatus", pendingApproval?.status ?? latestApproval?.status);
   assignOptional(row, "approvalDecision", latestApproval?.decision);
+  if (isModelReviewDenial(toolCall)) row.correctable = true;
   return row;
+}
+
+function isModelReviewDenial(toolCall: RuntimeToolCallView): boolean {
+  if (toolCall.status !== "failed" || toolCall.reviewDenialReason === undefined) return false;
+  // The persisted source survives reloads and snapshots; live review metadata covers older runtimes.
+  if (toolCall.reviewDenialSource !== undefined) return toolCall.reviewDenialSource === "model";
+  const review = toolCall.metadata?.review;
+  return typeof review === "object" && review !== null
+    && (review as Record<string, unknown>).decision === "deny" && (review as Record<string, unknown>).source === "model";
 }
 
 function chatToolExecutionFailed(context: ChatToolExecutionContext | undefined): boolean {

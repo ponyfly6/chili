@@ -1,13 +1,15 @@
 import { mkdtemp, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import type { RuntimePermissionProfileId, SessionId } from "@chili/protocol";
+import type { ProcessLeaseSummary, RuntimePermissionProfileId, SessionId, TurnId } from "@chili/protocol";
 import {
   bashArguments,
   createUnsandboxedBashRunner,
   diagnoseSandboxDenial,
   isNarrowWriteDelegation,
+  isRestrictedDelegation,
   runProcess,
+  shortGrantLabels,
   SandboxLaunchRefusedError,
   ToolResourceError,
   EMPTY_PERMISSION_TARGETS,
@@ -19,14 +21,29 @@ import {
   type ExecutionPermitBinding,
   type ExecutionPermitIssuer,
   type SandboxBackend,
+  type SandboxGrantSummary,
   type ToolResourceDenials,
 } from "@chili/tools";
 import { assertApprovedWriteTargetsCurrent, compileSandboxPolicy } from "./sandbox-policy.js";
+import { applyEgressProxyEnv, stripInheritedProxyEnv } from "./egress-proxy/env.js";
+import type { ProcessLeaseRecords } from "./process-leases.js";
 
 export interface ShellPermissionSettings {
   profile: RuntimePermissionProfileId;
   revision: number;
   globalRevision?: number;
+}
+
+/** The slice of the egress proxy manager the runner uses. */
+export interface EgressLeaseProvider {
+  openGrant(request:
+    | { leaseId: string; mode?: "internet"; lanTargets?: readonly { address: string; port: number }[]; noProxy?: readonly string[] }
+    | { leaseId: string; mode: "lan"; targets: readonly { address: string; port: number }[]; noProxy?: readonly string[] }): Promise<{
+    port: number; env: Readonly<Record<string, string>>; grants: readonly SandboxGrantSummary[];
+    /** Stops accepting new connections; existing ones stay until `close`. */
+    freeze?(): void;
+    close(): Promise<void>;
+  }>;
 }
 
 export interface HostBashRunnerOptions {
@@ -45,8 +62,15 @@ export interface HostBashRunnerOptions {
   launcher?: BashRunner;
   /** Parent directory for per-launch private temp directories. */
   tempRoot?: string;
+  /**
+   * Managed egress proxy (design §5.1). Approved `internet` / `lan` increments
+   * get a per-launch lease whose port is the only network the sandbox reaches.
+   */
+  egress?: EgressLeaseProvider;
   /** Running-launch registry; a tightening mode change ends launches beyond the new boundary. */
-  launches?: { beginLaunch(input: { rootSessionId: SessionId; profile: RuntimePermissionProfileId }): { signal: AbortSignal; end(): void } };
+  launches?: { beginLaunch(input: { rootSessionId: SessionId; profile: RuntimePermissionProfileId; rootTurnId?: TurnId }): { signal: AbortSignal; end(): void } };
+  /** Durable lease records, so a restarted Host can release what a crashed one left (design §5.2). */
+  leases?: ProcessLeaseRecords;
   resolveResourceDenials?: (request: BashRunRequest) => Promise<ToolResourceDenials | undefined> | ToolResourceDenials | undefined;
 }
 
@@ -120,7 +144,8 @@ export function createHostBashRunner(options: HostBashRunnerOptions): BashRunner
       const permit = input.permit;
       if (!permit) throw new Error("Bash requires a Host execution permit; this call was not admitted by the Host execution gate.");
       const registered = options.permits.inspect(permit);
-      const launch = options.launches?.beginLaunch({ rootSessionId: registered.plan.identity.rootSessionId, profile: registered.profile });
+      const launch = options.launches?.beginLaunch({ rootSessionId: registered.plan.identity.rootSessionId, profile: registered.profile,
+        rootTurnId: registered.plan.identity.rootTurnId });
       try {
         return await runPermitted(launch ? { ...input, signal: AbortSignal.any([input.signal, launch.signal]) } : input);
       } finally {
@@ -147,8 +172,10 @@ export function createHostBashRunner(options: HostBashRunnerOptions): BashRunner
         await request.assertCurrentAuthorization?.();
         if (options.settings && request.sessionId) {
           const current = await options.settings(request.sessionId);
+          const bound = grant.plan.version.permission;
           if (current.profile !== grant.profile || current.revision !== grant.settingsRevision
-            || (grant.globalRevision !== undefined && current.globalRevision !== grant.globalRevision)) {
+            || (grant.globalRevision !== undefined && current.globalRevision !== grant.globalRevision)
+            || (bound && (bound.profile !== current.profile || bound.revision !== current.revision))) {
             throw new Error("Shell permission settings changed after approval; prepare the command again before executing.");
           }
         }
@@ -162,9 +189,11 @@ export function createHostBashRunner(options: HostBashRunnerOptions): BashRunner
 
       if (grant.profile === "full-access") {
         const executionPolicy = request.executionPolicy ?? grant.plan.authority.executionPolicy;
-        if (isNarrowWriteDelegation(grant.plan.authority.delegation) || isNarrowWriteDelegation(executionPolicy) || hasDenials) {
-          throw new Error("Full Access turns off Chili's sandbox, so general Bash cannot honor this Agent's delegated file scope or explicit file denies.");
+        if (isRestrictedDelegation(grant.plan.authority.delegation) || isNarrowWriteDelegation(executionPolicy) || hasDenials) {
+          throw new Error("Full Access turns off Chili's sandbox, so general Bash cannot honor this Agent's delegated read, write or network limits or explicit file denies.");
         }
+        const leaseId = request.leaseId ?? `lease_${grant.permitId.replace(/^permit_/, "")}`;
+        request.onLease?.(leaseSummary(grant, leaseId, "host"));
         if (options.launcher) {
           await authorize();
           return await options.launcher.run({ ...request, assertCurrentAuthorization: authorize });
@@ -179,18 +208,36 @@ export function createHostBashRunner(options: HostBashRunnerOptions): BashRunner
       }
       const workspaceRoot = await realpath(resolve(request.workspaceRoot));
       const privateTmp = await realpath(await mkdtemp(join(options.tempRoot ?? tmpdir(), "chili-sandbox-")));
+      const leaseId = request.leaseId ?? `lease_${grant.permitId.replace(/^permit_/, "")}`;
+      const releaseRecord = options.leases?.open({ leaseId, rootSessionId: grant.plan.identity.rootSessionId,
+        actorSessionId: grant.plan.identity.actorSessionId, privateTmp });
+      // A proxy lease for public-internet / LAN increments; it lives exactly as long as this process tree.
+      let lease: Awaited<ReturnType<EgressLeaseProvider["openGrant"]>> | undefined;
+      // Reclaim order (design §5.2): 1 freeze new connections, 2 end the tree, 3 close forwarding, 4 release.
+      const freeze = (): void => { lease?.freeze?.(); };
+      let forwardingClosed = false;
+      const closeForwarding = async (): Promise<void> => {
+        if (!lease || forwardingClosed) return;
+        forwardingClosed = true;
+        await lease.close().catch(() => undefined);
+      };
+      request.signal.addEventListener("abort", freeze, { once: true });
       try {
+        lease = await openEgressLease(options.egress, grant, leaseId);
+        if (request.signal.aborted) freeze();
         const executionPolicy = request.executionPolicy ?? grant.plan.authority.executionPolicy;
         const policy = await compileSandboxPolicy({
           approved: grant.approved, workspaceRoot, privateTmp, readOnly: request.readOnly === true,
           ...(executionPolicy ? { executionPolicy } : {}),
           ...(hasDenials ? { resourceDenials: denials } : {}),
+          ...(lease ? { egressProxy: { port: lease.port, leaseId } } : {}),
         });
+        const commandEnv = lease ? applyEgressProxyEnv(sandboxCommandEnv(request.env), lease) : stripInheritedProxyEnv(sandboxCommandEnv(request.env));
         let prepared: Awaited<ReturnType<SandboxBackend["prepareLaunch"]>>;
         try {
           prepared = await sandbox.prepareLaunch({
             argv: ["/bin/bash", ...bashArguments(request.command)],
-            cwd: request.cwd, workspaceRoot, env: sandboxCommandEnv(request.env), policy, signal: request.signal,
+            cwd: request.cwd, workspaceRoot, env: commandEnv, policy, signal: request.signal,
           });
         } catch (error) {
           if (error instanceof SandboxLaunchRefusedError) {
@@ -202,6 +249,7 @@ export function createHostBashRunner(options: HostBashRunnerOptions): BashRunner
           throw error;
         }
         let result: BashRunResult;
+        request.onLease?.(leaseSummary(grant, leaseId, prepared.backend));
         try {
           if (options.launcher) {
             await authorize();
@@ -219,20 +267,59 @@ export function createHostBashRunner(options: HostBashRunnerOptions): BashRunner
             });
           }
         } finally {
+          // The tree has ended (the backend reaps it before the run settles): close forwarding, then the ACL.
+          await closeForwarding();
           await prepared.cleanup();
         }
         const denial = result.denial ?? diagnoseSandboxDenial({
-          exitCode: result.exitCode, stdout: result.stdout, stderr: result.stderr, granted: grant.approved, command: request.command,
+          exitCode: result.exitCode, stdout: result.stdout, stderr: result.stderr, granted: grant.approved, command: request.command, cwd: request.cwd,
         });
         return {
           ...result,
           sandbox: prepared.backend,
           readOnly: request.readOnly === true,
-          ...(prepared.grants.length ? { grants: prepared.grants } : {}),
+          ...(prepared.grants.length || lease?.grants.length ? { grants: mergeGrants(prepared.grants, lease?.grants ?? []) } : {}),
           ...(denial ? { denial } : {}),
         };
       } finally {
+        request.signal.removeEventListener("abort", freeze);
+        await closeForwarding();
         await rm(privateTmp, { recursive: true, force: true });
+        // Released last, once nothing of the launch remains.
+        releaseRecord?.();
       }
   }
+}
+
+/** The process-list view of a launch's authority (design §5.2). */
+function leaseSummary(grant: ExecutionGrant, leaseId: string, backend: string): ProcessLeaseSummary {
+  const grants = shortGrantLabels(grant.approved).slice(0, 32);
+  const scope = grant.source === "user" && grant.humanScope ? (grant.humanScope === "once" ? "once" : "session") : undefined;
+  const authority = grant.profile === "full-access" ? "完全访问（无沙箱）"
+    : scope === "once" ? "本次" : scope === "session" ? "本会话"
+    : grant.source === "model" ? "模型批准" : grant.source === "classifier" ? "分类器放行"
+    : grant.source === "extension" ? "扩展放行" : grants.length ? "已批准" : "沙箱内";
+  const source = grant.source === "user" || grant.source === "model" || grant.source === "classifier" || grant.source === "extension"
+    ? grant.source : "policy";
+  return { leaseId, rootSessionId: grant.plan.identity.rootSessionId, actorSessionId: grant.plan.identity.actorSessionId,
+    profile: grant.profile, source, ...(scope ? { scope } : {}), backend: backend.slice(0, 64), grants,
+    label: [authority, ...grants].join(" · ").slice(0, 2_048) };
+}
+
+/** Opens the managed egress lease an approved plan needs, or none. */
+async function openEgressLease(egress: EgressLeaseProvider | undefined, grant: ExecutionGrant, leaseId: string) {
+  const internet = grant.approved.network.some((target) => target.kind === "internet");
+  const lan = grant.approved.network.flatMap((target) => target.kind === "lan" ? [{ address: target.address, port: target.port }] : []);
+  if (!internet && !lan.length) return undefined;
+  if (!egress) throw new Error("Public internet and LAN access need Chili's managed egress proxy, which is not running.");
+  // Approved loopback targets stay direct for proxy-aware clients.
+  const noProxy = grant.approved.network.flatMap((target) => target.kind === "loopback" ? [`localhost:${target.port}`, `127.0.0.1:${target.port}`] : []);
+  return internet
+    ? egress.openGrant({ leaseId, mode: "internet", ...(lan.length ? { lanTargets: lan } : {}), ...(noProxy.length ? { noProxy } : {}) })
+    : egress.openGrant({ leaseId, mode: "lan", targets: lan, ...(noProxy.length ? { noProxy } : {}) });
+}
+
+function mergeGrants(left: readonly SandboxGrantSummary[], right: readonly SandboxGrantSummary[]): SandboxGrantSummary[] {
+  const seen = new Set<string>();
+  return [...left, ...right].filter((grant) => !seen.has(grant.label) && seen.add(grant.label));
 }

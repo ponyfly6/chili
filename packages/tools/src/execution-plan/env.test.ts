@@ -34,7 +34,7 @@ test("tool events and lifecycle observers never receive credential-like env valu
   expect(JSON.stringify(events)).toContain('"REGION":"eu"');
 });
 
-test("an env override that changes program resolution leaves a delegated command allowlist", async () => {
+test("any env override leaves a delegated command allowlist", async () => {
   const tool = createBashTool();
   const check = (env: Record<string, string> | undefined, executeScope = ["git status"]) => authorizeToolByPolicy({
     tool, executeInput: { sessionId: "s" as SessionId, turnId: "t" as TurnId, cwd: process.cwd(), toolName: "bash", input: {} },
@@ -43,7 +43,8 @@ test("an env override that changes program resolution leaves a delegated command
     policy: { executeScope }, isReadOnly: async () => false,
   });
   await expect(check(undefined)).resolves.toBeUndefined();
-  await expect(check({ MODE: "ci" })).resolves.toBeUndefined();
+  // Any override can change an allowlisted command's expanded arguments ($MODE), not only PATH.
+  await expect(check({ MODE: "ci" })).rejects.toThrow("change an allowlisted command's arguments");
   for (const name of ["PATH", "GIT_EXEC_PATH", "LD_PRELOAD", "BASH_ENV"]) {
     await expect(check({ [name]: "/tmp/evil" })).rejects.toThrow("changes which program runs");
   }

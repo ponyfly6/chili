@@ -81,6 +81,7 @@ export const SQLITE_SCHEMA = [
     output_content_version integer not null default 0,
     display_subject text,
     display_error text,
+    review_denial_source text,
     output text,
     error text,
     synthetic integer not null default 0,

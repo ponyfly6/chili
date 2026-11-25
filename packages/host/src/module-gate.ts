@@ -49,21 +49,35 @@ export function createModuleExecutionGate(options: {
   const coordinator = options.coordinator ?? new PermissionCoordinator();
   const tokens = new WeakSet<PreauthorizationToken>();
   const refusal = (assessment: Extract<ExecutionAssessment, { kind: "refused" }>): ToolReviewResult => ({
-    decision: "deny", source: "policy", reason: assessment.reason,
+    decision: "deny", source: "policy", reason: assessment.reason, refusal: assessment.refusal,
   });
 
   return {
     async preauthorize(request, signal, hooks, failures): Promise<ToolPreauthorization> {
+      const leave = coordinator.enterTurn(request.plan);
+      try { return await preauthorizeCall(request, signal, hooks, failures); } finally { leave(); }
+    },
+
+    async review(request, signal, failures, preauthorization): Promise<ToolReviewResult> {
+      const leave = coordinator.enterTurn(request.plan);
+      try { return await reviewCall(request, signal, failures, preauthorization); } finally { leave(); }
+    },
+  };
+
+  async function preauthorizeCall(...[request, signal, hooks, failures]: Parameters<NonNullable<ToolExecutionGate["preauthorize"]>>): Promise<ToolPreauthorization> {
       const waitSignal = failures && signal ? AbortSignal.any([signal, failures.signal]) : failures?.signal ?? signal;
       const interrupted = coordinator.track(request, failures);
       if (interrupted) return { decision: "deny", source: "policy", reason: `This turn was stopped: ${interrupted.message}` };
       const settings = await options.settings(request.sessionId);
       assertSupportedPermissionProfile(settings.profile);
+      if (!matchesBinding(request, settings)) {
+        return { decision: "deny", source: "policy", reason: PREPARED_UNDER_OTHER_SETTINGS };
+      }
       const assessment = await coordinator.assess(request, settings.profile);
       if (settings.classifier?.enabled && (settings.profile !== "auto-review" || assessment.kind !== "escalation")) {
         options.classifier?.recordSkipped(request, settings, assessment);
       }
-      if (assessment.kind === "refused") return { decision: "deny", source: "policy", reason: assessment.reason };
+      if (assessment.kind === "refused") return { decision: "deny", source: "policy", reason: assessment.reason, refusal: assessment.refusal };
       const increments = assessment.kind === "escalation" ? assessment.requested : undefined;
       const mint = (human?: PreauthorizationToken["human"]): ToolPreauthorization => {
         // The plan is bound to the mode and versions it was prepared under (design §2.2 step 5).
@@ -80,19 +94,22 @@ export function createModuleExecutionGate(options: {
       const resolution = await coordinator.requestHuman(request, assessment, settings, waitSignal, hooks);
       if (resolution.kind === "denied") return { decision: "deny", source: "user", reason: resolution.reason };
       return mint(resolution.scope);
-    },
+  }
 
-    async review(request, signal, failures, preauthorization): Promise<ToolReviewResult> {
+  async function reviewCall(...[request, signal, failures, preauthorization]: Parameters<ToolExecutionGate["review"]>): Promise<ToolReviewResult> {
       const reviewSignal = failures && signal ? AbortSignal.any([signal, failures.signal]) : failures?.signal ?? signal;
       coordinator.track(request, failures);
       const settings = await options.settings(request.sessionId);
       assertSupportedPermissionProfile(settings.profile);
       const assertSettingsCurrent = async (): Promise<void> => {
         reviewSignal?.throwIfAborted();
-        if (!samePermissionRevision(settings, await options.settings(request.sessionId))) {
+        const current = await options.settings(request.sessionId);
+        // Queued, re-slotted, locked or about to spawn: the mode must still be the one the call was prepared under.
+        if (current.profile !== settings.profile || !samePermissionRevision(settings, current) || !matchesBinding(request, current)) {
           throw new ToolReviewError("Execution review settings changed; prepare and review this action again.");
         }
       };
+      if (!matchesBinding(request, settings)) throw new ToolReviewError(PREPARED_UNDER_OTHER_SETTINGS);
       await assertSettingsCurrent();
       const prepared = preauthorization as PreauthorizationToken | undefined;
       if (prepared !== undefined) {
@@ -128,12 +145,21 @@ export function createModuleExecutionGate(options: {
           : "Matches an action the user approved for this session.";
         // Extensions keep their append-only veto after the human decision.
         permit = await options.modules.review(request, reviewSignal, failures, { builtinResult: { decision: "allow", source, reason } });
+      } else if (settings.profile === "auto-review" && assessment.kind === "escalation" && request.plan
+        && coordinator.consumeCorrection(request.plan, assessment.requested)) {
+        // The user approved this exact model-denied action once (design §6.2): skip this model review only.
+        // Hard denials and backend limits were checked above; extensions keep their veto.
+        permit = await options.modules.review(request, reviewSignal, failures, { builtinResult: { decision: "allow", source: "user",
+          reason: "The user approved this exact action once after an automatic review denial." } });
       } else {
         try {
           permit = await options.modules.review(request, reviewSignal, failures);
         } finally {
           // A rejection circuit breaker trips only after this call's own decision is settled.
           coordinator.applyScheduledInterruption(request.plan);
+        }
+        if (permit.decision === "deny" && permit.source === "model" && request.plan && assessment.kind === "escalation") {
+          coordinator.recordModelDenial(request.plan, assessment.requested);
         }
       }
       if (permit.decision === "deny") return { ...permit };
@@ -148,6 +174,7 @@ export function createModuleExecutionGate(options: {
         profile: settings.profile,
         source: permit.source ?? "policy",
         approved: assessment.kind === "escalation" ? assessment.requested : EMPTY_PERMISSION_TARGETS,
+        ...(permit.source === "user" && prepared?.human ? { humanScope: prepared.human } : {}),
         settingsRevision: settings.revision,
         ...(settings.globalRevision === undefined ? {} : { globalRevision: settings.globalRevision }),
       }) : undefined;
@@ -158,8 +185,7 @@ export function createModuleExecutionGate(options: {
         // The classifier's final checkpoint also reads the live settings.
         if (permit.source !== "classifier") await assertSettingsCurrent();
       } };
-    },
-  };
+  }
 }
 
 function sameIncrements(before: PermissionTargets, after: PermissionTargets): boolean {
@@ -170,4 +196,12 @@ function sameIncrements(before: PermissionTargets, after: PermissionTargets): bo
     if (!target.identity || !current.identity) return target.identity === current.identity;
     return sameObjectIdentity(target.identity, current.identity);
   });
+}
+
+const PREPARED_UNDER_OTHER_SETTINGS = "Permission settings changed after this call was prepared; prepare and request it again.";
+
+/** The plan was prepared under exactly these settings (design §2 `version`). */
+function matchesBinding(request: ToolReviewRequest, settings: ReviewSettings): boolean {
+  const bound = request.plan?.version.permission;
+  return !bound || (bound.profile === settings.profile && bound.revision === settings.revision && bound.globalRevision === settings.globalRevision);
 }

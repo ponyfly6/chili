@@ -21,8 +21,17 @@ function context(calls: string[], sessionId = currentSessionId): CliReplCommandC
     showMemory: async (cwd, scope) => { calls.push(`memory-show:${cwd}:${scope}`); },
     addMemory: async (cwd, input) => { calls.push(`memory-add:${cwd}:${input}`); },
     runPromptCommand: async (id, commandId, args) => { calls.push(`prompt:${id}:${commandId}:${args}`); },
+    approveOnce: async (id, callId) => { calls.push(`approve-once:${id}:${callId}`); },
   };
 }
+
+test("/approve-once corrects the latest or a named model denial of the active session", async () => {
+  const calls: string[] = [];
+  const registry = createCliReplCommandRegistry();
+  expect((await dispatchCliReplCommand(registry, context(calls), "/approve-once")).status).toBe("handled");
+  expect((await dispatchCliReplCommand(registry, context(calls), "/approve-once toolcall_1")).status).toBe("handled");
+  expect(calls).toEqual(["approve-once:session_current:", "approve-once:session_current:toolcall_1"]);
+});
 
 test("CLI dispatcher scopes session and agent commands to the active session", async () => {
   const calls: string[] = [];

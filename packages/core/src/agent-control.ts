@@ -9,7 +9,7 @@ import type {
   AgentSpawnToolInput, AgentStopToolInput, AgentTargetToolInput, AgentToolController,
   AgentToolRecord, AgentWaitToolInput, AgentWaitToolResult, ChiliToolExecutionContext, ToolAccessPolicy,
 } from "@chili/tools";
-import { executionPolicyFor } from "@chili/tools";
+import { capsBeyond, executionPolicyFor, intersectSemanticCaps, SEMANTIC_CAP_KEYS } from "@chili/tools";
 import type { RuntimeService, RuntimeSessionOperation, SubmitPromptInput } from "./runtime-service.js";
 import { DelegationPolicyOffError } from "./delegation.js";
 
@@ -128,7 +128,8 @@ export class AgentControlService implements AgentToolController {
     await this.authorize(caller, "agent_spawn");
     const parent = await this.activeSession(caller.sessionId);
     // Changing cwd can reinterpret relative scopes. Separate workspace services must grant that capability.
-    const policy = await this.effectivePolicy(parent, caller.policy);
+    const inherited = await this.effectivePolicy(parent, caller.policy);
+    const policy = await narrowedSpawnPolicy(inherited, input);
     const cwd = await agentWorkspaceCwd(parent.cwd, input.cwd, policy);
     const suffix = digest(`${caller.sessionId}\0${caller.callId}`);
     const agentId = `agent_${suffix}` as SessionId;
@@ -375,6 +376,12 @@ export function intersectAgentPolicies(policies: readonly (ToolAccessPolicy | un
     const sets = policies.flatMap((policy) => policy?.[key] === undefined ? [] : [policy[key]!.map((value) =>
       key === "allowedTools" ? value.trim().toLowerCase() : value.trim(),
     )]);
+    if (key === "read" || key === "network" || key === "extraWrite") {
+      // Paths by containment and network targets by kind (`/repo` ∩ `/repo/src` is `/repo/src`).
+      const caps = intersectSemanticCaps(key, sets);
+      if (caps) result[key] = caps;
+      continue;
+    }
     const restricted = sets.filter((set) => !set.includes("*"));
     if (restricted.length) result[key] = [...new Set(restricted[0]!)].filter((value) => restricted.every((set) => set.includes(value)));
     else if (sets.length) result[key] = ["*"];
@@ -382,6 +389,27 @@ export function intersectAgentPolicies(policies: readonly (ToolAccessPolicy | un
   const denied = policies.flatMap((policy) => policy?.deniedTools?.map((value) => value.trim().toLowerCase()) ?? []);
   if (denied.length) result.deniedTools = [...new Set(denied)];
   return result;
+}
+
+/**
+ * `agent_spawn` may narrow, never widen, the caller's read, network and extra
+ * write caps (design §2.1). A requested value outside the caller's own cap is
+ * refused rather than silently dropped.
+ */
+async function narrowedSpawnPolicy(inherited: PersistedToolPolicy, input: AgentSpawnToolInput): Promise<PersistedToolPolicy> {
+  const requested: ToolAccessPolicy = {};
+  for (const key of SEMANTIC_CAP_KEYS) {
+    const values = input[key];
+    if (values === undefined) continue;
+    const canonical = key === "network" ? values.map((value) => value.trim())
+      : await Promise.all(values.map((value) => value.trim() === "*" ? "*" : canonicalPath(value.trim())));
+    const beyond = capsBeyond(key, canonical, inherited[key]);
+    if (beyond.length) {
+      throw new AgentControlAuthorizationError(`agent_spawn can only narrow delegated permissions: ${key} ${beyond.join(", ")} exceeds your own limit (${(inherited[key] ?? []).join(", ") || "none"}).`);
+    }
+    requested[key] = canonical;
+  }
+  return Object.keys(requested).length ? { ...inherited, ...intersectAgentPolicies([inherited, requested]) } : inherited;
 }
 
 function publicInput(record: StoredSessionInput): AgentWaitToolResult["input"] {

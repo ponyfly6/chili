@@ -37,6 +37,20 @@ export function redactToolInputEnv(input: unknown): unknown {
   return { ...(input as Record<string, unknown>), env: masked };
 }
 
+/**
+ * Masks credential-like values of every `env` object nested anywhere in review
+ * evidence (tool calls in history, prepared actions). Other values are copied.
+ */
+export function redactEnvDeep<T>(value: T, depth = 0): T {
+  if (depth > 32 || !value || typeof value !== "object") return value;
+  if (Array.isArray(value)) return value.map((item) => redactEnvDeep(item, depth + 1)) as T;
+  const record = value as Record<string, unknown>;
+  return Object.fromEntries(Object.entries(record).map(([key, child]) => [key,
+    key === "env" && child && typeof child === "object" && !Array.isArray(child)
+      ? Object.fromEntries(Object.entries(child as Record<string, unknown>).map(([name, item]) => [name, typeof item === "string" ? redactEnvValue(name, item) : "[redacted]"]))
+      : redactEnvDeep(child, depth + 1)])) as T;
+}
+
 /** The first override that changes program resolution or startup code, if any. */
 export function programResolutionOverride(env: Readonly<Record<string, unknown>> | undefined): string | undefined {
   if (!env) return undefined;

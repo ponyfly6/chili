@@ -39,7 +39,14 @@ export interface ExecutionAssessmentContext {
   hostOwnedPorts?: ReadonlySet<number>;
   /** A managed egress grant can be opened for `internet` targets (design §5.1). */
   egressAvailable?: boolean;
+  /**
+   * Host-verified breadth of the workspace by object identity (realpath + dev/ino,
+   * covering firmlinks and bind mounts). Without it a path comparison is used.
+   */
+  workspaceBreadth?: WorkspaceBreadth;
 }
+
+export type WorkspaceBreadth = "home" | "home-ancestor" | "system-root" | "ordinary";
 
 const PROTECTED_WRITE_SEGMENTS = new Set([".git", ...AGENT_METADATA_DIRECTORIES]);
 
@@ -70,8 +77,8 @@ export function assessExecution(request: ToolReviewRequest, context: ExecutionAs
   const plan = request.plan;
   const shell = request.toolName === "bash" && request.builtin?.resourcePolicy === "process";
   if (context.profile === "full-access") {
-    if (shell && isNarrowWriteDelegation(plan?.authority.delegation)) {
-      return { kind: "refused", refusal: "not_authorizable", reason: "Full Access turns off Chili's sandbox, so an Agent delegated to specific files cannot run general Bash. Use file tools, or ask the parent to widen the delegation." };
+    if (shell && isRestrictedDelegation(plan?.authority.delegation)) {
+      return { kind: "refused", refusal: "not_authorizable", reason: "Full Access turns off Chili's sandbox, so an Agent with delegated read, write or network limits cannot run general Bash. Use file tools, or ask the parent to widen the delegation." };
     }
     return { kind: "sandboxed", reason: "Full Access runs tools with the user's operating-system permissions." };
   }
@@ -153,7 +160,9 @@ function assessShell(request: ToolReviewRequest, plan: ExecutionPlan | undefined
   if (command === undefined) return { kind: "refused", refusal: "not_authorizable", reason: "Bash call has no resolved command." };
   const hard = detectHardDeny(command, { ...context.hardDeny, cwd: plan?.action.cwd ?? request.cwd });
   if (hard) return { kind: "refused", refusal: "hard_deny", reason: `${hard.reason} This is never allowed in the sandboxed modes.` };
-  const broad = broadWorkspace(plan?.action.workspaceRoot ?? request.cwd, context.hardDeny);
+  const broad = context.workspaceBreadth !== undefined
+    ? { home: "your home directory", "home-ancestor": "a directory that contains your home directory", "system-root": "a system directory", ordinary: undefined }[context.workspaceBreadth]
+    : broadWorkspace(plan?.action.workspaceRoot ?? request.cwd, context.hardDeny);
   if (broad) {
     // The sandbox may delete anything unprotected inside the workspace; a home or system root is too wide.
     return { kind: "refused", refusal: "not_authorizable", reason: `Restricted Bash does not run when the workspace is ${broad}: everything personal under it would be writable. Open a project directory instead, or explicitly switch this session to Full Access.` };
@@ -191,7 +200,7 @@ function assessShell(request: ToolReviewRequest, plan: ExecutionPlan | undefined
   };
 }
 
-const SYSTEM_ROOTS = new Set([
+export const SYSTEM_ROOTS: ReadonlySet<string> = new Set([
   "/", "/Users", "/home", "/root", "/System", "/System/Volumes", "/System/Volumes/Data", "/Library", "/Applications", "/Volumes",
   "/private", "/private/var", "/private/etc", "/private/tmp", "/var", "/etc", "/tmp", "/usr", "/usr/local", "/bin", "/sbin",
   "/opt", "/boot", "/dev", "/proc", "/sys", "/srv", "/mnt", "/media", "/lib", "/lib64", "/snap", "/nix", "/cores",
@@ -210,6 +219,15 @@ function broadWorkspace(workspace: string, hardDeny: { homeDirectory: string; ho
 /** A sub-agent limited to particular files or directories (design §2.1 last bullet). */
 export function isNarrowWriteDelegation(delegation: ExecutionDelegation | undefined): boolean {
   return delegation?.writeScope !== undefined && !delegation.writeScope.includes("*");
+}
+
+/**
+ * Any delegated filesystem or network cap narrower than unlimited. An unsandboxed
+ * shell can honor none of them, so Full Access refuses general Bash for such Agents.
+ */
+export function isRestrictedDelegation(delegation: ExecutionDelegation | undefined): boolean {
+  const narrow = (cap: readonly string[] | undefined) => cap !== undefined && !cap.includes("*");
+  return narrow(delegation?.writeScope) || narrow(delegation?.read) || narrow(delegation?.network) || narrow(delegation?.extraWrite);
 }
 
 /** A delegated read cap narrower than the whole disk (an explicit `[]` grants no reads). */
@@ -263,12 +281,14 @@ function unsupportedTarget(requested: PermissionTargets, capabilities: SandboxCa
     }
   };
   for (const target of requested.network) {
-    const status = capabilities.features[feature(target)];
-    // `partial` loopback connect means TCP only (for example Seatbelt cannot confine UDP to localhost).
+    // LAN targets go through the managed egress proxy when the backend can reach it (TCP connect, proxy-aware clients).
+    const viaProxy = target.kind === "lan" && egressAvailable && capabilities.features.internetViaProxy === "supported";
+    const status = viaProxy ? "partial" : capabilities.features[feature(target)];
+    // `partial` means TCP connect only (Seatbelt cannot confine UDP to localhost; LAN goes through the proxy).
     const ok = status === "supported"
-      || (status === "partial" && target.kind === "loopback" && target.operation === "connect" && target.protocol === "tcp");
+      || (status === "partial" && (target.kind === "loopback" || target.kind === "lan") && target.operation === "connect" && target.protocol === "tcp");
     if (target.kind === "internet" && (!ok || !egressAvailable)) {
-      return "Public internet access needs Chili's managed egress proxy, which is not connected to Bash yet. The user can switch this session to Full Access if the command must reach the internet.";
+      return "Public internet access needs Chili's managed egress proxy, which is not available on this machine. The user can switch this session to Full Access if the command must reach the internet.";
     }
     if (!ok) {
       const note = capabilities.featureNotes?.[feature(target)];

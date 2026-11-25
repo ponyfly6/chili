@@ -93,6 +93,8 @@ export interface ChatRuntimeState extends RuntimeEventsState {
   stopProcesses?: (sessionId: SessionId, processId?: string) => Promise<boolean>;
   /** Decide a human approval card of this conversation (design §6.1). */
   resolveApproval?: (approval: ChatApprovalRow, action: ApprovalDecisionAction, feedback?: string) => Promise<boolean>;
+  /** Approve once an action the automatic reviewer denied; never runs it (design §6.2). */
+  correctDeniedCall?: (callId: string) => Promise<boolean>;
 }
 
 export interface ChatSubmitOptions {
@@ -1185,6 +1187,25 @@ export function useChatRuntime(input: UseChatRuntimeInput): ChatRuntimeState {
     }
   }, [activeSessionId, chatView.sessionId, client, options.baseUrl, withAbort]);
 
+  const correctDeniedCall = useCallback(async (callId: string): Promise<boolean> => {
+    const rootSessionId = activeSessionId ?? chatView.sessionId;
+    if (!rootSessionId) {
+      setChatFeedback({ status: "error", message: "No conversation is active." });
+      return false;
+    }
+    try {
+      await withAbort((signal) => client.correctDeniedCall({ rootSessionId, callId, signal }));
+      setChatFeedback({ status: "success", message: "Approved this exact action once. Nothing ran now; only an identical call is approved, once." });
+      return true;
+    } catch (error) {
+      if (isAbortError(error)) return false;
+      setChatFeedback({ status: "error", message: error instanceof RuntimeHttpError && (error.status === 404 || error.status === 409)
+        ? error.message
+        : runtimeErrorMessage(error, options.baseUrl) });
+      return false;
+    }
+  }, [activeSessionId, chatView.sessionId, client, options.baseUrl, withAbort]);
+
   const stopProcesses = useCallback(async (sessionId: SessionId, processId?: string): Promise<boolean> => {
     const result = processId
       ? await client.stopProcess({ sessionId, processId })
@@ -1198,6 +1219,7 @@ export function useChatRuntime(input: UseChatRuntimeInput): ChatRuntimeState {
     resumeAgent,
     stopProcesses,
     resolveApproval,
+    correctDeniedCall,
     ...(activeSessionId ? { activeSessionId } : {}),
     chatView,
     ...(chatFeedback ? { chatFeedback } : {}),
@@ -1232,7 +1254,7 @@ export function useChatRuntime(input: UseChatRuntimeInput): ChatRuntimeState {
     resumeSession,
     renameSession,
     interruptActiveSession,
-  }), [activeSessionId, canSubmit, chatFeedback, chatView, interruptActiveSession, modelCandidates, modelConfig, delegationConfig, permissionConfig, commandList, mcpStatus, refreshModelConfig, refreshDelegationConfig, refreshPermissionConfig, reloadCommands, refreshMcpStatus, getMcpServer, reloadMcp, addMcpServer, removeMcpServer, listMcpTools, authMcpServer, logoutMcpServer, setRuntimeModel, setRuntimePermissionProfile, setRuntimeReasoning, setRuntimeServiceTier, setRuntimeDelegationPolicy, startNewSession, listSessions, resumeSession, renameSession, submitCommand, submitPrompt, eventRuntime, stopAgent, resumeAgent, stopProcesses, resolveApproval]);
+  }), [activeSessionId, canSubmit, chatFeedback, chatView, interruptActiveSession, modelCandidates, modelConfig, delegationConfig, permissionConfig, commandList, mcpStatus, refreshModelConfig, refreshDelegationConfig, refreshPermissionConfig, reloadCommands, refreshMcpStatus, getMcpServer, reloadMcp, addMcpServer, removeMcpServer, listMcpTools, authMcpServer, logoutMcpServer, setRuntimeModel, setRuntimePermissionProfile, setRuntimeReasoning, setRuntimeServiceTier, setRuntimeDelegationPolicy, startNewSession, listSessions, resumeSession, renameSession, submitCommand, submitPrompt, eventRuntime, stopAgent, resumeAgent, stopProcesses, resolveApproval, correctDeniedCall]);
 }
 
 function upsertMcpServer(current: RuntimeMcpStatusResponse | undefined, server: RuntimeMcpServerDescriptor): RuntimeMcpStatusResponse {

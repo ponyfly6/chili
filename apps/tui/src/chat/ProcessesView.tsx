@@ -17,6 +17,8 @@ export interface ProcessDisplayRow {
   statusText: string;
   owner: string;
   failed: boolean;
+  /** The authority the process tree holds, e.g. "本次 · 可连接 localhost:3000" (design §5.2). */
+  lease?: string;
 }
 
 /** Background processes of a session and its agents, running ones first. */
@@ -41,6 +43,7 @@ export function processesViewModel(input: { runtimeView: ChiliRuntimeView; sessi
       statusText: processStatusText(process, now),
       owner,
       failed: process.status === "failed" || (process.status === "exited" && process.exitCode !== undefined && process.exitCode !== 0),
+      ...(process.leaseSummary?.label ? { lease: process.leaseSummary.label.replace(/[\u0000-\u001f\u007f]/gu, " ") } : {}),
       sortTime: process.status === "running" ? process.startedAt : process.finishedAt,
     })))
     .sort((left, right) => Number(right.status === "running") - Number(left.status === "running") || right.sortTime - left.sortTime)
@@ -68,7 +71,7 @@ export function ProcessesView(props: { model: ProcessesViewModel; theme: TuiThem
       ) : props.model.processes.map((process) => (
         <box key={process.id} flexDirection="column">
           <text fg={processColor(process, props.theme)} wrapMode="none" truncate>{`${process.command} · ${process.statusText}`}</text>
-          <text fg={props.theme.colors.text.muted} wrapMode="none" truncate>{`${process.id} · ${process.owner}`}</text>
+          <text fg={props.theme.colors.text.muted} wrapMode="none" truncate>{`${process.id} · ${process.owner}${process.lease ? ` · ${process.lease}` : ""}`}</text>
         </box>
       ))}
     </box>

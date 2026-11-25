@@ -432,3 +432,47 @@ test("archiving a paused child reports cancellation to its delegating parent", a
     text: `Agent /root/reader finished input ${queued.inputId} (cancelled).\nIt left no final response.`,
   });
 });
+
+test("agent_spawn caps narrow read, network and extra writes, and can never widen them", async () => {
+  const data = await realpath(await mkdtemp(join(tmpdir(), "chili-agent-caps-")));
+  cleanups.push(() => rm(data, { recursive: true, force: true }));
+  const f = await fixture({ policy: { network: ["loopback", "internet"], extraWrite: [data] } });
+  const child = await f.root.withSessionOperation(rootId, () => f.agents.spawnAgent({ name: "worker", prompt: "work",
+    read: [f.cwd], network: ["loopback:tcp:3000:connect"], extraWrite: [join(data, "out")] }, context(f.cwd, "caps")));
+  await f.runtime.waitForIdle();
+  await f.root.waitForIdle();
+  const realCwd = await realpath(f.cwd);
+  expect((await f.store.session(child.agentId as SessionId))?.agent?.policy).toMatchObject({
+    read: [realCwd], network: ["loopback:tcp:3000:connect"], extraWrite: [join(data, "out")],
+  });
+  // The child's first input carries the same narrowed caps.
+  expect(f.turns.find((turn) => turn.sessionId === child.agentId)?.toolPolicy).toMatchObject({
+    read: [realCwd], network: ["loopback:tcp:3000:connect"], extraWrite: [join(data, "out")] });
+
+  const outside = await realpath(tmpdir());
+  for (const [caps, message] of [
+    [{ network: ["lan"] }, "network lan exceeds"],
+    [{ extraWrite: [outside] }, `extraWrite ${outside} exceeds`],
+    [{ network: ["*"] }, "network * exceeds"],
+  ] as Array<[{ network?: string[]; extraWrite?: string[] }, string]>) {
+    await expect(f.root.withSessionOperation(rootId, () => f.agents.spawnAgent({ name: "wider", prompt: "x", ...caps },
+      context(f.cwd, `wider-${message}`)))).rejects.toThrow(message);
+  }
+  // A grandchild narrows its parent's caps in turn; widening back to the root's is refused.
+  await expect(f.runtime.withSessionOperation(child.agentId as SessionId, () => f.agents.spawnAgent(
+    { name: "grandchild", prompt: "x", network: ["loopback"] }, context(f.cwd, "nested-wide", child.agentId as SessionId),
+  ))).rejects.toThrow("can only narrow");
+  const grandchild = await f.runtime.withSessionOperation(child.agentId as SessionId, () => f.agents.spawnAgent(
+    { name: "grandchild", prompt: "x", network: [] }, context(f.cwd, "nested-none", child.agentId as SessionId)));
+  await f.runtime.waitForIdle();
+  expect((await f.store.session(grandchild.agentId as SessionId))?.agent?.policy).toMatchObject({ network: [], extraWrite: [join(data, "out")] });
+});
+
+test("delegated caps intersect by meaning: paths by containment, network targets by kind", () => {
+  expect(intersectAgentPolicies([{ read: ["/repo"] }, { read: ["/repo/src", "/other"] }]).read).toEqual(["/repo/src"]);
+  expect(intersectAgentPolicies([{ network: ["loopback", "internet"] }, { network: ["loopback:tcp:3000:connect", "lan"] }]).network)
+    .toEqual(["loopback:tcp:3000:connect"]);
+  expect(intersectAgentPolicies([{ extraWrite: ["/data/a"] }, { extraWrite: ["/data/b"] }]).extraWrite).toEqual([]);
+  expect(intersectAgentPolicies([{ extraWrite: ["*"] }, { extraWrite: ["/data"] }]).extraWrite).toEqual(["/data"]);
+  expect(intersectAgentPolicies([{ read: ["*"] }, undefined]).read).toEqual(["*"]);
+});

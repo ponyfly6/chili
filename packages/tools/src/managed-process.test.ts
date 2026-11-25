@@ -410,3 +410,39 @@ test("failed launches, signals and oversized output produce bounded completion n
     expect(notices).toHaveLength(2);
   } finally { await fixture.cleanup(); }
 });
+
+test("a process carries the lease its runner reports on snapshot and settlement events", async () => {
+  const events: import("@chili/protocol").ProcessEvent[] = [];
+  const fixture = await createFixture({ onEvent: (event) => { events.push(event); } });
+  const lease = { leaseId: "lease_1", rootSessionId: "session_managed" as SessionId, actorSessionId: "session_managed" as SessionId,
+    profile: "request-approval" as const, source: "user" as const, scope: "once" as const, backend: "macos-seatbelt",
+    grants: ["可连接 localhost:3000"], label: "本次 · 可连接 localhost:3000" };
+  let release!: () => void;
+  const released = new Promise<void>((resolve) => { release = resolve; });
+  const runner: BashRunner = { async run(request) {
+    request.onLease?.(lease);
+    await released;
+    return { exitCode: 0, signal: null, stdout: "", stderr: "", stdoutTruncated: false, stderrTruncated: false, stdoutBytes: 0, stderrBytes: 0,
+      outputLimitBytes: request.maxOutputBytes, durationMs: 1, timedOut: false, aborted: false, sandbox: "macos-seatbelt" };
+  } };
+  try {
+    const processId = fixture.start("serve", { runner });
+    await waitUntil(() => events.some((event) => event.type === "process.snapshot"));
+    const snapshot = events.find((event) => event.type === "process.snapshot");
+    expect(snapshot?.type === "process.snapshot" && snapshot.payload.processes[0]).toMatchObject({ processId, leaseSummary: lease });
+    expect(fixture.manager.list(fixture.owner)[0]?.lease).toEqual(lease);
+    release();
+    await fixture.manager.read(fixture.owner, processId, { waitMs: 2_000 });
+    const settled = events.find((event) => event.type === "process.settled");
+    expect(settled?.payload).toMatchObject({ processId, status: "exited", leaseSummary: lease });
+  } finally {
+    release();
+    await fixture.cleanup();
+  }
+});
+
+async function waitUntil(ready: () => boolean): Promise<void> {
+  const deadline = Date.now() + 2_000;
+  while (!ready() && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 5));
+  expect(ready()).toBe(true);
+}
