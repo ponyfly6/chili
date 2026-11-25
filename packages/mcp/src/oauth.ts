@@ -9,7 +9,7 @@ import {
 } from "@modelcontextprotocol/client";
 import type { McpServerConfig } from "./config.js";
 import { createBoundedMcpFetch } from "./http-ingress.js";
-import { mcpServerIdentity } from "./identity.js";
+import { mcpCredentialIdentity } from "./identity.js";
 
 type RemoteServer = Exclude<McpServerConfig, { type: "stdio" }>;
 type IssuerContext = { issuer: string };
@@ -40,7 +40,7 @@ export class McpOAuthManager {
   provider(server: McpServerConfig): McpOAuthProvider | undefined {
     if (this.closed) throw new Error("MCP OAuth manager is closed");
     if (server.type === "stdio") return undefined;
-    const identity = mcpServerIdentity(server);
+    const identity = mcpCredentialIdentity(server);
     let provider = this.providers.get(identity);
     if (!provider) {
       provider = new McpOAuthProvider(server, this.options);
@@ -54,7 +54,7 @@ export class McpOAuthManager {
     if (!provider) return false;
     const hadCredentials = (await provider.status()).authenticated || provider.pending;
     await provider.clear();
-    this.providers.delete(mcpServerIdentity(server));
+    this.providers.delete(mcpCredentialIdentity(server));
     return hadCredentials;
   }
 
@@ -98,7 +98,7 @@ export class McpOAuthProvider implements OAuthClientProvider {
 
   constructor(readonly server: RemoteServer, private readonly options: McpOAuthOptions) {
     if (server.oauth?.clientMetadataUrl) this.clientMetadataUrl = server.oauth.clientMetadataUrl;
-    const key = createHash("sha256").update(mcpServerIdentity(server)).digest("hex");
+    const key = createHash("sha256").update(mcpCredentialIdentity(server)).digest("hex");
     this.path = join(options.directory, `${key}.json`);
     this.fetcher = createBoundedMcpFetch(((input: RequestInfo | URL, init?: RequestInit) => {
       this.assertActive();

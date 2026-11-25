@@ -2378,8 +2378,8 @@ test("serves prompt commands and submits expanded command prompts", async () => 
   );
   expect(sessionReloadResponse.status).toBe(200);
   expect(commands.reloadCount).toBe(2);
-  expect(commands.listInputs).toEqual([{}, { cwd: "/persisted/project" }]);
-  expect(commands.reloadInputs).toEqual([{}, { cwd: "/persisted/project" }]);
+  expect(commands.listInputs).toEqual([{}, { cwd: "/persisted/project", sessionId: session.sessionId }]);
+  expect(commands.reloadInputs).toEqual([{}, { cwd: "/persisted/project", sessionId: session.sessionId }]);
 
   const submitResponse = await handler(
     new Request(`http://chili.test/sessions/${session.sessionId}/command_async`, {
@@ -2397,7 +2397,7 @@ test("serves prompt commands and submits expanded command prompts", async () => 
 
   expect(submitResponse.status).toBe(202);
   expect(await submitResponse.json()).toEqual({ status: "accepted", sessionId: session.sessionId });
-  expect(commands.lastRun).toEqual({ commandId: "prompt.project.joke", args: "typescript", cwd: "/persisted/project" });
+  expect(commands.lastRun).toEqual({ sessionId: session.sessionId, commandId: "prompt.project.joke", args: "typescript", cwd: "/persisted/project" });
   expect(service.lastPrompt).toMatchObject({
     sessionId: session.sessionId,
     cwd: "/persisted/project",
@@ -2519,8 +2519,8 @@ test("canonicalizes a persisted legacy workspace for command catalogs and execut
       },
     ))).status).toBe(200);
 
-    expect(commands.listInputs).toEqual([{ cwd: canonicalWorkspace }]);
-    expect(commands.reloadInputs).toEqual([{ cwd: canonicalWorkspace }]);
+    expect(commands.listInputs).toEqual([{ cwd: canonicalWorkspace, sessionId: session.sessionId }]);
+    expect(commands.reloadInputs).toEqual([{ cwd: canonicalWorkspace, sessionId: session.sessionId }]);
     expect(commands.lastRun?.cwd).toBe(canonicalWorkspace);
     expect(service.lastPrompt?.cwd).toBe(canonicalWorkspace);
   } finally {
@@ -2821,15 +2821,15 @@ test("scopes MCP catalog views to the persisted canonical session workspace", as
 
     const canonicalWorkspace = await realpath(workspace);
     expect(mcp.scopeInputs).toEqual([
-      { operation: "list", cwd: canonicalWorkspace },
-      { operation: "list", cwd: canonicalWorkspace },
-      { operation: "list", cwd: canonicalWorkspace },
-      { operation: "tools", cwd: canonicalWorkspace },
-      { operation: "reload", cwd: canonicalWorkspace },
-      { operation: "connect", cwd: canonicalWorkspace },
-      { operation: "disconnect", cwd: canonicalWorkspace },
-      { operation: "auth", cwd: canonicalWorkspace },
-      { operation: "logout", cwd: canonicalWorkspace },
+      { operation: "list", cwd: canonicalWorkspace, sessionId },
+      { operation: "list", cwd: canonicalWorkspace, sessionId },
+      { operation: "list", cwd: canonicalWorkspace, sessionId },
+      { operation: "tools", cwd: canonicalWorkspace, sessionId },
+      { operation: "reload", cwd: canonicalWorkspace, sessionId },
+      { operation: "connect", cwd: canonicalWorkspace, sessionId },
+      { operation: "disconnect", cwd: canonicalWorkspace, sessionId },
+      { operation: "auth", cwd: canonicalWorkspace, sessionId },
+      { operation: "logout", cwd: canonicalWorkspace, sessionId },
     ]);
     expect(service.sessionOperationIds).toEqual([sessionId, sessionId, sessionId, sessionId, sessionId]);
 
@@ -3562,8 +3562,8 @@ class MissingSessionRuntimeService extends FakeRuntimeService {
 
 class FakePromptCommandControl implements PromptCommandControl {
   reloadCount = 0;
-  listInputs: Array<{ cwd?: string }> = [];
-  reloadInputs: Array<{ cwd?: string }> = [];
+  listInputs: Array<{ cwd?: string; sessionId?: SessionId }> = [];
+  reloadInputs: Array<{ cwd?: string; sessionId?: SessionId }> = [];
   lastRun: RuntimeCommandInvocation | undefined;
 
   async list(input: { cwd?: string } = {}): Promise<RuntimeCommandCatalog> {
@@ -3602,7 +3602,7 @@ class FakePromptCommandControl implements PromptCommandControl {
 class FakeMcpControlService implements RuntimeMcpControlService {
   added: Parameters<NonNullable<RuntimeMcpControlService["add"]>>[0] | undefined;
   authInput: Parameters<NonNullable<RuntimeMcpControlService["auth"]>>[1] | undefined;
-  readonly scopeInputs: Array<{ operation: "list" | "reload" | "tools" | "connect" | "disconnect" | "auth" | "logout"; cwd?: string }> = [];
+  readonly scopeInputs: Array<{ operation: "list" | "reload" | "tools" | "connect" | "disconnect" | "auth" | "logout"; cwd?: string; sessionId?: SessionId }> = [];
 
   async connect(server: string, input: RuntimeMcpScopeInput = {}): Promise<Awaited<ReturnType<NonNullable<RuntimeMcpControlService["connect"]>>>> {
     this.scopeInputs.push({ operation: "connect", ...input });

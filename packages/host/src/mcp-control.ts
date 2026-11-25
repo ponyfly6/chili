@@ -1,5 +1,7 @@
 import { access, mkdir, readFile, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
 import { basename, dirname, join, resolve } from "node:path";
+import { withFileLock } from "@chili/providers";
 import { projectStdioServerRequiresApproval } from "@chili/core";
 import {
   createCommandRunInput,
@@ -15,6 +17,14 @@ import {
 } from "@chili/commands";
 import {
   McpClientManager,
+  McpSessionApprovals,
+  mcpApprovalCard,
+  prepareMcpStdioLaunch,
+  resolveMcpApprovalRoute,
+  mcpNetworkPermissionHint,
+  detectMissingMcpNetworkPermission,
+  type McpSessionAuthority,
+  type McpSandboxServices,
   McpOAuthManager,
   type McpElicitationRequest,
   type McpElicitationResult,
@@ -25,6 +35,7 @@ import {
   createSdkMcpClient,
   parseMcpConfig,
   mcpServerIdentity,
+  mcpCredentialIdentity,
   mcpDefinitionFingerprint,
   type McpClient,
   type McpConfig,
@@ -56,11 +67,15 @@ import type {
   McpToolRef,
   RuntimeCommandCatalog,
   RuntimeCommandNode,
+  SessionId,
   TimestampMs,
 } from "@chili/protocol";
 import type { RuntimeMcpControlService } from "@chili/protocol";
 import { type DeferredUserInputQueue, validateStructuredToolData } from "@chili/tools";
 import type {
+  HumanApprovalBroker,
+  HumanApprovalRequest,
+  HumanApprovalOutcome,
   McpResourceReadResult,
   McpResourceReadInput,
   ToolRegistryContext,
@@ -83,6 +98,8 @@ export interface HostMcpRuntimeOptions {
   deferConnect?: boolean;
   connectMode?: "eager" | "background" | "manual";
   createClient?: (server: McpServerConfig) => McpClient;
+  sandbox?: McpSandboxServices;
+  resolveSession?: (sessionId: SessionId) => Promise<McpSessionAuthority>;
   guardianLifecycle?: (event: McpGuardianLifecycleEvent) => void;
 }
 
@@ -91,6 +108,11 @@ export interface HostMcpRuntime {
   resources: McpResourcesController;
   prompts: McpPromptController;
   commands: PromptCommandControl;
+  sessionApprovals: Pick<McpSessionApprovals, "has">;
+  requestToolApproval(broker: HumanApprovalBroker, request: HumanApprovalRequest,
+    target: { server: string; tool: string; identity: string }, signal: AbortSignal): Promise<HumanApprovalOutcome>;
+  releaseSession(sessionId: SessionId, ending?: boolean): Promise<void>;
+  invalidateSessionConnections(): Promise<void>;
   close(): Promise<void>;
 }
 
@@ -101,11 +123,15 @@ interface LoadedMcpConfig {
 }
 
 interface McpScopeInput {
+  sessionId?: SessionId;
   cwd?: string;
 }
 
 interface McpManagerScope {
-  kind: "user" | "project";
+  kind: "user" | "project" | "local";
+  session?: McpSessionAuthority;
+  actor?: SessionId;
+  generation?: symbol;
   cwd?: string;
   manager: McpClientManager;
   diagnostics: McpDiagnostic[];
@@ -114,6 +140,7 @@ interface McpManagerScope {
 }
 
 interface McpScopeView {
+  local?: McpManagerScope;
   user: McpManagerScope;
   project?: McpManagerScope;
 }
@@ -130,7 +157,9 @@ export class HostMcpRuntimeClosedError extends Error {
 class HostMcpRuntimeImpl implements HostMcpRuntime, RuntimeMcpControlService, McpResourcesController, McpPromptController {
   private readonly oauth: McpOAuthManager;
   private userScope: McpManagerScope | undefined;
-  private stdioGuardian: McpStdioGuardianOwner | undefined;
+  readonly sessionApprovals = new McpSessionApprovals();
+  private stdioGuardian: Promise<McpStdioGuardianOwner> | undefined;
+  private readonly localScopes = new Map<SessionId, { key: string; root: string; generation: symbol; pending: Promise<McpManagerScope> }>();
   private readonly projectScopes = new Map<string, Promise<McpManagerScope>>();
   private readonly liveScopes = new Set<McpManagerScope>();
   private readonly activeDisconnects = new Map<McpManagerScope, Promise<void>>();
@@ -153,7 +182,7 @@ class HostMcpRuntimeImpl implements HostMcpRuntime, RuntimeMcpControlService, Mc
         for (const scope of this.liveScopes) {
           if (!scope.active) continue;
           for (const state of scope.manager.listStates()) {
-            if (mcpServerIdentity(state.server) !== mcpServerIdentity(server)) continue;
+            if (mcpCredentialIdentity(state.server) !== mcpCredentialIdentity(server)) continue;
             assertCurrent();
             await scope.manager.disconnect(state.server.name);
             assertCurrent();
@@ -183,9 +212,6 @@ class HostMcpRuntimeImpl implements HostMcpRuntime, RuntimeMcpControlService, Mc
   async start(): Promise<void> {
     this.assertOpen();
     this.connectMode = this.options.connectMode ?? (this.options.deferConnect === true ? "background" : "eager");
-    if (!this.options.createClient && process.platform !== "win32") {
-      this.stdioGuardian = await McpStdioGuardianOwner.create(this.options.guardianLifecycle);
-    }
     await this.reloadUserScope();
     this.assertOpen();
     this.registerMcpToolProviders();
@@ -199,6 +225,7 @@ class HostMcpRuntimeImpl implements HostMcpRuntime, RuntimeMcpControlService, Mc
     this.lifecycle = "closing";
     this.userScope = undefined;
     this.projectScopes.clear();
+    this.localScopes.clear();
     const scopes = [...this.liveScopes];
     for (const scope of scopes) scope.active = false;
 
@@ -210,7 +237,7 @@ class HostMcpRuntimeImpl implements HostMcpRuntime, RuntimeMcpControlService, Mc
       ...scopes.map((scope) => this.disconnectScope(scope)),
       ...this.persistentMutations,
       ...this.eventPublications,
-      ...(this.stdioGuardian ? [this.stdioGuardian.close()] : []),
+      ...(this.stdioGuardian ? [this.stdioGuardian.then((owner) => owner.close())] : []),
     ];
     void Promise.allSettled(cleanups).then((results) => {
       this.lifecycle = "closed";
@@ -230,7 +257,7 @@ class HostMcpRuntimeImpl implements HostMcpRuntime, RuntimeMcpControlService, Mc
   }
 
   async list(input: McpScopeInput = {}): Promise<RuntimeMcpListResponse> {
-    const view = await this.scopeView(input.cwd);
+    const view = await this.scopeView(input.cwd, input.sessionId);
     this.assertOpen();
     return { servers: await this.authDescriptors(scopedStates(view)) };
   }
@@ -241,7 +268,7 @@ class HostMcpRuntimeImpl implements HostMcpRuntime, RuntimeMcpControlService, Mc
   }
 
   async get(server: string, input: McpScopeInput = {}): Promise<RuntimeMcpServerDescriptor | undefined> {
-    const view = await this.scopeView(input.cwd);
+    const view = await this.scopeView(input.cwd, input.sessionId);
     this.assertOpen();
     const state = scopedState(view, server);
     return state ? this.authDescriptor(state) : undefined;
@@ -251,7 +278,7 @@ class HostMcpRuntimeImpl implements HostMcpRuntime, RuntimeMcpControlService, Mc
     return this.enqueueMutation(async () => {
       await this.reloadUserScope();
       await this.invalidateProjectScopes();
-      const view = await this.scopeView(input.cwd);
+      const view = await this.scopeView(input.cwd, input.sessionId);
       this.assertOpen();
       return {
         reloaded: true,
@@ -263,9 +290,10 @@ class HostMcpRuntimeImpl implements HostMcpRuntime, RuntimeMcpControlService, Mc
 
   async connect(server: string, input: McpScopeInput = {}): Promise<RuntimeMcpServerDescriptor> {
     return this.enqueueMutation(async () => {
-      const view = await this.scopeView(input.cwd);
+      const view = await this.scopeView(input.cwd, input.sessionId);
       const manager = scopedManagerForServer(view, server);
       if (!manager) throw new Error("MCP server not found");
+      if (manager.getState(server)?.server.enabled && manager.getState(server)?.server.type === "stdio" && !view.local) throw new Error("Select an active session to start local MCP stdio.");
       await manager.connect(server);
       this.assertOpen();
       if (manager === view.user.manager) this.publishUserScopeSnapshot(view.user);
@@ -275,7 +303,7 @@ class HostMcpRuntimeImpl implements HostMcpRuntime, RuntimeMcpControlService, Mc
 
   async disconnect(server: string, input: McpScopeInput = {}): Promise<RuntimeMcpServerDescriptor> {
     return this.enqueueMutation(async () => {
-      const view = await this.scopeView(input.cwd);
+      const view = await this.scopeView(input.cwd, input.sessionId);
       const manager = scopedManagerForServer(view, server);
       if (!manager) throw new Error("MCP server not found");
       await manager.disconnect(server);
@@ -312,7 +340,7 @@ class HostMcpRuntimeImpl implements HostMcpRuntime, RuntimeMcpControlService, Mc
       await this.reloadUserScope();
       await this.invalidateProjectScopes();
       if (removed && removedState && ![...this.liveScopes].some((scope) => scope.active && scope.manager.listStates()
-        .some((state) => mcpServerIdentity(state.server) === mcpServerIdentity(removedState.server)))) {
+        .some((state) => mcpCredentialIdentity(state.server) === mcpCredentialIdentity(removedState.server)))) {
         await this.oauth.logout(removedState.server);
       }
       return { server: safeServer, removed };
@@ -320,7 +348,7 @@ class HostMcpRuntimeImpl implements HostMcpRuntime, RuntimeMcpControlService, Mc
   }
 
   async tools(server: string, input: McpScopeInput = {}): Promise<RuntimeMcpToolsResponse> {
-    const view = await this.scopeView(input.cwd);
+    const view = await this.scopeView(input.cwd, input.sessionId);
     this.assertOpen();
     const state = scopedState(view, server);
     if (!state) throw new Error(`MCP server not found: ${safeDisplayText(
@@ -337,7 +365,7 @@ class HostMcpRuntimeImpl implements HostMcpRuntime, RuntimeMcpControlService, Mc
   }
 
   async auth(server: string, input: RuntimeMcpAuthRequest = {}, scope: McpScopeInput = {}): Promise<RuntimeMcpAuthResponse> {
-    const view = await this.scopeView(scope.cwd);
+    const view = await this.scopeView(scope.cwd, scope.sessionId);
     this.assertOpen();
     const state = scopedState(view, server);
     if (!state) throw new Error("MCP server not found");
@@ -349,15 +377,15 @@ class HostMcpRuntimeImpl implements HostMcpRuntime, RuntimeMcpControlService, Mc
   }
 
   async logout(server: string, scope: McpScopeInput = {}): Promise<RuntimeMcpLogoutResponse> {
-    const view = await this.scopeView(scope.cwd);
+    const view = await this.scopeView(scope.cwd, scope.sessionId);
     this.assertOpen();
     const state = scopedState(view, server);
     if (!state) throw new Error("MCP server not found");
-    const identity = mcpServerIdentity(state.server);
+    const identity = mcpCredentialIdentity(state.server);
     const loggedOut = await this.oauth.logout(state.server);
     for (const scope of this.liveScopes) {
       for (const current of scope.manager.listStates()) {
-        if (mcpServerIdentity(current.server) === identity) await scope.manager.disconnect(current.server.name);
+        if (mcpCredentialIdentity(current.server) === identity) await scope.manager.disconnect(current.server.name);
       }
     }
     return { server, loggedOut };
@@ -390,7 +418,7 @@ class HostMcpRuntimeImpl implements HostMcpRuntime, RuntimeMcpControlService, Mc
     input: { serverName?: string },
     context: McpToolControllerContext,
   ): Promise<readonly McpResourceSummary[]> {
-    const view = await this.scopeView(context.cwd);
+    const view = await this.scopeView(context.cwd, context.sessionId);
     this.assertOpen();
     const resources = scopedResources(view)
       .filter((resource) => input.serverName ? resource.server.name === input.serverName : true)
@@ -399,7 +427,7 @@ class HostMcpRuntimeImpl implements HostMcpRuntime, RuntimeMcpControlService, Mc
   }
 
   async prepareRead(input: McpResourceReadInput, context: ToolRegistryContext): Promise<{ resourceIdentity: string; revision: string }> {
-    const view = await this.scopeView(context.cwd);
+    const view = await this.scopeView(context.cwd, context.sessionId);
     this.assertOpen();
     const manager = scopedManagerForServer(view, input.serverName);
     const state = manager?.getState(input.serverName);
@@ -412,7 +440,7 @@ class HostMcpRuntimeImpl implements HostMcpRuntime, RuntimeMcpControlService, Mc
     input: McpResourceReadInput,
     context: McpToolControllerContext,
   ): Promise<McpResourceReadResult> {
-    const view = await this.scopeView(context.cwd);
+    const view = await this.scopeView(context.cwd, context.sessionId);
     this.assertOpen();
     const manager = scopedManagerForServer(view, input.serverName);
     if (!manager) throw new Error(`MCP server not found: ${safeDisplayText(
@@ -427,9 +455,14 @@ class HostMcpRuntimeImpl implements HostMcpRuntime, RuntimeMcpControlService, Mc
     // Revalidate policy at the effect boundary; manager also fences the revision.
     await context.assertCurrentAuthorization?.();
     this.assertOpen();
+    if (view.local?.manager === manager) await this.assertLocalAuthority(view.local);
     const result = await manager.readResource(input.serverName, input.uri, context.signal, input.revision, {
       elicitation: (request, signal) => this.elicit(manager.getState(input.serverName)!.server, request, { ...context, signal }),
-      beforeRetry: async () => { this.assertOpen(); await context.assertCurrentAuthorization?.(); },
+      beforeRetry: async () => {
+        this.assertOpen();
+        if (view.local?.manager === manager) await this.assertLocalAuthority(view.local);
+        await context.assertCurrentAuthorization?.();
+      },
     });
     const content = firstResourceContent(result, input.uri);
     return {
@@ -443,8 +476,8 @@ class HostMcpRuntimeImpl implements HostMcpRuntime, RuntimeMcpControlService, Mc
     };
   }
 
-  async renderPrompt(request: McpPromptRenderRequest, context: CommandContext): Promise<McpPromptRenderResult> {
-    const view = await this.scopeView(context.cwd);
+  async renderPrompt(request: McpPromptRenderRequest, context: CommandContext & { sessionId?: SessionId }): Promise<McpPromptRenderResult> {
+    const view = await this.scopeView(context.cwd, context.sessionId);
     this.assertOpen();
     const manager = scopedManagerForServer(view, request.serverName);
     if (!manager) throw new Error(`MCP server not found: ${safeDisplayText(
@@ -452,6 +485,7 @@ class HostMcpRuntimeImpl implements HostMcpRuntime, RuntimeMcpControlService, Mc
       "MCP server name",
       MCP_DESCRIPTOR_LIMITS.identityBytes,
     )}`);
+    if (view.local?.manager === manager) await this.assertLocalAuthority(view.local);
     const result = await manager.getPrompt(request.serverName, request.promptName, request.arguments);
     return {
       messages: result.messages.map((message) => ({
@@ -465,8 +499,8 @@ class HostMcpRuntimeImpl implements HostMcpRuntime, RuntimeMcpControlService, Mc
     };
   }
 
-  async promptCommands(cwd?: string): Promise<CommandDefinition[]> {
-    const view = await this.scopeView(cwd);
+  async promptCommands(cwd?: string, sessionId?: SessionId): Promise<CommandDefinition[]> {
+    const view = await this.scopeView(cwd, sessionId);
     this.assertOpen();
     const prompts = scopedPrompts(view);
     const catalog = boundMcpPromptDefinitions(prompts);
@@ -480,6 +514,7 @@ class HostMcpRuntimeImpl implements HostMcpRuntime, RuntimeMcpControlService, Mc
         this.assertOpen();
         const binding = bindings.get(`${request.serverName}\0${request.promptName}`);
         if (!binding) throw new Error("MCP prompt is no longer available");
+        if (view.local?.manager === binding.manager) await this.assertLocalAuthority(view.local);
         const result = await binding.manager.getPrompt(request.serverName, request.promptName, request.arguments, undefined, binding.revision);
         return { messages: result.messages.map((message) => ({ role: message.role, content: mcpPromptContentText(message.content) })) };
       },
@@ -506,7 +541,7 @@ class HostMcpRuntimeImpl implements HostMcpRuntime, RuntimeMcpControlService, Mc
     this.persistentMutations.add(settlement.promise);
     let result: Promise<T>;
     try {
-      result = Promise.resolve(operation());
+      result = withFileLock(userMcpConfigPath(this.options.chiliHome) + ".coord.sqlite", operation);
     } catch (error) {
       result = Promise.reject(error);
     }
@@ -572,8 +607,71 @@ class HostMcpRuntimeImpl implements HostMcpRuntime, RuntimeMcpControlService, Mc
     this.userScope = next;
   }
 
+  async requestToolApproval(
+    broker: HumanApprovalBroker, request: HumanApprovalRequest,
+    target: { server: string; tool: string; identity: string }, signal: AbortSignal,
+  ): Promise<HumanApprovalOutcome> {
+    const current = async () => {
+      const view = await this.scopeView(request.cwd, request.actorSessionId);
+      const state = scopedState(view, target.server);
+      const session = await this.sessionAuthority(request.actorSessionId);
+      if (session.rootSessionId !== request.rootSessionId || !state?.server.enabled ||
+        mcpServerIdentity(state.server) !== target.identity || !state.tools.some((tool) => tool.name === target.tool)) {
+        throw new Error("MCP approval target changed; prepare the call again");
+      }
+      return state.server;
+    };
+    const server = await current();
+    const revision = await this.sessionAuthority(request.actorSessionId);
+    const prompt = resolveMcpApprovalRoute({ server, tool: target.tool, configSource: server.source,
+      identity: { prepared: target.identity, current: mcpServerIdentity(server) } }).route === "always_review";
+    const outcome = await broker.request({ ...request, options: mcpApprovalCard.options,
+      action: prompt ? request.action + "\n" + mcpApprovalCard.promptScopeNotice : request.action }, signal);
+    if (outcome.status !== "decided" || !outcome.decision.action.startsWith("allow_")) return outcome;
+    return this.enqueueMutation(async () => {
+      await current();
+      if (mcpDefinitionFingerprint(revision) !== mcpDefinitionFingerprint(await this.sessionAuthority(request.actorSessionId))) {
+        throw new Error("MCP session authority changed during approval");
+      }
+      signal.throwIfAborted();
+      if (outcome.decision.action === "allow_session") {
+        this.sessionApprovals.remember({ rootSessionId: request.rootSessionId, ...target });
+      } else if (outcome.decision.action === "allow_always") {
+        await this.trackPersistentMutation(() => upsertUserMcpServer(this.options.chiliHome,
+          { name: target.server, grant: { identity: target.identity, tool: target.tool, cwd: request.cwd }, signal }));
+        for (const scope of this.liveScopes) {
+          const live = scope.manager.getState(target.server)?.server;
+          if (live) {
+            live.userToolGrants = { ...live.userToolGrants, [target.tool]: target.identity };
+          }
+        }
+      }
+      return outcome;
+    });
+  }
+
+  async releaseSession(sessionId: SessionId, ending = true): Promise<void> {
+    if (ending) this.sessionApprovals.clear(sessionId);
+    const draining = [];
+    for (const [actor, entry] of this.localScopes) {
+      if (actor !== sessionId && entry.root !== sessionId) continue;
+      this.localScopes.delete(actor);
+      // A connecting scope is already live, even if its MCP handshake has not
+      // completed. Abort it now so a mode switch cannot wait on that handshake.
+      const live = [...this.liveScopes].find((scope) => scope.generation === entry.generation);
+      if (live) draining.push(this.disconnectScope(live));
+      else draining.push(entry.pending.then((scope) => this.disconnectScope(scope), () => {}));
+    }
+    await Promise.all(draining);
+  }
+
+  async invalidateSessionConnections(): Promise<void> {
+    await Promise.all([...this.localScopes.keys()].map((actor) => this.releaseSession(actor, false)));
+  }
+
   private async invalidateProjectScopes(): Promise<void> {
     this.assertOpen();
+    await this.invalidateSessionConnections();
     const scopes = [...this.projectScopes.values()];
     this.projectScopes.clear();
     await Promise.allSettled(scopes.map(async (pending) => {
@@ -584,13 +682,59 @@ class HostMcpRuntimeImpl implements HostMcpRuntime, RuntimeMcpControlService, Mc
     this.assertOpen();
   }
 
-  private async scopeView(cwd?: string): Promise<McpScopeView> {
+  private async scopeView(cwd?: string, actor?: SessionId): Promise<McpScopeView> {
     this.assertOpen();
     const user = this.requireUserScope();
-    if (cwd === undefined) return { user };
-    const project = await this.projectScope(cwd);
+    if (!cwd && !actor) return { user };
+    const project = await this.projectScope(cwd ?? this.options.cwd);
     this.assertOpen();
-    return { user, project };
+    const view = { user, project };
+    if (!actor) return view;
+    const servers = boundedScopedStateEntries(view, "server").map(({ state }) => state.server)
+      .filter((server) => server.type === "stdio");
+    if (!servers.some((server) => server.enabled)) return view;
+    const session = await this.sessionAuthority(actor);
+    this.assertOpen();
+    if (!project.active || !user.active) throw new Error("MCP configuration changed during session lookup");
+    const workspace = project.cwd!;
+    const scoped = servers.map((server) => ({ ...server, cwd: resolve(workspace, typeof server.raw.cwd === "string" ? server.raw.cwd : ".") }));
+    const key = mcpDefinitionFingerprint([session, workspace, scoped.map((s) => [mcpServerIdentity(s), s.raw])]);
+    const previous = this.localScopes.get(actor);
+    if (previous?.key === key) {
+      const local = await previous.pending;
+      if (!local.active || this.localScopes.get(actor) !== previous) throw new Error("MCP session authority changed");
+      return { ...view, local };
+    }
+    const config = { servers: Object.fromEntries(scoped.map((server) => [server.name, server])) };
+    const generation = Symbol();
+    const pending = Promise.resolve().then(async () => {
+      if (previous) {
+        const live = [...this.liveScopes].find((scope) => scope.generation === previous.generation);
+        if (live) await this.disconnectScope(live);
+        else await previous.pending.then((scope) => this.disconnectScope(scope), () => {});
+      }
+      if (this.localScopes.get(actor)?.generation !== generation) throw new Error("MCP session authority changed");
+      return this.createScope("local", { config, diagnostics: [], errors: [] }, workspace, session, actor, generation);
+    });
+    this.localScopes.set(actor, { key, root: session.rootSessionId, generation, pending });
+    try {
+      const local = await pending;
+      if (this.localScopes.get(actor)?.pending !== pending || !local.active) throw new Error("MCP session authority changed");
+      return { ...view, local };
+    } catch (error) {
+      if (this.localScopes.get(actor)?.pending === pending) this.localScopes.delete(actor);
+      throw error;
+    }
+  }
+
+  private async sessionAuthority(actor: SessionId): Promise<McpSessionAuthority> {
+    return this.options.resolveSession?.(actor) ?? { rootSessionId: actor, profile: "request-approval", revision: "0" };
+  }
+
+  private async assertLocalAuthority(scope: McpManagerScope): Promise<void> {
+    if (!scope.actor || !scope.session || !scope.active || this.lifecycle !== "open" ||
+      mcpDefinitionFingerprint(await this.sessionAuthority(scope.actor)) !== mcpDefinitionFingerprint(scope.session) ||
+      !scope.active || this.localScopes.get(scope.actor)?.generation !== scope.generation) throw new Error("MCP session authority changed; prepare the call again");
   }
 
   private async projectScope(cwd: string): Promise<McpManagerScope> {
@@ -633,11 +777,15 @@ class HostMcpRuntimeImpl implements HostMcpRuntime, RuntimeMcpControlService, Mc
     kind: McpManagerScope["kind"],
     loaded: LoadedMcpConfig,
     cwd?: string,
+    session?: McpSessionAuthority,
+    actor?: SessionId,
+    generation?: symbol,
   ): Promise<McpManagerScope> {
     this.assertOpen();
     const diagnostics = boundMcpDiagnostics(loaded.diagnostics);
     const scope: McpManagerScope = {
       kind,
+      ...(session && actor && generation ? { session, actor, generation } : {}),
       ...(cwd ? { cwd } : {}),
       manager: undefined as unknown as McpClientManager,
       diagnostics,
@@ -660,7 +808,7 @@ class HostMcpRuntimeImpl implements HostMcpRuntime, RuntimeMcpControlService, Mc
       return scope;
     }
     try {
-      await scope.manager.connect();
+      await this.connectScope(scope);
     } catch (error) {
       scope.active = false;
       const cleanup = await Promise.allSettled([this.disconnectScope(scope, true)]);
@@ -683,8 +831,14 @@ class HostMcpRuntimeImpl implements HostMcpRuntime, RuntimeMcpControlService, Mc
     return scope;
   }
 
+  private async connectScope(scope: McpManagerScope): Promise<void> {
+    await Promise.all(scope.manager.listStates()
+      .filter(({ server }) => server.type !== "stdio" || scope.kind === "local")
+      .map(({ server }) => scope.manager.connect(server.name)));
+  }
+
   private connectManagerInBackground(scope: McpManagerScope): void {
-    void scope.manager.connect()
+    void this.connectScope(scope)
       .catch((error: unknown) => {
         if (!scope.active || this.lifecycle !== "open") return;
         scope.loadErrors = appendMcpLoadError(scope.loadErrors, { message: persistedDiagnosticMessage(error) });
@@ -698,15 +852,74 @@ class HostMcpRuntimeImpl implements HostMcpRuntime, RuntimeMcpControlService, Mc
       });
   }
 
+  private async localClient(scope: McpManagerScope, server: Extract<McpServerConfig, { type: "stdio" }>, signal: AbortSignal): Promise<McpClient> {
+    const expectedIdentity = mcpServerIdentity(server);
+    const authorize = async () => {
+      await this.assertLocalAuthority(scope);
+      if (mcpServerIdentity(server) !== expectedIdentity ||
+        server.source === "project" && server.trustedProjectIdentity !== expectedIdentity) {
+        throw new Error("MCP stdio target changed; confirm the new server identity");
+      }
+    };
+    await authorize();
+    const session = scope.session!;
+    const launch = await prepareMcpStdioLaunch(server, session, scope.cwd!, signal, this.options.sandbox);
+    let revoke: (() => Promise<void>) | undefined;
+    try {
+      signal.throwIfAborted();
+      await authorize();
+      this.stdioGuardian ??= McpStdioGuardianOwner.create(this.options.guardianLifecycle).catch((error) => {
+        this.stdioGuardian = undefined;
+        throw error;
+      });
+      const owner = await this.stdioGuardian;
+      signal.throwIfAborted();
+      let denied = false;
+      const wrapped = owner.wrap({ command: launch.executable, args: [...launch.args], env: launch.env, cwd: launch.cwd },
+        detectMissingMcpNetworkPermission(server, session) ? () => { denied = true; } : undefined,
+        authorize);
+      revoke = wrapped.revoke;
+      const params = wrapped.parameters;
+      const managed = { ...server, raw: {}, command: params.command, args: params.args!, env: params.env!, cwd: params.cwd! };
+      const client = this.options.createClient?.(managed) ?? createSdkMcpClient(managed, {
+        enableElicitation: Boolean(this.options.userInputQueue && this.options.events),
+      });
+      const initialize = client.initialize.bind(client);
+      client.initialize = async (options) => {
+        await authorize();
+        try { return await initialize(options); } catch (error) {
+          const hint = mcpNetworkPermissionHint(server, denied ? "ENETUNREACH" : String(error), session);
+          if (hint) {
+            scope.diagnostics = appendMcpDiagnostic(scope.diagnostics, hint);
+            this.publishDiagnostic(hint);
+          }
+          throw error;
+        }
+      };
+      const close = client.close.bind(client);
+      let closing: Promise<void> | undefined;
+      client.close = () => closing ??= (async () => {
+        try { await close(); } finally {
+          await wrapped.revoke();
+          await launch.cleanup();
+        }
+      })();
+      return client;
+    } catch (error) {
+      await revoke?.();
+      await launch.cleanup();
+      throw error;
+    }
+  }
+
   private createManager(scope: McpManagerScope, config: McpConfig): McpClientManager {
     return new McpClientManager({
       config,
-      createClient: (server) => {
+      createClient: (server, signal) => {
+        if (server.type === "stdio") return this.localClient(scope, server, signal);
         if (this.options.createClient) return this.options.createClient(server);
-        if (server.type === "stdio" && !this.stdioGuardian) throw new Error("Managed MCP stdio is unavailable on this host");
         const authProvider = this.oauth.provider(server);
         return createSdkMcpClient(server, {
-          ...(this.stdioGuardian ? { stdioGuardian: this.stdioGuardian } : {}),
           ...(authProvider ? { authProvider: authProvider.transportAuth() } : {}),
           enableElicitation: Boolean(this.options.userInputQueue && this.options.events),
         });
@@ -765,9 +978,13 @@ class HostMcpRuntimeImpl implements HostMcpRuntime, RuntimeMcpControlService, Mc
     this.assertOpen();
     for (const registry of this.options.registries) {
       registry.replaceContextualSource(MCP_TOOL_SOURCE, async (context) => {
-        const view = await this.scopeView(context.cwd);
+        const view = await this.scopeView(context.cwd, context.sessionId);
         this.assertOpen();
-        return scopedToolDefinitions(view, () => this.assertOpen(), (server, request, context) => this.elicit(server, request, context));
+        return scopedToolDefinitions(view, () => this.assertOpen(), (server, request, context) => this.elicit(server, request, context),
+          async (actor) => {
+            if (actor !== context.sessionId || !view.local) throw new Error("MCP connection belongs to a different actor");
+            await this.assertLocalAuthority(view.local);
+          });
       });
     }
   }
@@ -941,7 +1158,7 @@ function createCompositePromptCommandControl(
       mcp.assertOpen();
       const [baseCatalog, dynamicCommands] = await Promise.all([
         base.list(input),
-        mcp.promptCommands(input?.cwd),
+        mcp.promptCommands(input?.cwd, input?.sessionId),
       ]);
       mcp.assertOpen();
       return mergeRuntimeCommandCatalogs(baseCatalog, mcpCommandCatalog(dynamicCommands));
@@ -950,7 +1167,7 @@ function createCompositePromptCommandControl(
       mcp.assertOpen();
       const [baseCatalog, dynamicCommands] = await Promise.all([
         base.reload(input),
-        mcp.promptCommands(input?.cwd),
+        mcp.promptCommands(input?.cwd, input?.sessionId),
       ]);
       mcp.assertOpen();
       return mergeRuntimeCommandCatalogs(baseCatalog, mcpCommandCatalog(dynamicCommands));
@@ -964,7 +1181,7 @@ function createCompositePromptCommandControl(
         return base.run(input);
       }
 
-      const dynamicCommands = await mcp.promptCommands(input.cwd);
+      const dynamicCommands = await mcp.promptCommands(input.cwd, input.sessionId);
       mcp.assertOpen();
       const dynamicCatalog = mcpCommandCatalog(dynamicCommands);
       const mergedCatalog = mergeRuntimeCommandCatalogs(baseCatalog, dynamicCatalog);
@@ -1025,11 +1242,11 @@ async function loadUserMcpConfig(chiliHome: string): Promise<LoadedMcpConfig> {
 
 async function loadProjectMcpConfig(cwd: string, chiliHome: string): Promise<LoadedMcpConfig> {
   const errors: RuntimeMcpReloadError[] = [];
+  const sourcePath = await findProjectMcpConfigPath(cwd, chiliHome);
   const [userRaw, projectRaw] = await Promise.all([
     readJsonIfExists(userMcpConfigPath(chiliHome), []),
-    readJsonIfExists(await findProjectMcpConfigPath(cwd, chiliHome), errors),
+    readJsonIfExists(sourcePath, errors),
   ]);
-  const userConfig = parseMcpConfig(userRaw).config;
   const parsed = parseMcpConfig(userRaw, projectRaw);
   const diagnostics = parsed.diagnostics.filter((diagnostic) => diagnostic.source === "project");
   const config: McpConfig = {
@@ -1037,8 +1254,12 @@ async function loadProjectMcpConfig(cwd: string, chiliHome: string): Promise<Loa
       Object.entries(parsed.config.servers).filter(([, server]) => server.source === "project"),
     ),
   };
+  for (const server of Object.values(config.servers)) {
+    if (sourcePath) server.sourcePath = sourcePath;
+    if (server.type === "stdio") server.cwd = resolve(cwd, server.cwd ?? ".");
+  }
   return {
-    config: enforceProjectMcpTrustPolicy(config, diagnostics, explicitlyTrustedUserServers(userConfig)),
+    config: enforceProjectMcpTrustPolicy(config, diagnostics, explicitlyTrustedUserServers(userRaw)),
     diagnostics,
     errors,
   };
@@ -1049,32 +1270,36 @@ function enforceProjectMcpTrustPolicy(
   diagnostics: McpDiagnostic[],
   trustedUserServers: ReadonlySet<string>,
 ): McpConfig {
-  const servers: Record<string, McpServerConfig> = {};
+  const servers: Record<string, McpServerConfig> = Object.create(null);
   for (const [name, server] of Object.entries(config.servers)) {
+    const identity = mcpServerIdentity(server);
+    const trustedByUser = trustedUserServers.has(identity);
     if (server.enabled && projectStdioServerRequiresApproval({
       scope: server.source,
       transport: server.type,
-      trustedByUser: trustedUserServers.has(mcpServerIdentity(server)),
+      trustedByUser,
     })) {
       diagnostics.push({
         severity: "warning",
         code: "project_stdio_requires_user_approval",
-        message: `Project MCP server "${server.name}" uses stdio and will not be started until it is trusted from user configuration.`,
+        message: `Project MCP server "${server.name}" requires user confirmation of its command and permissions. Declared permissions: ${JSON.stringify(server.permissions ?? { network: [], write: [] })}. Set trusted_project_identity in user configuration to ${identity}.`,
         path: `servers.${server.name}`,
         source: server.source,
       });
       servers[name] = { ...server, enabled: false };
       continue;
     }
-    servers[name] = server;
+    servers[name] = trustedByUser ? { ...server, trustedProjectIdentity: identity } : server;
   }
   return { servers };
 }
 
-function explicitlyTrustedUserServers(config: McpConfig): ReadonlySet<string> {
-  return new Set(Object.values(config.servers)
-    .filter((server) => server.source === "user" && server.trust === true)
-    .map((server) => mcpServerIdentity(server)));
+function explicitlyTrustedUserServers(raw: unknown): ReadonlySet<string> {
+  if (!isRecord(raw)) return new Set();
+  const servers = raw.mcpServers ?? raw.servers ?? raw;
+  if (!isRecord(servers)) return new Set();
+  return new Set(Object.values(servers).flatMap((entry) =>
+    isRecord(entry) && typeof entry.trusted_project_identity === "string" ? [entry.trusted_project_identity] : []));
 }
 
 async function readJsonIfExists(path: string | undefined, errors: RuntimeMcpReloadError[]): Promise<unknown> {
@@ -1088,11 +1313,30 @@ async function readJsonIfExists(path: string | undefined, errors: RuntimeMcpRelo
   }
 }
 
-async function upsertUserMcpServer(chiliHome: string, input: RuntimeMcpAddServerRequest): Promise<void> {
+async function upsertUserMcpServer(chiliHome: string, input: RuntimeMcpAddServerRequest |
+  { name: string; grant: { tool: string; identity: string; cwd: string }; signal: AbortSignal }): Promise<void> {
   const path = userMcpConfigPath(chiliHome);
   const root = await readMutableMcpConfig(path);
   const mcpServers = mutableServerContainer(root);
-  mcpServers[input.name] = rawServerFromAddInput(input);
+  if ("grant" in input) {
+    const cwd = await canonicalMcpWorkspace(input.grant.cwd);
+    const projectPath = await findProjectMcpConfigPath(cwd, chiliHome);
+    const project = projectPath ? JSON.parse(await readFile(projectPath, "utf8")) : undefined;
+    const server = parseMcpConfig(root, project).config.servers[input.name];
+    if (server?.source === "project" && projectPath) server.sourcePath = projectPath;
+    if (server?.type === "stdio") server.cwd = resolve(cwd, server.cwd ?? ".");
+    if (!server || mcpServerIdentity(server) !== input.grant.identity) throw new Error("MCP target changed on disk during approval");
+    const previous = Object.hasOwn(mcpServers, input.name) ? mcpServers[input.name]! : {};
+    const tools = isRecord(previous.tools) ? previous.tools : {};
+    const policy = tools[input.grant.tool];
+    Object.defineProperty(mcpServers, input.name, { enumerable: true, configurable: true, writable: true, value: {
+      ...previous, tools: { ...tools, [input.grant.tool]: { ...(isRecord(policy) ? policy : {}),
+        approval_mode: "approve", approval_identity: input.grant.identity } },
+    } });
+    input.signal.throwIfAborted();
+  } else {
+    Object.defineProperty(mcpServers, input.name, { enumerable: true, configurable: true, writable: true, value: rawServerFromAddInput(input) });
+  }
   await writeJsonAtomic(path, root);
 }
 
@@ -1118,9 +1362,9 @@ async function readMutableMcpConfig(path: string): Promise<Record<string, unknow
 }
 
 function mutableServerContainer(root: Record<string, unknown>): Record<string, Record<string, unknown>> {
-  if (root.mcpServers === undefined) root.mcpServers = {};
-  if (!isRecord(root.mcpServers)) throw new Error("mcpServers must be an object.");
-  return root.mcpServers as Record<string, Record<string, unknown>>;
+  const servers = "mcpServers" in root ? root.mcpServers : "servers" in root ? root.servers : root;
+  if (!isRecord(servers)) throw new Error("MCP servers must be an object.");
+  return servers as Record<string, Record<string, unknown>>;
 }
 
 function rawServerFromAddInput(input: RuntimeMcpAddServerRequest): Record<string, unknown> {
@@ -1152,9 +1396,9 @@ function rawServerFromAddInput(input: RuntimeMcpAddServerRequest): Record<string
 
 async function writeJsonAtomic(path: string, value: unknown): Promise<void> {
   await mkdir(dirname(path), { recursive: true, mode: 0o700 });
-  const tmp = `${path}.${process.pid}.tmp`;
+  const tmp = `${path}.${process.pid}.${randomUUID()}.tmp`;
   try {
-    await writeFile(tmp, `${JSON.stringify(value, null, 2)}\n`, { encoding: "utf8", mode: 0o600 });
+    await writeFile(tmp, `${JSON.stringify(value, null, 2)}\n`, { encoding: "utf8", mode: 0o600, flag: "wx" });
     await rename(tmp, path);
   } catch (error) {
     await rm(tmp, { force: true }).catch(() => undefined);
@@ -1901,6 +2145,7 @@ function scopedToolDefinitions(
   view: McpScopeView,
   assertOpen: () => void,
   elicitation: McpToolElicitationHandler,
+  assertLocal: (actor: SessionId) => Promise<void>,
 ): ReturnType<typeof createMcpChiliTools> {
   const definitions: ReturnType<typeof createMcpChiliTools> = [];
   let descriptorBytes = 2;
@@ -1920,7 +2165,7 @@ function scopedToolDefinitions(
         assertOpen();
         return manager.callTool(serverName, toolName, input, signal, revision, interaction);
       },
-    }, elicitation));
+    }, elicitation, state.server.type === "stdio" ? assertLocal : undefined));
     descriptorBytes += toolsBytes;
   }
   if (jsonUtf8Bytes(definitions) > MCP_DESCRIPTOR_LIMITS.catalogJsonBytes) {
@@ -1945,10 +2190,11 @@ function boundedToolsForExecution(serverName: string, tools: readonly McpTool[])
 }
 
 function scopedState(view: McpScopeView, serverName: string): McpServerState | undefined {
-  return view.project?.manager.getState(serverName) ?? view.user.manager.getState(serverName);
+  return view.local?.manager.getState(serverName) ?? view.project?.manager.getState(serverName) ?? view.user.manager.getState(serverName);
 }
 
 function scopedManagerForServer(view: McpScopeView, serverName: string): McpClientManager | undefined {
+  if (view.local?.manager.getState(serverName)) return view.local.manager;
   if (view.project?.manager.getState(serverName)) return view.project.manager;
   if (view.user.manager.getState(serverName)) return view.user.manager;
   return undefined;
@@ -2003,12 +2249,15 @@ function boundedScopedStateEntries(
     for (const state of projectStates) entries.push({ state, manager: view.project.manager });
   }
   if (entries.length > MCP_DESCRIPTOR_LIMITS.catalogItems) throw descriptorLimitError(kind, "server count");
-  return entries;
+  return entries.map((entry) => {
+    const local = view.local?.manager.getState(entry.state.server.name);
+    return local ? { state: local, manager: view.local!.manager } : entry;
+  });
 }
 
 function scopedLoadErrors(view: McpScopeView): RuntimeMcpReloadError[] {
   const userErrors = view.user.loadErrors;
-  const projectErrors = view.project?.loadErrors ?? [];
+  const projectErrors = [...view.project?.loadErrors ?? [], ...view.local?.loadErrors ?? []];
   if (userErrors.length + projectErrors.length > MCP_DESCRIPTOR_LIMITS.catalogItems) {
     throw descriptorLimitError("diagnostic", "count");
   }

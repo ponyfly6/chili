@@ -7,3 +7,5 @@ export * from "./tool-adapter.js";
 export * from "./identity.js";
 export * from "./stdio-guardian.js";
 export * from "./oauth.js";
+export * from "./approval.js";
+export * from "./stdio-launch.js";

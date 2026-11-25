@@ -29,7 +29,7 @@ export interface McpClientManagerOptions {
   onResourcesChanged?: (event: McpResourcesChangedEvent) => void;
 }
 
-export type McpClientFactory = (server: McpServerConfig) => McpClient;
+export type McpClientFactory = (server: McpServerConfig, signal: AbortSignal) => McpClient | Promise<McpClient>;
 
 export interface McpManagedTool {
   server: McpServerConfig;
@@ -77,6 +77,7 @@ export class McpClientManager {
   private generation = 0;
   private readonly connections = new Map<McpServerState, Promise<void>>();
   private readonly connectionAborts = new Map<McpServerState, AbortController>();
+  private readonly connectedIdentities = new WeakMap<McpServerState, string>();
   private readonly revisions = new Map<McpServerState, number>();
   private readonly refreshes = new Map<McpServerState, { tools: number; prompts: number; resources: number }>();
   private readonly states = new Map<string, McpServerState>();
@@ -247,14 +248,21 @@ export class McpClientManager {
     this.revisions.set(state, ++this.generation);
     const controller = new AbortController();
     this.connectionAborts.set(state, controller);
+    const identity = mcpServerIdentity(state.server);
     delete state.error;
     let client: McpClient | undefined;
     try {
-      client = this.options.createClient(state.server);
-      state.client = client;
-      const connectingClient = client;
-      await withTimeout((signal) => connectingClient.initialize({ signal }), state.server.startupTimeoutMs, controller.signal);
-      if (state.client !== client) return;
+      await withTimeout(async (signal) => {
+        const created = await this.options.createClient(state.server, signal);
+        if (signal.aborted) {
+          await created.close();
+          return;
+        }
+        client = created;
+        state.client = client;
+        await client.initialize({ signal });
+      }, state.server.startupTimeoutMs, controller.signal);
+      if (!client || state.client !== client) return;
       this.subscribe(state);
       await withTimeout((signal) => Promise.all([
         this.refreshStateTools(state, signal),
@@ -262,9 +270,11 @@ export class McpClientManager {
         this.refreshStateResources(state, signal),
       ]), state.server.startupTimeoutMs, controller.signal);
       if (state.client !== client) return;
+      if (identity !== mcpServerIdentity(state.server)) throw new Error("MCP server identity changed during connection");
+      this.connectedIdentities.set(state, identity);
       state.status = "connected";
     } catch (error) {
-      if (client && state.client !== client) return;
+      if (controller.signal.aborted || client && state.client !== client) return;
       state.status = "failed";
       state.error = toError(error);
       await this.closeFailedStateClient(state);
@@ -428,6 +438,9 @@ export class McpClientManager {
     const state = this.requireState(serverName);
     if (!state.client || state.status !== "connected") {
       throw new Error(`MCP server is not connected: ${serverName}`);
+    }
+    if (this.connectedIdentities.get(state) !== mcpServerIdentity(state.server)) {
+      throw new Error("MCP server identity changed; reconnect before use");
     }
     return state as Required<Pick<McpServerState, "client">> & McpServerState;
   }

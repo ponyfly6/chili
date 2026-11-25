@@ -53,8 +53,8 @@ export function createMcpStatusTool(control: Pick<RuntimeMcpControlService, "lis
     isConcurrencySafe: true,
     inputSchema: { type: "object", properties: {}, additionalProperties: false },
     resources: () => false,
-    async execute(_input, { cwd }) {
-      const { servers } = await control.list({ cwd });
+    async execute(_input, { cwd, sessionId }) {
+      const { servers } = await control.list({ cwd, sessionId });
       const inventory = servers.map(({ name, status, enabled, transport, toolCount }) => ({
         name,
         status,

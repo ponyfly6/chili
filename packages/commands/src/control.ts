@@ -9,6 +9,7 @@ import type {
   RuntimeCommandCatalog,
   RuntimeCommandDiagnostic,
   RuntimeCommandInvocation,
+  SessionId,
   RuntimeCommandNode,
 } from "@chili/protocol";
 
@@ -19,6 +20,7 @@ export interface PromptCommandControl {
 }
 
 export interface PromptCommandCatalogInput {
+  sessionId?: SessionId;
   cwd?: string;
 }
 

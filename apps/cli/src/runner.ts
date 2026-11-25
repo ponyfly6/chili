@@ -44,6 +44,7 @@ export async function runSessionCommand(options: RunSessionCommandOptions): Prom
   if (!session) throw new Error(`Session not found: ${options.sessionId}`);
   const prepared = await preparePromptCommandSubmission(options.harness.commands, {
     commandId: options.commandId,
+    sessionId: options.sessionId,
     ...(options.args !== undefined ? { args: options.args } : {}),
     cwd: session.cwd,
   });

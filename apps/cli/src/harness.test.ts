@@ -677,7 +677,9 @@ test("CLI harness keeps failed MCP status out of root and child prompt fragments
       yes: true,
       mcpConnectMode: "eager",
     });
-    expect((await harness.mcp.status?.())?.servers[0]).toMatchObject({
+    expect((await harness.mcp.status?.())?.servers[0]?.status).toBe("stopped");
+    const { sessionId } = await harness.service.createSession({ cwd: repo });
+    expect((await harness.mcp.status?.({ sessionId, cwd: repo }))?.servers[0]).toMatchObject({
       name: "broken",
       status: "error",
     });
@@ -699,7 +701,7 @@ test("CLI harness keeps failed MCP status out of root and child prompt fragments
     expect(rootProvider).toBeDefined();
     expect(childProvider).toBeDefined();
     const input = {
-      sessionId: "session_mcp_prompt" as SessionId,
+      sessionId,
       cwd: repo,
     };
     const [rootFragments, childFragments] = await Promise.all([

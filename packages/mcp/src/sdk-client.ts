@@ -330,7 +330,7 @@ export function createSdkMcpTransport(server: McpServerConfig, options: SdkMcpTr
     if (guarded) {
       const close = transport.close.bind(transport);
       transport.close = async () => {
-        try { await close(); } finally { guarded.revoke(); }
+        try { await close(); } finally { await guarded.revoke(); }
       };
     }
     return transport as unknown as Transport;
