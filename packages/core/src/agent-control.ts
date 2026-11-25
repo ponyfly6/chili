@@ -391,6 +391,19 @@ function nonempty(value: string, name: string): void {
   if (typeof value !== "string" || !value.trim() || value.includes("\0")) throw new TypeError(`${name} must be non-empty text`);
 }
 function digest(value: string): string { return createHash("sha256").update(value).digest("hex").slice(0, 32); }
+
+/**
+ * The durable child input a delegating `agent_spawn` / `agent_send` call
+ * creates. The Host uses it to let the child inherit the caller's root turn.
+ */
+export function delegatedAgentInput(kind: "spawn" | "send", callerSessionId: SessionId, callId: string, targetSessionId?: SessionId): { sessionId: SessionId; submissionId: string } {
+  if (kind === "spawn") {
+    const suffix = digest(`${callerSessionId}\0${callId}`);
+    return { sessionId: `agent_${suffix}` as SessionId, submissionId: `spawn_${suffix}` };
+  }
+  if (!targetSessionId) throw new TypeError("agent_send needs its target session");
+  return { sessionId: targetSessionId, submissionId: `send_${digest(`${callerSessionId}\0${callId}\0${targetSessionId}`)}` };
+}
 function attributedMessage(sender: SessionRow, text: string): { text: string; displayText: string } {
   const identity = { agentId: sender.id, name: sender.agent?.name ?? "root", path: sender.agent?.path ?? "/root" };
   return {

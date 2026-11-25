@@ -103,6 +103,7 @@ export function createModuleExecutionGate(options: {
         }
       }
       if (permit.decision === "deny") return { ...permit };
+      if (request.plan) coordinator.recordDelegation(request.plan);
 
       const executionPermit = request.plan ? coordinator.issuePermit({
         plan: request.plan,

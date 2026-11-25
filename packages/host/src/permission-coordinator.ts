@@ -21,6 +21,7 @@ import {
   type ToolReviewRequest,
 } from "@chili/tools";
 import { APPROVAL_LIMITS, type RuntimePermissionProfileId } from "@chili/protocol";
+import { delegatedAgentInput, hostOwnedPorts as registeredHostOwnedPorts } from "@chili/core";
 
 /** Codex guardian thresholds (`circuit_breaker.rs:3-7`). */
 export const AUTO_REVIEW_MAX_CONSECUTIVE_DENIALS = 3;
@@ -28,6 +29,9 @@ export const AUTO_REVIEW_MAX_RECENT_DENIALS = 10;
 export const AUTO_REVIEW_DENIAL_WINDOW = 50;
 
 const LOOPBACK_GRANT_TTL_MS = 6 * 60 * 60_000;
+const MAX_DELEGATED_TURNS = 4_096;
+/** Recent root turns kept per root session; interleaved decisions of older turns still count correctly. */
+const TURNS_PER_ROOT = 16;
 const HUMAN_OPTIONS: readonly HumanApprovalAction[] = Object.freeze(["allow_once", "allow_session", "deny", "deny_with_feedback"]);
 
 /** The MCP runtime's approval surface (design §7.1, `packages/mcp/README.md`). */
@@ -79,6 +83,7 @@ export class PermissionCoordinator {
   private readonly turns = new RootTurnGuards();
   private readonly memory = new Map<SessionId, Map<string, RememberedAction>>();
   private readonly pendingInterruptions = new Map<string, Error>();
+  private readonly delegatedTurns = new Map<string, TurnId>();
   private readonly loopbackGrants = new Map<number, number>();
   private readonly hardDeny: HardDenyContext;
 
@@ -112,7 +117,8 @@ export class PermissionCoordinator {
 
   async assess(request: ToolReviewRequest, profile: RuntimePermissionProfileId): Promise<ExecutionAssessment> {
     const capabilities = profile === "full-access" || request.toolName !== "bash" ? undefined : await this.options.capabilities?.();
-    const hostOwnedPorts = new Set(this.options.hostOwnedPorts?.() ?? []);
+    // Every in-process Chili listener registers itself; embedders add external ones (remote control, egress).
+    const hostOwnedPorts = new Set([...registeredHostOwnedPorts(), ...(this.options.hostOwnedPorts?.() ?? [])]);
     let assessment = assessExecution(request, { profile, hardDeny: this.hardDeny, hostOwnedPorts, ...(capabilities ? { capabilities } : {}) });
     if (assessment.kind === "escalation" && request.plan?.action.shell && capabilities) {
       // Before any card: the backend must accept these exact write roots (for example its hard-link scan limit).
@@ -129,6 +135,27 @@ export class PermissionCoordinator {
       rootSessionId: request.plan.identity.rootSessionId, identity: assessment.mcp.identity, tool: assessment.mcp.tool,
     })) return { kind: "sandboxed", reason: "The user allowed this MCP tool for this session." };
     return assessment;
+  }
+
+  /**
+   * Remember the root turn of an admitted `agent_spawn` / `agent_send`, keyed by
+   * the child input it creates, so the child inherits it explicitly (design §6.3).
+   */
+  recordDelegation(plan: ExecutionPlan): void {
+    const { toolName, input } = plan.action;
+    const { actorSessionId, callId, rootTurnId } = plan.identity;
+    let child: { sessionId: SessionId; submissionId: string } | undefined;
+    if (toolName === "agent_spawn") child = delegatedAgentInput("spawn", actorSessionId, callId);
+    else if (toolName === "agent_send" && input && typeof input === "object" && typeof (input as { agentId?: unknown }).agentId === "string") {
+      child = delegatedAgentInput("send", actorSessionId, callId, (input as { agentId: string }).agentId as SessionId);
+    }
+    if (!child) return;
+    this.delegatedTurns.set(`${child.sessionId}\0${child.submissionId}`, rootTurnId);
+    if (this.delegatedTurns.size > MAX_DELEGATED_TURNS) this.delegatedTurns.delete(this.delegatedTurns.keys().next().value!);
+  }
+
+  inheritedRootTurn(sessionId: SessionId, submissionId: string): TurnId | undefined {
+    return this.delegatedTurns.get(`${sessionId}\0${submissionId}`);
   }
 
   /** Registers the prompt guard under its root turn; returns the interruption if that turn already ended. */
@@ -277,13 +304,16 @@ export class PermissionCoordinator {
 
 /** Per `(rootSessionId, rootTurnId)` count of the review model's explicit decisions (design §6.3). */
 export class ReviewDenialBreaker {
-  private readonly turns = new Map<SessionId, { turnId: TurnId; consecutive: number; recent: boolean[]; triggered: boolean; seen: Set<string> }>();
+  private readonly turns = new Map<string, { consecutive: number; recent: boolean[]; triggered: boolean; seen: Set<string> }>();
 
+  /** Atomic per `(rootSessionId, rootTurnId)`; a decision id is counted once. */
   record(rootSessionId: SessionId, rootTurnId: TurnId, decisionId: string, denied: boolean): { trip: boolean; consecutive: number; recentDenials: number } {
-    let state = this.turns.get(rootSessionId);
-    if (!state || state.turnId !== rootTurnId) {
-      state = { turnId: rootTurnId, consecutive: 0, recent: [], triggered: false, seen: new Set() };
-      this.turns.set(rootSessionId, state);
+    const key = turnKey(rootSessionId, rootTurnId);
+    let state = this.turns.get(key);
+    if (!state) {
+      state = { consecutive: 0, recent: [], triggered: false, seen: new Set() };
+      this.turns.set(key, state);
+      pruneTurns(this.turns, rootSessionId);
     }
     if (state.seen.has(decisionId)) return { trip: false, consecutive: state.consecutive, recentDenials: state.recent.filter(Boolean).length };
     state.seen.add(decisionId);
@@ -299,28 +329,38 @@ export class ReviewDenialBreaker {
 }
 
 class RootTurnGuards {
-  private readonly roots = new Map<SessionId, { turnId: TurnId; guards: Set<ToolReviewFailureGuard>; interrupted?: Error }>();
+  private readonly turns = new Map<string, { guards: Set<ToolReviewFailureGuard>; interrupted?: Error }>();
 
   track(rootSessionId: SessionId, rootTurnId: TurnId, guard: ToolReviewFailureGuard): Error | undefined {
-    let state = this.roots.get(rootSessionId);
-    if (!state || state.turnId !== rootTurnId) {
-      state = { turnId: rootTurnId, guards: new Set() };
-      this.roots.set(rootSessionId, state);
-    }
+    const state = this.state(rootSessionId, rootTurnId);
     state.guards.add(guard);
     if (state.interrupted) guard.interrupt(state.interrupted);
     return state.interrupted;
   }
 
   interrupt(rootSessionId: SessionId, rootTurnId: TurnId, error: Error): void {
-    let state = this.roots.get(rootSessionId);
-    if (!state || state.turnId !== rootTurnId) {
-      state = { turnId: rootTurnId, guards: new Set() };
-      this.roots.set(rootSessionId, state);
-    }
+    const state = this.state(rootSessionId, rootTurnId);
     state.interrupted ??= error;
     for (const guard of state.guards) guard.interrupt(state.interrupted);
   }
+
+  private state(rootSessionId: SessionId, rootTurnId: TurnId) {
+    const key = turnKey(rootSessionId, rootTurnId);
+    let state = this.turns.get(key);
+    if (!state) {
+      state = { guards: new Set() };
+      this.turns.set(key, state);
+      pruneTurns(this.turns, rootSessionId);
+    }
+    return state;
+  }
+}
+
+/** Keep only the most recent turns of one root (insertion order is creation order). */
+function pruneTurns(turns: Map<string, unknown>, rootSessionId: SessionId): void {
+  const prefix = `${rootSessionId}\0`;
+  const keys = [...turns.keys()].filter((key) => key.startsWith(prefix));
+  for (const key of keys.slice(0, Math.max(0, keys.length - TURNS_PER_ROOT))) turns.delete(key);
 }
 
 /** The home directory as the Host determines it; a call's HOME override is never trusted. */

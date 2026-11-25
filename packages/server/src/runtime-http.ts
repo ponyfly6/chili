@@ -31,7 +31,7 @@ import {
 import { createHash, timingSafeEqual } from "node:crypto";
 import { realpath } from "node:fs/promises";
 import { basename, dirname, resolve } from "node:path";
-import { RuntimeSessionNotFoundError } from "@chili/core";
+import { RuntimeSessionNotFoundError, reserveHostOwnedPort } from "@chili/core";
 import type { ForkSessionInput, ChiliEvent, EventEnvelope, DelegationPolicy, RuntimeInterruptResult, RuntimeDelegationConfig, RuntimeModelConfig, RuntimeModelDescriptor, RuntimeMcpAddServerRequest, RuntimeMcpControlService, RuntimeMcpScopeInput, RuntimeMcpAuthRequest, RuntimeMcpListResponse, RuntimeMcpServerDescriptor, RuntimeMcpStatusResponse, RuntimeMcpTransport, MessageImageContent, RuntimePermissionConfig, RuntimePermissionProfileId, RuntimePermissionUpdateOptions, RuntimePromptAccepted, RuntimePromptResult, RuntimeSessionRef, RuntimeTurnResult, RuntimeSkillMention, ModelSelection, ReasoningLevel, ServiceTier, SessionId, PendingUserInputRequest, UserInputAnswers, UserInputId } from "@chili/protocol";
 import type { AgentControlService, RuntimeBackgroundErrorHandler, SubmitPromptInput, SubmitPromptResult } from "@chili/core";
 import { SessionInputConflictError } from "@chili/store";
@@ -839,7 +839,7 @@ export function startRuntimeHttpServer(options: StartRuntimeHttpServerOptions): 
   assertRuntimeHttpServerAuthentication(options.hostname, options.authToken, options.tls);
   const handler = createRuntimeHttpHandler(options);
   const protectLoopbackHost = isLoopbackBindHostname(options.hostname ?? "127.0.0.1");
-  return startNodeHttpTransport({
+  const transport = startNodeHttpTransport({
     hostname: options.hostname ?? "127.0.0.1",
     port: options.port ?? 0,
     idleTimeout: options.idleTimeout ?? 255,
@@ -856,6 +856,14 @@ export function startRuntimeHttpServer(options: StartRuntimeHttpServerOptions): 
       return handler(request);
     },
   });
+  // Sandboxed commands must never be granted a loopback connection to this control server.
+  const release = reserveHostOwnedPort(Number(new URL(transport.url).port));
+  return {
+    get url() { return transport.url; },
+    async close() {
+      try { await transport.close(); } finally { release(); }
+    },
+  };
 }
 
 /**

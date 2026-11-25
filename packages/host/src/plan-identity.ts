@@ -1,15 +1,26 @@
-import type { RuntimeEvent, SessionId, TurnId } from "@chili/protocol";
+import type { EventEnvelope, RuntimeEvent, SessionId, TurnId } from "@chili/protocol";
 import type { EventStore, SessionInputStore } from "@chili/store";
 import type { ExecutionPlanIdentityFacts } from "@chili/tools";
 
-const HUMAN_MESSAGE_SCAN = 64;
+const PAGE = 256;
+const MAX_PAGES = 400;
+
+export interface PlanIdentityResolverOptions {
+  /**
+   * The root turn a delegating call ran in, keyed by the child input submission
+   * it created (`PermissionCoordinator.inheritedRootTurn`). This is how a
+   * sub-agent explicitly inherits its parent's `rootTurnId`.
+   */
+  inheritedRootTurn?: (sessionId: SessionId, submissionId: string) => TurnId | undefined;
+}
 
 /**
  * Host-resolved plan identity (design §2 `identity`): the root session, the
- * root session's current human input (`rootTurnId`) shared by nested calls
- * and sub-agents, and the delegation chain from the root to the actor.
+ * root's current human turn shared by nested calls and sub-agents, and the
+ * delegation chain from the root to the actor. Turns come from durable state
+ * (the claimed input, persisted messages), never from a sliding window.
  */
-export function createPlanIdentityResolver(store: EventStore & Partial<SessionInputStore>) {
+export function createPlanIdentityResolver(store: EventStore & Partial<SessionInputStore>, options: PlanIdentityResolverOptions = {}) {
   return async (input: { sessionId: SessionId; turnId: TurnId }): Promise<ExecutionPlanIdentityFacts> => {
     const sessions = new Map((await store.sessions()).map((session) => [session.id, session]));
     const chain: SessionId[] = [];
@@ -21,8 +32,9 @@ export function createPlanIdentityResolver(store: EventStore & Partial<SessionIn
     }
     const rootSessionId = chain[0] ?? input.sessionId;
     const actor = sessions.get(input.sessionId)?.agent;
-    const rootTurnId = await latestHumanTurn(store, rootSessionId)
-      ?? (rootSessionId === input.sessionId ? input.turnId : `turn_unattributed_${rootSessionId}` as TurnId);
+    const rootTurnId = rootSessionId === input.sessionId
+      ? await rootActorTurn(store, rootSessionId) ?? input.turnId
+      : await inheritedTurn(store, options, chain) ?? `turn_unattributed_${rootSessionId}` as TurnId;
     return {
       rootSessionId,
       rootTurnId,
@@ -32,15 +44,53 @@ export function createPlanIdentityResolver(store: EventStore & Partial<SessionIn
   };
 }
 
-async function latestHumanTurn(store: EventStore & Partial<SessionInputStore>, rootSessionId: SessionId): Promise<TurnId | undefined> {
-  const created = await store.events({ sessionId: rootSessionId, type: "message.created", tail: true, limit: HUMAN_MESSAGE_SCAN, maxBytes: 256_000 });
-  for (const event of created.toReversed()) {
-    if (event.type !== "message.created") continue;
-    const payload = (event as Extract<RuntimeEvent, { type: "message.created" }>).payload;
-    if (payload.role !== "user" || payload.notice) continue;
-    const source = store.sessionInputForMessage?.(rootSessionId, payload.messageId)?.source;
-    if (source !== undefined && (source.startsWith("agent:") || source.startsWith("notice:"))) continue;
-    return payload.turnId ?? payload.messageId as unknown as TurnId;
+/** The root's claimed human input is its current turn; automatic notice runs continue the latest human turn. */
+async function rootActorTurn(store: EventStore & Partial<SessionInputStore>, root: SessionId): Promise<TurnId | undefined> {
+  const claimed = store.sessionInputQueue?.(root).items.find((item) => item.state === "claimed" && !item.parentInputId);
+  if (claimed?.turnId && isHumanSource(store.sessionInputById?.(root, claimed.inputId)?.source)) return claimed.turnId;
+  return latestHumanTurn(store, root);
+}
+
+/**
+ * A child inherits the root turn of the call that delivered its current input,
+ * walking up through intermediate agents. After a Host restart the in-memory
+ * link is gone; the root's human turn at the input's acceptance time is used.
+ */
+async function inheritedTurn(store: EventStore & Partial<SessionInputStore>, options: PlanIdentityResolverOptions, chain: readonly SessionId[]): Promise<TurnId | undefined> {
+  const root = chain[0]!;
+  let acceptedAt: number | undefined;
+  for (let index = chain.length - 1; index > 0; index--) {
+    const session = chain[index]!;
+    const claimed = store.sessionInputQueue?.(session).items.find((item) => item.state === "claimed" && !item.parentInputId);
+    if (!claimed) continue;
+    const inherited = options.inheritedRootTurn?.(session, claimed.submissionId);
+    if (inherited) return inherited;
+    acceptedAt ??= claimed.acceptedAt;
+  }
+  return latestHumanTurn(store, root, acceptedAt);
+}
+
+/** Pages backwards through the root's durable messages until a human input is found. */
+async function latestHumanTurn(store: EventStore & Partial<SessionInputStore>, root: SessionId, notAfter?: number): Promise<TurnId | undefined> {
+  let before: string | undefined;
+  for (let page = 0; page < MAX_PAGES; page++) {
+    const created: EventEnvelope[] = await store.events({ sessionId: root, type: "message.created", tail: true, limit: PAGE, maxBytes: 512_000,
+      ...(before ? { beforeEventId: before } : {}) });
+    if (!created.length) return undefined;
+    for (const event of created.toReversed()) {
+      if (event.type !== "message.created" || (notAfter !== undefined && event.time > notAfter)) continue;
+      const payload = (event as Extract<RuntimeEvent, { type: "message.created" }>).payload;
+      if (payload.role !== "user" || payload.notice) continue;
+      const source = store.sessionInputForMessage?.(root, payload.messageId)?.source;
+      if (!isHumanSource(source)) continue;
+      return payload.turnId ?? payload.messageId as unknown as TurnId;
+    }
+    if (created.length < PAGE) return undefined;
+    before = created[0]!.id;
   }
   return undefined;
+}
+
+function isHumanSource(source: string | undefined): boolean {
+  return source === undefined || (!source.startsWith("agent:") && !source.startsWith("notice:"));
 }

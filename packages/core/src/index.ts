@@ -1,4 +1,5 @@
 export * from "./agent-control.js";
+export * from "./host-owned-ports.js";
 export * from "./agent-lifecycle.js";
 export * from "./anthropic-compatible-model.js";
 export * from "./context/index.js";
