@@ -1,21 +1,37 @@
 import { createHash } from "node:crypto";
-import { realpathSync, statSync } from "node:fs";
+import { accessSync, constants, realpathSync, statSync } from "node:fs";
 import { delimiter, isAbsolute, resolve } from "node:path";
 import type { McpServerConfig } from "./config.js";
 
-/** Identity is the configured execution target, never the display name. */
+/** Bind decisions to the tool namespace, controlling file and configured execution target. */
 export function mcpServerIdentity(server: McpServerConfig): string {
+  return `mcp:v2:${mcpDefinitionFingerprint([server.name, server.source, server.sourcePath, mcpTargetFingerprint(server)])}`;
+}
+
+export function mcpTargetFingerprint(server: McpServerConfig): string {
   const target = server.type === "stdio"
-    ? { type: server.type, command: resolvedCommand(server), args: server.args, cwd: canonicalPath(server.cwd ?? process.cwd()), env: server.env ?? {} }
-    : { type: server.type, url: canonicalUrl(server.url), oauth: server.oauth ? {
-      clientId: server.oauth.clientId ?? null,
-      ...(server.oauth.clientMetadataUrl ? { clientMetadataUrl: server.oauth.clientMetadataUrl } : {}),
-      authorizationUrl: server.oauth.authorizationUrl ?? null,
-      tokenUrl: server.oauth.tokenUrl ?? null,
-      redirectUri: server.oauth.redirectUri ?? null,
-      scopes: server.oauth.scopes ?? [],
-    } : null };
-  return `mcp:v1:${mcpDefinitionFingerprint(target)}`;
+    ? { type: server.type, command: server.command, resolvedCommand: resolvedCommand(server), args: server.args, cwd: canonicalPath(server.cwd ?? process.cwd()), env: server.env ?? {} }
+    : { ...oauthTarget(server), headers: server.headers, clientSecret: server.oauth?.clientSecret };
+  return mcpDefinitionFingerprint([target, server.permissions ?? { network: [], write: [] }]);
+}
+
+/** User credentials retain their existing target key, including across aliases. */
+export function mcpCredentialIdentity(server: McpServerConfig): string {
+  if (server.type === "stdio") return mcpServerIdentity(server);
+  const target = oauthTarget(server);
+  return server.source === "user" ? `mcp:v1:${mcpDefinitionFingerprint(target)}`
+    : `mcp:v2:${mcpDefinitionFingerprint([server.source, server.sourcePath, target])}`;
+}
+
+function oauthTarget(server: Exclude<McpServerConfig, { type: "stdio" }>) {
+  return { type: server.type, url: canonicalUrl(server.url), oauth: server.oauth ? {
+    clientId: server.oauth.clientId ?? null,
+    ...(server.oauth.clientMetadataUrl ? { clientMetadataUrl: server.oauth.clientMetadataUrl } : {}),
+    authorizationUrl: server.oauth.authorizationUrl ?? null,
+    tokenUrl: server.oauth.tokenUrl ?? null,
+    redirectUri: server.oauth.redirectUri ?? null,
+    scopes: server.oauth.scopes ?? [],
+  } : null };
 }
 
 export function mcpDefinitionFingerprint(value: unknown): string {
@@ -46,6 +62,7 @@ function resolvedCommand(server: Extract<McpServerConfig, { type: "stdio" }>): s
   for (const directory of (server.env?.PATH ?? process.env.PATH ?? "").split(delimiter)) {
     const candidate = resolve(cwd, directory, server.command);
     try {
+      accessSync(candidate, constants.X_OK);
       if (statSync(candidate).isFile()) return canonicalPath(candidate);
     } catch { /* The process launcher will report a missing executable. */ }
   }

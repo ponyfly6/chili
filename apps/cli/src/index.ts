@@ -28,6 +28,7 @@ import { parseArgs, usage, type CliArgs } from "./args.js";
 import { cliVersion } from "./version.js";
 import { applyCliEnvironmentDefaults, cliEnvironmentDefaults } from "./environment-defaults.js";
 import { createCliHarness } from "./harness.js";
+import { attachCliApprovalPrompter, isInteractiveCliTerminal } from "./approval.js";
 import { formatPromptDebugJson, formatPromptDebugText, type CliPromptDebugOutput } from "./prompt-debug.js";
 import { createCliReplCommandRegistry, dispatchCliReplCommand, type CliReplCommandContext } from "./repl-commands.js";
 import { runSessionCommand, runSessionPrompt } from "./runner.js";
@@ -284,6 +285,7 @@ async function serve(input: {
     service: input.harness.service,
     store: input.harness.events,
     agents: input.harness.agents,
+    approvals: input.harness.approvals,
     permissions: input.harness.permissions,
     commands: input.harness.commands,
     ...(mcp ? { mcp } : {}),
@@ -1048,13 +1050,24 @@ async function repl(input: {
       }
     },
   };
+  // Only a human at a terminal can answer cards; piped REPLs report unavailable.
+  const approvals = isInteractiveCliTerminal(process.stdin, process.stdout)
+    ? attachCliApprovalPrompter({
+      approvals: input.harness.approvals,
+      rootSessionId: input.sessionId,
+      readline: rl,
+      write: (text) => { process.stdout.write(text); },
+    })
+    : undefined;
   console.log("Type /help for commands, /app exit to quit.");
   try {
     while (true) {
       if (input.shutdownSignal.aborted) return;
       let answer: string;
       try {
-        answer = await rl.question("chili> ", { signal: input.shutdownSignal });
+        answer = approvals
+          ? await approvals.question("chili> ", input.shutdownSignal)
+          : await rl.question("chili> ", { signal: input.shutdownSignal });
       } catch (error) {
         if (input.shutdownSignal.aborted) return;
         throw error;
@@ -1091,6 +1104,7 @@ async function repl(input: {
       }
     }
   } finally {
+    approvals?.close();
     rl.close();
   }
 }

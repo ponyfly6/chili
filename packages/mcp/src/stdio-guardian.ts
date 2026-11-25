@@ -5,7 +5,7 @@ import { createRequire } from "node:module";
 import { createServer, type Server, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { getDefaultEnvironment, type StdioServerParameters } from "@modelcontextprotocol/client/stdio";
+import type { StdioServerParameters } from "@modelcontextprotocol/client/stdio";
 
 export const MCP_STDIO_GUARDIAN_MODE = "--chili-mcp-stdio-guardian";
 export interface McpGuardianLifecycleEvent { type: "started" | "finished"; pid: number; cwd: string }
@@ -26,6 +26,8 @@ interface Run {
 /** A host-owned control socket, separate from the server's protocol stdin. */
 export class McpStdioGuardianOwner {
   private readonly capabilities = new Map<string, StdioServerParameters>();
+  private readonly authorizers = new Map<string, () => Promise<void>>();
+  private readonly networkDenials = new Map<string, () => void>();
   private readonly runs = new Map<string, Run>();
   private readonly sockets = new Set<Socket>();
   private closed = false;
@@ -60,10 +62,12 @@ export class McpStdioGuardianOwner {
     }
   }
 
-  wrap(parameters: StdioServerParameters): { parameters: StdioServerParameters; revoke(): void } {
+  wrap(parameters: StdioServerParameters, onNetworkDenial?: () => void, assertAuthority?: () => Promise<void>): { parameters: StdioServerParameters; revoke(): Promise<void> } {
     if (this.closed) throw new Error("MCP process owner is closed");
     const capability = randomBytes(32).toString("hex");
     this.capabilities.set(capability, parameters);
+    if (assertAuthority) this.authorizers.set(capability, assertAuthority);
+    if (onNetworkDenial) this.networkDenials.set(capability, onNetworkDenial);
     const settings = ["outer", this.path, capability];
     const compiled = typeof Bun !== "undefined" && Bun.main.startsWith("/$bunfs/");
     const args = compiled ? [MCP_STDIO_GUARDIAN_MODE, ...settings]
@@ -76,7 +80,16 @@ export class McpStdioGuardianOwner {
         stderr: parameters.stderr ?? "ignore",
         ...(parameters.maxBufferSize === undefined ? {} : { maxBufferSize: parameters.maxBufferSize }),
       },
-      revoke: () => { this.capabilities.delete(capability); },
+      revoke: async () => {
+        this.capabilities.delete(capability);
+        this.networkDenials.delete(capability);
+        this.authorizers.delete(capability);
+        await Promise.all([...this.runs].filter(([id]) => id.startsWith(capability + ":")).map(([id, run]) => {
+          this.stop(run);
+          run.outer.destroy();
+          return this.cleanup(id, run);
+        }));
+      },
     };
   }
 
@@ -84,6 +97,8 @@ export class McpStdioGuardianOwner {
     if (this.closePromise) return this.closePromise;
     this.closed = true;
     this.capabilities.clear();
+    this.networkDenials.clear();
+    this.authorizers.clear();
     this.closePromise = (async () => {
       const listenerClosed = new Promise<void>((resolve) => this.server.close(() => resolve()));
       for (const run of this.runs.values()) this.stop(run);
@@ -102,7 +117,7 @@ export class McpStdioGuardianOwner {
     socket.once("close", () => this.sockets.delete(socket));
     let frame = "";
     const timeout = setTimeout(() => socket.destroy(), 5_000);
-    const firstFrame = (chunk: Buffer): void => {
+    const firstFrame = async (chunk: Buffer): Promise<void> => {
       frame += chunk.toString("utf8");
       if (Buffer.byteLength(frame) > 16_384) { socket.destroy(); return; }
       if (!frame.includes("\n")) return;
@@ -125,6 +140,11 @@ export class McpStdioGuardianOwner {
         const run = this.runs.get(id);
         if (request.role !== "guardian" || !run || run.outer.destroyed || run.guardian
           || !Number.isSafeInteger(request.pid) || request.pid! <= 0) throw new Error("Invalid guardian handshake");
+        const authorize = this.authorizers.get(request.capability!);
+        if (authorize) await authorize();
+        if (this.closed || !this.capabilities.has(request.capability!) || run.outer.destroyed || run.guardian || socket.destroyed) {
+          throw new Error("MCP launch revoked");
+        }
         const pid = request.pid!;
         const cwd = config.cwd ?? process.cwd();
         // This synchronous callback is a required durable registration barrier.
@@ -134,8 +154,12 @@ export class McpStdioGuardianOwner {
         run.pid = pid;
         run.cwd = cwd;
         socket.once("close", () => { void this.cleanup(id, run).catch(() => undefined); });
+        const networkDenial = this.networkDenials.get(request.capability!);
+        if (networkDenial) socket.once("data", (marker) => {
+          if (marker.toString() === "network-denied\n") networkDenial();
+        });
         socket.write(`${JSON.stringify({ command: config.command, args: config.args ?? [], cwd,
-          env: { ...getDefaultEnvironment(), ...config.env }, killGraceMs: 250 })}\n`);
+          env: config.env ?? {}, detectNetworkDenial: Boolean(networkDenial) })}\n`);
       } catch {
         socket.destroy();
       }
@@ -226,7 +250,19 @@ owner.on("data", (chunk) => {
   }
   let config;
   try { config = JSON.parse(frame.slice(0, frame.indexOf("\n"))); } catch { stop(); return; }
-  child = spawn(config.command, config.args, { cwd: config.cwd, env: config.env, detached: false, stdio: "inherit" });
+  child = spawn(config.command, config.args, { cwd: config.cwd, env: config.env, detached: false, stdio: ["inherit", "inherit", config.detectNetworkDenial ? "pipe" : "inherit"] });
+  if (child.stderr) {
+    let tail = "", reported = false;
+    child.stderr.on("data", (chunk) => {
+      if (reported) return;
+      const text = tail + chunk.toString("utf8");
+      if (/ENETUNREACH|EAI_AGAIN|ENOTFOUND|network (?:is unreachable|access denied)|connect[^\n]{0,80}(?:EPERM|operation not permitted)/i.test(text)) {
+        reported = true;
+        owner.write("network-denied\n");
+      }
+      tail = text.slice(-128);
+    });
+  }
   child.once("error", stop);
   child.once("exit", stop);
 });

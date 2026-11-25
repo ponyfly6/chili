@@ -1,4 +1,5 @@
 import { TOOL_ERROR_SUMMARY_CHARS } from "./tool.js";
+import { HUMAN_APPROVAL_ACTIONS, validateApprovalRequestedExtension, validateApprovalResolvedExtension } from "./approval.js";
 import {
   parseUserInputAnswers,
   parseUserInputQuestions,
@@ -1237,11 +1238,13 @@ function validateRuntimeEventPayload(
         parseRuntimeEnum(payload.maxApprovalScope, ["once", "session", "persistent"] as const, `${path}.maxApprovalScope`);
       }
       if (payload.metadata !== undefined) parseRuntimeRecord(payload.metadata, `${path}.metadata`);
+      validateApprovalRequestedExtension(payload, path);
       return;
     case "approval.resolved":
       parseRuntimeIdentifier(payload.approvalId, `${path}.approvalId`);
-      parseRuntimeEnum(payload.decision, ["allow_once", "allow_session", "allow_always", "deny"] as const, `${path}.decision`);
+      parseRuntimeEnum(payload.decision, HUMAN_APPROVAL_ACTIONS, `${path}.decision`);
       optionalEventString(payload.feedback, `${path}.feedback`);
+      validateApprovalResolvedExtension(payload, path);
       return;
     case "user_input.requested":
       parseRuntimeIdentifier(payload.inputId, `${path}.inputId`);

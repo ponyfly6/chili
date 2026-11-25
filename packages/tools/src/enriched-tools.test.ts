@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { link, mkdir, mkdtemp, readFile, readdir, rm, stat, symlink, unlink, writeFile } from "node:fs/promises";
+import { link, mkdir, mkdtemp, readFile, readdir, realpath, rm, stat, symlink, unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ChiliEvent, SessionId, TimestampMs, ToolCallId, TurnId } from "@chili/protocol";
@@ -168,7 +168,7 @@ test("read tool rejects explicit byte limits above the configured ceiling", asyn
   }
 });
 
-test("workspace file tools reject symlink escapes", async () => {
+test("read tools follow symlinks outside the workspace while write tools reject them", async () => {
   const root = await mkdtemp(join(tmpdir(), "chili-tools-symlink-"));
   const workspace = join(root, "workspace");
   const outside = join(root, "outside");
@@ -206,13 +206,13 @@ test("workspace file tools reject symlink escapes", async () => {
     }));
     const executor = createExecutor(registry);
 
+    // Whole-disk reads (design §3.2): the target is reported by its canonical outside path.
+    const outsideReal = await realpath(outside);
     const read = await executor.execute(toolInput("read", { filePath: "link/secret.txt" }, workspace));
-    expect(read.status).toBe("failed");
-    if (read.status === "failed") expect(read.error.message).toContain("inside the workspace");
+    expect(read).toMatchObject({ status: "completed", result: { output: "outside-secret\n", metadata: { path: join(outsideReal, "secret.txt"), outsideWorkspace: true } } });
 
     const readImage = await executor.execute(toolInput("read_image", { filePath: "link/pixel.png" }, workspace));
-    expect(readImage.status).toBe("failed");
-    if (readImage.status === "failed") expect(readImage.error.message).toContain("inside the workspace");
+    expect(readImage).toMatchObject({ status: "completed", result: { metadata: { path: join(outsideReal, "pixel.png"), outsideWorkspace: true } } });
 
     const write = await executor.execute(toolInput("write", { filePath: "link/write.txt", content: "escaped\n" }, workspace));
     expect(write.status).toBe("failed");
@@ -229,12 +229,11 @@ test("workspace file tools reject symlink escapes", async () => {
     if (patch.status === "failed") expect(patch.error.message).toContain("inside the workspace");
 
     const glob = await executor.execute(toolInput("glob", { pattern: "**/*.txt", path: "link" }, workspace));
-    expect(glob.status).toBe("failed");
-    if (glob.status === "failed") expect(glob.error.message).toContain("inside the workspace");
+    expect(glob).toMatchObject({ status: "completed", result: { structuredData: { paths: [join(outsideReal, "secret.txt")] } } });
 
     const grep = await executor.execute(toolInput("grep", { pattern: "outside-secret", path: "link", headLimit: 1 }, workspace));
-    expect(grep.status).toBe("failed");
-    if (grep.status === "failed") expect(grep.error.message).toContain("inside the workspace");
+    expect(grep).toMatchObject({ status: "completed", result: { metadata: { outsideWorkspace: true } } });
+    if (grep.status === "completed") expect(grep.result.output).toContain(`${join(outsideReal, "secret.txt")}:1:outside-secret`);
 
     const bash = await executor.execute(toolInput("bash", { command: "pwd", cwd: "link" }, workspace));
     expect(bash.status).toBe("failed");
@@ -319,7 +318,8 @@ test("direct write tools reject root workspace control metadata", async () => {
     ]) {
       const result = await executor.execute(hardLinkAttempt);
       expect(result.status).toBe("failed");
-      if (result.status === "failed") expect(result.error.message).toContain("multi-link targets");
+      // A hard link of a protected file is recognized by its device and inode.
+      if (result.status === "failed") expect(result.error.message).toContain("protected workspace metadata");
     }
 
     expect(await readFile(join(workspace, ".git", "config"), "utf8")).toBe("safe\n");

@@ -19,7 +19,7 @@ export interface HostPermissionProfileControl {
 }
 
 export async function createPermissionProfileControl(chiliHome: string, store: SqliteEventStore, events: ObservableEventStore, initialMode?: RuntimePermissionProfileId,
-  install: { priorInstall?: boolean } = {}) {
+  install: { priorInstall?: boolean; onChanged?: () => Promise<void> } = {}) {
   await initializePermissionDefaults(chiliHome, { priorInstall: install.priorInstall === true });
   const defaults = () => currentDefaults(chiliHome);
   const config = (file: ReturnType<typeof defaults>): RuntimePermissionDefaults => ({
@@ -64,7 +64,9 @@ export async function createPermissionProfileControl(chiliHome: string, store: S
   async function setDefaults(profile: RuntimePermissionProfileId | undefined, options: RuntimePermissionUpdateOptions, condition?: PermissionWriteCondition) {
     if (profile !== undefined) assertSupportedPermissionProfile(profile);
     const fence = condition ? parsePermissionWriteCondition(condition) : { expectedRevision: defaults().revision };
-    return config(await updatePermissionDefaults(chiliHome, profile, options, fence));
+    const updated = config(await updatePermissionDefaults(chiliHome, profile, options, fence));
+    await install.onChanged?.();
+    return updated;
   }
 
   return {
@@ -110,6 +112,7 @@ export async function createPermissionProfileControl(chiliHome: string, store: S
         if (!prior) throw error;
         return sessionConfig(prior);
       }
+      await install.onChanged?.();
       return sessionConfig(payload);
     },
   };

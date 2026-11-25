@@ -1,12 +1,9 @@
-import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { mkdir, realpath } from "node:fs/promises";
 import { resolve } from "node:path";
-import { promisify } from "node:util";
 import type { ExecutionIdentity } from "@chili/protocol";
 import { defaultAuthPath, defaultChiliHome } from "@chili/providers";
-
-const execFileAsync = promisify(execFile);
+import { probeGitProject } from "@chili/tools";
 
 export async function resolveHostExecutionIdentity(input: {
   cwd: string;
@@ -21,15 +18,14 @@ export async function resolveHostExecutionIdentity(input: {
   const workspaceRoot = await realpath(resolve(input.cwd));
   let projectRoot = input.projectRoot ? await realpath(resolve(input.projectRoot)) : workspaceRoot;
   let projectKey = projectRoot;
-  try {
-    const result = await execFileAsync("git", ["-C", projectRoot, "rev-parse", "--path-format=absolute", "--show-toplevel", "--git-common-dir"], {
-      timeout: 1_000, maxBuffer: 16_000,
-    });
-    const [root, common] = result.stdout.trim().split("\n");
-    if (!input.projectRoot && root) projectRoot = await realpath(root);
-    if (common) projectKey = await realpath(common);
-  } catch {
-    // Non-Git workspaces have their own canonical project identity.
+  // Read the repository layout from files instead of running `git rev-parse`:
+  // repository configuration (core.fsmonitor, hooks, ...) must never execute
+  // outside the sandbox (design §3.2). Non-Git workspaces and bare repositories
+  // keep their own canonical project identity.
+  const project = await probeGitProject(projectRoot);
+  if (project?.worktree) {
+    if (!input.projectRoot) projectRoot = project.worktree;
+    projectKey = project.commonDir;
   }
   return {
     profileId: resourceId("profile", `${profilePath}\0${authPath}`),

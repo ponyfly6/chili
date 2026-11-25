@@ -47,7 +47,7 @@ async function parts(store: SqliteEventStore, sessionId: SessionId): Promise<Mes
 }
 
 for (const invalidFirst of [false, true]) {
-  test(`an out-of-workspace read fails independently when invalidFirst=${invalidFirst}`, async () => {
+  test(`a failing out-of-workspace read fails independently when invalidFirst=${invalidFirst}`, async () => {
     let requests = 0;
     const f = await fixture({
       async *stream(input): AsyncIterable<ModelStreamEvent> {
@@ -60,7 +60,8 @@ for (const invalidFirst of [false, true]) {
           const results = input.messages.flatMap((message) => message.parts).filter((part) => part.type === "tool_result");
           expect(results).toHaveLength(2);
           expect(results.some((part) => part.output === "valid evidence" && !part.error)).toBe(true);
-          expect(results.some((part) => part.error?.includes("inside the workspace"))).toBe(true);
+          // Whole-disk reads are allowed (design §3.2); this outside file simply does not exist.
+          expect(results.some((part) => part.error?.includes("no such file"))).toBe(true);
           yield { type: "text_delta", text: "Used the valid evidence and reported the invalid path." };
           yield { type: "finish", reason: "stop" };
         }

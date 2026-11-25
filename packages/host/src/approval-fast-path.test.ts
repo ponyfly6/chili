@@ -129,6 +129,9 @@ test("a workspace read is policy while look-alike registrations cannot inherit t
     const read = (filePath: string) => executor.execute({ ...workspaceRead, cwd, toolName: "read_file", input: { filePath } });
     expect(await read("local")).toMatchObject({ status: "completed", result: { output: "local content" } });
     expect(review.modelCalls).toBe(0);
+    // Whole-disk reads are inside the sandbox boundary (decision §2): the outside target is read by policy.
+    expect(await read("link")).toMatchObject({ status: "completed", result: { output: "outside content" } });
+    expect(review.modelCalls).toBe(0);
 
     const original = registry.get("read")!;
     const replacement = { ...original };
@@ -139,7 +142,7 @@ test("a workspace read is policy while look-alike registrations cannot inherit t
     registry.unregister("read");
     registry.replaceContextualSource("mcp", () => [{ ...replacement, inputSchemaSource: "external", isReadOnly: true }]);
     expect(await read("local")).toMatchObject({ status: "failed", error: { message: expect.stringContaining("Model reviewed") } });
-    expect(review.modelCalls).toBe(3);
+    expect(review.modelCalls).toBe(4);
   } finally { await rm(root, { recursive: true, force: true }); }
 });
 

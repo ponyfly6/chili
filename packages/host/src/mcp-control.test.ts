@@ -1,9 +1,9 @@
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import { mkdtemp, mkdir, writeFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { InMemoryToolRegistry, createMcpResourceReadTool, ToolExecutor, type ChiliToolExecutionContext } from "@chili/tools";
-import { type McpClient, type McpServerConfig } from "@chili/mcp";
+import { McpStdioGuardianOwner, type McpClient, type McpServerConfig } from "@chili/mcp";
 import { type SessionId, type TurnId, type ToolCallId } from "@chili/protocol";
 import { createHostMcpRuntime } from "./mcp-control.js";
 
@@ -13,7 +13,7 @@ test("manual Host connect, dynamic schema changes and disconnect invalidate exec
   const chiliHome = join(root, "profile");
   await mkdir(cwd);
   await mkdir(chiliHome);
-  await writeFile(join(chiliHome, "mcp.json"), JSON.stringify({ servers: { local: { command: "fixture", args: [] } } }));
+  await writeFile(join(chiliHome, "mcp.json"), JSON.stringify({ servers: { local: { url: "https://fixture.invalid" } } }));
   const registry = new InMemoryToolRegistry();
   let client: ReturnType<typeof fakeClient> | undefined;
   let starts = 0;
@@ -207,5 +207,163 @@ test("MCP resource reads recheck review validity after asynchronous Host scope r
     release();
     await runtime.close();
     await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("human MCP decisions change exactly their selected scope and a saved grant follows its target", async () => {
+  const { mcpServerIdentity, parseMcpConfig } = await import("@chili/mcp");
+  const cwd = await mkdtemp(join(tmpdir(), "chili-mcp-decisions-"));
+  const path = join(cwd, "mcp.json");
+  const entry = { url: "https://one.invalid", default_tools_approval_mode: "prompt",
+    tools: { run: { custom: 42 }, other: { approval_mode: "prompt" } } };
+  const before = { note: "preserve", servers: { remote: entry, other: { url: "https://other.invalid" } } };
+  await Bun.write(path, JSON.stringify(before));
+  const registry = new InMemoryToolRegistry();
+  const runtime = await createHostMcpRuntime({ cwd, chiliHome: cwd, registries: [registry], createClient: fakeClient },
+    { list: async () => ({ roots: [], diagnostics: [] }), reload: async () => ({ roots: [], diagnostics: [] }), run: async () => { throw new Error("unused"); } });
+  const rootSessionId = "root" as SessionId;
+  const target = { server: "remote", tool: "run", identity: mcpServerIdentity(parseMcpConfig(before).config.servers.remote!) };
+  const request = { rootSessionId, actorSessionId: rootSessionId, rootTurnId: "t" as TurnId, callId: "c" as ToolCallId,
+    approvalId: "decision", toolName: "mcp__remote__run", action: "remote/run", cwd, background: false, grants: [], options: [], planDigest: "digest" };
+  const decide = (action: "allow_once" | "allow_session" | "allow_always") => runtime.requestToolApproval({ async request(card) {
+    expect(card.action).toContain("逐次审批策略");
+    return { status: "decided", decision: { action } };
+  } }, request, target, new AbortController().signal);
+  try {
+    await decide("allow_once");
+    expect(runtime.sessionApprovals.has({ rootSessionId, ...target })).toBe(false);
+    await decide("allow_session");
+    expect(runtime.sessionApprovals.has({ rootSessionId, ...target })).toBe(true);
+    for (const change of [{ tool: "other" }, { rootSessionId: "elsewhere" }, { identity: "different" }]) {
+      expect(runtime.sessionApprovals.has({ rootSessionId, ...target, ...change })).toBe(false);
+    }
+    expect(await Bun.file(path).json()).toEqual(before);
+    await decide("allow_always");
+    const saved = await Bun.file(path).json();
+    expect(saved).toEqual({ ...before, servers: { ...before.servers, remote: { ...entry, tools: { ...entry.tools,
+      run: { custom: 42, approval_mode: "approve", approval_identity: target.identity } } } } });
+    await runtime.releaseSession(rootSessionId);
+    expect(runtime.sessionApprovals.has({ rootSessionId, ...target })).toBe(false);
+    const route = async () => {
+      await runtime.control.reload!();
+      const def = await registry.getForContext("mcp__remote__run", { cwd, sessionId: rootSessionId, turnId: "t" as TurnId });
+      return def?.resources?.({});
+    };
+    expect(await route()).toMatchObject({ metadata: { approval: { route: "direct" } } });
+    saved.servers.remote.url = "https://replacement.invalid";
+    await Bun.write(path, JSON.stringify(saved));
+    expect(await route()).toMatchObject({ metadata: { approval: { route: "always_review" } } });
+  } finally {
+    await runtime.close();
+    await rm(cwd, { recursive: true, force: true });
+  }
+});
+
+for (const connectMode of ["manual", "background", "eager"] as const) {
+  test(`local ${connectMode} startup requires a session and verified backend, including custom clients`, async () => {
+    const cwd = await mkdtemp(join(tmpdir(), "chili-mcp-no-backend-"));
+    await Bun.write(join(cwd, "mcp.json"), JSON.stringify({ servers: { local: { command: "fixture", startupTimeoutMs: 100 } } }));
+    let starts = 0;
+    const runtime = await createHostMcpRuntime({ cwd, chiliHome: cwd, registries: [], connectMode,
+      createClient(server) { starts++; return fakeClient(server); } },
+    { list: async () => ({ roots: [], diagnostics: [] }), reload: async () => ({ roots: [], diagnostics: [] }), run: async () => { throw new Error("unused"); } });
+    try {
+      expect((await runtime.control.list()).servers[0]?.status).toBe("stopped");
+      await expect(runtime.control.connect!("local")).rejects.toThrow("active session");
+      const state = await runtime.control.connect!("local", { cwd, sessionId: "s" as SessionId });
+      expect(state.error).toContain(process.platform === "win32" ? "Windows" : "full-access");
+      expect(starts).toBe(0);
+    } finally {
+      await runtime.close();
+      await rm(cwd, { recursive: true, force: true });
+    }
+  });
+}
+
+test("project stdio startup trust binds the project file, exact command and declared permissions", async () => {
+  const { mcpServerIdentity, parseMcpConfig } = await import("@chili/mcp");
+  const root = await mkdtemp(join(tmpdir(), "chili-mcp-project-pin-"));
+  const cwd = await (await import("node:fs/promises")).realpath(root);
+  const path = join(cwd, ".chili", "mcp.json");
+  const chiliHome = join(cwd, "home");
+  await mkdir(join(cwd, ".chili"));
+  await mkdir(chiliHome);
+  const local = { command: "fixture", trust: true, permissions: { network: [{ kind: "loopback", port: 4200, protocol: "tcp", operation: "connect" }] } };
+  const config = { servers: { local } };
+  await Bun.write(path, JSON.stringify(config));
+  const runtime = await createHostMcpRuntime({ cwd, chiliHome, registries: [], connectMode: "manual" },
+    { list: async () => ({ roots: [], diagnostics: [] }), reload: async () => ({ roots: [], diagnostics: [] }), run: async () => { throw new Error("unused"); } });
+  const status = async () => (await runtime.control.reload!({ cwd })).servers[0]?.status;
+  try {
+    expect(await status()).toBe("disabled");
+    const server = parseMcpConfig({}, config).config.servers.local!;
+    const identity = mcpServerIdentity({ ...server, sourcePath: path, ...(server.type === "stdio" ? { cwd } : {}) });
+    await Bun.write(join(chiliHome, "mcp.json"), JSON.stringify({ servers: { local: { trusted_project_identity: identity } } }));
+    expect(await status()).toBe("stopped");
+    local.permissions.network[0]!.port++;
+    await Bun.write(path, JSON.stringify(config));
+    expect(await status()).toBe("disabled");
+  } finally {
+    await runtime.close();
+    await rm(cwd, { recursive: true, force: true });
+  }
+});
+
+test.skipIf(process.platform === "win32")("a local connection cannot be reused across actors, profile changes or a reload", async () => {
+  const cwd = await mkdtemp(join(tmpdir(), "chili-mcp-pool-"));
+  const registry = new InMemoryToolRegistry();
+  await Bun.write(join(cwd, "mcp.json"), JSON.stringify({ local: { command: "fixture" } }));
+  let restricted = false;
+  let starts = 0;
+  let releases = 0;
+  let onStart: (() => void) | undefined;
+  // Substitute only the socket handshake. The session resolver, launch preparation,
+  // manager partitions, custom client and dispatch checks are the production paths.
+  const owner: McpStdioGuardianOwner = Object.assign(Object.create(McpStdioGuardianOwner.prototype), {
+    wrap: () => ({ parameters: { command: "fixture-guardian", args: [], cwd, env: {} }, revoke: async () => { releases++; } }),
+    close: async () => {},
+  });
+  const create = spyOn(McpStdioGuardianOwner, "create").mockResolvedValue(owner);
+  const runtime = await createHostMcpRuntime({ cwd, chiliHome: cwd, registries: [registry],
+    resolveSession: async (actor) => ({ rootSessionId: "root", revision: actor, profile: restricted ? "request-approval" : "full-access" }),
+    createClient(server) {
+      expect(server).toMatchObject({ command: "fixture-guardian", raw: {} });
+      starts++;
+      const client = fakeClient(server);
+      if (onStart) client.initialize = async ({ signal } = {}) => {
+        onStart!();
+        await new Promise<void>((_ok, fail) => signal!.addEventListener("abort", () => fail(signal!.reason), { once: true }));
+        return {};
+      };
+      return client;
+    } }, { list: async () => ({ roots: [], diagnostics: [] }), reload: async () => ({ roots: [], diagnostics: [] }), run: async () => { throw new Error("unused"); } });
+  const actor = { cwd, sessionId: "actor" as SessionId, turnId: "t" as TurnId };
+  const sibling = { ...actor, sessionId: "sibling" as SessionId };
+  try {
+    expect(starts).toBe(0);
+    const tool = (await registry.listForContext(actor))[0]!;
+    expect((await registry.listForContext(sibling))[0]?.revision).not.toBe(tool.revision);
+    expect(starts).toBe(2);
+    await expect(tool.execute({}, sibling as ChiliToolExecutionContext)).rejects.toThrow("different actor");
+    restricted = true;
+    await expect(tool.execute({}, actor as ChiliToolExecutionContext)).rejects.toThrow("authority changed");
+    expect((await runtime.control.get!("local", actor))?.error).toContain("no verified backend");
+    expect(releases).toBe(1);
+    expect(starts).toBe(2);
+    restricted = false;
+    await runtime.control.reload!(actor);
+    expect(starts).toBe(3);
+    expect(releases).toBe(2);
+    const started = new Promise<void>((ok) => { onStart = ok; });
+    const pending = runtime.control.get!("local", sibling);
+    const revoked = pending.then(() => undefined, (error: unknown) => error);
+    await started;
+    await runtime.invalidateSessionConnections();
+    expect(await revoked).toBeInstanceOf(Error);
+    expect(releases).toBe(4);
+  } finally {
+    await runtime.close();
+    create.mockRestore();
+    await rm(cwd, { recursive: true, force: true });
   }
 });

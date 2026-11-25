@@ -1,4 +1,6 @@
-import { mcpServerIdentity } from "./identity.js";
+import type { PermissionTargets } from "@chili/tools";
+import { mcpPermissions } from "./permissions.js";
+import { mcpTargetFingerprint } from "./identity.js";
 
 export type McpConfigSource = "user" | "project";
 export type McpTransportType = "stdio" | "http" | "sse";
@@ -12,7 +14,21 @@ export interface McpDiagnostic {
   source: McpConfigSource;
 }
 
+export type McpApprovalMode = "auto" | "prompt" | "approve";
+export interface McpToolPolicy {
+  approval_mode?: McpApprovalMode;
+  approval_identity?: string;
+}
+
 export interface McpCommonServerConfig {
+  default_tools_approval_mode?: McpApprovalMode;
+  tools?: Record<string, McpToolPolicy>;
+  /** Identity-bound decisions read exclusively from the user file. */
+  userToolGrants?: Record<string, string>;
+  /** User-confirmed project launch digest, attached by Host trust validation. */
+  trustedProjectIdentity?: string;
+  permissions?: PermissionTargets;
+  sourcePath?: string;
   name: string;
   enabled: boolean;
   required: boolean;
@@ -81,7 +97,8 @@ export function parseMcpConfig(userRaw?: unknown, projectRaw?: unknown): McpConf
   const diagnostics: McpDiagnostic[] = [];
   const merged = new Map<string, RawServerEntry>();
 
-  for (const entry of readRawServers(userRaw, "user", diagnostics)) {
+  const userEntries = readRawServers(userRaw, "user", diagnostics);
+  for (const entry of userEntries) {
     merged.set(entry.name, entry);
   }
   for (const entry of readRawServers(projectRaw, "project", diagnostics)) {
@@ -89,10 +106,20 @@ export function parseMcpConfig(userRaw?: unknown, projectRaw?: unknown): McpConf
     merged.set(entry.name, previous ? mergeServerEntries(previous, entry) : entry);
   }
 
-  const servers: Record<string, McpServerConfig> = {};
+  const servers: Record<string, McpServerConfig> = Object.create(null);
   for (const entry of merged.values()) {
+    // The user file may contain just an identity pin / tool grants for a project transport.
+    if (entry.source === "user" && Object.keys(entry.value).length > 0 &&
+      Object.keys(entry.value).every((key) => key === "trusted_project_identity" || key === "tools")) continue;
     const parsed = parseServer(entry, diagnostics);
-    if (parsed) servers[parsed.name] = parsed;
+    if (!parsed) continue;
+    if (parsed.source === "project") {
+      const tools = userEntries.find((user) => user.name === parsed.name)?.value.tools;
+      if (isRecord(tools)) parsed.userToolGrants = Object.fromEntries(Object.entries(tools).flatMap(([name, policy]) =>
+        isRecord(policy) && policy.approval_mode === "approve" && typeof policy.approval_identity === "string"
+          ? [[name, policy.approval_identity]] : []));
+    }
+    servers[parsed.name] = parsed;
   }
 
   return { config: { servers }, diagnostics };
@@ -143,7 +170,7 @@ function mergeServerEntries(user: RawServerEntry, project: RawServerEntry): RawS
   const merged = { ...project, value };
   const previous = parseServer(user, []);
   const next = parseServer(merged, []);
-  if (!previous || !next || mcpServerIdentity(previous) !== mcpServerIdentity(next)) {
+  if (!previous || !next || mcpTargetFingerprint(previous) !== mcpTargetFingerprint(next)) {
     // Legacy credentials/trust have no standalone identity record: they belong
     // only to their enclosing user target, not to a project reusing its name.
     for (const field of ["headers", "env", "oauth", "trust", "trusted", "args"]) {
@@ -162,11 +189,36 @@ function parseServer(entry: RawServerEntry, diagnostics: McpDiagnostic[]): McpSe
     name: entry.name,
     enabled: readBoolean(raw.enabled, true, entry, "enabled", diagnostics),
     required: readBoolean(raw.required, false, entry, "required", diagnostics),
-    trust: readBoolean(raw.trust ?? raw.trusted, false, entry, "trust", diagnostics),
+    trust: entry.source === "user" && readBoolean(raw.trust ?? raw.trusted, false, entry, "trust", diagnostics),
     source: entry.source,
     raw,
   };
 
+  const mode = (value: unknown, field: string): McpApprovalMode | undefined => {
+    if (value === undefined) return undefined;
+    if (value === "approve" && entry.source === "project") return undefined;
+    if (value === "auto" || value === "prompt" || value === "approve") return value;
+    diagnostics.push(diagnostic(entry.source, entry.path + "." + field, "invalid_approval_mode", "Unknown MCP approval mode.", "error"));
+    return "prompt";
+  };
+  const defaultMode = mode(raw.default_tools_approval_mode, "default_tools_approval_mode");
+  if (defaultMode) common.default_tools_approval_mode = defaultMode;
+  if (isRecord(raw.tools)) {
+    common.tools = Object.fromEntries(Object.entries(raw.tools).map(([name, value]) => {
+      const policy = isRecord(value) ? value : {};
+      const approval = mode(policy.approval_mode, "tools." + name + ".approval_mode");
+      return [name, { ...(approval ? { approval_mode: approval } : {}),
+        ...(typeof policy.approval_identity === "string" ? { approval_identity: policy.approval_identity } : {}) }];
+    }));
+  }
+  if (raw.permissions !== undefined) {
+    const parsed = mcpPermissions.safeParse(raw.permissions);
+    if (parsed.success) common.permissions = parsed.data;
+    else {
+      common.enabled = false;
+      diagnostics.push(diagnostic(entry.source, entry.path + ".permissions", "invalid_permissions", "Invalid MCP permission targets; server disabled.", "error"));
+    }
+  }
   assignOptionalArray(common, "includeTools", raw.includeTools ?? raw.include_tools, entry, "includeTools", diagnostics);
   assignOptionalArray(common, "excludeTools", raw.excludeTools ?? raw.exclude_tools, entry, "excludeTools", diagnostics);
   assignOptionalPositiveInteger(common, "startupTimeoutMs", raw.startupTimeoutMs ?? raw.startup_timeout_ms, entry, "startupTimeoutMs", diagnostics);

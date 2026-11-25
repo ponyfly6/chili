@@ -1,6 +1,6 @@
 import { realpath, stat } from "node:fs/promises";
-import { dirname, relative, resolve } from "node:path";
-import { assertPathOutsideProtectedWorkspaceMetadata, isSafeRelativePath, resolveWorkspacePath, toPosixPath } from "./workspace-path.js";
+import { dirname, isAbsolute, relative, resolve } from "node:path";
+import { isSafeRelativePath, toPosixPath } from "./workspace-path.js";
 import type { ToolResourceSpecWithDefaults } from "./types.js";
 import { ToolResourceError } from "./errors.js";
 
@@ -12,8 +12,24 @@ export function isFilePermission(permission: string): boolean {
   return FILE_PERMISSIONS.has(permission.toLowerCase());
 }
 
+export interface CanonicalResourceOptions {
+  /**
+   * Return an absolute canonical path for a target outside the workspace
+   * instead of refusing it. Inside the workspace the result stays a
+   * workspace-relative POSIX path, so "absolute" always means "outside".
+   */
+  allowOutsideWorkspace?: boolean;
+  /** Direct writes replace multi-link files with a new inode, so aliases cannot reach other links. */
+  allowMultiLink?: boolean;
+}
+
 /** Resolve the actual target, including symlinked parents of not-yet-created files. */
-export async function canonicalResourcePattern(cwd: string, pattern: string, literal = false): Promise<string> {
+export async function canonicalResourcePattern(
+  cwd: string,
+  pattern: string,
+  literal = false,
+  options: CanonicalResourceOptions = {},
+): Promise<string> {
   if (pattern === "*" && !literal) return pattern;
   const workspace = await realpath(resolve(cwd));
   let wildcard = literal ? -1 : pattern.search(/[?*[]/);
@@ -31,13 +47,19 @@ export async function canonicalResourcePattern(cwd: string, pattern: string, lit
   const separator = prefix.lastIndexOf("/");
   const root = wildcard < 0 ? pattern : separator < 0 ? "." : prefix.slice(0, separator) || "/";
   const suffix = wildcard < 0 ? "" : separator < 0 ? pattern : pattern.slice(separator + 1);
-  const target = await canonicalExistingAncestor(resolve(cwd, root));
+  const target = await canonicalExistingAncestor(resolve(cwd, root), options.allowMultiLink === true);
   const path = suffix ? resolve(target, suffix) : target;
   const normalized = relative(workspace, path);
   if (normalized !== "" && !isSafeRelativePath(normalized)) {
+    if (options.allowOutsideWorkspace) return path;
     throw new ToolResourceError(`Path must stay inside the workspace: ${pattern}`);
   }
   return normalized === "" ? "." : toPosixPath(normalized);
+}
+
+/** A canonical file resource pattern names a target outside the workspace. */
+export function isOutsideWorkspaceResource(pattern: string): boolean {
+  return pattern !== "*" && isAbsolute(pattern);
 }
 
 export async function canonicalToolResources<T extends ToolResourceSpecWithDefaults>(
@@ -47,13 +69,19 @@ export async function canonicalToolResources<T extends ToolResourceSpecWithDefau
   if (!isFilePermission(spec.permission)) return spec;
   const permission = spec.permission.toLowerCase();
   const literal = permission !== "glob" && permission !== "grep";
-  if (permission === "write" || permission === "edit") {
-    for (const pattern of spec.patterns) {
-      await assertPathOutsideProtectedWorkspaceMetadata(cwd, resolveWorkspacePath(cwd, pattern), pattern);
-    }
-  }
-  const patterns = await Promise.all(spec.patterns.map((pattern) => canonicalResourcePattern(cwd, pattern, literal)));
-  return { ...spec, patterns };
+  const write = permission === "write" || permission === "edit";
+  // Out-of-workspace and protected targets are classified here and decided by
+  // the execution gate and the tool itself; they are not input errors (§3.2).
+  const patterns = await Promise.all(spec.patterns.map((pattern) => canonicalResourcePattern(cwd, pattern, literal, {
+    allowOutsideWorkspace: true,
+    allowMultiLink: write,
+  })));
+  const outsidePaths = patterns.filter(isOutsideWorkspaceResource);
+  return {
+    ...spec,
+    patterns,
+    metadata: { ...spec.metadata, outsideWorkspace: outsidePaths.length > 0, ...(outsidePaths.length ? { outsidePaths } : {}) },
+  };
 }
 
 /** Canonical absolute identity, including a missing tail; paths may be outside cwd. */
@@ -61,11 +89,11 @@ export async function canonicalAbsoluteResourcePath(cwd: string, path: string): 
   return canonicalExistingAncestor(resolve(cwd, path));
 }
 
-async function canonicalExistingAncestor(path: string): Promise<string> {
+async function canonicalExistingAncestor(path: string, allowMultiLink = false): Promise<string> {
   try {
     const canonical = await realpath(path);
     const info = await stat(canonical);
-    if (info.isFile() && info.nlink > 1) {
+    if (!allowMultiLink && info.isFile() && info.nlink > 1) {
       throw new ToolResourceError("Resource permissions refuse multi-link targets because file aliases cannot be safely authorized.");
     }
     return canonical;
@@ -73,6 +101,6 @@ async function canonicalExistingAncestor(path: string): Promise<string> {
     if (typeof error !== "object" || error === null || !("code" in error) || error.code !== "ENOENT") throw error;
     const parent = dirname(path);
     if (parent === path) throw error;
-    return resolve(await canonicalExistingAncestor(parent), relative(parent, path));
+    return resolve(await canonicalExistingAncestor(parent, allowMultiLink), relative(parent, path));
   }
 }

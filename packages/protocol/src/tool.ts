@@ -86,10 +86,14 @@ export interface ToolResultImageContent {
   mimeType: string;
 }
 
-/** Historical manual-approval types retained for stored event compatibility. */
+/** Historical manual-approval scope retained for stored event compatibility. */
 export type ApprovalScope = "once" | "session" | "persistent";
 
-export type ApprovalDecisionAction = "allow_once" | "allow_session" | "allow_always" | "deny";
+/**
+ * Human approval buttons (design §6.1). `deny_with_feedback` ends the root
+ * turn and carries the user's explanation; `allow_always` is MCP-only.
+ */
+export type ApprovalDecisionAction = "allow_once" | "allow_session" | "allow_always" | "deny" | "deny_with_feedback";
 
 export interface ApprovalDecision {
   action: ApprovalDecisionAction;

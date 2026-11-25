@@ -2,6 +2,7 @@ export * from "./ids.js";
 export * from "./agent-path.js";
 export * from "./message.js";
 export * from "./tool.js";
+export * from "./approval.js";
 export * from "./runtime.js";
 export * from "./runtime-validation.js";
 export * from "./mcp.js";

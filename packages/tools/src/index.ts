@@ -1,4 +1,5 @@
 export * from "./resource-policy.js";
+export * from "./git-topology/index.js";
 export * from "./structured-data.js";
 export * from "./builtins/activate-skill.js";
 export * from "./builtins/agent.js";
@@ -25,8 +26,10 @@ export * from "./builtins/code-mode.js";
 export * from "./file-read-state.js";
 export * from "./macos-seatbelt.js";
 export * from "./sandbox/contract.js";
+export * from "./sandbox/windows/index.js";
 export * from "./approval-broker.js";
 export * from "./execution-plan/index.js";
+export * from "./deferred-approval.js";
 export * from "./managed-process.js";
 export * from "./process.js";
 export * from "./registry.js";
@@ -35,6 +38,7 @@ export * from "./snapshot.js";
 export * from "./tool-policy.js";
 export * from "./types.js";
 export * from "./user-input.js";
+export * from "./windows-shell.js";
 
 export { validateExternalInputSchema } from "./input-schema.js";
 export { bashArguments } from "./bash-invocation.js";

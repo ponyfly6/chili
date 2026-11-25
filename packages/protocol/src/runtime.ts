@@ -218,6 +218,7 @@ export interface RuntimeCommandCatalog {
 }
 
 export interface RuntimeCommandInvocation {
+  sessionId?: SessionId;
   commandId: string;
   args?: string;
   cwd?: string;
@@ -333,6 +334,7 @@ export interface RuntimeMcpLogoutResponse {
 }
 
 export interface RuntimeMcpScopeInput {
+  sessionId?: SessionId;
   cwd?: string;
 }
 

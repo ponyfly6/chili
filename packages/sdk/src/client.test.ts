@@ -809,9 +809,10 @@ test("permission client sends review settings and preserves cancellation outside
     { body: { profile: "auto-review", reviewInstructions: "My review.", reviewerModel: { provider: "test", model: "reviewer" } }, signal: controller.signal },
     { body: { profile: "full-access", reviewerModel: null }, signal: undefined },
   ]);
+  // Legacy scope-based helpers stay removed; human approvals resolve by action + revision.
   expect("approveApproval" in client).toBe(false);
   expect("rejectApproval" in client).toBe(false);
-  expect("resolveApproval" in client).toBe(false);
+  expect(typeof client.resolveApproval).toBe("function");
 });
 
 test("sessionStats scopes and validates a cancellable read", async () => {
