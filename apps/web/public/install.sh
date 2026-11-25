@@ -60,11 +60,28 @@ tar -xOzf "$temporary/$asset" chili > "$temporary/chili" || fail 'Cannot unpack 
 chmod 755 "$temporary/chili"
 reported=$("$temporary/chili" --version) || fail 'The downloaded CLI cannot run on this machine.'
 [ "$reported" = "chili $version" ] || fail 'The CLI version does not match the release.'
+# Linux releases ship the static sandbox helper the CLI looks for next to itself.
+helper=''
+if [ "$platform" = linux ]; then
+  helper=chili-linux-sandbox
+  tar -xOzf "$temporary/$asset" "$helper" > "$temporary/$helper" || fail 'The release contains no Linux sandbox helper.'
+  [ -s "$temporary/$helper" ] || fail 'The release contains no Linux sandbox helper.'
+  chmod 755 "$temporary/$helper"
+  "$temporary/$helper" --version | grep -q "^$helper " || fail 'The Linux sandbox helper cannot run on this machine.'
+fi
 
 destination=${CHILI_INSTALL_DIR:-"$HOME/.local/bin"}
 case "$destination" in /*) ;; *) fail 'CHILI_INSTALL_DIR must be an absolute path.' ;; esac
 mkdir -p "$destination" || fail "Cannot create $destination. Choose a writable CHILI_INSTALL_DIR."
 [ ! -d "$destination/chili" ] || fail 'The install destination is a directory.'
+if [ -n "$helper" ]; then
+  [ ! -d "$destination/$helper" ] || fail "The install destination $destination/$helper is a directory."
+  staged=$(mktemp "$destination/.chili-install.XXXXXXXX") || fail 'Cannot stage the new installation.'
+  cat "$temporary/$helper" > "$staged"
+  chmod 755 "$staged"
+  mv -f "$staged" "$destination/$helper"
+  staged=''
+fi
 staged=$(mktemp "$destination/.chili-install.XXXXXXXX") || fail 'Cannot stage the new installation.'
 cat "$temporary/chili" > "$staged"
 chmod 755 "$staged"
@@ -96,4 +113,6 @@ case ":$PATH:" in
     fi
     ;;
 esac
-printf '\nGet started: https://usechili.com/download\nRun: chili --help\nUpdate: rerun this installer. Uninstall: remove %s/chili.\n' "$destination"
+uninstall="$destination/chili"
+[ -z "$helper" ] || uninstall="$uninstall and $destination/$helper"
+printf '\nGet started: https://usechili.com/download\nRun: chili --help\nUpdate: rerun this installer. Uninstall: remove %s.\n' "$uninstall"
