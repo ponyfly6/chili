@@ -1,5 +1,6 @@
 import { MAX_PROMPT_IMAGES, PROMPT_IMAGE_TYPES, type DesktopPromptImage } from "../shared/prompt-images.js";
 import { clipboardImages, readComposerImage } from "./composer-images.js";
+import { promptWithQuotes, quoteSourceLabel, type ComposerQuote, type QuoteSource } from "./composer-quotes.js";
 import { useReadingPreferences } from "./useReadingPreferences.js";
 import { createContext, Fragment, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import { createPortal } from "react-dom";
@@ -150,6 +151,8 @@ export function App({ transport: hostTransport }: { transport: ControlTransport 
   const [readingImages, setReadingImages] = useState(false);
   const imagePicker = useRef<HTMLInputElement>(null);
   const [imageDrafts, setImageDrafts] = useState<Record<string, DesktopPromptImage[]>>({});
+  /** Quoted reply or reasoning text waiting in each conversation's composer. */
+  const [quoteDrafts, setQuoteDrafts] = useState<Record<string, ComposerQuote[]>>({});
   const [composer, setComposer] = useState("");
   const [inputDrafts, setInputDrafts] = useState<Record<string, UserInputDraft>>({});
   const [sidePanel, setSidePanel] = useState<{ scope: string; view: ConversationPanel; path?: string }>();
@@ -368,7 +371,8 @@ export function App({ transport: hostTransport }: { transport: ControlTransport 
   const emptyConversation = !loadingSession && !historyPage && timelineItems.length === 0;
   const conversationScope = JSON.stringify([desktop.projectId, desktop.workspace, selectedId]);
   const images = imageDrafts[conversationScope] ?? [];
-  const hasDraft = Boolean(composer.trim() || images.length);
+  const quotes = quoteDrafts[conversationScope] ?? [];
+  const hasDraft = Boolean(composer.trim() || images.length || quotes.length);
   const resultTarget = resultTargets[conversationScope];
   const activity = conversationActivity({ status: presentation?.chat.status, paused: snapshot?.inputQueue?.paused ?? false,
     pendingQuestions: presentation?.pendingInputs.length ?? 0, readOnly: selectedReadOnly });
@@ -403,7 +407,7 @@ export function App({ transport: hostTransport }: { transport: ControlTransport 
     requestAnimationFrame(() => { if (target?.isConnected) target.focus({ preventScroll: true }); });
   };
   useEffect(() => { setSidePanel(undefined); }, [conversationScope]);
-  const commands = commandsOpen && !images.length && !selectedReadOnly ? matchingDesktopCommands(composer.startsWith("/") ? composer : "/") : [];
+  const commands = commandsOpen && !images.length && !quotes.length && !selectedReadOnly ? matchingDesktopCommands(composer.startsWith("/") ? composer : "/") : [];
   useEffect(() => {
     setCommandsOpen(false);
   }, [desktop.projectId, selectedId]);
@@ -1195,6 +1199,26 @@ export function App({ transport: hostTransport }: { transport: ControlTransport 
     });
   };
 
+  const addQuote = (text: string, source: QuoteSource) => {
+    if (!composerEditable) return;
+    setQuoteDrafts((current) => ({ ...current, [conversationScope]: [...(current[conversationScope] ?? []), { id: crypto.randomUUID(), text, source }] }));
+    requestAnimationFrame(() => composerRef.current?.focus());
+  };
+  const removeQuote = (id: string) => {
+    setQuoteDrafts((current) => ({ ...current, [conversationScope]: (current[conversationScope] ?? []).filter((quote) => quote.id !== id) }));
+    composerRef.current?.focus();
+  };
+  /** Sent quotes leave the composer; a conversation that never started keeps them for the retry. */
+  const finishQuoteDraft = (retrySessionId?: string) => {
+    if (!quotes.length) return;
+    setQuoteDrafts((current) => {
+      const next = { ...current };
+      delete next[conversationScope];
+      if (retrySessionId) next[JSON.stringify([desktop.projectId, desktop.workspace, retrySessionId])] = quotes;
+      return next;
+    });
+  };
+
   const finishImageDraft = (retrySessionId?: string) => {
     if (!images.length) return;
     setImageDrafts((current) => {
@@ -1221,16 +1245,18 @@ export function App({ transport: hostTransport }: { transport: ControlTransport 
       if (images.length && model?.inputCapabilities && !model.inputCapabilities.includes("image")) {
         throw new Error(`${model.displayName ?? model.model} 仅支持文字。请在输入框下方选择支持图片的模型后发送。`);
       }
-      const title = conversationTitle(text || images[0]?.filename || "");
+      const title = conversationTitle(text || quotes[0]?.text || images[0]?.filename || "");
+      const prompt = promptWithQuotes(quotes, text);
       if (!selectedId) {
         const chosen = newChatChoice || images.length ? model : undefined;
         const workspace = desktop.workspace;
-        const created = await transport.createSession({ title, prompt: text, ...(images.length ? { images } : {}),
+        const created = await transport.createSession({ title, prompt, ...(images.length ? { images } : {}),
           ...(chosen ? { modelSelection: { provider: chosen.provider, model: chosen.model } } : {}),
           ...(chosen && newChatChoice?.reasoningLevel ? { reasoningLevel: newChatChoice.reasoningLevel } : {}) });
         setSessionListStatus("active");
         if (created.startState !== "not_started") projectViews.current.remember(workspace, undefined, "");
         finishImageDraft(created.startState === "not_started" ? created.sessionId : undefined);
+        finishQuoteDraft(created.startState === "not_started" ? created.sessionId : undefined);
         await refreshSessions(created.sessionId);
         // Never offer a one-click retry when the runtime may already have accepted the prompt.
         setComposer(created.startState === "not_started" ? text : "");
@@ -1239,8 +1265,9 @@ export function App({ transport: hostTransport }: { transport: ControlTransport 
         if (selectedSession?.title === "新会话" && !presentation?.chat.items.some((item) => item.kind === "message" && item.role === "user")) {
           await transport.renameSession(selectedId, title);
         }
-        await transport.send(selectedId, text, "followup", images.length ? images : undefined);
+        await transport.send(selectedId, prompt, "followup", images.length ? images : undefined);
         finishImageDraft();
+        finishQuoteDraft();
         projectViews.current.remember(desktop.workspace, selectedId, "");
         setResultTargets((current) => {
           if (current[conversationScope] !== resultTarget) return current;
@@ -1552,7 +1579,7 @@ export function App({ transport: hostTransport }: { transport: ControlTransport 
           <div className="chat-surface">
           {transport.conversationPage && selectedId && !emptyConversation ? <ConversationTimeline key={conversationScope} transport={projectTransport(desktop)} sessionId={selectedId} revision={snapshot} workspace={desktop.workspace} projectId={desktop.projectId}
             inputQueue={snapshot?.inputQueue} statusNote={conversationStatusNote(snapshot?.events ?? [], selectedId, presentation?.chat.status, presentation?.chat.statusReason)}
-            agents={agentChips(descendantAgents)} onOpenAgents={() => openPanel("progress")}
+            agents={agentChips(descendantAgents)} onOpenAgents={() => openPanel("progress")} onQuote={composerEditable ? addQuote : undefined}
             running={sessionBusy} liveTool={liveTool} expandWork={preferences.expandWork} onOpenResult={(path) => openPanel("files", path)}
             changeCard={changeTarget && turnChanges?.files.length ? { turnId: changeTarget.turnId,
               node: <ChangeSummaryCard summary={turnChanges} onOpen={() => openPanel("changes")} /> } : undefined} /> : <>
@@ -1613,6 +1640,13 @@ export function App({ transport: hostTransport }: { transport: ControlTransport 
                 <p>按需使用</p>{commands.map((command, index) => <button id={`command-${command.id}`} key={command.id} type="button" role="option" aria-selected={index === commandIndex % commands.length}
                   onMouseDown={(event) => event.preventDefault()} onClick={() => chooseCommand(command)}><span>/{command.id}</span><small>{command.label}</small></button>)}
               </div> : null}
+              {quotes.length > 0 ? <div className="composer-quotes" aria-label="引用内容">
+                {quotes.map((quote) => <div className="composer-quote" key={quote.id}>
+                  <small>{quoteSourceLabel(quote.source)}</small>
+                  <p title={quote.text}>{quote.text}</p>
+                  <button type="button" aria-label="移除引用" disabled={!composerEditable} onClick={() => removeQuote(quote.id)}><Icon name="close" /></button>
+                </div>)}
+              </div> : null}
               {images.length > 0 ? <div className="composer-images" aria-label="待发送图片">
                 {images.map((image, index) => <div className="composer-thumbnail" key={index}>
                   <img src={`data:${image.mimeType};base64,${image.data}`} alt={image.filename} />
@@ -1644,6 +1678,10 @@ export function App({ transport: hostTransport }: { transport: ControlTransport 
                   if (isCompositionKey(event.nativeEvent)) return;
                   if (commands.length && (event.key === "ArrowDown" || event.key === "ArrowUp")) {
                     event.preventDefault(); setCommandIndex((index) => (index + (event.key === "ArrowDown" ? 1 : -1) + commands.length) % commands.length); return;
+                  }
+                  // An empty composer removes the last quote as a whole, like a backspace over one token.
+                  if (event.key === "Backspace" && quotes.length && !composer && event.currentTarget.selectionStart === 0) {
+                    event.preventDefault(); removeQuote(quotes.at(-1)!.id); return;
                   }
                   if (event.key === "Escape") {
                     if (commandsOpen) setCommandsOpen(false);

@@ -1,0 +1,22 @@
+/* The 引用 action floats just above a selection in a finished reply or its reasoning. */
+.quote-selection-action { position: fixed; z-index: 70; display: inline-flex; align-items: center; gap: 6px; height: 32px; padding: 0 12px;
+  border: 1px solid var(--line); border-radius: 999px; background: var(--panel-raised); color: var(--text); font: inherit; font-size: 13px;
+  box-shadow: 0 8px 22px rgb(40 28 16 / 16%); cursor: pointer; }
+.quote-selection-action:hover { border-color: var(--line-strong); background: var(--panel-hover); }
+.quote-selection-action .icon { width: 15px; height: 15px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+
+/* Quotes waiting to be sent sit above the composer text, each removable as a whole. */
+.composer-quotes { display: grid; gap: 6px; padding: 10px 12px 0; }
+.composer-quote { position: relative; display: grid; gap: 2px; padding: 6px 34px 6px 10px; border-left: 3px solid color-mix(in srgb, var(--accent) 55%, var(--line));
+  border-radius: 6px; background: color-mix(in srgb, var(--accent) 6%, var(--panel)); }
+.composer-quote small { color: var(--muted); font-size: 12px; }
+.composer-quote p { display: -webkit-box; margin: 0; overflow: hidden; color: var(--text-secondary); font-size: 13px; line-height: 1.5;
+  white-space: pre-wrap; -webkit-box-orient: vertical; -webkit-line-clamp: 3; }
+.composer-quote button { position: absolute; top: 5px; right: 5px; display: grid; place-items: center; width: 22px; height: 22px; padding: 0;
+  border: 0; border-radius: 6px; background: transparent; color: var(--muted); cursor: pointer; }
+.composer-quote button:hover { background: var(--panel-hover); color: var(--text); }
+.composer-quote button .icon { width: 13px; height: 13px; }
+
+/* Reasoning content keeps its spacing inside the quotable wrapper. */
+.work-reasoning-body > .markdown { padding: 7px 0; }
+.conversation-quote-scope { display: contents; }

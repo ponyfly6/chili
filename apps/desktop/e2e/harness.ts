@@ -226,6 +226,7 @@ try {
     currentLaunch = await launchDesktop("stream-controls", "deepseek");
     await assertDeletedConversationsStayRemoved(currentLaunch.page, workspace);
     await assertComposerImages(currentLaunch.page, currentLaunch.app);
+    await assertQuotedReply(currentLaunch.page);
     const interruptedInputId = await createSlowProviderTaskThroughUi(currentLaunch.page);
     await assertProgressDismissalDuringWork(currentLaunch.page);
     await assertMultipleProjects(currentLaunch);
@@ -1269,6 +1270,68 @@ async function startFixtureProvider(): Promise<FixtureProvider> {
       });
     },
   };
+}
+
+/** Select part of a finished reply, quote it, remove it as a whole, then send it and check the model's request. */
+async function assertQuotedReply(page: Page): Promise<void> {
+  const sourcePrompt = "Quote source E2E: explain the build gate";
+  const question = "What does the quoted part mean?";
+  await startEmptyConversation(page);
+  const composer = page.getByLabel("Message composer", { exact: true });
+  // The text-only fixture route; deepseek-flash there insists on an attached image.
+  await chooseDesktopModel(page.getByRole("button", { name: "Composer model", exact: true }), { provider: "deepseek", model: "deepseek-v4-pro" });
+  await composer.fill(sourcePrompt);
+  await page.getByRole("button", { name: "Send message", exact: true }).click();
+  const reply = page.locator('.message-assistant [data-quote-source="reply"]').filter({ hasText: `Fixture response: ${sourcePrompt}` });
+  await reply.waitFor();
+  await waitForConversationIdle(page);
+  const selected = "explain the build gate";
+  const select = () => reply.evaluate((node, text) => {
+    const walker = document.createTreeWalker(node, NodeFilter.SHOW_TEXT);
+    for (let current = walker.nextNode(); current; current = walker.nextNode()) {
+      const index = current.textContent?.indexOf(text) ?? -1;
+      if (index < 0) continue;
+      const range = document.createRange();
+      range.setStart(current, index);
+      range.setEnd(current, index + text.length);
+      const selection = document.getSelection()!;
+      selection.removeAllRanges();
+      selection.addRange(range);
+      return true;
+    }
+    return false;
+  }, selected);
+  const action = page.getByRole("button", { name: "引用", exact: true });
+  const quote = page.locator(".composer-quote");
+
+  assert.ok(await select(), "The reply contains the text to quote");
+  await action.click();
+  await quote.waitFor();
+  assert.equal(await quote.locator("p").innerText(), selected);
+  assert.equal(await quote.locator("small").innerText(), "引用回复");
+  assert.ok(await composer.evaluate((node) => node === document.activeElement), "Quoting returns focus to the composer");
+  await page.screenshot({ path: join(artifacts, "composer-quote.png") });
+  await page.getByRole("button", { name: "移除引用", exact: true }).click();
+  await quote.waitFor({ state: "detached" });
+
+  // Backspace in an empty composer removes the whole quote, never part of it.
+  assert.ok(await select());
+  await action.click();
+  await quote.waitFor();
+  await composer.press("Backspace");
+  await quote.waitFor({ state: "detached" });
+
+  assert.ok(await select());
+  await action.click();
+  await quote.waitFor();
+  await composer.fill(question);
+  await page.getByRole("button", { name: "Send message", exact: true }).click();
+  await waitUntil("quoted prompt reaches the model", () => provider.requests.some((request) => request.text.includes(question)));
+  const request = provider.requests.findLast((request) => request.text.includes(question))!;
+  assert.equal(request.text, `> ${selected}\n\n${question}`, "The model receives the selected original as a quote before the question");
+  await page.locator(".message-user blockquote").filter({ hasText: selected }).waitFor();
+  await quote.waitFor({ state: "detached" });
+  await waitForConversationIdle(page);
 }
 
 async function assertComposerImages(page: Page, app: ElectronApplication): Promise<void> {

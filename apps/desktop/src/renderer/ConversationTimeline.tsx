@@ -12,12 +12,16 @@ import { agentSenderName, agentsByTask, codeModeHeadline, mergeHistoryParts, con
 import "./conversation-timeline.css";
 import { submissionOutbox } from "./submission-outbox.js";
 import { agentChipSummary, type AgentChip } from "./progress-model.js";
+import { QuoteSelection } from "./QuoteSelection.js";
+import type { QuoteSource } from "./composer-quotes.js";
 
 /** Live runtime detail for a tool call that the stored history does not carry. */
 export interface LiveToolState { output?: string; durationMs?: number }
 
 interface HistoryProps { transport: ControlTransport; sessionId: string; targetSessionId?: string; revision?: unknown; workspace?: string | undefined; onOpenResult?: ((path: string) => void) | undefined; deliveryOwners?: ReadonlyMap<string, string>;
   inputQueue?: RuntimeInputQueue | undefined; statusNote?: string | undefined; onOpenAgents?: (() => void) | undefined; agents?: readonly AgentChip[] | undefined; projectId?: string | undefined;
+  /** Selected text in a finished reply or its reasoning can be quoted into the composer. */
+  onQuote?: ((text: string, source: QuoteSource) => void) | undefined;
   /** The session is working, so its latest task is still in progress. */
   running?: boolean | undefined; liveTool?: ((callId: string) => LiveToolState | undefined) | undefined;
   /** Changes after each debounced history refresh, unlike the per-event snapshot revision. */
@@ -33,6 +37,7 @@ export function ConversationTimeline(props: HistoryProps) {
   const [state, setState] = useState<MessageHistoryState>({ messages: [], loading: false });
   const readerRef = useRef(transport);
   const refreshTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const quoteRootRef = useRef<HTMLDivElement>(null);
   readerRef.current = transport;
   const historyRef = useRef<MessageHistory | undefined>(undefined);
   useEffect(() => {
@@ -80,7 +85,10 @@ export function ConversationTimeline(props: HistoryProps) {
     {!targetSessionId ? <UnconfirmedMessages {...props} messages={state.messages} /> : null}
     {!state.loading && !state.error && state.messages.length === 0 && !props.inputQueue?.items.length ? <p className="empty-copy">暂无消息</p> : null}
   </>;
-  return <TimelineViewport scopeKey={`${sessionId}:${targetSessionId ?? "root"}`} firstItemKey={state.messages[0]?.id} onReachTop={state.before && !state.loading && !state.error ? () => { void historyRef.current?.older(); } : undefined}>{content}</TimelineViewport>;
+  return <TimelineViewport scopeKey={`${sessionId}:${targetSessionId ?? "root"}`} firstItemKey={state.messages[0]?.id} onReachTop={state.before && !state.loading && !state.error ? () => { void historyRef.current?.older(); } : undefined}>
+    <div className="conversation-quote-scope" ref={quoteRootRef}>{content}</div>
+    {props.onQuote ? <QuoteSelection rootRef={quoteRootRef} onQuote={props.onQuote} /> : null}
+  </TimelineViewport>;
 }
 
 const VISIBLE_AGENT_CHIPS = 4;
@@ -139,7 +147,8 @@ function TaskHistory({ task, active, latest, loadParts, partLoads, ...props }: H
     {segments.map((segment, index) => <Fragment key={segment.key}>
       {segment.kind === "public"
         ? <HistoryMessageView message={segment.message} {...props}
-          actions={index === finalReply || (segment.message.role === "user" && !segment.message.senderAgentPath && !segment.message.notice)} />
+          actions={index === finalReply || (segment.message.role === "user" && !segment.message.senderAgentPath && !segment.message.notice)}
+          quotable={segment.message.role === "assistant" && (!active || settledText(segment.message.parts))} />
         : <ProcessGroup segment={segment} {...props} live={active && index === segments.length - 1}
           outcome={!active && index === lastProcess ? processOverview(taskParts, false, duration) : undefined} />}
       {index === firstProcess ? agentStrip : null}
@@ -184,7 +193,7 @@ function ProcessGroup({ segment, live, outcome, ...props }: HistoryProps & { seg
       <span className="process-toggle">{live ? open ? "收起" : "展开" : <span className="sr-only">{open ? "收起" : "展开"}</span>}</span>
     </summary>
     <ProcessRows follow={live}>{processEntries(segment.messages).flatMap(({ entries }) => entries).map((entry) => entry.kind === "reasoning"
-      ? <ReasoningRow key={entry.id} parts={entry.parts} {...props} />
+      ? <ReasoningRow key={entry.id} parts={entry.parts} quotable={!live || settledText(entry.parts)} {...props} />
       : entry.part.callId ? <ToolHistory key={entry.part.id} tool={partTool(entry.part)} {...props} />
         : <HistoryPartView key={entry.part.id} part={entry.part} {...props} />)}</ProcessRows>
   </details>;
@@ -256,7 +265,12 @@ function PendingMessage({ input, onChange, ...props }: HistoryProps & { input: R
   </article>;
 }
 
-function HistoryMessageView({ message, entries, actions, ...props }: HistoryProps & { message: HistoryMessage; entries?: ProcessEntry[]; actions?: boolean }) {
+/** Every text part has been committed, so selecting it never chases a stream. */
+function settledText(parts: readonly HistoryPart[]): boolean {
+  return parts.every((part) => part.type !== "text" && part.type !== "reasoning" || part.completion === "completed");
+}
+
+function HistoryMessageView({ message, entries, actions, quotable, ...props }: HistoryProps & { message: HistoryMessage; entries?: ProcessEntry[]; actions?: boolean; quotable?: boolean }) {
   if (message.role === "user" && message.notice) {
     const text = message.parts.filter((part) => part.type === "text").map((part) => part.text).join("\n");
     return <NoticeMessageView notice={message.notice} text={text} messageId={message.id} />;
@@ -267,7 +281,7 @@ function HistoryMessageView({ message, entries, actions, ...props }: HistoryProp
   }
   return <article className={`timeline-item message message-${message.role}${actions ? " has-actions" : ""}`} data-message-id={message.id}>
     <div className="message-content">
-      <div className="message-body">{(entries ?? processEntries([message])[0]!.entries).map((entry) => entry.kind === "reasoning"
+      <div className="message-body" data-quote-source={quotable && props.onQuote ? "reply" : undefined}>{(entries ?? processEntries([message])[0]!.entries).map((entry) => entry.kind === "reasoning"
         ? <ReasoningDisclosure key={entry.id} parts={entry.parts.map((part) => ({ ...part, more: part.hasMore ? <FullPartText {...props} part={part} /> : undefined }))} />
         : <HistoryPartView key={entry.part.id} part={entry.part} {...props} />)}</div>
       {message.role === "user" && message.inputId && !message.readAt ? <p className="message-receipt">已保存 · 下一步读取</p> : null}
@@ -377,7 +391,7 @@ function StepIcon({ category, running = false }: { category: StepCategory; runni
 }
 
 /** A run of thinking is one row: its first line as a preview, the full text on request. */
-function ReasoningRow({ parts, ...props }: HistoryProps & { parts: readonly HistoryPart[] }) {
+function ReasoningRow({ parts, quotable, ...props }: HistoryProps & { parts: readonly HistoryPart[]; quotable?: boolean }) {
   const visible = parts.filter((part) => part.text.trim() || part.hasMore);
   if (!visible.length) return null;
   const incomplete = incompleteNote(visible.at(-1)!.completion);
@@ -388,7 +402,7 @@ function ReasoningRow({ parts, ...props }: HistoryProps & { parts: readonly Hist
       <span className="step-preview">{reasoningSnippet(visible.map((part) => part.text).join("\n")) ?? "…"}</span>
       {incomplete ? <small className="step-status">{incomplete}</small> : null}
     </summary>
-    <div className="process-row-body">{visible.map((part) => <Fragment key={part.id}>
+    <div className="process-row-body" data-quote-source={quotable && props.onQuote ? "reasoning" : undefined}>{visible.map((part) => <Fragment key={part.id}>
       {part.text.trim() ? <MarkdownText text={part.text} compact /> : null}{part.hasMore ? <FullPartText {...props} part={part} /> : null}</Fragment>)}</div>
   </details>;
 }
