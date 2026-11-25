@@ -7,7 +7,8 @@ import { DesktopSettings, type SessionSettingsValues } from "./DesktopSettings.j
 import { ModelPicker } from "./ModelPicker.js";
 import { conversationTitle, matchingDesktopCommands,
   type DesktopCommand, type SettingsPage } from "./conversation-design.js";
-import { ProjectSidebar } from "./ProjectSidebar.js";
+import { PinnedTasks, ProjectSidebar } from "./ProjectSidebar.js";
+import { SidebarMenu, type SidebarMenuEntry } from "./SidebarMenu.js";
 import { SidebarResizeHandle } from "./SidebarResizeHandle.js";
 import { SessionActivityBadge, SessionList } from "./SessionList.js";
 import { SidebarActivityMemory } from "./sidebar-activity-memory.js";
@@ -27,6 +28,8 @@ import { useTurnChanges } from "./useTurnChanges.js";
 import { ChangeSummaryCard } from "./ChangeSummaryCard.js";
 import { discoverDesktopResults } from "./result-model.js";
 import { TimelineViewport } from "./TimelineViewport.js";
+import { Icon } from "./icons.js";
+import { formatRelativeTime } from "./relative-time.js";
 import { ConversationTimeline, ReasoningDisclosure, type LiveToolState } from "./ConversationTimeline.js";
 import { conversationStatusNote, failureReasonText } from "./conversation-timeline-model.js";
 import { HistoryNavigation, type HistoryNavigationState } from "./history-navigation.js";
@@ -54,6 +57,7 @@ import type {
 import type {
   DesktopCreateSessionResult,
   DesktopEvent,
+  DesktopProjectOpener,
   DesktopSessionConfig,
   DesktopState,
   RuntimeSnapshot,
@@ -69,7 +73,7 @@ import {
   type SequencedProjectionFrame,
 } from "./resync-coordinator.js";
 import { createLatestRequestGate } from "./latest-request.js";
-import { isCompositionKey, isMenuNavigationKey, menuNavigationTarget, trappedTabTarget } from "./keyboard-navigation.js";
+import { isCompositionKey, trappedTabTarget } from "./keyboard-navigation.js";
 import {
   sessionConfigAfterSelectionChange,
   sessionConfigResponseForSelection,
@@ -171,6 +175,9 @@ export function App({ transport: hostTransport }: { transport: ControlTransport 
   const sessionListStatusRef = useRef(sessionListStatus);
   sessionListStatusRef.current = sessionListStatus;
   const [taskMenuId, setTaskMenuId] = useState<string>();
+  /** Where the open conversation menu floats: beside its ··· button or at the right-click point. */
+  const [taskMenuAt, setTaskMenuAt] = useState<{ x: number; y: number }>();
+  const [projectOpeners, setProjectOpeners] = useState<DesktopProjectOpener[]>([]);
   const [newTaskOpen, setNewTaskOpen] = useState(false);
   const [newTaskChoicesLoading, setNewTaskChoicesLoading] = useState(false);
   const [newTaskChoicesReady, setNewTaskChoicesReady] = useState(false);
@@ -348,10 +355,13 @@ export function App({ transport: hostTransport }: { transport: ControlTransport 
   const sidecarGuidance = sidecarRecoveryGuidance(desktop.sidecar);
   const selectedTitle = selectedSession?.title || selectedSession?.preview || "新会话";
   const projectLabel = workspaceLabel(desktop.workspace);
-  const visibleSessions = useMemo(
-    () => filterSessions(sessions, sessionQuery, sessionListStatus),
-    [sessionListStatus, sessionQuery, sessions],
-  );
+  const activeProject = desktop.projects?.find((project) => project.id === desktop.projectId);
+  const pinnedIds = useMemo(() => new Set(activeProject?.pinnedTasks.map((task) => task.id) ?? []), [activeProject]);
+  const visibleSessions = useMemo(() => {
+    const filtered = filterSessions(sessions, sessionQuery, sessionListStatus);
+    // Pinned conversations live in the 置顶 section unless the person is searching or browsing archives.
+    return !sessionQuery.trim() && sessionListStatus === "active" ? filtered.filter((session) => !pinnedIds.has(String(session.id))) : filtered;
+  }, [pinnedIds, sessionListStatus, sessionQuery, sessions]);
   const canResumeSession = canResumeTask(presentation?.chat.status, selectedReadOnly, snapshot?.inputQueue?.paused);
   const emptyConversation = !loadingSession && !historyPage && timelineItems.length === 0;
   const conversationScope = JSON.stringify([desktop.projectId, desktop.workspace, selectedId]);
@@ -922,6 +932,47 @@ export function App({ transport: hostTransport }: { transport: ControlTransport 
     if (window.innerWidth <= 640) closeSidebar();
     requestAnimationFrame(() => composerRef.current?.focus());
   }, [healthy, actionsDisabled, history, setSelectedId, setSnapshot, closeSidebar]);
+  const openNewTaskRef = useRef(openNewTask);
+  openNewTaskRef.current = openNewTask;
+
+  useEffect(() => {
+    let current = true;
+    void transport.projectOpeners?.().then((openers) => { if (current) setProjectOpeners(openers); }, () => undefined);
+    return () => { current = false; };
+  }, [transport]);
+
+  const setPinned = (projectId: string, sessionId: string, title: string, pinned: boolean) => runAction(async () => {
+    if (!transport.pinSession) return;
+    setDesktop(await transport.pinSession(projectId, sessionId, title, pinned));
+  });
+
+  const copyText = (text: string) => { void navigator.clipboard?.writeText(text).catch(() => undefined); };
+
+  /** Forget a folder in the sidebar; an active folder hands over to another one first. */
+  const removeProject = async (projectId: string) => {
+    if (!transport.removeProject) return;
+    const other = desktop.projects?.find((project) => project.id !== projectId);
+    if (projectId === desktop.projectId && other) await chooseWorkspace(other.id);
+    await runAction(async () => { setDesktop(await transport.removeProject!(projectId)); });
+  };
+
+  const sessionMenuEntries = (session: RuntimeSessionSummary): SidebarMenuEntry[] => {
+    const id = String(session.id);
+    const title = session.title || session.preview || "新会话";
+    const readOnly = isSessionReadOnly(session);
+    const pinned = pinnedIds.has(id);
+    const returnFocus = () => { dialogReturnFocusRef.current = taskMenuButtonRefs.current.get(id) ?? null; };
+    return [
+      ...(!readOnly && desktop.projectId && transport.pinSession ? [{ id: "pin", label: pinned ? "取消置顶" : "置顶会话", icon: "pin", shortcut: "P",
+        onSelect: () => void setPinned(desktop.projectId!, id, title, !pinned) } as const] : []),
+      ...(!readOnly ? [{ id: "rename", label: "重命名", icon: "pencil", shortcut: "R", onSelect: () => { returnFocus(); setRenameTarget(session); } } as const] : []),
+      "separator",
+      { id: "copy-id", label: "复制会话 ID", icon: "copy", onSelect: () => copyText(id) },
+      "separator",
+      ...(!readOnly ? [{ id: "archive", label: "归档会话", icon: "archive", shortcut: "A", onSelect: () => { returnFocus(); setArchiveTarget(session); } } as const] : []),
+      { id: "delete", label: "删除会话", icon: "trash", danger: true, onSelect: () => { returnFocus(); setDeleteTarget(session); } },
+    ];
+  };
 
   useEffect(() => {
     const handleShortcut = (event: KeyboardEvent): void => {
@@ -1368,11 +1419,27 @@ export function App({ transport: hostTransport }: { transport: ControlTransport 
               </div>
             </div>
           </div>
+          <PinnedTasks projects={desktop.projects ?? []} activeId={desktop.projectId} selectedSessionId={selectedId} disabled={!workspaceSwitchEnabled}
+            onOpen={(projectId, sessionId) => {
+              if (projectId === desktop.projectId) void openSession(sessionId);
+              else void chooseWorkspace(projectId, sessionId);
+              if (window.innerWidth <= 640) closeSidebar();
+            }}
+            onUnpin={(projectId, sessionId, title) => void setPinned(projectId, sessionId, title, false)}
+            onCopyId={copyText} />
           <div className="directory-heading"><span>目录</span><div><button className="icon-button" aria-label="Add project" title="打开目录" disabled={!workspaceSwitchEnabled} onClick={() => void chooseWorkspace()}><Icon name="plus" /></button></div></div>
           <ProjectSidebar projects={desktop.projects ?? []} activeId={desktop.projectId} disabled={!workspaceSwitchEnabled}
             selectedSessionId={selectedId} revealKey={JSON.stringify([sessionQuery, sessionListStatus])}
             onActivate={(id, sessionId) => void chooseWorkspace(id, sessionId)}
-            onNewSession={openNewTask}>
+            onNewSession={openNewTask}
+            actions={{
+              openers: projectOpeners,
+              onNewSessionIn: (projectId) => void chooseWorkspace(projectId).then(() => openNewTaskRef.current()),
+              ...(transport.revealProject ? { onReveal: (projectId: string) => void runAction(async () => { await transport.revealProject!(projectId); }) } : {}),
+              ...(transport.openProject ? { onOpenIn: (projectId: string, app: DesktopProjectOpener) => void runAction(async () => { await transport.openProject!(projectId, app); }) } : {}),
+              onCopyPath: copyText,
+              ...(transport.removeProject ? { onRemove: (projectId: string) => void removeProject(projectId) } : {}),
+            }}>
           {(initialLimit) => <section className="session-section">
             <div className="section-heading">
               <p className="eyebrow">{sessionListStatus === "active" ? "Recent tasks" : "Archived tasks"}</p>
@@ -1380,7 +1447,13 @@ export function App({ transport: hostTransport }: { transport: ControlTransport 
             </div>
             <SessionList key={JSON.stringify([desktop.projectId, sessionQuery, sessionListStatus, initialLimit])} sessions={visibleSessions} selectedId={selectedId} initialLimit={initialLimit}>
               {(session) => (
-                <div className={`session-entry ${taskMenuId === session.id ? "menu-open" : ""}`} key={session.id}>
+                <div className={`session-entry ${taskMenuId === session.id ? "menu-open" : ""}`} key={session.id}
+                  onContextMenu={(event) => {
+                    if (!canExposeTaskActions(session) || actionsDisabled) return;
+                    event.preventDefault();
+                    setTaskMenuAt({ x: event.clientX, y: event.clientY });
+                    setTaskMenuId(String(session.id));
+                  }}>
                   <button
                     className={`session-row ${selectedId === session.id ? "selected" : ""}`}
                     disabled={actionsDisabled || !canOpenSession({ healthy, resyncing })}
@@ -1416,42 +1489,17 @@ export function App({ transport: hostTransport }: { transport: ControlTransport 
                         aria-haspopup="menu"
                         aria-expanded={taskMenuId === session.id}
                         disabled={actionsDisabled}
-                        onClick={() => setTaskMenuId((current) => current === String(session.id) ? undefined : String(session.id))}
+                        onClick={(event) => {
+                          const box = event.currentTarget.getBoundingClientRect();
+                          setTaskMenuAt({ x: box.right + 6, y: box.top - 6 });
+                          setTaskMenuId((current) => current === String(session.id) ? undefined : String(session.id));
+                        }}
                       >
                         <Icon name="more" />
                       </button>
-                      {taskMenuId === session.id ? (
-                        <div
-                          ref={taskMenuRef}
-                          className="session-menu"
-                          role="menu"
-                          aria-label={`Task actions for ${session.title || session.preview || "新会话"}`}
-                          onKeyDown={(event) => {
-                            if (!isMenuNavigationKey(event.key)) return;
-                            const items = menuItems(event.currentTarget);
-                            const currentIndex = items.indexOf(document.activeElement as HTMLButtonElement);
-                            const nextIndex = menuNavigationTarget(event.key, currentIndex, items.length);
-                            if (nextIndex === undefined) return;
-                            event.preventDefault();
-                            items[nextIndex]?.focus();
-                          }}
-                        >
-                          {!isSessionReadOnly(session) ? <><button role="menuitem" onClick={() => {
-                            dialogReturnFocusRef.current = taskMenuButtonRefs.current.get(String(session.id)) ?? null;
-                            setRenameTarget(session);
-                            setTaskMenuId(undefined);
-                          }}>重命名</button>
-                          <button className="danger-menu-item" role="menuitem" onClick={() => {
-                            dialogReturnFocusRef.current = taskMenuButtonRefs.current.get(String(session.id)) ?? null;
-                            setArchiveTarget(session);
-                            setTaskMenuId(undefined);
-                          }}>归档会话</button></> : null}
-                          <button className="danger-menu-item" role="menuitem" onClick={() => {
-                            dialogReturnFocusRef.current = taskMenuButtonRefs.current.get(String(session.id)) ?? null;
-                            setDeleteTarget(session);
-                            setTaskMenuId(undefined);
-                          }}>删除会话</button>
-                        </div>
+                      {taskMenuId === session.id && taskMenuAt ? (
+                        <SidebarMenu ref={taskMenuRef} label={`Task actions for ${session.title || session.preview || "新会话"}`}
+                          entries={sessionMenuEntries(session)} at={taskMenuAt} onClose={() => setTaskMenuId(undefined)} />
                       ) : null}
                     </>
                   ) : null}
@@ -2423,10 +2471,6 @@ function inlineMarkdown(text: string, keyPrefix: string): ReactNode[] {
   return nodes;
 }
 
-type IconName = "activity" | "archive" | "trash" | "chevron" | "close" | "folder" | "message" | "more"
-  | "appearance" | "pause" | "plus" | "queue" | "resume" | "search" | "send" | "settings" | "shield" | "sidebar"
-  | "steer" | "stop" | "terminal" | "warning";
-
 function ChiliMark() {
   return (
     <svg className="chili-mark" viewBox="0 0 32 32" aria-hidden="true">
@@ -2438,36 +2482,6 @@ function ChiliMark() {
   );
 }
 
-function Icon({ name }: { name: IconName }) {
-  const path = (() => {
-    switch (name) {
-      case "sidebar": return <><rect x="3" y="3" width="18" height="18" rx="3" /><path d="M9 3v18" /></>;
-      case "activity": return <><path d="M4 12h3l2-5 4 10 2-5h5" /><path d="M4 4v16h16" /></>;
-      case "archive": return <><path d="M4 7h16v13H4V7Zm-1-3h18v4H3V4Z" /><path d="M9 12h6" /></>;
-      case "trash": return <><path d="M3 6h18M9 6V3h6v3M5 6l1 15h12l1-15M10 10v7M14 10v7" /></>;
-      case "plus": return <path d="M12 5v14M5 12h14" />;
-      case "message": return <path d="M5 5h14v10H9l-4 4V5Z" />;
-      case "more": return <><circle cx="6" cy="12" r="1" fill="currentColor" stroke="none" /><circle cx="12" cy="12" r="1" fill="currentColor" stroke="none" /><circle cx="18" cy="12" r="1" fill="currentColor" stroke="none" /></>;
-      case "folder": return <path d="M3.5 7.5h7l2-2h8v13h-17v-11Z" />;
-      case "chevron": return <path d="m9 6 6 6-6 6" />;
-      case "close": return <path d="m7 7 10 10M17 7 7 17" />;
-      case "warning": return <path d="M10.3 4.7a2 2 0 0 1 3.4 0l7.1 12.5a2 2 0 0 1-1.7 3H4.9a2 2 0 0 1-1.7-3L10.3 4.7ZM12 9v4m0 3h.01" />;
-      case "stop": return <rect x="7" y="7" width="10" height="10" rx="2" />;
-      case "pause": return <><path d="M9 7v10M15 7v10" /></>;
-      case "resume": return <><path d="M7 5v14l11-7-11-7Z" /></>;
-      case "search": return <><circle cx="10.5" cy="10.5" r="6" /><path d="m15 15 4 4" /></>;
-      case "appearance": return <><circle cx="12" cy="12" r="8" /><path d="M12 4a8 8 0 0 1 0 16Z" fill="currentColor" stroke="none" /></>;
-      case "settings": return <><circle cx="12" cy="12" r="3" /><path d="M12 3v2M12 19v2M3 12h2M19 12h2M5.6 5.6 7 7M17 17l1.4 1.4M18.4 5.6 17 7M7 17l-1.4 1.4" /></>;
-      case "steer": return <path d="M5 18c0-4 2-6 6-6h8M15 8l4 4-4 4M5 6v4" />;
-      case "queue": return <><path d="M5 7h14M5 12h9M5 17h6" /><path d="m16 15 3 3-3 3" /></>;
-      case "send": return <path d="m5 12 14-7-4 14-3-6-7-1Zm7 1 7-8" />;
-      case "terminal": return <><path d="m5 7 4 4-4 4M11 17h7" /><rect x="3" y="4" width="18" height="16" rx="3" /></>;
-      case "shield": return <path d="M12 3 5 6v5c0 4.8 2.6 8 7 10 4.4-2 7-5.2 7-10V6l-7-3Zm-3 9 2 2 4-5" />;
-    }
-  })();
-  return <svg className="icon" viewBox="0 0 24 24" aria-hidden="true">{path}</svg>;
-}
-
 function shortId(value: string): string {
   if (!value) return "root";
   return value.length <= 12 ? value : value.slice(-10);
@@ -2476,20 +2490,6 @@ function shortId(value: string): string {
 function workspaceLabel(value: string | undefined): string {
   if (!value) return "No project";
   return value.split(/[\\/]/).filter(Boolean).at(-1) ?? value;
-}
-
-function formatRelativeTime(value: number, now = Date.now()): string {
-  const elapsed = Math.max(0, now - value);
-  if (elapsed < 60_000) return "刚刚";
-  if (elapsed < 3_600_000) return `${Math.floor(elapsed / 60_000)} 分钟`;
-  const date = new Date(value);
-  const today = new Date(now);
-  today.setHours(0, 0, 0, 0);
-  const days = Math.ceil((today.getTime() - date.getTime()) / 86_400_000);
-  if (days <= 0) return `${Math.floor(elapsed / 3_600_000)} 小时`;
-  if (days === 1) return "昨天";
-  if (days < 7) return ["周日", "周一", "周二", "周三", "周四", "周五", "周六"][date.getDay()]!;
-  return `${date.getMonth() + 1}月${date.getDate()}日`;
 }
 
 function reasoningLabel(level: ReasoningLevel): string {

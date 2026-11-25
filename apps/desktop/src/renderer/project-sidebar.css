@@ -1,0 +1,61 @@
+/*
+ * Sidebar hierarchy: section labels, then folders that read as headings (folder icon, 14px semibold),
+ * then conversations indented to the folder name. Scoped to .sidebar so it wins over older layers.
+ */
+.sidebar .sidebar-section-label,
+.sidebar .directory-heading > span { color: var(--muted); font-size: 12px; font-weight: 500; }
+.sidebar .directory-heading { margin: 18px 0 4px; }
+
+/* 置顶 */
+.sidebar .pinned-tasks { display: grid; gap: 1px; margin: 18px 0 0; }
+.sidebar .sidebar-section-label { margin: 0 0 4px; padding-left: 9px; }
+.sidebar .pinned-row { display: flex; align-items: center; gap: 8px; width: 100%; min-height: 32px; padding: 6px 9px; border: 0; border-radius: 8px;
+  background: transparent; color: var(--text); font: inherit; font-size: 13px; text-align: left; cursor: pointer; }
+.sidebar .pinned-row:hover:not(:disabled), .sidebar .pinned-entry.menu-open .pinned-row { background: var(--panel-hover); }
+.sidebar .pinned-row.selected { background: var(--accent-soft); font-weight: 500; }
+.sidebar .pinned-row > .icon { width: 14px; height: 14px; flex: none; color: var(--muted); }
+.sidebar .pinned-title { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sidebar .pinned-project { flex: none; max-width: 40%; overflow: hidden; color: var(--muted); font-size: 12px; font-weight: 400; text-overflow: ellipsis; white-space: nowrap; }
+
+/* Folder rows */
+.sidebar .project-group { margin: 0 0 6px; }
+.sidebar .project-heading-row { position: relative; display: flex; align-items: center; gap: 0; min-height: 32px; border-radius: 8px; }
+.sidebar .project-heading-row:hover, .sidebar .project-heading-row.menu-open { background: var(--panel-hover); }
+.sidebar .project-disclosure { display: grid; place-items: center; width: 30px; height: 32px; flex: none; padding: 0 0 0 4px; border: 0; border-radius: 8px 0 0 8px;
+  background: transparent; color: var(--text-secondary); }
+.sidebar .project-disclosure:hover { background: transparent; color: var(--text); }
+.sidebar .project-disclosure .icon { width: 16px; height: 16px; }
+.sidebar .project-heading-row .project-heading { display: flex; flex: 1; align-items: center; gap: 8px; min-width: 0; min-height: 32px; padding: 6px 6px 6px 2px;
+  border: 0; border-radius: 0 8px 8px 0; background: transparent; }
+.sidebar .project-heading-row .project-heading:hover { background: transparent; }
+.sidebar .project-name { flex: 1; min-width: 0; }
+.sidebar .project-name strong { display: block; overflow: hidden; color: var(--text); font-size: 14px; font-weight: 600; text-overflow: ellipsis; white-space: nowrap; }
+.sidebar .project-heading .project-badge.attention { padding: 1px 7px; border-radius: 999px; background: color-mix(in srgb, var(--red) 12%, transparent); color: var(--red); }
+.sidebar .project-heading .project-badge.running { color: var(--accent); }
+.sidebar .project-heading .project-badge.running .project-activity-dot { opacity: 1; animation: pulse 1.35s ease-in-out infinite; }
+.sidebar .project-heading .project-badge.failed { display: inline-grid; color: var(--yellow); }
+.sidebar .project-heading .project-badge.failed .icon { width: 14px; height: 14px; }
+@media (prefers-reduced-motion: reduce) { .sidebar .project-heading .project-badge.running .project-activity-dot { animation: none; } }
+
+/* Hover actions: ＋ and ··· appear on the hovered or focused folder only. */
+.sidebar .project-actions { display: flex; flex: none; gap: 2px; padding-right: 4px; opacity: 0; transition: opacity .12s; }
+.sidebar .project-heading-row:hover .project-actions,
+.sidebar .project-heading-row:focus-within .project-actions,
+.sidebar .project-heading-row.menu-open .project-actions { opacity: 1; }
+.sidebar .project-action { display: grid; place-items: center; width: 24px; height: 24px; padding: 0; border: 0; border-radius: 6px; background: transparent;
+  color: var(--text-secondary); cursor: pointer; }
+.sidebar .project-action:hover:not(:disabled), .sidebar .project-action[aria-expanded="true"] { background: color-mix(in srgb, var(--text) 8%, transparent); color: var(--text); }
+.sidebar .project-action .icon { width: 15px; height: 15px; }
+
+/* Conversations sit under the folder name: 30px folder column + 2px. */
+.sidebar .project-group .session-section { padding: 2px 0 0 32px; }
+.sidebar .project-task-preview { display: grid; gap: 1px; padding: 2px 0 0 32px; }
+.sidebar .project-task-preview .project-task-row { display: flex; align-items: center; gap: 8px; min-height: 32px; padding: 6px 10px; border-radius: 8px;
+  color: var(--text); font-size: 13px; }
+.sidebar .project-task-preview .project-task-row:hover:not(:disabled) { background: var(--panel-hover); }
+.sidebar .project-task-title { flex: 1; text-align: left; }
+.sidebar .project-task-time { flex: none; color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
+.sidebar .project-task-empty { padding: 6px 10px; color: var(--muted); font-size: 12px; }
+.sidebar .session-entry .session-row { min-height: 32px; padding: 6px 10px; border-radius: 8px; }
+.sidebar .session-entry .session-title { color: var(--text); }
+.sidebar .session-row.selected .session-title { font-weight: 500; }

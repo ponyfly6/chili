@@ -708,11 +708,14 @@ async function renameSearchAndArchiveThroughUi(page: Page): Promise<void> {
   const initialActions = page.getByRole("button", { name: `Task actions for ${REVIEW_TITLE}`, exact: true });
   await initialActions.click();
   const initialMenu = page.getByRole("menu", { name: `Task actions for ${REVIEW_TITLE}`, exact: true });
-  await expectFocused(initialMenu.getByRole("menuitem", { name: "重命名", exact: true }));
+  // Pin leads the menu, as in the approved sidebar design.
+  await expectFocused(initialMenu.getByRole("menuitem", { name: "置顶会话", exact: true }));
   await page.keyboard.press("Escape");
   await expectFocused(initialActions);
   await initialActions.click();
-  await initialMenu.getByRole("menuitem", { name: "重命名", exact: true }).click();
+  await expectFocused(initialMenu.getByRole("menuitem", { name: "置顶会话", exact: true }));
+  // Letter shortcuts act while the menu is open.
+  await page.keyboard.press("r");
   const renameDialog = page.getByRole("dialog", { name: "Rename task", exact: true });
   await expectVisible(renameDialog);
   const titleInput = renameDialog.getByLabel("New task title", { exact: true });
