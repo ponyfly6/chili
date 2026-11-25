@@ -14,12 +14,16 @@ import { PermissionCoordinator } from "./permission-coordinator.js";
 
 export { EXECUTION_REVIEW_MODULE_ID } from "./approval.js";
 
-/** Opaque proof that the human step approved this exact plan; only this gate can mint one. */
-interface HumanApprovalToken {
+/**
+ * Opaque record minted by `preauthorize` for one plan: the settings it was
+ * prepared under and, for a human approval, its scope. Only this gate mints it.
+ */
+interface PreauthorizationToken {
   readonly planDigest: string;
-  readonly scope: "once" | "session" | "memory";
+  readonly profile: ReviewSettings["profile"];
   readonly revision: number;
   readonly globalRevision?: number;
+  readonly human?: "once" | "session" | "memory";
 }
 
 /**
@@ -37,7 +41,7 @@ export function createModuleExecutionGate(options: {
     throw new Error(`Host requires the registered ${EXECUTION_REVIEW_MODULE_ID} review module.`);
   }
   const coordinator = options.coordinator ?? new PermissionCoordinator();
-  const tokens = new WeakSet<HumanApprovalToken>();
+  const tokens = new WeakSet<PreauthorizationToken>();
   const refusal = (assessment: Extract<ExecutionAssessment, { kind: "refused" }>): ToolReviewResult => ({
     decision: "deny", source: "policy", reason: assessment.reason,
   });
@@ -51,15 +55,20 @@ export function createModuleExecutionGate(options: {
       assertSupportedPermissionProfile(settings.profile);
       const assessment = await coordinator.assess(request, settings.profile);
       if (assessment.kind === "refused") return { decision: "deny", source: "policy", reason: assessment.reason };
-      if (settings.profile !== "request-approval" || assessment.kind !== "escalation") return { decision: "continue" };
+      const mint = (human?: PreauthorizationToken["human"]): ToolPreauthorization => {
+        // The plan is bound to the mode and versions it was prepared under (design §2.2 step 5).
+        const token: PreauthorizationToken = Object.freeze({
+          planDigest: request.plan?.digest ?? "", profile: settings.profile, revision: settings.revision,
+          ...(settings.globalRevision === undefined ? {} : { globalRevision: settings.globalRevision }),
+          ...(human ? { human } : {}),
+        });
+        tokens.add(token);
+        return { decision: "continue", token };
+      };
+      if (settings.profile !== "request-approval" || assessment.kind !== "escalation") return mint();
       const resolution = await coordinator.requestHuman(request, assessment, settings, waitSignal, hooks);
       if (resolution.kind === "denied") return { decision: "deny", source: "user", reason: resolution.reason };
-      const token: HumanApprovalToken = Object.freeze({
-        planDigest: request.plan!.digest, scope: resolution.scope, revision: settings.revision,
-        ...(settings.globalRevision === undefined ? {} : { globalRevision: settings.globalRevision }),
-      });
-      tokens.add(token);
-      return { decision: "continue", token };
+      return mint(resolution.scope);
     },
 
     async review(request, signal, failures, preauthorization): Promise<ToolReviewResult> {
@@ -74,6 +83,16 @@ export function createModuleExecutionGate(options: {
         }
       };
       await assertSettingsCurrent();
+      const prepared = preauthorization as PreauthorizationToken | undefined;
+      if (prepared !== undefined) {
+        if (!tokens.has(prepared) || prepared.planDigest !== (request.plan?.digest ?? "")) {
+          return { decision: "deny", source: "policy", reason: "This call's pre-authorization does not belong to its plan." };
+        }
+        // A plan prepared in one mode never executes under another: switching modes requires a new call.
+        if (prepared.profile !== settings.profile || prepared.revision !== settings.revision || prepared.globalRevision !== settings.globalRevision) {
+          throw new ToolReviewError("Permission settings changed after this call was prepared; prepare and request it again.");
+        }
+      }
       const assessment = await coordinator.assess(request, settings.profile);
       if (assessment.kind === "refused") return refusal(assessment);
 
@@ -81,16 +100,12 @@ export function createModuleExecutionGate(options: {
       if (settings.profile === "full-access") {
         permit = { decision: "allow", source: "policy" };
       } else if (settings.profile === "request-approval" && assessment.kind === "escalation") {
-        const token = preauthorization as HumanApprovalToken | undefined;
-        if (!token || !tokens.has(token) || token.planDigest !== request.plan?.digest) {
+        if (!prepared?.human || prepared.planDigest !== request.plan?.digest) {
           return { decision: "deny", source: "policy", reason: "This action needs the user's approval; it was not approved." };
         }
-        if (token.revision !== settings.revision || token.globalRevision !== settings.globalRevision) {
-          throw new ToolReviewError("Permission settings changed while waiting for approval; prepare and request this action again.");
-        }
         const source: ToolReviewSource = "user";
-        const reason = token.scope === "once" ? "Approved by the user for this call."
-          : token.scope === "session" ? "Approved by the user for this exact action in this session."
+        const reason = prepared.human === "once" ? "Approved by the user for this call."
+          : prepared.human === "session" ? "Approved by the user for this exact action in this session."
           : "Matches an action the user approved for this session.";
         // Extensions keep their append-only veto after the human decision.
         permit = await options.modules.review(request, reviewSignal, failures, { builtinResult: { decision: "allow", source, reason } });

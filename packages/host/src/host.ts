@@ -354,7 +354,11 @@ export async function createChiliHost(options: ChiliHostOptions): Promise<ChiliH
     const permissions = await createPermissionProfileControl(chiliHome, sqliteStore, eventStore, options.permissionProfile, {
       priorInstall,
       // Pools are partitioned by session authority; a mode change must not reuse old stdio servers.
-      onChanged: async () => { await mcpRuntime?.invalidateSessionConnections(); },
+      onChanged: async (change) => {
+        await mcpRuntime?.invalidateSessionConnections();
+        // Tightening: block old permits, then end process trees beyond the new boundary before reporting.
+        if (change) await permissionCoordinator.permissionModeChanged(change);
+      },
     });
     const modelHooks: ModelLifecycleHooks = {
       ...(options.modules?.some((module) => module.model?.started) ? {
@@ -421,6 +425,7 @@ export async function createChiliHost(options: ChiliHostOptions): Promise<ChiliH
       permits: permissionCoordinator.permits,
       ...(sandboxBackend ? { backend: sandboxBackend } : {}),
       settings: (sessionId) => permissions.settings(sessionId),
+      launches: permissionCoordinator,
       ...(options.bashRunner ? { launcher: options.bashRunner } : {}),
     });
     processes = new ManagedProcessManager({

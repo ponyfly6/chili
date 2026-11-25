@@ -44,6 +44,8 @@ export interface HostBashRunnerOptions {
   launcher?: BashRunner;
   /** Parent directory for per-launch private temp directories. */
   tempRoot?: string;
+  /** Running-launch registry; a tightening mode change ends launches beyond the new boundary. */
+  launches?: { beginLaunch(input: { rootSessionId: SessionId; profile: RuntimePermissionProfileId }): { signal: AbortSignal; end(): void } };
   resolveResourceDenials?: (request: BashRunRequest) => Promise<ToolResourceDenials | undefined> | ToolResourceDenials | undefined;
 }
 
@@ -108,7 +110,20 @@ export function createHostBashRunner(options: HostBashRunnerOptions): BashRunner
     // The Host compiles delegated scopes and explicit denials into each launch.
     supportsExecutionPolicy: true,
     supportsResourceDenials: true,
-    async run(request): Promise<BashRunResult> {
+    async run(input): Promise<BashRunResult> {
+      const permit = input.permit;
+      if (!permit) throw new Error("Bash requires a Host execution permit; this call was not admitted by the Host execution gate.");
+      const registered = options.permits.inspect(permit);
+      const launch = options.launches?.beginLaunch({ rootSessionId: registered.plan.identity.rootSessionId, profile: registered.profile });
+      try {
+        return await runPermitted(launch ? { ...input, signal: AbortSignal.any([input.signal, launch.signal]) } : input);
+      } finally {
+        launch?.end();
+      }
+    },
+  };
+
+  async function runPermitted(request: BashRunRequest): Promise<BashRunResult> {
       const permit = request.permit;
       if (!permit) throw new Error("Bash requires a Host execution permit; this call was not admitted by the Host execution gate.");
       const binding: ExecutionPermitBinding = {
@@ -213,6 +228,5 @@ export function createHostBashRunner(options: HostBashRunnerOptions): BashRunner
       } finally {
         await rm(privateTmp, { recursive: true, force: true });
       }
-    },
-  };
+  }
 }

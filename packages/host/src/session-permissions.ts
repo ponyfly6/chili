@@ -6,6 +6,13 @@ import {
   consumeMigrationNotice, currentDefaults, initializePermissionDefaults, snapshotOf, updatePermissionDefaults,
 } from "./user-review-state.js";
 
+/** A root session's mode change, reported after it is durable (design §2.2 step 5). */
+export interface PermissionModeChange {
+  rootSessionId: SessionId;
+  previous: RuntimePermissionProfileId;
+  next: RuntimePermissionProfileId;
+}
+
 export interface HostPermissionProfileControl {
   settings(sessionId: SessionId): Promise<ReviewSettings>;
   /** Prompt text only; falls back to the personal default for a session not recorded yet. */
@@ -19,7 +26,7 @@ export interface HostPermissionProfileControl {
 }
 
 export async function createPermissionProfileControl(chiliHome: string, store: SqliteEventStore, events: ObservableEventStore, initialMode?: RuntimePermissionProfileId,
-  install: { priorInstall?: boolean; onChanged?: () => Promise<void> } = {}) {
+  install: { priorInstall?: boolean; onChanged?: (change?: PermissionModeChange) => Promise<void> } = {}) {
   await initializePermissionDefaults(chiliHome, { priorInstall: install.priorInstall === true });
   const defaults = () => currentDefaults(chiliHome);
   const config = (file: ReturnType<typeof defaults>): RuntimePermissionDefaults => ({
@@ -112,7 +119,8 @@ export async function createPermissionProfileControl(chiliHome: string, store: S
         if (!prior) throw error;
         return sessionConfig(prior);
       }
-      await install.onChanged?.();
+      // Awaited: a tightening is only reported after processes beyond the new boundary are gone.
+      await install.onChanged?.({ rootSessionId, previous: current.snapshot.profile, next: profile });
       return sessionConfig(payload);
     },
   };

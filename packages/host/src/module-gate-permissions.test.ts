@@ -55,7 +55,7 @@ function fixture(options: { profile?: RuntimePermissionProfileId; decisions?: Hu
   const scope = new ToolDispatchScope({ reviewFailures: guard, ...(options.maxConcurrentCalls ? { maxConcurrentCalls: options.maxConcurrentCalls } : {}) });
   const run = (input: unknown, sessionId = "session_root") => executor.execute({ sessionId: sessionId as SessionId, turnId: "turn_actor" as TurnId,
     cwd: process.cwd(), toolName: "bash", input, dispatchScope: scope });
-  return { run, cards, runs, guard, coordinator, get reviews() { return reviews; }, setSettings(next: Partial<ReviewSettings>) { settings = { ...settings, ...next }; } };
+  return { run, cards, runs, guard, coordinator, gate, get reviews() { return reviews; }, setSettings(next: Partial<ReviewSettings>) { settings = { ...settings, ...next }; } };
 }
 
 test("request-approval: in-sandbox calls run without a card; an approved escalation runs with exactly its increments", async () => {
@@ -146,4 +146,24 @@ test("deny_with_feedback stops the root turn at once: a call queued for the busy
   expect(await holder).toMatchObject({ status: "failed", error: { message: expect.stringContaining("revoked") } });
   expect(await queued).toMatchObject({ status: "failed" });
   expect(state.runs).toEqual([]);
+});
+
+test("a plan prepared under one mode is never reviewed or launched under another", async () => {
+  for (const [from, to] of [["request-approval", "full-access"], ["auto-review", "full-access"], ["full-access", "request-approval"]] as const) {
+    let prepared!: unknown;
+    const state = fixture({ profile: from, extensions: [{ id: "fixture.switch", tools: { review: () => ({ decision: "allow" }) } }] });
+    const gate = state.gate;
+    const original = gate.preauthorize!.bind(gate);
+    gate.preauthorize = async (...args) => {
+      const result = await original(...args);
+      if (result.decision === "continue") prepared = result.token;
+      // The user switches modes after the call was prepared and before its review.
+      state.setSettings({ profile: to, revision: 2 });
+      return result;
+    };
+    const result = await state.run({ command: "touch outside-the-old-boundary" });
+    expect({ from, to, result }).toMatchObject({ from, to, result: { status: "failed", error: { message: expect.stringContaining("settings changed after this call was prepared") } } });
+    expect(prepared).toBeDefined();
+    expect(state.runs).toEqual([]);
+  }
 });

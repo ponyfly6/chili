@@ -84,6 +84,7 @@ export class PermissionCoordinator {
   private readonly memory = new Map<SessionId, Map<string, RememberedAction>>();
   private readonly pendingInterruptions = new Map<string, Error>();
   private readonly delegatedTurns = new Map<string, TurnId>();
+  private readonly launches = new Set<{ rootSessionId: SessionId; profile: RuntimePermissionProfileId; controller: AbortController; settled: Promise<void> }>();
   private readonly loopbackGrants = new Map<number, number>();
   private readonly hardDeny: HardDenyContext;
 
@@ -198,6 +199,37 @@ export class PermissionCoordinator {
       ...(settings.globalRevision === undefined ? {} : { globalRevision: settings.globalRevision }),
     });
     this.memory.set(root, entries);
+  }
+
+  /**
+   * Registers a running command so a later tightening can end it (design §2.2
+   * step 5). The returned signal aborts the launch; call `end` when it settles.
+   */
+  beginLaunch(input: { rootSessionId: SessionId; profile: RuntimePermissionProfileId }): { signal: AbortSignal; end(): void } {
+    const controller = new AbortController();
+    let settle!: () => void;
+    const settled = new Promise<void>((resolve) => { settle = resolve; });
+    const launch = { ...input, controller, settled };
+    this.launches.add(launch);
+    return { signal: controller.signal, end: () => { this.launches.delete(launch); settle(); } };
+  }
+
+  /**
+   * After a root's mode change is durable: unused permits of the old version are
+   * revoked (they would also fail their revision check at spawn), and when Full
+   * Access is left every process tree launched under it in that root is ended.
+   * Resolves only after those launches have settled.
+   */
+  async permissionModeChanged(change: { rootSessionId: SessionId; previous: RuntimePermissionProfileId; next: RuntimePermissionProfileId }): Promise<void> {
+    this.permits.revokeRoot(change.rootSessionId, "the permission mode changed");
+    if (change.next === "full-access") return;
+    const reason = new Error(`Stopped: this conversation left Full Access, so commands started without the sandbox were ended.`);
+    const ending = [...this.launches].filter((launch) => launch.rootSessionId === change.rootSessionId && launch.profile === "full-access");
+    for (const launch of ending) launch.controller.abort(reason);
+    await Promise.race([
+      Promise.all(ending.map((launch) => launch.settled)),
+      new Promise<void>((_resolve, reject) => setTimeout(() => reject(new Error("Commands started in Full Access did not stop within 15 s; the mode change is recorded but cleanup is unconfirmed.")), 15_000).unref?.()),
+    ]);
   }
 
   /** Session end, archive or deletion clears its approvals and unused permits. */
