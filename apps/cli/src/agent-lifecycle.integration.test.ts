@@ -10,7 +10,7 @@ test("CLI host keeps one Agent identity across input completion, pause, and resu
   try {
     const cwd = join(root, "repo");
     await mkdir(cwd);
-    harness = await createCliHarness({ cwd, chiliHome: join(root, "home"), model: "fake", quiet: true, yes: true, mcpConnectMode: "manual" });
+    harness = await createCliHarness({ cwd, chiliHome: join(root, "home"), model: "fake", quiet: true, permissionProfile: "full-access", mcpConnectMode: "manual" });
     const parent = await harness.service.createSession({ cwd });
     const other = await harness.service.createSession({ cwd });
     const agents = harness.agents.forSession(parent.sessionId);

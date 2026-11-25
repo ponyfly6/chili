@@ -1,6 +1,6 @@
-import { isRetiredModel } from "@chili/protocol";
+import { DEFAULT_CLASSIFIER_SETTINGS, isRetiredModel } from "@chili/protocol";
 import { useState, type ReactNode } from "react";
-import type { DelegationPolicy, ModelSelection, RuntimeModelDescriptor, RuntimePermissionProfileId } from "@chili/protocol";
+import type { DelegationPolicy, ModelSelection, RuntimeModelDescriptor, RuntimePermissionConfig, RuntimeClassifierSettings, RuntimePermissionProfileId } from "@chili/protocol";
 import type { DesktopSessionConfig } from "../shared/contracts.js";
 import type { DesktopAppearance } from "./theme.js";
 import { AppearanceControls } from "./AppearanceControls.js";
@@ -17,22 +17,23 @@ export interface SessionSettingsValues {
   permissionProfile: RuntimePermissionProfileId;
   reviewInstructions: string;
   reviewerModelKey: string;
-  delegationPolicy: DelegationPolicy;
+  classifier: RuntimeClassifierSettings;
+  delegationPolicy?: DelegationPolicy;
 }
 
-export function DesktopSettings({ page, onPage, project, session, config, models, disabled, busy, sessionBusy,
+export function DesktopSettings({ page, onPage, project, defaults, config, models, disabled, delegationReadOnly, busy, sessionBusy,
   appearance, onAppearance, themeSaveFailed, themeSaving, preferences, onPreferences, preferenceSaveFailed,
-  transport, providersAvailable, onProvidersChanged, onSave, onReloadMcp, onMcpConnection, onPrompt, onClose, onNewSession,
+  transport, providersAvailable, onProvidersChanged, onSave, onReloadMcp, onMcpConnection, onPrompt, onClose,
 }: {
-  page: SettingsPage; onPage: (page: SettingsPage) => void; project: string; session: string | undefined;
+  page: SettingsPage; onPage: (page: SettingsPage) => void; project: string; defaults: RuntimePermissionConfig | undefined;
   config: DesktopSessionConfig | undefined; models: readonly RuntimeModelDescriptor[]; disabled: boolean;
-  busy: boolean; sessionBusy: boolean;
+  busy: boolean; sessionBusy: boolean; delegationReadOnly: boolean;
   appearance: DesktopAppearance; onAppearance: (patch: Partial<DesktopAppearance>) => void; themeSaveFailed: boolean; themeSaving: boolean;
   preferences: ReadingPreferences; onPreferences: (value: ReadingPreferences) => void; preferenceSaveFailed: boolean;
   transport: ControlTransport; providersAvailable: boolean; onProvidersChanged: () => void;
   onSave: (values: SessionSettingsValues) => void; onReloadMcp: () => void;
   onMcpConnection?: (server: string, connect: boolean) => void;
-  onPrompt: (text: string) => void; onClose: () => void; onNewSession: () => void;
+  onPrompt: (text: string) => void; onClose: () => void;
 }) {
   const selected = settingsPages.find((item) => item.id === page)!;
   return <>
@@ -59,9 +60,8 @@ export function DesktopSettings({ page, onPage, project, session, config, models
           <p className="settings-saved" role="status">{themeSaving ? "正在保存…" : "偏好自动保存在这台电脑上"}</p>
         </> : null}
         {page === "models" ? <ProviderSettings transport={transport} available={providersAvailable} onChanged={onProvidersChanged} /> : null}
-        {page === "permissions" ? config ? <SessionPreferencesForm key={config.model.sessionId} config={config} models={models} disabled={disabled} onSave={onSave} />
-          : <div className="settings-empty"><p>{session ? "正在读取会话设置…" : "新建或选择一个会话后，就可以调整它的协作方式。"}</p>
-            {!session ? <button className="secondary" disabled={disabled} onClick={onNewSession}>新建会话</button> : null}</div> : null}
+        {page === "permissions" ? defaults ? <SessionPreferencesForm key={`${config?.model.sessionId ?? ""}:${defaults.revision}`} permission={defaults} config={config} delegationReadOnly={delegationReadOnly} models={models} disabled={disabled} onSave={onSave} />
+          : <p>正在读取个人默认设置…</p> : null}
         {page === "tools" ? <>
           <SettingsSection title="工具连接 · MCP" scope="当前目录与会话">
             <div className="settings-row"><span>连接状态<small>{config ? `${config.mcp.summary.running} / ${config.mcp.summary.total} 个连接正在运行` : "选择会话后查看连接状态"}</small></span><button className="secondary" disabled={disabled || sessionBusy || !config} onClick={onReloadMcp}>重新读取配置</button></div>
@@ -110,20 +110,21 @@ function ModelConnectionSelect({ catalog, value, fallback, disabled, label, onCh
   </select></label>;
 }
 
-function SessionPreferencesForm({ config, models, disabled, onSave }: {
-  config: DesktopSessionConfig; models: readonly RuntimeModelDescriptor[];
-  disabled: boolean; onSave: (values: SessionSettingsValues) => void;
+function SessionPreferencesForm({ permission, config, models, disabled, delegationReadOnly, onSave }: {
+  permission: RuntimePermissionConfig; config: DesktopSessionConfig | undefined; models: readonly RuntimeModelDescriptor[];
+  disabled: boolean; delegationReadOnly: boolean; onSave: (values: SessionSettingsValues) => void;
 }) {
-  const catalog = models.length ? models : config.model.models;
+  const catalog = models.length ? models : config?.model.models ?? [];
   const [values, setValues] = useState<SessionSettingsValues>(() => ({
-    permissionProfile: config.permission.profile,
-    reviewInstructions: config.permission.reviewInstructions,
-    reviewerModelKey: config.permission.reviewerModel ? modelKey(config.permission.reviewerModel) : "",
-    delegationPolicy: config.delegation.policy,
+    permissionProfile: permission.profile,
+    reviewInstructions: permission.reviewInstructions,
+    reviewerModelKey: permission.reviewerModel ? modelKey(permission.reviewerModel) : "",
+    classifier: permission.classifier ?? { ...DEFAULT_CLASSIFIER_SETTINGS },
+    ...(config ? { delegationPolicy: config.delegation.policy } : {}),
   }));
   const [fullAccessAcknowledged, setFullAccessAcknowledged] = useState(false);
-  const confirmFullAccess = needsFullAccessConfirmation(config.permission.profile, values.permissionProfile);
-  const reviewerModel = config.permission.reviewerModel;
+  const confirmFullAccess = needsFullAccessConfirmation(permission.profile, values.permissionProfile);
+  const reviewerModel = permission.reviewerModel;
   const missingReviewerModel = reviewerModel && !catalog.some((model) => modelKey(model) === modelKey(reviewerModel));
   const setReviewer = (key: string) => setValues((current) => ({ ...current, reviewerModelKey: key }));
   const reviewerFallback = missingReviewerModel && !isRetiredModel(reviewerModel.provider, reviewerModel.model) ? reviewerModel : undefined;
@@ -131,29 +132,29 @@ function SessionPreferencesForm({ config, models, disabled, onSave }: {
   return <form onSubmit={(event) => { event.preventDefault(); if (valid && !disabled) onSave(values); }}>
     <SettingsSection title="工作权限" scope="个人默认设置">
       <label className="settings-row"><span>权限方式</span><select aria-label="Task permission profile" value={values.permissionProfile} disabled={disabled} onChange={(event) => setValues({ ...values, permissionProfile: event.target.value as RuntimePermissionProfileId })}>
-        {config.permission.profiles.map((profile) => <option key={profile.id} value={profile.id} disabled={Boolean(profile.disabledReason)}>{permissionProfileLabel(profile.id)}</option>)}
+        {permission.profiles.map((profile) => <option key={profile.id} value={profile.id} disabled={Boolean(profile.disabledReason)}>{permissionProfileLabel(profile.id)}</option>)}
       </select></label>
-      <p className="settings-note">{values.permissionProfile === "full-access" ? "直接执行工具，不进行自动审查。"
-        : values.reviewInstructions === config.permission.defaultReviewInstructions ? "工作区内的读取和搜索直接进行；其他操作执行前，由独立模型根据当前任务和审查说明决定是否执行。"
-        : "使用自定义审查说明时，每次执行工具前都由独立模型根据当前任务和审查说明决定是否执行。"}</p>
+      <p className="settings-note">{permission.profiles.find((item) => item.id === values.permissionProfile)?.description}</p>
       {confirmFullAccess ? <label className="settings-row settings-risk-acknowledgement"><span>我了解风险<small>{FULL_ACCESS_WARNING}</small></span>
         <input type="checkbox" aria-label="确认开启完全访问" checked={fullAccessAcknowledged} disabled={disabled} onChange={(event) => setFullAccessAcknowledged(event.target.checked)} /></label> : null}
-      <p className="settings-note">保存为个人默认，并立即用于此目录的所有会话。其他已打开的目录在重启 Chili 后应用。</p>
+      <p className="settings-note">新建会话时使用这些默认设置。</p>
       {values.permissionProfile === "auto-review" ? <>
+        <label className="settings-row"><span>风险分类器<small>记录影子评分，供后续比较。</small></span><input type="checkbox" checked={values.classifier.enabled} disabled={disabled} onChange={(event) => setValues({ ...values, classifier: { ...values.classifier, enabled: event.target.checked } })} /></label>
+        <label className="settings-row"><span>低风险快速通道</span><input type="checkbox" checked={values.classifier.fastPath} disabled={disabled || !values.classifier.enabled} onChange={(event) => setValues({ ...values, classifier: { ...values.classifier, fastPath: event.target.checked } })} /></label>
         <div className="settings-row"><span>审查模型<small>独立判断即将执行的操作。</small></span><ModelPicker label="审查模型" models={catalog}
           value={values.reviewerModelKey} disabled={disabled} defaultLabel="使用默认模型"
           fallback={reviewerFallback} onChange={setReviewer} /></div>
         <ModelConnectionSelect catalog={catalog} value={values.reviewerModelKey} fallback={reviewerFallback} disabled={disabled} label="审查模型连接" onChange={setReviewer} />
         <label className="settings-review-instructions"><span>审查说明</span><textarea aria-label="审查说明" value={values.reviewInstructions} maxLength={32_000} rows={10} disabled={disabled} onChange={(event) => setValues({ ...values, reviewInstructions: event.target.value })} /></label>
-        <div className="settings-row"><p className="settings-note">描述你希望放行或阻止的操作。每次审查都会参考这份说明。</p><button type="button" className="secondary" disabled={disabled} onClick={() => setValues({ ...values, reviewInstructions: config.permission.defaultReviewInstructions })}>恢复默认说明</button></div>
+        <div className="settings-row"><p className="settings-note">描述你希望放行或阻止的操作。每次审查都会参考这份说明。</p><button type="button" className="secondary" disabled={disabled} onClick={() => setValues({ ...values, reviewInstructions: permission.defaultReviewInstructions })}>恢复默认说明</button></div>
         {!values.reviewInstructions.trim() ? <p className="field-error">请填写审查说明，或恢复默认说明。</p> : null}
       </> : null}
     </SettingsSection>
-    <SettingsSection title="分工协作" scope="当前会话">
-      <label className="settings-row"><span>允许其他助手参与<small>复杂需求可以由多个助手分工处理。</small></span><select aria-label="Task delegation" value={values.delegationPolicy} disabled={disabled} onChange={(event) => setValues({ ...values, delegationPolicy: event.target.value as DelegationPolicy })}>
+    {config ? <SettingsSection title="分工协作" scope="当前会话">
+      <label className="settings-row"><span>允许其他助手参与<small>复杂需求可以由多个助手分工处理。</small></span><select aria-label="Task delegation" value={values.delegationPolicy} disabled={disabled || delegationReadOnly} onChange={(event) => setValues({ ...values, delegationPolicy: event.target.value as DelegationPolicy })}>
         <option value="explicit">仅当我要求</option><option value="proactive">按需分工</option><option value="off">关闭</option>
       </select></label>
-    </SettingsSection>
+    </SettingsSection> : null}
     <div className="settings-save"><button className="primary" type="submit" disabled={disabled || !valid}>{disabled ? "暂不可修改" : "保存设置"}</button></div>
   </form>;
 }

@@ -18,7 +18,7 @@ import type {
   McpServerStatusChangedPayload,
   McpToolsChangedPayload,
 } from "./mcp.js";
-import type { DelegationPolicy, ModelSelection, ReasoningLevel, ServiceTier, ModelMetadataPayload, RuntimeStatusPayload } from "./runtime.js";
+import type { RuntimePermissionSnapshot, RuntimePermissionProfileId, DelegationPolicy, ModelSelection, ReasoningLevel, ServiceTier, ModelMetadataPayload, RuntimeStatusPayload } from "./runtime.js";
 import type { ApprovalDecisionAction, ApprovalScope, ToolDeclaration, ToolCallStatus, ToolOutputStream } from "./tool.js";
 import type { PersistedErrorDetails } from "./persisted-error.js";
 import type { RuntimeInputQueue } from "./session-input.js";
@@ -119,6 +119,11 @@ export type SessionEvent =
   | SessionScopedEventEnvelope<"session.forked", { sessionId: SessionId; sourceSessionId: SessionId }>
   | SessionScopedEventEnvelope<"session.renamed", { sessionId: SessionId; title: string }>
   | SessionScopedEventEnvelope<"session.status_changed", RuntimeStatusPayload>
+  | SessionScopedEventEnvelope<"session.permission_mode_changed", {
+    sessionId: SessionId; sessionOnly: true; mode: RuntimePermissionProfileId;
+    expectedRevision: number; revision: number; snapshot: RuntimePermissionSnapshot;
+    source: "default" | "migrated-default" | "fork" | "session"; idempotencyKey?: string;
+  }>
   | SessionScopedEventEnvelope<"session.model_changed", { sessionId: SessionId; modelSelection: ModelSelection; sessionOnly?: boolean }>
   | SessionScopedEventEnvelope<"session.reasoning_changed", { sessionId: SessionId; reasoningLevel: ReasoningLevel; sessionOnly?: boolean }>
   | SessionScopedEventEnvelope<"session.service_tier_changed", { sessionId: SessionId; serviceTier: ServiceTier; sessionOnly?: boolean }>

@@ -133,7 +133,7 @@ async function harnessFixture(): Promise<{ repo: string; harness: CliHarness; cl
     cwd: repo,
     model: "fake",
     quiet: true,
-    yes: true,
+    permissionProfile: "full-access",
     mcpConnectMode: "manual",
   });
   return {

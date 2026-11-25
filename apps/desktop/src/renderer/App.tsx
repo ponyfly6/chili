@@ -40,7 +40,7 @@ import { eventMatchesProject, PendingSessionSelection, ProjectViewMemory } from 
 import { useDesktopTheme } from "./useDesktopTheme.js";
 import { getDesktopBuildInfo } from "../shared/build-info.js";
 import { RESULT_PREVIEW_ESCAPE_EVENT } from "../shared/result-preview.js";
-import { isRetiredModel, SESSION_TITLE_MAX_CHARS } from "@chili/protocol";
+import { PERMISSION_MIGRATION_NOTICE, isRetiredModel, SESSION_TITLE_MAX_CHARS } from "@chili/protocol";
 import { hasRuntimePartStreamGap } from "@chili/sdk";
 import type {
   ChiliEvent,
@@ -189,6 +189,9 @@ export function App({ transport: hostTransport }: { transport: ControlTransport 
   /** Explicit composer choices for the next new conversation; unset means the runtime default. */
   const [newChatChoice, setNewChatChoice] = useState<{ modelKey: string; reasoningLevel: ReasoningSelection; serviceTier?: ServiceTier }>();
   const [models, setModels] = useState<RuntimeModelDescriptor[]>([]);
+  const [migrationNotice, setMigrationNotice] = useState(false);
+  const [permissionDefaults, setPermissionDefaults] = useState<RuntimePermissionConfig>();
+  const [draftMode, setDraftMode] = useState<RuntimePermissionProfileId>();
   const [newTaskPermissionConfig, setNewTaskPermissionConfig] = useState<RuntimePermissionConfig>();
   const [sessionConfigState, setSessionConfig] = useState<DesktopSessionConfig>();
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -509,6 +512,24 @@ export function App({ transport: hostTransport }: { transport: ControlTransport 
     void reloadSessionConfig(selectedId);
     return () => configRequestGate.current.invalidate();
   }, [healthy, reloadSessionConfig, resyncing, selectedId]);
+
+  useEffect(() => {
+    if (healthy) void transport.consumePermissionMigrationNotice().then((show) => { if (show) setMigrationNotice(true); }).catch(() => {});
+  }, [healthy, transport]);
+
+  useEffect(() => {
+    setDraftMode(undefined);
+    setFullAccessConfirmOpen(false);
+  }, [selectedId, transport]);
+
+  useEffect(() => {
+    if (!settingsOpen || settingsPage !== "permissions" || !healthy) return;
+    let current = true;
+    setPermissionDefaults(undefined);
+    void transport.permissionConfig().then((value) => { if (current) setPermissionDefaults(value); })
+      .catch((cause) => { if (current) setError(messageFor(cause)); });
+    return () => { current = false; };
+  }, [settingsOpen, settingsPage, healthy, transport]);
 
   // A new conversation has no session config yet; its composer choices come from the runtime catalog.
   useEffect(() => {
@@ -879,19 +900,15 @@ export function App({ transport: hostTransport }: { transport: ControlTransport 
 
   const openAdvancedTask = useCallback(() => {
     setTaskMenuId(undefined);
-    setNewTaskDraft(() => {
-      const draft = createNewTaskDraft(models);
-      const permission = sessionConfig?.permission.profile;
-      return permission ? { ...draft, permissionProfile: permission } : draft;
-    });
+    setNewTaskDraft(createNewTaskDraft(models));
     setNewTaskOpen(true);
-    setNewTaskPermissionConfig(sessionConfig?.permission);
+    setNewTaskPermissionConfig(undefined);
     setNewTaskChoicesLoading(true);
     setNewTaskChoicesReady(false);
     const choicesCurrent = newTaskChoicesGate.current.begin();
     void Promise.all([
       models.length > 0 ? Promise.resolve(models) : transport.listModels(),
-      sessionConfig?.permission ? Promise.resolve(sessionConfig.permission) : transport.permissionConfig(),
+      transport.permissionConfig(),
     ]).then(([catalog, permission]) => {
       if (!choicesCurrent()) return;
       setModels(catalog);
@@ -903,7 +920,7 @@ export function App({ transport: hostTransport }: { transport: ControlTransport 
     }).finally(() => {
       if (choicesCurrent()) setNewTaskChoicesLoading(false);
     });
-  }, [models, sessionConfig?.permission, transport]);
+  }, [models, transport]);
 
   const closeNewTask = useCallback(() => {
     if (actionInFlightRef.current) return;
@@ -1096,25 +1113,29 @@ export function App({ transport: hostTransport }: { transport: ControlTransport 
   };
 
   const saveSessionSettings = async (values: SessionSettingsValues) => {
-    if (!selectedId || !sessionConfig || selectedReadOnly) return;
+    if (!permissionDefaults) return;
     await runAction(async () => {
-      const permission = sessionConfig.permission;
+      const permission = permissionDefaults;
       const currentReviewerKey = permission.reviewerModel ? modelKey(permission.reviewerModel) : "";
       if (values.permissionProfile !== permission.profile
         || values.reviewInstructions !== permission.reviewInstructions
-        || values.reviewerModelKey !== currentReviewerKey) {
-        const catalog = models.length > 0 ? models : sessionConfig.model.models;
+        || values.reviewerModelKey !== currentReviewerKey || JSON.stringify(values.classifier) !== JSON.stringify(permission.classifier)) {
+        const catalog = models.length > 0 ? models : sessionConfig?.model.models ?? [];
         const reviewer = modelFromKey(catalog, values.reviewerModelKey)
           ?? (values.reviewerModelKey === currentReviewerKey ? permission.reviewerModel : undefined);
         if (values.reviewerModelKey && !reviewer) throw new TypeError("请选择可用的审查模型。");
-        await transport.setPermission(values.permissionProfile, {
+        if (permission.revision === undefined) throw new Error("请升级运行时后修改权限。");
+        const updated = await transport.setPermission(values.permissionProfile, {
+          expectedRevision: permission.revision, idempotencyKey: crypto.randomUUID(), classifier: values.classifier,
           reviewInstructions: values.reviewInstructions.trim() ? values.reviewInstructions : permission.reviewInstructions,
           reviewerModel: reviewer ? { provider: reviewer.provider, model: reviewer.model } : null,
         });
+        setNewTaskPermissionConfig(updated);
+        setPermissionDefaults(updated);
       }
-      if (values.delegationPolicy !== sessionConfig.delegation.policy) await transport.setDelegation(selectedId, values.delegationPolicy);
+      if (selectedId && sessionConfig && !selectedReadOnly && values.delegationPolicy && values.delegationPolicy !== sessionConfig.delegation.policy) await transport.setDelegation(selectedId, values.delegationPolicy);
       setSettingsOpen(false);
-      await reloadSessionConfig(selectedId);
+      if (selectedId) await reloadSessionConfig(selectedId);
     });
   };
 
@@ -1244,7 +1265,8 @@ export function App({ transport: hostTransport }: { transport: ControlTransport 
       if (!selectedId) {
         const chosen = newChatChoice || images.length ? model : undefined;
         const workspace = desktop.workspace;
-        const created = await transport.createSession({ title, prompt, ...(images.length ? { images } : {}),
+        const permissionProfile = draftMode ?? newTaskPermissionConfig?.profile;
+        const created = await transport.createSession({ title, prompt, ...(permissionProfile ? { permissionProfile } : {}), ...(images.length ? { images } : {}),
           ...(chosen ? { modelSelection: { provider: chosen.provider, model: chosen.model } } : {}),
           ...(chosen && newChatChoice?.reasoningLevel ? { reasoningLevel: newChatChoice.reasoningLevel } : {}),
           ...(chosen && newChatChoice?.serviceTier ? { serviceTier: newChatChoice.serviceTier } : {}) });
@@ -1283,7 +1305,8 @@ export function App({ transport: hostTransport }: { transport: ControlTransport 
     });
   };
 
-  const permissionConfig = sessionConfig?.permission ?? newTaskPermissionConfig;
+  const permissionConfig = selectedId ? sessionConfig?.permission : newTaskPermissionConfig;
+  const composerMode = selectedId ? permissionConfig?.profile : draftMode ?? permissionConfig?.profile;
   const composerCatalog = models.length ? models : sessionConfig?.model.models ?? [];
   const localModel = sessionConfig?.model.modelSelection;
   const missingLocalModel = localModel && !composerCatalog.some((model) => modelKey(model) === modelKey(localModel)) ? localModel : undefined;
@@ -1340,14 +1363,15 @@ export function App({ transport: hostTransport }: { transport: ControlTransport 
   };
 
   const applyComposerPermission = (profile: RuntimePermissionProfileId) => {
+    if (!selectedId) { setDraftMode(profile); return; }
     void runAction(async () => {
-      await transport.setPermission(profile);
-      if (selectedId) await reloadSessionConfig(selectedId);
-      else setNewTaskPermissionConfig(await transport.permissionConfig());
+      if (sessionConfig?.permission.revision === undefined || sessionConfig.permission.rootSessionId !== selectedId) throw new Error("请刷新当前会话的权限设置。");
+      await transport.setPermission(profile, { sessionId: selectedId, expectedRevision: sessionConfig.permission.revision, idempotencyKey: crypto.randomUUID() });
+      await reloadSessionConfig(selectedId);
     });
   };
   const changeComposerPermission = (profile: RuntimePermissionProfileId) => {
-    if (needsFullAccessConfirmation(permissionConfig?.profile, profile)) setFullAccessConfirmOpen(true);
+    if (needsFullAccessConfirmation(composerMode, profile)) setFullAccessConfirmOpen(true);
     else applyComposerPermission(profile);
   };
 
@@ -1385,6 +1409,7 @@ export function App({ transport: hostTransport }: { transport: ControlTransport 
   return (
     <ActionNoticeContext.Provider value={actionNotice}>
     <div className="app-shell">
+      {migrationNotice ? <aside className="floating-alert" role="status">{PERMISSION_MIGRATION_NOTICE}<button type="button" aria-label="关闭迁移提示" onClick={() => setMigrationNotice(false)}>×</button></aside> : null}
       <header className="titlebar">
         <div className="titlebar-leading">
           <button
@@ -1721,7 +1746,7 @@ export function App({ transport: hostTransport }: { transport: ControlTransport 
                     <input ref={imagePicker} type="file" hidden multiple accept={PROMPT_IMAGE_TYPES.join(",")}
                       onChange={(event) => { const files = Array.from(event.target.files ?? []); event.target.value = ""; attachImages(files); }} />
                   </> : null}
-                  {permissionConfig && !selectedReadOnly ? <ComposerPermissionChip profiles={permissionConfig.profiles} value={permissionConfig.profile}
+                  {permissionConfig && composerMode && !selectedReadOnly ? <ComposerPermissionChip profiles={permissionConfig.profiles} value={composerMode}
                     disabled={composerChoicesDisabled} onChange={changeComposerPermission} /> : null}
                 </div>
                 <div className="composer-buttons">
@@ -1828,14 +1853,14 @@ export function App({ transport: hostTransport }: { transport: ControlTransport 
       ) : null}
 
       {settingsOpen ? <ModalFrame labelId="desktop-settings-title" className="desktop-settings-dialog" onClose={() => setSettingsOpen(false)} closeDisabled={working || themeSaving || preferencesSaving}>
-        <DesktopSettings page={settingsPage} onPage={setSettingsPage} project={projectLabel} session={selectedId} config={sessionConfig}
-          models={models} disabled={runtimeActionsDisabled} busy={working} sessionBusy={sessionBusy} appearance={appearance} onAppearance={changeAppearance}
+        <DesktopSettings page={settingsPage} onPage={setSettingsPage} project={projectLabel} defaults={permissionDefaults} config={sessionConfig} delegationReadOnly={selectedReadOnly}
+          models={models} disabled={settingsPage === "permissions" ? actionsDisabled || !healthy : runtimeActionsDisabled} busy={working} sessionBusy={sessionBusy} appearance={appearance} onAppearance={changeAppearance}
           themeSaveFailed={themeSaveFailed} themeSaving={themeSaving || preferencesSaving} preferences={preferences} onPreferences={savePreferences} preferenceSaveFailed={preferenceSaveFailed}
           transport={transport} providersAvailable={healthy && !resyncing} onProvidersChanged={reloadModelChoices}
           onSave={(values) => void saveSessionSettings(values)} onReloadMcp={() => void reloadMcp()}
           {...(transport.connectMcp && transport.disconnectMcp ? { onMcpConnection: (server: string, connect: boolean) => void changeMcpConnection(server, connect) } : {})}
           onPrompt={(text) => { if (selectedReadOnly) return; setSettingsOpen(false); setComposer(text); requestAnimationFrame(() => composerRef.current?.focus()); }}
-          onNewSession={() => { setSettingsOpen(false); openNewTask(); }} onClose={() => setSettingsOpen(false)} />
+          onClose={() => setSettingsOpen(false)} />
       </ModalFrame> : null}
       {actionNotice}
     </div>
@@ -2597,7 +2622,7 @@ function humanizeStatus(value: string): string {
 }
 
 function refreshesSessionConfig(event: ChiliEvent): boolean {
-  return event.type === "session.model_changed"
+  return event.type === "session.permission_mode_changed" || event.type === "session.model_changed"
     || event.type === "session.reasoning_changed"
     || event.type === "session.service_tier_changed"
     || event.type === "session.delegation_changed"

@@ -130,7 +130,7 @@ server.listen(0, "127.0.0.1", () => {
 `);
     harness = await createCliHarness({
       cwd, chiliHome: join(root, "home"), model: "fake", modelRouter: model,
-      quiet: true, yes: true, mcpConnectMode: "manual", staleTurnRecoveryIntervalMs: false,
+      quiet: true, permissionProfile: "full-access", mcpConnectMode: "manual", staleTurnRecoveryIntervalMs: false,
       // Exercise the production process runner without depending on a host sandbox's network policy.
       bashRunner: createUnsandboxedBashRunner(),
     });

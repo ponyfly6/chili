@@ -426,15 +426,15 @@ export function useChatRuntime(input: UseChatRuntimeInput): ChatRuntimeState {
   }, [refreshDelegationConfig]);
 
   const refreshPermissionConfig = useCallback(async (): Promise<void> => {
+    const sessionId = activeSessionId ?? chatView.sessionId;
+    const scope = captureSessionRequestScope(sessionId);
     try {
-      await withAbort(async (signal) => {
-        const config = await client.getPermissionConfig({ signal });
-        if (!signal.aborted) setPermissionConfig(config);
-      });
+      const config = await withAbort<RuntimePermissionConfig>((signal) => sessionId ? client.getSessionPermissions({ sessionId, signal }) : client.getPermissionDefaults({ signal }));
+      if (isSessionRequestScopeCurrent(scope)) setPermissionConfig(config);
     } catch (error) {
-      if (!isAbortError(error)) setChatFeedback({ status: "error", message: runtimeErrorMessage(error, options.baseUrl) });
+      if (!isAbortError(error) && isSessionRequestScopeCurrent(scope)) setChatFeedback({ status: "error", message: runtimeErrorMessage(error, options.baseUrl) });
     }
-  }, [client, options.baseUrl, withAbort]);
+  }, [activeSessionId, chatView.sessionId, captureSessionRequestScope, isSessionRequestScopeCurrent, client, options.baseUrl, withAbort]);
 
   useEffect(() => {
     void refreshPermissionConfig();
@@ -959,17 +959,25 @@ export function useChatRuntime(input: UseChatRuntimeInput): ChatRuntimeState {
 
   const setRuntimePermissionProfile = useCallback(async (profile: RuntimePermissionProfileId): Promise<boolean> => {
     try {
-      await withAbort(async (signal) => {
-        const config = await client.setPermissionProfile({ profile, signal });
-        if (!signal.aborted) setPermissionConfig(config);
+      const updated = await withAbort(async (signal) => {
+        const { sessionId } = await ensureSession(signal);
+        const scope = captureSessionRequestScope(sessionId);
+        if (!isSessionRequestScopeCurrent(scope)) return false;
+        const current = permissionConfig?.rootSessionId === sessionId ? permissionConfig : await client.getSessionPermissions({ sessionId, signal });
+        if (current.revision === undefined) throw new Error("Upgrade the runtime before changing session permissions.");
+        const config = await client.setSessionPermissions({ sessionId, profile, expectedRevision: current.revision, idempotencyKey: crypto.randomUUID(), signal });
+        if (signal.aborted || !isSessionRequestScopeCurrent(scope)) return false;
+        setPermissionConfig(config);
+        return true;
       });
+      if (!updated) return false;
       setChatFeedback({ status: "success", message: "permissions updated" });
       return true;
     } catch (error) {
       if (!isAbortError(error)) setChatFeedback({ status: "error", message: runtimeErrorMessage(error, options.baseUrl) });
       return false;
     }
-  }, [client, options.baseUrl, withAbort]);
+  }, [client, ensureSession, permissionConfig, captureSessionRequestScope, isSessionRequestScopeCurrent, options.baseUrl, withAbort]);
 
   const interruptActiveSession = useCallback(async () => {
     if (!activeSessionId) return;

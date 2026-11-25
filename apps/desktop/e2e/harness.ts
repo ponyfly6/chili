@@ -617,7 +617,7 @@ async function assertConversationAndSettings(page: Page): Promise<void> {
   await settings.getByRole("button", { name: "权限与协作", exact: true }).click();
   const permissionMode = settings.getByLabel("Task permission profile", { exact: true });
   await expectVisible(permissionMode);
-  assert.deepEqual((await permissionMode.locator("option").evaluateAll((options) => options.map((option) => (option as HTMLOptionElement).value))).sort(), ["auto-review", "full-access"]);
+  assert.deepEqual((await permissionMode.locator("option").evaluateAll((options) => options.map((option) => (option as HTMLOptionElement).value))).sort(), ["auto-review", "full-access", "request-approval"]);
   await permissionMode.selectOption("auto-review");
   const reviewInstructions = settings.getByLabel("审查说明", { exact: true });
   await expectVisible(reviewInstructions);
@@ -657,7 +657,7 @@ async function createReviewTaskThroughUi(page: Page): Promise<void> {
   await chooseOptionIfAvailable(dialog.getByLabel("Reasoning", { exact: true }), /^low$/iu);
   await chooseOptionIfAvailable(dialog.getByLabel("Reasoning", { exact: true }), /^high\b/iu);
   await chooseOptionIfAvailable(dialog.getByLabel("Service tier", { exact: true }), /^standard$/iu);
-  await chooseOptionIfAvailable(dialog.getByLabel("Permission profile", { exact: true }), /^full access\b/iu);
+  await chooseOptionIfAvailable(dialog.getByLabel("Permission profile", { exact: true }), /^完全访问/u);
   await dialog.getByLabel("Permission profile", { exact: true }).selectOption("auto-review");
   await chooseOptionIfAvailable(dialog.getByLabel("Delegation", { exact: true }), /^off\b/iu);
   await chooseOptionIfAvailable(dialog.getByLabel("Delegation", { exact: true }), /^explicit\b/iu);
@@ -777,7 +777,7 @@ async function createSlowProviderTaskThroughUi(page: Page): Promise<string> {
   await chooseOption(dialog.getByLabel("Reasoning", { exact: true }), /^low$/iu);
   await chooseOption(dialog.getByLabel("Reasoning", { exact: true }), /^high\b/iu);
   await assertProviderDefaultServiceTier(dialog);
-  await chooseOption(dialog.getByLabel("Permission profile", { exact: true }), /^full access\b/iu);
+  await chooseOption(dialog.getByLabel("Permission profile", { exact: true }), /^完全访问/u);
   await acknowledgeFullAccess(dialog);
   await chooseOption(dialog.getByLabel("Delegation", { exact: true }), /^proactive\b/iu);
   await dialog.getByRole("button", { name: "Create & run", exact: true }).click();
@@ -824,7 +824,7 @@ async function recoverSlowInputThroughUi(page: Page, inputId: string): Promise<v
   await waitForTaskTitle(page, SLOW_TITLE);
   const settings = await openDesktopSettings(page);
   await settings.getByRole("button", { name: "权限与协作", exact: true }).click();
-  assert.equal(await settings.getByLabel("Task permission profile", { exact: true }).inputValue(), "full-access", "Permission mode persists across restart");
+  assert.equal(await settings.getByLabel("Task permission profile", { exact: true }).inputValue(), "auto-review", "Personal defaults survive restart independently of this full-access task");
   await closeSettings(page);
   assert.doesNotMatch(await page.getByRole("button", { name: "Composer model", exact: true }).innerText(), /快速/u,
     "The session keeps the provider's standard speed across restart");
