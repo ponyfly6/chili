@@ -157,7 +157,11 @@ test("prompt hooks contribute to root and child requests alongside fixed Host in
       const child = await agents.spawnAgent({ name: "reader", prompt: "Child fixture." });
       expect((await agents.waitAgent({ ...child, timeoutMs: 5_000 })).input.outcome).toBe("completed");
       await host.waitForAgents();
-      expect(requests).toHaveLength(2);
+      // The child's completion notice may wake the root for one more turn before
+      // waitForAgents returns; every other request must be the two initial ones.
+      const notices = requests.filter((input) => input.sessionId === root && input.messages.length > 1);
+      expect(notices.length).toBeLessThanOrEqual(1);
+      expect(requests.length - notices.length).toBe(2);
       for (const [sessionId, agentKind] of [[root, "root"], [child.agentId, "child"]] as const) {
         expect(contexts).toContainEqual({ sessionId: sessionId as SessionId, agentKind, cwd: host.cwd });
         const request = requests.find((input) => input.sessionId === sessionId)!;

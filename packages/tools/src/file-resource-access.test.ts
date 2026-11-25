@@ -1,7 +1,7 @@
 import { afterEach, expect, test } from "bun:test";
 import { execFile } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
+import { link, mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
@@ -12,6 +12,7 @@ import { createReadImageTool } from "./builtins/read-image.js";
 import { createReadFileTool } from "./builtins/read-file.js";
 import { ToolExecutor } from "./executor.js";
 import { FileReadStateStore } from "./file-read-state.js";
+import { assertReadableFileResources } from "./file-resource-access.js";
 import { isNetworkPath, isUncPath } from "./network-path.js";
 import { InMemoryToolRegistry } from "./registry.js";
 import type { ChiliToolExecutionContext, ToolReviewRequest } from "./types.js";
@@ -153,3 +154,22 @@ async function networkMount(): Promise<string | undefined> {
   const line = stdout.split("\n").find((entry) => / \((?:nfs|smbfs|afpfs|webdav)[,)]/.test(entry));
   return line ? / on (\/.*) \(/.exec(line)?.[1] : undefined;
 }
+
+test("multi-link files stay readable under whole-disk reads and are refused only under a path-based read limit", async () => {
+  const { workspace, home } = await layout();
+  // Package managers (pnpm, Bun on Linux) hard-link store files into node_modules.
+  const store = join(home, "store-file.js");
+  await writeFile(store, "export const fromStore = 1;\n", "utf8");
+  await mkdir(join(workspace, "node_modules"));
+  const linked = join(workspace, "node_modules", "dep.js");
+  await link(store, linked);
+  const reviews: ToolReviewRequest[] = [];
+  const read = await executor(reviews).execute(call("read", { filePath: "node_modules/dep.js" }, workspace));
+  expect(read).toMatchObject({ status: "completed", result: { output: "export const fromStore = 1;\n" } });
+
+  // An explicit read denial names one path; the other name of the same file must not bypass it.
+  const denied = context(workspace, { currentResourceDenials: async () => ({ readPaths: [store], writePaths: [] }) });
+  await expect(assertReadableFileResources(denied, [linked])).rejects.toThrow(/multi-link/);
+  const unrestricted = context(workspace);
+  await expect(assertReadableFileResources(unrestricted, [linked])).resolves.toBeUndefined();
+});

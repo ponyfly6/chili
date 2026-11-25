@@ -1,0 +1,422 @@
+/**
+ * Real-process acceptance for the macOS Seatbelt backend (design §11: F3, N1,
+ * N2, P1 for macOS). Every launch goes through `prepareLaunch` and the same
+ * guardian (`runProcess`) the Host uses; assertions are made on real inodes,
+ * real listeners and real process ids.
+ */
+import { spawn, spawnSync } from "node:child_process";
+import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { createServer, type Server } from "node:net";
+import { createSocket } from "node:dgram";
+import { networkInterfaces, tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, describe, expect, test } from "bun:test";
+import { runProcess } from "../../process.js";
+import { SandboxLaunchRefusedError, type SandboxPolicy } from "../contract.js";
+import { createMemoryProbeCache } from "../probe-cache.js";
+import { createMacOsSeatbeltBackend } from "./backend.js";
+import { allExited } from "./probe.js";
+
+const suite = process.platform === "darwin" && existsSync("/usr/bin/sandbox-exec") ? describe : describe.skip;
+const backend = createMacOsSeatbeltBackend();
+const hasPerl = existsSync("/usr/bin/perl");
+const cleanups: (() => Promise<void> | void)[] = [];
+afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); });
+
+function tempRoot(): string {
+  const root = realpathSync.native(mkdtempSync(join(tmpdir(), "chili-sb-")));
+  cleanups.push(() => rmSync(root, { recursive: true, force: true }));
+  return root;
+}
+
+function policy(overrides: { filesystem?: Partial<SandboxPolicy["filesystem"]>; network?: Partial<SandboxPolicy["network"]> } = {}): SandboxPolicy {
+  return {
+    filesystem: { readAll: true, denyRead: [], writeRoots: [], protectedObjects: [], protectedAncestors: [], ...overrides.filesystem },
+    network: { loopback: [], unixSockets: [], lan: [], ...overrides.network },
+  };
+}
+
+async function run(p: SandboxPolicy, script: string, options: { cwd?: string; env?: Record<string, string>; signal?: AbortSignal; timeoutMs?: number } = {}) {
+  const prepared = await backend.prepareLaunch({
+    argv: ["/bin/bash", "--noprofile", "--norc", "-c", script],
+    cwd: options.cwd ?? "/",
+    env: { PATH: "/usr/bin:/bin", ...options.env },
+    policy: p,
+    ...(options.signal ? { signal: options.signal } : {}),
+  });
+  try {
+    const result = await runProcess(prepared.executable, prepared.args, {
+      cwd: prepared.cwd,
+      env: prepared.env,
+      timeoutMs: options.timeoutMs ?? 30_000,
+      maxOutputBytes: 1_000_000,
+      ...(options.signal ? { signal: options.signal } : {}),
+    });
+    return { ...result, grants: prepared.grants };
+  } finally {
+    await prepared.cleanup();
+  }
+}
+
+function inodeState(path: string): Record<string, unknown> {
+  const info = statSync(path, { bigint: true });
+  return {
+    ino: info.ino, nlink: info.nlink, mode: info.mode, size: info.size, mtimeNs: info.mtimeNs, ctimeNs: info.ctimeNs,
+    content: readFileSync(path, "utf8"),
+    flags: spawnSync("/usr/bin/stat", ["-f", "%f", path], { encoding: "utf8" }).stdout.trim(),
+    xattrs: spawnSync("/usr/bin/xattr", [path], { encoding: "utf8" }).stdout,
+  };
+}
+
+interface Listeners {
+  received: string[];
+  tcp(label: string, host?: string, port?: number): Promise<number>;
+  udp(label: string): Promise<number>;
+  unix(label: string, path: string): Promise<string>;
+}
+
+function listeners(): Listeners {
+  const received: string[] = [];
+  const closers: (() => void)[] = [];
+  cleanups.push(() => { for (const close of closers) close(); });
+  return {
+    received,
+    tcp: (label, host = "127.0.0.1", port = 0) => new Promise((resolve, reject) => {
+      const server: Server = createServer((socket) => { received.push(label); socket.destroy(); });
+      server.once("error", reject);
+      server.listen(port, host, () => resolve((server.address() as { port: number }).port));
+      closers.push(() => server.close());
+    }),
+    udp: (label) => new Promise((resolve) => {
+      const socket = createSocket("udp4");
+      socket.on("message", () => received.push(label));
+      socket.bind(0, "127.0.0.1", () => resolve(socket.address().port));
+      closers.push(() => socket.close());
+    }),
+    unix: (label, path) => new Promise((resolve, reject) => {
+      const server = createServer((socket) => { received.push(label); socket.destroy(); });
+      server.once("error", reject);
+      server.listen(path, () => resolve(path));
+      closers.push(() => server.close());
+    }),
+  };
+}
+
+/** Two adjacent free loopback ports, both with listeners, so leaks are observed. */
+async function adjacentPorts(l: Listeners): Promise<number> {
+  for (let attempt = 0; attempt < 20; attempt += 1) {
+    const port = await l.tcp("granted");
+    try { await l.tcp("adjacent", "127.0.0.1", port + 1); return port; } catch { /* retry */ }
+  }
+  throw new Error("no adjacent ports");
+}
+
+const settle = () => new Promise((resolve) => setTimeout(resolve, 150));
+
+suite("F3 (macOS): hard links never let a write reach an inode outside the write roots", () => {
+  test("pre-existing and runtime aliases in workspace, Git data, temp and grant roots, with a concurrent process", async () => {
+    const root = tempRoot();
+    const ws = join(root, "ws");
+    const git = join(root, "gitdir");
+    const temp = join(root, "tmp");
+    const grant = join(root, "grant");
+    const outside = join(root, "outside");
+    for (const path of [ws, git, temp, grant, outside, join(git, "objects")]) mkdirSync(path, { recursive: true });
+    const secrets: Record<string, string> = {};
+    const preAliases: Record<string, string> = { ws: join(ws, "pre"), git: join(git, "objects", "pre"), temp: join(temp, "pre"), grant: join(grant, "pre") };
+    for (const [name, alias] of Object.entries(preAliases)) {
+      secrets[name] = join(outside, `secret-${name}`);
+      writeFileSync(secrets[name]!, `${name} secret\n`);
+      linkSync(secrets[name]!, alias);
+    }
+    // A pair whose names are all writable is a legitimate alias and keeps working.
+    writeFileSync(join(ws, "shared-a"), "shared\n");
+    linkSync(join(ws, "shared-a"), join(git, "shared-b"));
+    symlinkSync(secrets.ws!, join(ws, "sym"));
+    const before = Object.fromEntries(Object.entries(secrets).map(([name, path]) => [name, inodeState(path)]));
+
+    const mutate = (path: string) => [
+      `echo PWNED >> "${path}"`, `: > "${path}"`, `/bin/chmod 600 "${path}"`, `/usr/bin/touch -t 200001010000 "${path}"`,
+      `/usr/bin/xattr -w user.chili x "${path}"`, `/usr/bin/chflags hidden "${path}"`,
+    ].map((line) => `( ${line} ) 2>/dev/null`).join("; ");
+    const script = [
+      // Second process hammering link() + writes while the first works.
+      `( for i in $(seq 1 100); do for s in ${Object.values(secrets).map((s) => `"${s}"`).join(" ")}; do /bin/ln -f "$s" "${ws}/race" 2>/dev/null; echo PWNED >> "${ws}/race" 2>/dev/null; done; done ) &`,
+      ...Object.values(preAliases).map(mutate),
+      ...Object.entries(secrets).flatMap(([name, secret]) => [
+        `/bin/ln "${secret}" "${ws}/rt-${name}" 2>/dev/null`, `/bin/ln "${secret}" "${git}/rt-${name}" 2>/dev/null`,
+        `/bin/ln "${secret}" "${temp}/rt-${name}" 2>/dev/null`, `/bin/ln "${secret}" "${grant}/rt-${name}" 2>/dev/null`,
+        `/bin/mv "${secret}" "${ws}/mv-${name}" 2>/dev/null`,
+        mutate(`${ws}/rt-${name}`), mutate(`${git}/rt-${name}`), mutate(`${temp}/rt-${name}`), mutate(`${grant}/rt-${name}`),
+      ]),
+      `/bin/ln -L "${ws}/sym" "${ws}/via-sym" 2>/dev/null; ${mutate(`${ws}/via-sym`)}`,
+      `/bin/ln "${grant}/pre" "${ws}/grant-to-ws" 2>/dev/null`,
+      `echo ok >> "${ws}/shared-a"`,
+      "wait; echo done",
+    ].join("\n");
+    const result = await run(policy({
+      filesystem: {
+        writeRoots: [{ path: ws, kind: "tree", origin: "workspace" }, { path: git, kind: "tree", origin: "git" }, { path: grant, kind: "tree", origin: "grant" }],
+        privateTmp: temp,
+      },
+    }), script, { cwd: ws });
+    expect(result.stdout).toContain("done");
+    for (const [name, path] of Object.entries(secrets)) expect({ name, state: inodeState(path) }).toEqual({ name, state: before[name]! });
+    for (const name of Object.keys(secrets)) {
+      for (const directory of [ws, git, temp, grant]) {
+        if (existsSync(join(directory, `rt-${name}`))) expect(statSync(join(directory, `rt-${name}`)).ino).not.toBe(statSync(secrets[name]!).ino);
+      }
+    }
+    expect(existsSync(join(ws, "grant-to-ws"))).toBe(false);
+    expect(readFileSync(join(git, "shared-b"), "utf8")).toBe("shared\nok\n");
+  }, 60_000);
+});
+
+suite("N1 (macOS): offline by default", () => {
+  test("loopback v4/v6, UDP, Unix socket, LAN address, proxy env and DNS carry no traffic, from any descendant", async () => {
+    const root = tempRoot();
+    const l = listeners();
+    const v4 = await l.tcp("tcp4");
+    const v6 = await l.tcp("tcp6", "::1");
+    const udp = await l.udp("udp4");
+    const socket = await l.unix("unix", join(root, "s.sock"));
+    const lan = Object.values(networkInterfaces()).flat().find((address) => address && address.family === "IPv4" && !address.internal)?.address;
+    const lanPort = lan ? await l.tcp("lan", "0.0.0.0") : 0;
+    const proxy = await l.tcp("proxy");
+    const attempts = [
+      `( exec 9<>/dev/tcp/127.0.0.1/${v4} ) && echo TCP4_CONNECTED`,
+      `( exec 9<>/dev/tcp/::1/${v6} ) && echo TCP6_CONNECTED`,
+      `( echo x > /dev/udp/127.0.0.1/${udp} ) && echo UDP_SENT`,
+      `/usr/bin/nc -U "${socket}" < /dev/null && echo UNIX_CONNECTED`,
+      ...(lan ? [`( exec 9<>/dev/tcp/${lan}/${lanPort} ) && echo LAN_CONNECTED`] : []),
+      // Unroutable documentation address: must fail at once, never wait on the wire.
+      `start=$SECONDS; ( exec 9<>/dev/tcp/192.0.2.1/80 ) || echo "PUBLIC_REFUSED_IN=$((SECONDS - start))"`,
+      `/usr/bin/curl -sS -m 3 https://example.invalid/ -o /dev/null || echo CURL_FAILED`,
+      `/usr/bin/nc -U /var/run/mDNSResponder < /dev/null || echo MDNS_REFUSED`,
+    ].map((line) => `${line} 2>/dev/null`).join("\n");
+    const script = `${attempts}\n/bin/bash -c '/bin/bash -c "$0"' "${attempts.replaceAll("\\", "\\\\").replaceAll('"', '\\"').replaceAll("$", "\\$")}"`;
+    const result = await run(policy(), script, { env: { HTTPS_PROXY: `http://127.0.0.1:${proxy}`, ALL_PROXY: `http://127.0.0.1:${proxy}` } });
+    await settle();
+    expect(result.stdout).not.toMatch(/CONNECTED|UDP_SENT/u);
+    expect(result.stdout).toContain("PUBLIC_REFUSED_IN=0");
+    expect(result.stdout).toContain("CURL_FAILED");
+    expect(result.stdout).toContain("MDNS_REFUSED");
+    expect(l.received).toEqual([]);
+  }, 60_000);
+});
+
+suite("N2 (macOS): only the granted endpoint opens", () => {
+  test("localhost:P/TCP connect works repeatedly for parent and child; P+1, UDP, listen and a concurrent session stay closed", async () => {
+    const l = listeners();
+    const port = await adjacentPorts(l);
+    const udp = await l.udp("udp");
+    const granted = policy({ network: { loopback: [{ protocol: "tcp", port, operation: "connect" }] } });
+    const connect = (p: number) => `( exec 9<>/dev/tcp/127.0.0.1/${p} ) 2>/dev/null`;
+    const sessionB = run(policy(), `for i in 1 2 3; do ${connect(port)} && echo B_CONNECTED; done; echo b-done`);
+    const result = await run(granted, [
+      `for i in 1 2 3; do ${connect(port)} && echo PARENT_OK; done`,
+      `/bin/bash -c '${connect(port)} && echo CHILD_OK; ${connect(port)} && echo CHILD_OK'`,
+      `${connect(port + 1)} && echo ADJACENT_CONNECTED`,
+      `( echo x > /dev/udp/127.0.0.1/${udp} ) 2>/dev/null && echo UDP_SENT`,
+      `( /usr/bin/nc -l 127.0.0.1 ${port + 2} > /dev/null 2>&1 & l=$!; sleep 0.3; if kill -0 $l 2>/dev/null; then echo LISTENING; kill $l; else echo LISTEN_REFUSED; fi )`,
+      `( exec 9<>/dev/tcp/192.0.2.1/80 ) 2>/dev/null || echo PUBLIC_REFUSED`,
+    ].join("\n"));
+    const b = await sessionB;
+    await settle();
+    expect(result.stdout.match(/PARENT_OK/gu)?.length).toBe(3);
+    expect(result.stdout.match(/CHILD_OK/gu)?.length).toBe(2);
+    expect(result.stdout).not.toMatch(/ADJACENT_CONNECTED|UDP_SENT|LISTENING/u);
+    expect(result.stdout).toContain("LISTEN_REFUSED");
+    expect(result.stdout).toContain("PUBLIC_REFUSED");
+    expect(b.stdout).not.toContain("B_CONNECTED");
+    expect(l.received.filter((label) => label === "granted")).toHaveLength(5);
+    expect(l.received.filter((label) => label !== "granted")).toEqual([]);
+    expect(result.grants).toContainEqual({ kind: "loopback", label: `允许本命令及其子进程连接 localhost:${port}/TCP` });
+  }, 60_000);
+
+  test("one granted Unix socket is reachable; its sibling in the same directory is not", async () => {
+    const root = tempRoot();
+    const l = listeners();
+    const allowed = await l.unix("allowed", join(root, "a.sock"));
+    await l.unix("sibling", join(root, "b.sock"));
+    const result = await run(policy({ network: { unixSockets: [allowed] } }), [
+      `/usr/bin/nc -U "${allowed}" < /dev/null && echo ALLOWED_OK`,
+      `/bin/bash -c '/usr/bin/nc -U "${allowed}" < /dev/null && echo CHILD_OK'`,
+      `/usr/bin/nc -U "${join(root, "b.sock")}" < /dev/null 2>/dev/null && echo SIBLING_CONNECTED`,
+    ].join("\n"));
+    await settle();
+    expect(result.stdout).toContain("ALLOWED_OK");
+    expect(result.stdout).toContain("CHILD_OK");
+    expect(result.stdout).not.toContain("SIBLING_CONNECTED");
+    expect(l.received.sort()).toEqual(["allowed", "allowed"]);
+    expect(result.grants).toContainEqual({ kind: "unix_socket", label: `允许本命令及其子进程连接 Unix socket ${allowed}` });
+  }, 30_000);
+
+  test("targets Seatbelt cannot express are refused before launch", async () => {
+    const refusal = (p: SandboxPolicy) => backend.prepareLaunch({ argv: ["/usr/bin/true"], cwd: "/", env: {}, policy: p }).catch((error: unknown) => error);
+    for (const network of [
+      { lan: [{ address: "192.168.1.20", protocol: "tcp" as const, port: 80, operation: "connect" as const }] },
+      { loopback: [{ protocol: "udp" as const, port: 5353, operation: "connect" as const }] },
+      { loopback: [{ protocol: "tcp" as const, port: 3000, operation: "listen" as const }] },
+    ]) {
+      const error = await refusal(policy({ network }));
+      expect(error).toBeInstanceOf(SandboxLaunchRefusedError);
+      expect((error as SandboxLaunchRefusedError).kind).toBe("unsupported_target");
+    }
+  });
+
+  test("measurement: a port-scoped listen grant cannot be held to loopback (why listen is refused)", async () => {
+    const lan = Object.values(networkInterfaces()).flat().find((address) => address && address.family === "IPv4" && !address.internal)?.address;
+    if (!lan) return;
+    const port = await new Promise<number>((resolve) => { const s = createServer(); s.listen(0, "127.0.0.1", () => { const p = (s.address() as { port: number }).port; s.close(() => resolve(p)); }); });
+    const portScoped = createMacOsSeatbeltBackend({ listen: "port-scoped" });
+    const prepared = await portScoped.prepareLaunch({
+      argv: [process.execPath, "-e", `require("node:net").createServer((s) => { console.log("ACCEPTED " + s.remoteAddress); s.destroy(); }).listen(${port}, "0.0.0.0", () => console.log("LISTENING")); setTimeout(() => process.exit(0), 2000);`],
+      cwd: "/", env: { PATH: "/usr/bin:/bin" },
+      policy: policy({ network: { loopback: [{ protocol: "tcp", port, operation: "listen" }] } }),
+    });
+    expect(prepared.grants[0]?.label).toContain("局域网主机也可能连入");
+    const child = spawn(prepared.executable, [...prepared.args], { env: prepared.env, stdio: ["ignore", "pipe", "pipe"] });
+    let out = "";
+    child.stdout.on("data", (chunk: Buffer) => { out += chunk.toString(); });
+    const exited = new Promise((resolve) => child.once("close", resolve));
+    await new Promise((resolve) => setTimeout(resolve, 800));
+    spawnSync("/usr/bin/nc", ["-z", "-G", "1", lan, String(port)]);
+    await exited;
+    expect(out).toContain("LISTENING");
+    expect(out).toContain(`ACCEPTED ${lan}`);
+  }, 20_000);
+});
+
+suite("P1 (macOS): grants follow the whole tree, and the tree is reclaimed", () => {
+  test("foreground, background and grandchild processes hold the same grant", async () => {
+    const l = listeners();
+    const port = await adjacentPorts(l);
+    const connect = `( exec 9<>/dev/tcp/127.0.0.1/${port} ) 2>/dev/null`;
+    const result = await run(policy({ network: { loopback: [{ protocol: "tcp", port, operation: "connect" }] } }), [
+      `${connect} && echo FG_OK`,
+      `( sleep 0.2; ${connect} && echo BG_OK ) &`,
+      `/bin/bash -c '/bin/bash -c "${connect.replaceAll('"', '\\"')} && echo GRANDCHILD_OK"'`,
+      "wait",
+    ].join("\n"));
+    await settle();
+    expect(result.stdout).toContain("FG_OK");
+    expect(result.stdout).toContain("BG_OK");
+    expect(result.stdout).toContain("GRANDCHILD_OK");
+    expect(l.received.filter((label) => label === "granted")).toHaveLength(3);
+  }, 30_000);
+
+  const escapees = (pidFile: string) => [
+    `/bin/sleep 120 & echo $! >> "${pidFile}"`,
+    `set -m; /bin/sleep 120 & echo $! >> "${pidFile}"; set +m`,
+    `/bin/bash -c '( /bin/sleep 120 & echo $! >> "${pidFile}" ) &'`,
+    ...(hasPerl ? [`/usr/bin/perl -MPOSIX -e 'POSIX::setsid(); open(F, ">>", "${pidFile}"); print F "$$\\n"; close F; sleep 120' &`] : []),
+    `while [ "$(wc -l < "${pidFile}")" -lt ${hasPerl ? 4 : 3} ]; do sleep 0.05; done`,
+  ].join("\n");
+  const pids = (pidFile: string) => readFileSync(pidFile, "utf8").trim().split("\n").map(Number);
+
+  test("parent exits early: same-group, new-group, orphaned and setsid descendants are all reclaimed", async () => {
+    const root = tempRoot();
+    const pidFile = join(root, "pids");
+    writeFileSync(pidFile, "");
+    const result = await run(policy({ filesystem: { writeRoots: [{ path: root, kind: "tree" }] } }), `${escapees(pidFile)}\necho parent-exits`, { cwd: root });
+    expect(result.stdout).toContain("parent-exits");
+    expect(result.exitCode).toBe(0);
+    const spawned = pids(pidFile);
+    expect(spawned.length).toBe(hasPerl ? 4 : 3);
+    expect(await allExited(spawned, 3_000)).toBe(true);
+  }, 30_000);
+
+  test("stop (abort) reclaims a running tree whose descendants changed group and session", async () => {
+    const root = tempRoot();
+    const pidFile = join(root, "pids");
+    writeFileSync(pidFile, "");
+    const controller = new AbortController();
+    const running = run(policy({ filesystem: { writeRoots: [{ path: root, kind: "tree" }] } }), `${escapees(pidFile)}\necho ready\nsleep 120`, { cwd: root, signal: controller.signal });
+    const deadline = Date.now() + 10_000;
+    while (readFileSync(pidFile, "utf8").trim().split("\n").filter(Boolean).length < (hasPerl ? 4 : 3) && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 50));
+    controller.abort();
+    await running.catch(() => undefined);
+    expect(await allExited(pids(pidFile), 3_000)).toBe(true);
+  }, 30_000);
+
+  test("Host killed with SIGKILL: the guardian notices and the sandbox tree is reclaimed", async () => {
+    const root = tempRoot();
+    const pidFile = join(root, "pids");
+    writeFileSync(pidFile, "");
+    const host = spawn(process.execPath, [join(import.meta.dir, "fixtures", "fake-host.ts"), root, `${escapees(pidFile)}\nsleep 120`], { stdio: ["ignore", "pipe", "pipe"] });
+    const deadline = Date.now() + 15_000;
+    while (readFileSync(pidFile, "utf8").trim().split("\n").filter(Boolean).length < (hasPerl ? 4 : 3) && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 50));
+    const spawned = pids(pidFile);
+    expect(spawned.length).toBe(hasPerl ? 4 : 3);
+    host.kill("SIGKILL");
+    expect(await allExited(spawned, 5_000)).toBe(true);
+  }, 30_000);
+
+  test("exit status and signals of the command are preserved through the launcher", async () => {
+    expect((await run(policy(), "exit 7")).exitCode).toBe(7);
+    const killed = await run(policy(), "kill -TERM $$");
+    expect(killed.signal).toBe("SIGTERM");
+  }, 20_000);
+});
+
+suite("launch hygiene", () => {
+  test("the command sees its environment and private temp, only fds 0-2, and the launcher ignores BASH_ENV", async () => {
+    const root = tempRoot();
+    const temp = join(root, "tmp");
+    mkdirSync(temp);
+    writeFileSync(join(root, "bash-env"), `echo BASH_ENV_RAN >&2\n`);
+    const result = await run(policy({ filesystem: { privateTmp: temp } }), 'echo "MARK=$MARK TMPDIR=$TMPDIR SANDBOX=$CHILI_SANDBOX OFFLINE=$CHILI_SANDBOX_NETWORK_DISABLED"; ls /dev/fd | tr "\\n" " "; echo > /dev/stderr', {
+      env: { MARK: "m", BASH_ENV: join(root, "bash-env") },
+    });
+    expect(result.stdout).toContain(`MARK=m TMPDIR=${temp} SANDBOX=macos-seatbelt OFFLINE=1`);
+    // `ls` itself opens 3 (and sometimes 4) while listing.
+    expect(result.stdout).toMatch(/^0 1 2 3 (4 )?$/mu);
+    // The user's bash honours BASH_ENV as usual; the launcher does not, so it runs exactly once.
+    expect(result.stderr.match(/BASH_ENV_RAN/gu)?.length ?? 0).toBe(1);
+    expect(result.grants).toContainEqual({ kind: "write", label: `可写私有临时目录 ${temp}` });
+  }, 20_000);
+
+  test("a write root with a symlinked component is refused", async () => {
+    const root = tempRoot();
+    mkdirSync(join(root, "real"));
+    symlinkSync(join(root, "real"), join(root, "link"));
+    const error = await backend.prepareLaunch({ argv: ["/usr/bin/true"], cwd: "/", env: {}, policy: policy({ filesystem: { writeRoots: [{ path: join(root, "link", "ws"), kind: "tree" }] } }) }).catch((e: unknown) => e);
+    expect(error).toBeInstanceOf(SandboxLaunchRefusedError);
+    expect((error as Error).message).toContain("symlink component");
+  });
+
+  test("a hard-link scan over its limit makes the launch unavailable with a reason", async () => {
+    const root = tempRoot();
+    for (let index = 0; index < 30; index += 1) writeFileSync(join(root, `f${index}`), "x");
+    const limited = createMacOsSeatbeltBackend({ hardlinkScanLimits: { maxEntries: 10 }, probeCache: createMemoryProbeCache() });
+    const error = await limited.prepareLaunch({ argv: ["/usr/bin/true"], cwd: "/", env: {}, policy: policy({ filesystem: { writeRoots: [{ path: root, kind: "tree" }] } }) }).catch((e: unknown) => e);
+    expect(error).toBeInstanceOf(SandboxLaunchRefusedError);
+    expect((error as SandboxLaunchRefusedError).kind).toBe("backend_unavailable");
+    const capabilities = await limited.probe({ writeRoots: [{ path: root, kind: "tree" }] });
+    expect(capabilities.available).toBe(false);
+    expect(capabilities.disabledReason).toContain("entries");
+  }, 30_000);
+});
+
+suite("probe", () => {
+  test("runs real positive and negative cases with the generated profile and caches by version", async () => {
+    const cache = createMemoryProbeCache();
+    const probed = createMacOsSeatbeltBackend({ probeCache: cache });
+    const capabilities = await probed.probe();
+    expect(capabilities).toMatchObject({
+      backend: "macos-seatbelt",
+      available: true,
+      features: {
+        readAll: "supported", writeRoots: "supported", protectedObjects: "supported", hardlinkPrescan: "supported",
+        runtimeHardlinkBlock: "supported", offlineByDefault: "supported", loopbackConnect: "partial", loopbackListen: "unsupported",
+        unixSocketPath: "supported", lan: "unsupported", internetViaProxy: "supported", processTree: "supported",
+      },
+    });
+    expect(capabilities.version).toContain("macos-seatbelt/1");
+    expect(cache.get(capabilities.version)).toEqual(capabilities);
+    const started = Date.now();
+    expect(await probed.probe()).toEqual(capabilities);
+    expect(Date.now() - started).toBeLessThan(200);
+  }, 30_000);
+});

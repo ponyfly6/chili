@@ -25,9 +25,9 @@ async function layout() {
 }
 
 /**
- * Without a read-state store: file tools still refuse to *read* multi-link
- * files (an alias could name an explicitly denied inode), so these cases
- * exercise the writers directly.
+ * Without a read-state store, these cases exercise the writers directly.
+ * (Reads of multi-link files are refused only under a path-based read limit;
+ * see file-resource-access.test.ts.)
  */
 function context(cwd: string): ChiliToolExecutionContext {
   return {

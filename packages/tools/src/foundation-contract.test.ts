@@ -40,9 +40,10 @@ test("review receives the same canonical file for relative, absolute and symlink
   await writeFile(join(cwd, "blocked.txt"), "never expose this");
   for (const alias of ["alias.txt", "alias*", "alias?", "alias[0]"]) await symlink("blocked.txt", join(cwd, alias));
   const reviewed: unknown[] = [];
+  const patterns: unknown[] = [];
   const { executor } = fixture(createReadFileTool(), { gate: { review: async (request) => {
     reviewed.push(request.input);
-    expect(request.resources?.patterns).toEqual(["blocked.txt"]);
+    patterns.push(request.resources?.patterns);
     return { decision: "deny", reason: "Private file" };
   } } });
   for (const filePath of ["blocked.txt", "./blocked.txt", join(cwd, "blocked.txt"), "alias.txt", "alias*", "alias?", "alias[0]"]) {
@@ -51,11 +52,14 @@ test("review receives the same canonical file for relative, absolute and symlink
     if (result.status === "failed") expect(result.error.message).toContain("Private file");
   }
   expect(reviewed).toEqual(Array.from({ length: 7 }, () => ({ filePath: "blocked.txt" })));
+  expect(patterns).toEqual(Array.from({ length: 7 }, () => ["blocked.txt"]));
+  // A hard link is a distinct name, not a symlink spelling: it is reviewed under
+  // its own canonical path. Whole-disk reads make path-based read review no
+  // boundary; X.read/D.read limits refuse such aliases (file-resource-access.test.ts).
   await link(join(cwd, "blocked.txt"), join(cwd, "hardlink.txt"));
   const result = await executor.execute(input(cwd, "read", { filePath: "hardlink.txt" }));
   expect(result.status).toBe("failed");
-  if (result.status === "failed") expect(result.error.message).toContain("multi-link");
-  expect(reviewed).toHaveLength(7);
+  expect(patterns.at(-1)).toEqual(["hardlink.txt"]);
 }));
 
 test("every file call is reviewed in its workspace and literal stars remain exact inputs", async () => workspaceTest(async (cwd) => {

@@ -7,6 +7,8 @@ import { bashArguments } from "./bash-invocation.js";
 import { runProcess, type RunProcessOptions, type RunProcessResult } from "./process.js";
 import type { ToolResourceDenials } from "./types.js";
 import { canonicalAbsoluteResourcePath } from "./resource-policy.js";
+import { HardlinkScanError, scanWriteRootHardlinks } from "./sandbox/hardlinks.js";
+import { SEATBELT_BASE_POLICY, SEATBELT_MUTATING_FCNTL_DENY } from "./sandbox/macos/base-policy.js";
 
 export const MACOS_SANDBOX_EXEC_PATH = "/usr/bin/sandbox-exec";
 const MAX_PROTECTED_METADATA_ENTRIES = 100_000;
@@ -20,41 +22,7 @@ export interface MacOsSeatbeltBashRunnerOptions {
   ) => Promise<RunProcessResult>;
 }
 
-const BASE_POLICY = String.raw`(version 1)
-
-(deny default)
-
-; Child processes inherit this profile, so nested sandbox-exec cannot relax it.
-(allow process-exec)
-(allow process-fork)
-(allow signal (target same-sandbox))
-(allow process-info* (target same-sandbox))
-
-; Phase one intentionally permits reads while restricting all writes below.
-(allow file-read*)
-(allow file-write-data
-  (require-all
-    (path "/dev/null")
-    (vnode-type CHARACTER-DEVICE)))
-
-; Runtime discovery used by shells, Bun, Node, Python, and common build tools.
-(allow sysctl-read)
-(allow sysctl-write (sysctl-name "kern.grade_cputype"))
-(allow iokit-open (iokit-registry-entry-class "RootDomainUserClient"))
-(allow ipc-posix-sem)
-(allow ipc-posix-shm-read-data
-  ipc-posix-shm-write-create
-  ipc-posix-shm-write-unlink
-  (ipc-posix-name-regex #"^/__KMP_REGISTERED_LIB_[0-9]+$"))
-(allow ipc-posix-shm-read* (ipc-posix-name-prefix "apple.cfprefs."))
-(allow mach-lookup
-  (global-name "com.apple.PowerManagement.control")
-  (global-name "com.apple.system.opendirectoryd.libinfo")
-  (global-name "com.apple.cfprefsd.daemon")
-  (global-name "com.apple.cfprefsd.agent")
-  (local-name "com.apple.cfprefsd.agent"))
-(allow user-preference-read)
-`;
+const BASE_POLICY = SEATBELT_BASE_POLICY;
 
 export function buildMacOsSeatbeltProfile(
   canonicalWorkspaceRoot: string,
@@ -108,6 +76,7 @@ ${writeFilter ? `(allow file-write*
 ; Each invocation receives a private temporary directory that is removed by Chili.
 (allow file-write* (subpath (param "TEMP_ROOT")))
 ${resourceDenyProfile(workspace, resourceDenials)}
+${SEATBELT_MUTATING_FCNTL_DENY}
 `;
 }
 
@@ -157,9 +126,17 @@ export function createMacOsSeatbeltBashRunner(options: MacOsSeatbeltBashRunnerOp
       if (resourceDenials) {
         await assertScopedFilesHaveNoHardLinks([...resourceDenials.readPaths, ...resourceDenials.writePaths]);
       }
-      const effectiveDenials = resourceDenials && gitReadRoots.length > 0
+      // Writes are judged by the opened name, so a workspace name for an inode
+      // that also lives outside the workspace must be made read-only (§4.2).
+      const aliasDenials = writablePaths === undefined || writablePaths.includes(workspaceRoot)
+        ? await workspaceHardlinkAliases(workspaceRoot, [gitPath, gitTarget, chiliPath, chiliTarget])
+        : [];
+      const withGitReads = resourceDenials && gitReadRoots.length > 0
         ? { ...resourceDenials, readPaths: [...resourceDenials.readPaths, ...gitReadRoots, ...gitReadTargets] }
         : resourceDenials;
+      const effectiveDenials = aliasDenials.length > 0
+        ? { readPaths: withGitReads?.readPaths ?? [], writePaths: [...(withGitReads?.writePaths ?? []), ...aliasDenials] }
+        : withGitReads;
       const profile = buildMacOsSeatbeltProfile(workspaceRoot, protectedSymlinkTargets, writablePaths, effectiveDenials);
       const temporaryRoot = realpathSync.native(await mkdtemp(join(tmpdir(), "chili-seatbelt-")));
       const definitions = [
@@ -262,6 +239,20 @@ function resolveWritablePaths(workspace: string, scopes: readonly string[]): str
       }
     }
   }))];
+}
+
+async function workspaceHardlinkAliases(workspaceRoot: string, metadata: readonly string[]): Promise<string[]> {
+  try {
+    const { protectedObjects } = await scanWriteRootHardlinks({
+      writeRoots: [{ path: workspaceRoot, kind: "tree" }],
+      // Metadata trees are already read-only; their own aliases are refused below.
+      readOnly: metadata.map((path) => ({ path, kind: "tree" as const })),
+    });
+    return protectedObjects.map((object) => object.path);
+  } catch (error) {
+    if (error instanceof HardlinkScanError) throw new Error(`Refusing to launch macOS Seatbelt: ${error.message}`);
+    throw error;
+  }
 }
 
 async function assertScopedFilesHaveNoHardLinks(roots: readonly string[]): Promise<void> {
