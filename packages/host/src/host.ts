@@ -642,7 +642,10 @@ export async function createChiliHost(options: ChiliHostOptions): Promise<ChiliH
       stopRuntimeResources: () => stopRuntimeProcesses(false),
       stopManagedProcess: (sessionId, processId) => processes.stopProcess(sessionId, processId),
       stopSessionResources: async (sessionId, reason) => {
-        const [stopped] = await Promise.all([processes.stopSession(sessionId, reason), mcpRuntime?.releaseSession(sessionId, reason === "session_archived" || reason === "session_deleted")]);
+        const ending = reason === "session_archived" || reason === "session_deleted";
+        // Session approvals and unused permits end with their root conversation (design §1 lifecycle).
+        if (ending) permissionCoordinator.forgetSession(sessionId);
+        const [stopped] = await Promise.all([processes.stopSession(sessionId, reason), mcpRuntime?.releaseSession(sessionId, ending)]);
         return stopped;
       },
       onSessionDeleteCleanupError,
