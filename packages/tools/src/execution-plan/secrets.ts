@@ -6,7 +6,7 @@ import { redactEnvDeep } from "./env.js";
  * arguments, history and outputs alike. Human approval cards keep the exact
  * action; the plan digest and action keys still cover every original value.
  */
-const SECRET_KEY = /authorization|cookie|token|secret|password|passwd|passphrase|api[-_]?key|apikey|private[-_]?key|access[-_]?key|credential|session[-_]?id|bearer/i;
+const SECRET_KEY = /authorization|cookie|token|secret|password|passwd|passphrase|api[-_]?key|apikey|private[-_]?key|access[-_]?key|credential|bearer/i;
 const REDACTED = "[redacted]";
 
 const TEXT_PATTERNS: ReadonlyArray<[RegExp, string | ((match: string, ...groups: string[]) => string)]> = [
