@@ -1,12 +1,12 @@
 import { Fragment, useEffect, useState, useRef, useSyncExternalStore, type ReactNode } from "react";
-import { agentInputBody, type AgentPath, type HistoryContent, type HistoryMessage, type HistoryPart, type HistoryTool, type RuntimeInputQueue, type RuntimeSessionInput } from "@chili/protocol";
+import { agentInputBody, type AgentPath, type HistoryContent, type HistoryMessage, type HistoryPart, type HistoryTool, type RuntimeInputNotice, type RuntimeInputQueue, type RuntimeSessionInput } from "@chili/protocol";
 import type { ControlTransport } from "./transport.js";
 import { MessageHistory, type MessageHistoryState } from "./message-history.js";
 import { TimelineViewport } from "./TimelineViewport.js";
 import { MarkdownText } from "./App.js";
 import { DeliveryCard } from "./DeliveryCard.js";
 import { localResultPath } from "./result-model.js";
-import { agentSenderName, agentsByTask, codeModeHeadline, mergeHistoryParts, conversationTasks, formatElapsed, historyToolStatus, historyToolTitle, messageTime, outputTail, partTool,
+import { agentSenderName, agentsByTask, codeModeHeadline, mergeHistoryParts, conversationTasks, formatElapsed, historyToolStatus, historyToolTitle, messageTime, noticeDisplay, outputTail, partTool,
   processActivity, processEntries, processGroupSummary, processOverview, reasoningSnippet, stepCategory, taskSegments,
   type ConversationTask, type ProcessEntry, type ProcessState, type StepCategory, type TaskSegment } from "./conversation-timeline-model.js";
 import "./conversation-timeline.css";
@@ -139,7 +139,7 @@ function TaskHistory({ task, active, latest, loadParts, partLoads, ...props }: H
     {segments.map((segment, index) => <Fragment key={segment.key}>
       {segment.kind === "public"
         ? <HistoryMessageView message={segment.message} {...props}
-          actions={index === finalReply || (segment.message.role === "user" && !segment.message.senderAgentPath)} />
+          actions={index === finalReply || (segment.message.role === "user" && !segment.message.senderAgentPath && !segment.message.notice)} />
         : <ProcessGroup segment={segment} {...props} live={active && index === segments.length - 1}
           outcome={!active && index === lastProcess ? processOverview(taskParts, false, duration) : undefined} />}
       {index === firstProcess ? agentStrip : null}
@@ -245,6 +245,7 @@ function PendingMessage({ input, onChange, ...props }: HistoryProps & { input: R
     finally { setBusy(false); }
   }
   if (withdrawn) return null;
+  if (input.notice) return <NoticeMessageView notice={input.notice} text={input.text} pending inputId={input.inputId} />;
   if (input.senderAgentPath) return <AgentMessageView sender={input.senderAgentPath} text={input.text} pending inputId={input.inputId} />;
   return <article className="timeline-item message message-user pending-message" data-input-id={input.inputId}>
     <div className="message-content"><div className="message-body"><MarkdownText text={input.text} /></div>
@@ -256,6 +257,10 @@ function PendingMessage({ input, onChange, ...props }: HistoryProps & { input: R
 }
 
 function HistoryMessageView({ message, entries, actions, ...props }: HistoryProps & { message: HistoryMessage; entries?: ProcessEntry[]; actions?: boolean }) {
+  if (message.role === "user" && message.notice) {
+    const text = message.parts.filter((part) => part.type === "text").map((part) => part.text).join("\n");
+    return <NoticeMessageView notice={message.notice} text={text} messageId={message.id} />;
+  }
   if (message.role === "user" && message.senderAgentPath) {
     const text = message.parts.filter((part) => part.type === "text").map((part) => part.text).join("\n");
     return <AgentMessageView sender={message.senderAgentPath} text={text} messageId={message.id} />;
@@ -298,6 +303,23 @@ export function AgentMessageView({ sender, text, pending = false, inputId, messa
       <strong>{agentSenderName(sender)}</strong><span>发来消息</span>{pending ? <small>等待读取</small> : null}
     </p>
     <div className="agent-message-body"><MarkdownText text={agentInputBody(text, sender)} compact /></div>
+  </article>;
+}
+
+/** Background work reporting back: one compact row, its output on request. Nobody typed it, so it has no actions. */
+export function NoticeMessageView({ notice, text, pending = false, inputId, messageId }: { notice: RuntimeInputNotice; text: string; pending?: boolean; inputId?: string; messageId?: string }) {
+  const display = noticeDisplay(notice, text);
+  return <article className={`timeline-item runtime-notice${display.failed ? " is-failed" : ""}`} data-input-id={inputId} data-message-id={messageId}>
+    <p className="runtime-notice-row">
+      <StepIcon category={notice.kind === "process" ? "command" : "agent"} />
+      <span className="runtime-notice-title">{display.title}</span>
+      {display.subject ? <code className="history-tool-subject">{display.subject}</code> : null}
+      {display.status ? <span className="step-status">{display.status}</span> : null}
+      {pending ? <small>等待读取</small> : null}
+    </p>
+    {display.detail ? <details className="runtime-notice-detail"><summary>{display.detail.label}</summary>
+      {display.detail.kind === "output" ? <pre>{display.detail.text}</pre> : <MarkdownText text={display.detail.text} compact />}
+    </details> : null}
   </article>;
 }
 

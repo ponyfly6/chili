@@ -10,6 +10,7 @@ import type {
   ChatTranscriptItem,
   RuntimeToolOutputDelta,
 } from "@chili/sdk";
+import { runtimeNoticeSummary } from "@chili/protocol";
 import {
   explorationToolKind,
   inputSummaryFromUnknown,
@@ -214,24 +215,21 @@ function noticeDisplayItem(
   showDetails: boolean,
   time?: number,
 ): Extract<ChatDisplayItem, { kind: "notice" }> {
-  const [header = "", ...body] = text.split("\n");
+  const summary = runtimeNoticeSummary(notice, text);
   let title: string;
   let tone: "muted" | "error" = "muted";
-  if (notice.kind === "process") {
-    const parsed = /^Background process \S+ \((.*)\) (?:exited|failed)(?: with code (-?\d+)| on signal ([A-Z0-9]+))? after (\d+) ms\.$/u.exec(header);
-    const command = parsed?.[1] || notice.processId;
-    const outcome = notice.status === "failed" ? "failed"
-      : parsed?.[3] ? `exited on ${parsed[3]}`
-        : parsed?.[2] !== undefined ? `exited ${parsed[2]}` : "exited";
-    const duration = parsed?.[4] ? ` after ${formatActivityElapsed(Number(parsed[4]))}` : "";
-    title = `Background process ${outcome}${duration} · ${command}`;
-    if (notice.status === "failed" || (parsed?.[2] !== undefined && parsed[2] !== "0")) tone = "error";
+  if (summary.kind === "process") {
+    const outcome = summary.status === "failed" ? "failed"
+      : summary.signal ? `exited on ${summary.signal}`
+        : summary.exitCode !== undefined ? `exited ${summary.exitCode}` : "exited";
+    const duration = summary.durationMs !== undefined ? ` after ${formatActivityElapsed(summary.durationMs)}` : "";
+    title = `Background process ${outcome}${duration} · ${summary.command ?? summary.processId}`;
+    if (summary.status === "failed" || (summary.exitCode !== undefined && summary.exitCode !== 0)) tone = "error";
   } else {
-    const path = /^Agent (\S+) finished input /u.exec(header)?.[1] ?? notice.agentId;
-    title = `Agent ${path} ${notice.outcome === "completed" ? "finished" : notice.outcome}`;
-    if (notice.outcome === "failed") tone = "error";
+    title = `Agent ${summary.agentPath ?? summary.agentId} ${summary.outcome === "completed" ? "finished" : summary.outcome}`;
+    if (summary.outcome === "failed") tone = "error";
   }
-  const detail = showDetails ? body.filter((line, index) => index > 0 || line.trim().length > 0) : [];
+  const detail = showDetails && summary.body ? summary.body.split("\n") : [];
   const detailLines = detail.length > MAX_NOTICE_DETAIL_LINES
     ? [...detail.slice(0, MAX_NOTICE_DETAIL_LINES), `… ${detail.length - MAX_NOTICE_DETAIL_LINES} more lines`]
     : detail;

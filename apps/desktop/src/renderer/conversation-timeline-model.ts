@@ -1,4 +1,4 @@
-import type { ChiliEvent, HistoryMessage, HistoryPart, HistoryTool } from "@chili/protocol";
+import { runtimeNoticeSummary, type ChiliEvent, type HistoryMessage, type HistoryPart, type HistoryTool, type RuntimeInputNotice } from "@chili/protocol";
 
 export function isProcessPart(part: HistoryPart): boolean {
   return part.process === true || Boolean(part.callId) || part.type === "reasoning" || part.type === "compaction";
@@ -143,6 +143,41 @@ export function visibleToolSubject(subject: string | undefined): string | undefi
 export function agentSenderName(path: string): string {
   const name = path.split("/").filter(Boolean).at(-1);
   return !name || path === "/root" ? "主智能体" : name;
+}
+
+export interface NoticeDisplay {
+  title: string;
+  subject?: string;
+  status?: string;
+  failed: boolean;
+  detail?: { label: string; text: string; kind: "output" | "markdown" };
+}
+
+const AGENT_OUTCOMES: Record<string, string> = { completed: "已完成", failed: "未成功", cancelled: "已停止", interrupted: "已中断" };
+
+/** What finished, for the person; the English template stays the model's context. */
+export function noticeDisplay(notice: RuntimeInputNotice, text: string): NoticeDisplay {
+  const summary = runtimeNoticeSummary(notice, text);
+  if (summary.kind === "process") {
+    const nonZero = summary.exitCode !== undefined && summary.exitCode !== 0;
+    const title = summary.status === "failed" ? "后台命令运行失败"
+      : summary.signal ? `后台命令被 ${summary.signal} 终止`
+        : nonZero ? "后台命令已结束" : "后台命令已完成";
+    const status = [nonZero ? `退出码 ${summary.exitCode}` : undefined,
+      summary.durationMs !== undefined ? `用时 ${formatElapsed(summary.durationMs)}` : undefined].filter(Boolean).join(" · ");
+    const output = summary.output ?? (summary.status === "failed" && summary.body ? summary.body : undefined);
+    return {
+      title, failed: summary.status === "failed" || nonZero,
+      ...(summary.command ? { subject: summary.command } : {}),
+      ...(status ? { status } : {}),
+      ...(output ? { detail: { label: "查看输出", text: output, kind: "output" as const } } : {}),
+    };
+  }
+  return {
+    title: `子任务 ${agentSenderName(summary.agentPath ?? summary.agentId)} ${AGENT_OUTCOMES[summary.outcome] ?? summary.outcome}`,
+    failed: summary.outcome === "failed",
+    ...(summary.finalResponse ? { detail: { label: "查看回复", text: summary.finalResponse, kind: "markdown" as const } } : {}),
+  };
 }
 
 export type ProcessEntry = { kind: "part"; part: HistoryPart } | { kind: "reasoning"; id: string; parts: HistoryPart[] };

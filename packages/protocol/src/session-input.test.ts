@@ -65,3 +65,19 @@ test("runtime notices require trusted source identity and parse only the generat
   expect(runtimeInputNotice("notice:agent:a:i", "Agent /root/worker finished input i (failed).\nIt left no final response."))
     .toEqual({ kind: "agent", agentId: "a", inputId: "i", outcome: "failed" });
 });
+
+test("runtime notice summaries expose display fields of the generated header", async () => {
+  const { runtimeNoticeSummary } = await import("./runtime-notice.js");
+  expect(runtimeNoticeSummary({ kind: "process", processId: "p", status: "exited" },
+    "Background process p (bun test (unit)) exited with code 1 after 4200 ms.\nUnread output:\n1 fail\n")).toEqual({
+    kind: "process", processId: "p", status: "exited", command: "bun test (unit)", exitCode: 1, durationMs: 4200,
+    output: "1 fail", body: "Unread output:\n1 fail",
+  });
+  expect(runtimeNoticeSummary({ kind: "process", processId: "p", status: "failed" }, "Background process p (x) failed after 3 ms.\nspawn ENOENT"))
+    .toEqual({ kind: "process", processId: "p", status: "failed", command: "x", durationMs: 3, body: "spawn ENOENT" });
+  expect(runtimeNoticeSummary({ kind: "agent", agentId: "a", inputId: "i", outcome: "completed" },
+    "Agent /root/worker finished input i (completed).\nFinal response:\nAll green.")).toEqual({
+    kind: "agent", agentId: "a", inputId: "i", outcome: "completed", agentPath: "/root/worker",
+    finalResponse: "All green.", body: "Final response:\nAll green.",
+  });
+});
