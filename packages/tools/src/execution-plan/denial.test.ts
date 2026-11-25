@@ -30,3 +30,14 @@ test("success, usage errors, unrelated failures and already-granted ports produc
   const granted = { network: [{ kind: "loopback" as const, protocol: "tcp" as const, port: 4317, operation: "connect" as const }], write: [] };
   expect(failed("Failed to connect to 127.0.0.1 port 4317", { granted })?.hint ?? "").not.toContain("port:4317");
 });
+
+test("write hints name whole path tokens, resolving relative ones against the command's cwd", () => {
+  const hint = (stderr: string, cwd?: string) => diagnoseSandboxDenial({ exitCode: 255, stdout: "", stderr, granted: EMPTY_PERMISSION_TARGETS,
+    ...(cwd ? { cwd } : {}) })?.hint ?? "";
+  // Git reports its config relative to the worktree; never the bare "/config" suffix.
+  const git = "error: could not lock config file .git/config: Operation not permitted";
+  expect(hint(git, "/repo")).toContain('write {path:"/repo/.git/config",kind:"file"}');
+  expect(hint(git, "/repo")).not.toContain('"/config"');
+  expect(hint(git)).not.toContain("write {");
+  expect(hint("touch: /etc/hosts: Operation not permitted", "/repo")).toContain('write {path:"/etc/hosts",kind:"file"}');
+});

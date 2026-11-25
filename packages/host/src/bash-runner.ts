@@ -272,7 +272,7 @@ export function createHostBashRunner(options: HostBashRunnerOptions): BashRunner
           await prepared.cleanup();
         }
         const denial = result.denial ?? diagnoseSandboxDenial({
-          exitCode: result.exitCode, stdout: result.stdout, stderr: result.stderr, granted: grant.approved, command: request.command,
+          exitCode: result.exitCode, stdout: result.stdout, stderr: result.stderr, granted: grant.approved, command: request.command, cwd: request.cwd,
         });
         return {
           ...result,

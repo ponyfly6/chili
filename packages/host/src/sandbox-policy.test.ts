@@ -35,6 +35,26 @@ test("the compiled policy combines the workspace, verified Git working data, gra
   } finally { await rm(root, { recursive: true, force: true }); }
 });
 
+test("approving an exact Git control file opens it and its lock companion only, never explicit denies", async () => {
+  const { root, workspace } = await repository();
+  try {
+    const config = join(workspace, ".git", "config");
+    const policy = await compileSandboxPolicy({ workspaceRoot: workspace, approved: { network: [], write: [{ path: config, kind: "file" }] },
+      resourceDenials: { readPaths: [], writePaths: [config] } });
+    // An explicit deny of the same file is never lifted by an approval.
+    expect(policy.filesystem.protectedObjects).toContainEqual(expect.objectContaining({ path: config, reason: "explicit-deny" }));
+    const opened = await compileSandboxPolicy({ workspaceRoot: workspace, approved: { network: [], write: [{ path: config, kind: "file" }] } });
+    const protectedPaths = opened.filesystem.protectedObjects.map((object) => object.path);
+    expect(protectedPaths).not.toContain(config);
+    expect(protectedPaths).not.toContain(`${config}.lock`);
+    expect(opened.filesystem.writeRoots).toEqual(expect.arrayContaining([
+      { path: config, kind: "file", origin: "grant" }, { path: `${config}.lock`, kind: "file", origin: "grant" }]));
+    // Other control objects stay protected.
+    expect(protectedPaths).toEqual(expect.arrayContaining([join(workspace, ".git", "config.worktree"), join(workspace, ".chili")]));
+    expect(protectedPaths.some((path) => path.startsWith(join(workspace, ".git", "hooks")))).toBe(true);
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
+
 test("approved write targets keep their object identity in the compiled policy", async () => {
   const { root, workspace } = await repository();
   try {

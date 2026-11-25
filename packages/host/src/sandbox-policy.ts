@@ -73,7 +73,21 @@ export async function compileSandboxPolicy(input: CompileSandboxPolicyInput): Pr
       for (const root of topology.writeRoots) writeRoots.push({ ...root, origin: "git" });
     }
   }
-  const protectedObjects: SandboxProtectedObject[] = [...topology.protectedObjects];
+  // Approving an exact Git control or metadata object opens that object (and, for a file Git
+  // rewrites through `<file>.lock` plus a rename, its lock companion) and nothing else (design
+  // §4.1, G2/G3). Explicit denies and alias protections are never lifted by an approval.
+  const topologyPaths = new Set(topology.protectedObjects.map((object) => `${object.kind}:${object.path}`));
+  const opened = new Set<string>();
+  const lockCompanions: string[] = [];
+  for (const target of approved.write) {
+    opened.add(`${target.kind}:${target.path}`);
+    if (target.kind === "file" && topologyPaths.has(`file:${target.path}`) && topologyPaths.has(`file:${target.path}.lock`)) {
+      opened.add(`file:${target.path}.lock`);
+      lockCompanions.push(`${target.path}.lock`);
+    }
+  }
+  const protectedObjects: SandboxProtectedObject[] = topology.protectedObjects.filter((object) =>
+    object.reason === "hardlink-alias" || object.reason === "explicit-deny" || !opened.has(`${object.kind}:${object.path}`));
   for (const path of [...(input.resourceDenials?.writePaths ?? []), ...(input.resourceDenials?.readPaths ?? [])]) {
     protectedObjects.push({ path, kind: "tree", reason: "explicit-deny" });
   }
@@ -82,6 +96,7 @@ export async function compileSandboxPolicy(input: CompileSandboxPolicyInput): Pr
   for (const target of approved.write) {
     writeRoots.push({ path: target.path, kind: target.kind, origin: "grant", ...(target.identity ? { identity: target.identity } : {}) });
   }
+  for (const path of lockCompanions) writeRoots.push({ path, kind: "file", origin: "grant" });
   return {
     filesystem: {
       readAll: true,
