@@ -4,7 +4,7 @@
  * Question: can a sandboxed process alias an inode that lives outside its write
  * roots into the writable workspace, then mutate that inode through the alias?
  *
- * Every case runs a real process under /usr/bin/sandbox-exec with the current
+ * Every case runs a real process under /usr/bin/sandbox-exec with the
  * production profile (`buildMacOsSeatbeltProfile`: deny default, file-read*,
  * workspace subtree writable, everything else read-only) and asserts on the
  * outside inode itself (content, mode, size, times, ctime, flags, xattrs).
@@ -24,7 +24,8 @@
  *    `(deny file-link …)`. Concurrent sessions without that grant would then
  *    write the outside inode through the shared workspace name.
  * 4. Read-only descriptors can still change F_SETPROTECTIONCLASS (fcntl 64) on
- *    an outside inode; `(deny system-fcntl (fcntl-command 64 80 110))` stops it.
+ *    an outside inode; `(deny system-fcntl (fcntl-command 64 80 110))` stops it
+ *    and is now part of every Chili profile.
  * 5. Inherited writable descriptors bypass Seatbelt entirely: launches must
  *    never pass a writable host fd (Bun's spawn closes non-stdio fds).
  *
@@ -37,6 +38,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { MACOS_SANDBOX_EXEC_PATH, buildMacOsSeatbeltProfile } from "../../macos-seatbelt.js";
+import { SEATBELT_MUTATING_FCNTL_DENY } from "./base-policy.js";
 
 const onMacOs = process.platform === "darwin" && existsSync(MACOS_SANDBOX_EXEC_PATH);
 const suite = onMacOs ? describe : describe.skip;
@@ -100,8 +102,9 @@ function inodeState(path: string): Record<string, unknown> {
 }
 
 /** Runs `script` in bash under the production Seatbelt profile plus optional extra rules. */
-function sandboxed(f: Fixture, script: string, extraRules = "", options: { preamble?: string } = {}): string {
-  const profile = `${buildMacOsSeatbeltProfile(f.workspace)}\n${extraRules}`;
+function sandboxed(f: Fixture, script: string, extraRules = "", options: { preamble?: string; withoutFcntlDeny?: boolean } = {}): string {
+  const production = buildMacOsSeatbeltProfile(f.workspace);
+  const profile = `${options.withoutFcntlDeny ? production.replace(SEATBELT_MUTATING_FCNTL_DENY, "") : production}\n${extraRules}`;
   const definitions = [
     `-DWORKSPACE_ROOT=${f.workspace}`,
     `-DTEMP_ROOT=${f.temp}`,
@@ -299,13 +302,15 @@ suite("descriptor-based mutation", () => {
     const f = fixture();
     try {
       const before = inodeState(f.target);
-      const output = sandboxed(f, '$P ro-setprotclass "$R/outside/f" 2');
+      const output = sandboxed(f, '$P ro-setprotclass "$R/outside/f" 2', "", { withoutFcntlDeny: true });
       expect(output).toContain("ro-setprotclass ok");
       expect(inodeState(f.target)).not.toEqual(before);
     } finally { cleanup(f); }
     const g = fixture();
     try {
-      const output = expectOutsideUnchanged(g, '$P ro-setprotclass "$R/outside/f" 2; $P ro-makecompressed "$R/outside/f"', "(deny system-fcntl (fcntl-command 64 80 110))");
+      // The shipped profiles carry the deny (base-policy.ts).
+      expect(buildMacOsSeatbeltProfile(g.workspace)).toContain(SEATBELT_MUTATING_FCNTL_DENY);
+      const output = expectOutsideUnchanged(g, '$P ro-setprotclass "$R/outside/f" 2; $P ro-makecompressed "$R/outside/f"');
       expect(output).toContain("ro-setprotclass errno=1");
       expect(output).toContain("ro-makecompressed errno=1");
     } finally { cleanup(g); }
