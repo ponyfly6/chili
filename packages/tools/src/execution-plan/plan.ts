@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import type { RuntimePermissionProfileId, SessionId, ToolCallId, TurnId } from "@chili/protocol";
 import type { BashSandboxRequest, PermissionTargets } from "../sandbox/contract.js";
 import { EMPTY_PERMISSION_TARGETS } from "../sandbox/contract.js";
+import { intersectSemanticCaps } from "./caps.js";
 import type { ToolAccessPolicy, ToolResourceDenials, ToolResourceSpecWithDefaults } from "../types.js";
 
 /**
@@ -152,6 +153,11 @@ export function intersectToolAccessPolicies(policies: readonly (ToolAccessPolicy
   for (const key of ["allowedTools", "read", "writeScope", "executeScope", "network", "extraWrite"] as const) {
     const sets = policies.flatMap((policy) => policy?.[key] === undefined ? [] : [policy[key]!.map((value) =>
       key === "allowedTools" ? value.trim().toLowerCase() : value.trim())]);
+    if (key === "read" || key === "network" || key === "extraWrite") {
+      const caps = intersectSemanticCaps(key, sets);
+      if (caps) result[key] = caps;
+      continue;
+    }
     const restricted = sets.filter((set) => !set.includes("*"));
     if (restricted.length) result[key] = [...new Set(restricted[0]!)].filter((value) => restricted.every((set) => set.includes(value))).sort();
     else if (sets.length) result[key] = ["*"];

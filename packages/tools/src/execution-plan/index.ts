@@ -1,4 +1,5 @@
 export * from "./action-key.js";
+export * from "./caps.js";
 export * from "./assess.js";
 export * from "./denial.js";
 export * from "./env.js";

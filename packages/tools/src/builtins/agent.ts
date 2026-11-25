@@ -7,6 +7,26 @@ const receiptSchema = {
   type: "object", required: ["agentId", "inputId"], additionalProperties: false,
   properties: { agentId: identifier, inputId: identifier },
 };
+const capSchema = { type: "array", maxItems: 64, items: { type: "string", minLength: 1 } };
+const NETWORK_CAP = /^(?:\*|loopback|lan|unix_socket|internet|loopback:(?:tcp|udp):\d{1,5}:(?:connect|listen)|lan:[^:\s]+(?::[^:\s]+)*:(?:tcp|udp):\d{1,5}:(?:connect|listen)|unix_socket:\/\S*)$/u;
+
+/** A delegated cap list: absolute paths for read/extraWrite, kinds or target keys for network, or `*`. */
+function capList(key: "read" | "network" | "extraWrite", value: unknown): string[] | string {
+  if (!Array.isArray(value) || value.length > 64) return `${key} must be an array of at most 64 strings`;
+  const items: string[] = [];
+  for (const item of value) {
+    if (typeof item !== "string" || !item.trim() || item.includes("\0")) return `${key} entries must be non-empty strings`;
+    const trimmed = item.trim();
+    if (key === "network" ? !NETWORK_CAP.test(trimmed) : trimmed !== "*" && !trimmed.startsWith("/")) {
+      return key === "network"
+        ? `network entry ${trimmed} must be *, loopback, lan, unix_socket, internet or an exact target key`
+        : `${key} entry ${trimmed} must be an absolute path or *`;
+    }
+    items.push(trimmed);
+  }
+  return [...new Set(items)];
+}
+
 const targetSchema = {
   type: "object", required: ["agentId"], additionalProperties: false,
   properties: { agentId: identifier },
@@ -19,14 +39,29 @@ export function createAgentSpawnTool(controller: AgentToolController): ChiliTool
     resourcePolicy: "internal", risk: "write", codeMode: true, isConcurrencySafe: true,
     inputSchema: {
       type: "object", required: ["name", "prompt"], additionalProperties: false,
-      properties: { name: { ...identifier, pattern: "^[a-zA-Z0-9_-]+$", description: "One agent path segment: letters, digits, hyphens, or underscores." }, prompt: identifier, cwd: identifier },
+      properties: {
+        name: { ...identifier, pattern: "^[a-zA-Z0-9_-]+$", description: "One agent path segment: letters, digits, hyphens, or underscores." },
+        prompt: identifier, cwd: identifier,
+        read: { ...capSchema, description: "Optional: limit which paths the agent may read (absolute paths). Omit to inherit your own limit; [] allows no file reads." },
+        network: { ...capSchema, description: "Optional: limit which network permissions the agent may request: loopback, lan, unix_socket, internet, or exact targets such as loopback:tcp:3000:connect. Omit to inherit; [] allows none." },
+        extraWrite: { ...capSchema, description: "Optional: limit which absolute paths outside the workspace the agent may request to write. Omit to inherit; [] allows none." },
+      },
     },
     outputSchema: receiptSchema,
     validate(input) {
-      const checked = strings<AgentSpawnToolInput>(input, ["name", "prompt"], ["cwd"]);
+      if (!isRecord(input)) return { ok: false, message: "expected an object" };
+      const { read, network, extraWrite, ...rest } = input;
+      const checked = strings<AgentSpawnToolInput>(rest, ["name", "prompt"], ["cwd"]);
       if (!checked.ok) return checked;
       if (!/^[a-zA-Z0-9_-]+$/u.test(checked.value.name)) return { ok: false, message: "name must contain only letters, digits, hyphens, or underscores" };
-      return checked;
+      const value: AgentSpawnToolInput = { ...checked.value };
+      for (const [key, cap] of [["read", read], ["network", network], ["extraWrite", extraWrite]] as const) {
+        if (cap === undefined) continue;
+        const parsed = capList(key, cap);
+        if (typeof parsed === "string") return { ok: false, message: parsed };
+        value[key] = parsed;
+      }
+      return { ok: true, value };
     },
     resources: () => ({ permission: "agent_spawn", patterns: ["*"] }),
     async execute(input, context) { return result("agent_spawn", await controller.spawnAgent(input, context)); },
