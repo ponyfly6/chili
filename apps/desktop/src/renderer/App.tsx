@@ -21,7 +21,7 @@ import { processList } from "./process-list-model.js";
 import { createUserInputDraft, type UserInputDraft } from "./user-input-drafts.js";
 import { ComposerAddMenu, ComposerModelChip, ComposerPermissionChip, ComposerSubmitButton } from "./ComposerControls.js";
 import { ComposerStats, useSessionStats } from "./ComposerStats.js";
-import { composerSubmitMode, FULL_ACCESS_WARNING, needsFullAccessConfirmation } from "./composer-controls-model.js";
+import { bashDisabledNotice, composerSubmitMode, FULL_ACCESS_WARNING, needsFullAccessConfirmation } from "./composer-controls-model.js";
 import { conversationActivity } from "./conversation-activity.js";
 import { ResultsPanel } from "./ResultsPanel.js";
 import { DeliveryCard } from "./DeliveryCard.js";
@@ -552,9 +552,17 @@ export function App({ transport: hostTransport }: { transport: ControlTransport 
     return () => configRequestGate.current.invalidate();
   }, [healthy, reloadSessionConfig, resyncing, selectedId]);
 
+  // Shown once (design §1 迁移): the host records it as shown only after the person confirms.
   useEffect(() => {
-    if (healthy) void transport.consumePermissionMigrationNotice().then((show) => { if (show) setMigrationNotice(true); }).catch(() => {});
+    if (!healthy) return;
+    let current = true;
+    void transport.permissionConfig().then((config) => { if (current && config.migrationNoticePending) setMigrationNotice(true); }).catch(() => {});
+    return () => { current = false; };
   }, [healthy, transport]);
+  const confirmMigrationNotice = useCallback(() => {
+    setMigrationNotice(false);
+    void transport.consumePermissionMigrationNotice().catch(() => {});
+  }, [transport]);
 
   useEffect(() => {
     setDraftMode(undefined);
@@ -1346,6 +1354,7 @@ export function App({ transport: hostTransport }: { transport: ControlTransport 
 
   const permissionConfig = selectedId ? sessionConfig?.permission : newTaskPermissionConfig;
   const composerMode = selectedId ? permissionConfig?.profile : draftMode ?? permissionConfig?.profile;
+  const bashNotice = selectedReadOnly ? undefined : bashDisabledNotice(permissionConfig, composerMode);
   const composerCatalog = models.length ? models : sessionConfig?.model.models ?? [];
   const localModel = sessionConfig?.model.modelSelection;
   const missingLocalModel = localModel && !composerCatalog.some((model) => modelKey(model) === modelKey(localModel)) ? localModel : undefined;
@@ -1448,7 +1457,8 @@ export function App({ transport: hostTransport }: { transport: ControlTransport 
   return (
     <ActionNoticeContext.Provider value={actionNotice}>
     <div className="app-shell">
-      {migrationNotice ? <aside className="floating-alert" role="status">{PERMISSION_MIGRATION_NOTICE}<button type="button" aria-label="关闭迁移提示" onClick={() => setMigrationNotice(false)}>×</button></aside> : null}
+      {migrationNotice ? <aside className="floating-alert migration-notice" role="status"><span>{PERMISSION_MIGRATION_NOTICE}</span>
+        <button type="button" className="secondary" aria-label="确认迁移提示" onClick={confirmMigrationNotice}>知道了</button></aside> : null}
       <header className="titlebar">
         <div className="titlebar-leading">
           <button
@@ -1811,6 +1821,9 @@ export function App({ transport: hostTransport }: { transport: ControlTransport 
                 </div>
               </div>
             </div>
+            {bashNotice ? <p className="composer-backend-notice" role="status"><span>{bashNotice}</span>
+              {composerMode !== "full-access" && !selectedReadOnly ? <button type="button" className="text-button" disabled={composerChoicesDisabled}
+                onClick={() => changeComposerPermission("full-access")}>切换到完全访问</button> : null}</p> : null}
             {emptyConversation ? null : activity.hint ? <p className="composer-key-hint">{activity.hint}</p>
               : sessionStats && sessionStats.turns > 0 ? <ComposerStats stats={sessionStats} /> : null}
             {emptyConversation ? <div className="conversation-examples">{[
