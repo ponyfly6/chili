@@ -644,7 +644,7 @@ export function toResponsesInput(
           if (!part.text) continue;
           output.push({
             role: "assistant",
-            ...(assistantPhase === "preserve" && part.phase !== undefined ? { phase: validateHistoryPhase(part.phase) } : {}),
+            ...(assistantPhase === "preserve" && part.phase != null ? { phase: validateHistoryPhase(part.phase) } : {}),
             content: [{ type: "output_text", text: part.text }],
           });
           continue;

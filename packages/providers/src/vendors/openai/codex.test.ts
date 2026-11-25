@@ -271,8 +271,14 @@ test("Codex replays stored assistant phases across tool calls and inline declara
   expect(JSON.stringify(buildOpenAICodexResponsesRequestBody(input, options))).toBe(JSON.stringify(body));
 });
 
+test("Codex omits an explicit null phase when replaying assistant history", () => {
+  const messages = [message("assistant", [{ type: "text", text: "Done.", phase: null }])];
+  const body = buildOpenAICodexResponsesRequestBody({ messages }, { model: "gpt-6.2-astra" });
+  expect(body.input).toEqual([{ role: "assistant", content: [{ type: "output_text", text: "Done." }] }]);
+});
+
 test("Codex rejects invalid stored assistant phases", () => {
-  for (const phase of ["unknown", "", null]) {
+  for (const phase of ["unknown", ""]) {
     const messages = [message("assistant", [{ type: "text", text: "Invalid stored phase", phase }])];
     expect(() => buildOpenAICodexResponsesRequestBody({ messages }, { model: "gpt-6.2-astra" })).toThrow("invalid phase");
   }
