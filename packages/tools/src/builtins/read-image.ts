@@ -3,8 +3,8 @@ import { withFileOperationLocks } from "../file-operation-lock.js";
 import { readFile, stat } from "node:fs/promises";
 import { extname } from "node:path";
 import type { ChiliToolDefinition, ValidationResult } from "../types.js";
-import { canonicalResourcePattern } from "../resource-policy.js";
-import { assertExistingPathInsideWorkspace, resolveWorkspacePath } from "../workspace-path.js";
+import { canonicalResourcePattern, isOutsideWorkspaceResource } from "../resource-policy.js";
+import { resolveReadablePath } from "../workspace-path.js";
 
 export interface ReadImageInput {
   filePath: string;
@@ -31,8 +31,8 @@ export function createReadImageTool(): ChiliToolDefinition<ReadImageInput> {
       properties: { path: { type: "string" }, bytes: { type: "integer" }, mimeType: { type: "string" } },
     },
     aliases: ["view_image", "image_read"],
-    searchHint: "Read an image file from the workspace and send it to vision-capable models. For text-only pasted-image prompts, prefer an OCR or image-understanding MCP tool that returns text.",
-    description: "Read a PNG, JPEG, GIF, or WebP image within the current workspace and return it as an image block for vision-capable models.",
+    searchHint: "Read an image file (workspace-relative, or an absolute path outside the workspace) and send it to vision-capable models. For text-only pasted-image prompts, prefer an OCR or image-understanding MCP tool that returns text.",
+    description: "Read a PNG, JPEG, GIF, or WebP image (workspace-relative, or an absolute path the current user can read) and return it as an image block for vision-capable models.",
     risk: "read",
     resourcePolicy: "filesystem",
     isReadOnly: true,
@@ -60,20 +60,20 @@ export function createReadImageTool(): ChiliToolDefinition<ReadImageInput> {
       return { ok: true, value };
     },
     async prepareInput(input, context) {
-      return { ...input, filePath: await canonicalResourcePattern(context.cwd, input.filePath, true) };
+      return { ...input, filePath: await canonicalResourcePattern(context.cwd, input.filePath, true, { allowOutsideWorkspace: true }) };
     },
     resources(input) {
       return {
         permission: "read",
         patterns: [input.filePath],
-        metadata: { filePath: input.filePath, media: "image" },
+        metadata: { filePath: input.filePath, media: "image", outsideWorkspace: isOutsideWorkspaceResource(input.filePath) },
       };
     },
     async execute(input, context) {
       const workspace = context.cwd;
-      const target = resolveWorkspacePath(workspace, input.filePath);
-      return withFileOperationLocks([target.absolutePath], context.signal, async () => {
-        await assertExistingPathInsideWorkspace(workspace, target, input.filePath);
+      const lockPath = (await resolveReadablePath(workspace, input.filePath)).absolutePath;
+      return withFileOperationLocks([lockPath], context.signal, async () => {
+        const target = await resolveReadablePath(workspace, input.filePath);
 
         const mimeType = mimeTypeForPath(target.absolutePath);
         if (!mimeType) {
@@ -92,19 +92,20 @@ export function createReadImageTool(): ChiliToolDefinition<ReadImageInput> {
         await assertReadableFileResources(context, [target.absolutePath]);
         const data = buffer.toString("base64");
         return {
-          title: target.relativePath,
+          title: target.displayPath,
           output: [
-            `Image read: ${target.relativePath}`,
+            `Image read: ${target.displayPath}`,
             `MIME type: ${mimeType}`,
             `Bytes: ${buffer.byteLength}`,
             "The visual image content is attached to this tool result as an image block. Inspect that image block directly; do not treat this as metadata-only output.",
           ].join("\n"),
           content: [{ type: "image", data, mimeType }],
-          structuredData: { path: target.relativePath, bytes: buffer.byteLength, mimeType },
+          structuredData: { path: target.displayPath, bytes: buffer.byteLength, mimeType },
           metadata: {
-            path: target.relativePath,
+            path: target.displayPath,
             bytes: buffer.byteLength,
             mimeType,
+            outsideWorkspace: target.outsideWorkspace,
           },
         };
       });

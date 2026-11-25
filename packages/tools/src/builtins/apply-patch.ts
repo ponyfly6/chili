@@ -1,16 +1,15 @@
 import { canonicalResourcePattern } from "../resource-policy.js";
+import {
+  planDirectWrites,
+  recheckDirectWrite,
+  type ClassifiedDirectWrite,
+  type DirectWriteRequest,
+} from "../direct-write-targets.js";
 import { assertFileTextUnchanged, writeFileTextIfUnchanged } from "../file-mutation.js";
 import { recordOwnedFileVersion, withFileOperationLocks } from "../file-operation-lock.js";
-import { mkdir, readFile, rm } from "node:fs/promises";
+import { lstat, mkdir, readFile, rm } from "node:fs/promises";
 import { dirname } from "node:path";
 import type { ChiliToolDefinition, ChiliToolExecutionContext, ValidationResult } from "../types.js";
-import {
-  assertDirectWritablePathInsideWorkspace,
-  assertExistingPathInsideWorkspace,
-  isSafeRelativePath,
-  resolveWorkspacePath,
-  type WorkspacePath,
-} from "../workspace-path.js";
 
 export interface ApplyPatchInput {
   patchText?: string;
@@ -51,6 +50,14 @@ export interface RawPatchChunk {
   newLines: string[];
 }
 
+/** One resolved path of an operation and the check to repeat right before mutating it. */
+interface PatchTarget {
+  path: string;
+  logicalPath: string;
+  display: string;
+  recheck: () => Promise<void>;
+}
+
 interface AppliedOperation {
   type: ApplyPatchOperation["type"];
   path: string;
@@ -77,7 +84,7 @@ export function createApplyPatchTool(): ChiliToolDefinition<ApplyPatchInput> {
       },
     },
     searchHint: "Apply structured create, replace, delete, or raw patch operations to workspace files.",
-    description: "Apply structured patch text to files inside the workspace.",
+    description: "Apply structured patch text to files inside the workspace. Paths outside it or to protected metadata need an approved write; the whole patch is checked before any change.",
     risk: "write",
     resourcePolicy: "filesystem",
     isReadOnly: false,
@@ -125,11 +132,11 @@ export function createApplyPatchTool(): ChiliToolDefinition<ApplyPatchInput> {
       return { ok: true, value: { operations } };
     },
     async prepareInput(input, context) {
+      const canonical = (path: string) => canonicalResourcePattern(context.cwd, path, true, { allowOutsideWorkspace: true, allowMultiLink: true });
       const operations = await Promise.all(input.operations.map(async (operation) => ({
         ...operation,
-        path: await canonicalResourcePattern(context.cwd, operation.path, true),
-        ...(operation.type === "raw_update" && operation.movePath
-          ? { movePath: await canonicalResourcePattern(context.cwd, operation.movePath, true) } : {}),
+        path: await canonical(operation.path),
+        ...(operation.type === "raw_update" && operation.movePath ? { movePath: await canonical(operation.movePath) } : {}),
       })));
       return { ...input, operations };
     },
@@ -145,31 +152,49 @@ export function createApplyPatchTool(): ChiliToolDefinition<ApplyPatchInput> {
             path: operation.path,
             ...(operation.type === "raw_update" && operation.movePath ? { movePath: operation.movePath } : {}),
           })),
+          writeTargets: input.operations.flatMap(patchWriteRequests),
         },
       };
     },
     async execute(input, context) {
       const workspace = context.cwd;
-      const paths = input.operations.flatMap((operation) => operation.type === "raw_update" && operation.movePath
-        ? [operation.path, operation.movePath] : [operation.path]);
-      return withFileOperationLocks(paths.map((path) => resolveWorkspacePath(workspace, path).absolutePath), context.signal, async () => {
+      const requests = input.operations.map(patchWriteRequests);
+      // The whole patch is classified and authorized before any lock or change.
+      const plan = await planDirectWrites(context, requests.flat());
+      const grouped: ClassifiedDirectWrite[][] = [];
+      let offset = 0;
+      for (const operationRequests of requests) {
+        grouped.push(plan.targets.slice(offset, offset + operationRequests.length));
+        offset += operationRequests.length;
+      }
+      return withFileOperationLocks(plan.targets.map((target) => target.logicalPath), context.signal, async () => {
         const applied: AppliedOperation[] = [];
+        const touched = new Set<string>();
 
-        for (const operation of input.operations) {
+        for (const [index, operation] of input.operations.entries()) {
           await context.assertCurrentAuthorization?.();
-          const target = resolveWorkspacePath(workspace, operation.path);
-          await assertPatchWorkspacePath(workspace, target, operation);
-          await assertPatchReadState(workspace, target, operation, context.fileReads);
+          const targets = grouped[index]!.map((classified): PatchTarget => ({
+            path: classified.canonicalPath,
+            logicalPath: classified.logicalPath,
+            display: classified.displayPath,
+            recheck: async () => { await recheckDirectWrite(context, classified, { compareIdentity: !touched.has(classified.canonicalPath) }); },
+          }));
+          // Each operation re-verifies its own targets after the locks are held;
+          // identity is compared again right before each mutation.
+          for (const classified of grouped[index]!) await recheckDirectWrite(context, classified, { compareIdentity: false });
+          const [target, destination] = targets as [PatchTarget, PatchTarget | undefined];
+          await assertPatchReadState(workspace, target, destination, operation, context.fileReads);
           if (operation.type === "create") {
-            applied.push(await createFile(workspace, target, operation, context.assertCurrentAuthorization));
+            applied.push(await createFile(target, operation, context.assertCurrentAuthorization));
           } else if (operation.type === "replace") {
-            applied.push(await replaceText(workspace, target, operation, context.assertCurrentAuthorization));
+            applied.push(await replaceText(target, operation, context.assertCurrentAuthorization));
           } else if (operation.type === "delete") {
-            applied.push(await deleteFile(workspace, target, operation, context.assertCurrentAuthorization));
+            applied.push(await deleteFile(target, operation, context.assertCurrentAuthorization));
           } else {
-            applied.push(await applyRawUpdate(workspace, target, operation, context.assertCurrentAuthorization));
+            applied.push(await applyRawUpdate(target, destination, operation, context.assertCurrentAuthorization));
           }
-          await updatePatchReadState(workspace, operation, context.fileReads);
+          for (const each of grouped[index]!) touched.add(each.canonicalPath);
+          await updatePatchReadState(workspace, target, destination, operation, context.fileReads);
         }
 
         const changed = applied.filter((operation) => operation.changed);
@@ -194,22 +219,14 @@ export function createApplyPatchTool(): ChiliToolDefinition<ApplyPatchInput> {
   };
 }
 
-async function assertPatchWorkspacePath(
-  workspace: string,
-  target: WorkspacePath,
-  operation: ApplyPatchOperation,
-): Promise<void> {
-  if (operation.type === "create") {
-    await assertDirectWritablePathInsideWorkspace(workspace, target, operation.path);
-    return;
-  }
-
-  await assertExistingPathInsideWorkspace(workspace, target, operation.path);
-  await assertDirectWritablePathInsideWorkspace(workspace, target, operation.path);
-  if (operation.type === "raw_update" && operation.movePath) {
-    const outputPath = resolveWorkspacePath(workspace, operation.movePath);
-    await assertDirectWritablePathInsideWorkspace(workspace, outputPath, operation.movePath);
-  }
+/** Every path an operation touches, with its role (source, target, move destination). */
+function patchWriteRequests(operation: ApplyPatchOperation): DirectWriteRequest[] {
+  if (operation.type === "create") return [{ path: operation.path, role: operation.overwrite ? "overwrite" : "create" }];
+  if (operation.type === "delete") return [{ path: operation.path, role: "delete" }];
+  if (operation.type === "replace") return [{ path: operation.path, role: "update" }];
+  return operation.movePath
+    ? [{ path: operation.path, role: "move-source" }, { path: operation.movePath, role: "move-destination" }]
+    : [{ path: operation.path, role: "update" }];
 }
 
 function parseOperation(raw: unknown, index: number): ValidationResult<ApplyPatchOperation> {
@@ -217,11 +234,8 @@ function parseOperation(raw: unknown, index: number): ValidationResult<ApplyPatc
   if (raw.type !== "create" && raw.type !== "replace" && raw.type !== "delete") {
     return { ok: false, message: `operation ${index} type must be "create", "replace", or "delete"` };
   }
-  if (typeof raw.path !== "string" || raw.path.trim().length === 0) {
+  if (typeof raw.path !== "string" || raw.path.trim().length === 0 || raw.path.includes("\0")) {
     return { ok: false, message: `operation ${index} path must be a non-empty string` };
-  }
-  if (!isSafeRelativePath(raw.path)) {
-    return { ok: false, message: `operation ${index} path must stay inside the workspace` };
   }
 
   if (raw.type === "create") {
@@ -277,7 +291,7 @@ function parsePatchText(patchText: string): ValidationResult<ApplyPatchOperation
 
     if (line?.startsWith("*** Add File: ")) {
       const path = line.slice("*** Add File: ".length).trim();
-      if (!isSafeRelativePath(path)) return { ok: false, message: `add path must stay inside the workspace: ${path}` };
+      if (!isPatchPath(path)) return { ok: false, message: `add path must be a non-empty path: ${path}` };
       index++;
       const contents: string[] = [];
       while (index < lines.length && !isPatchBoundary(lines[index])) {
@@ -292,7 +306,7 @@ function parsePatchText(patchText: string): ValidationResult<ApplyPatchOperation
 
     if (line?.startsWith("*** Delete File: ")) {
       const path = line.slice("*** Delete File: ".length).trim();
-      if (!isSafeRelativePath(path)) return { ok: false, message: `delete path must stay inside the workspace: ${path}` };
+      if (!isPatchPath(path)) return { ok: false, message: `delete path must be a non-empty path: ${path}` };
       operations.push({ type: "delete", path });
       index++;
       continue;
@@ -300,14 +314,14 @@ function parsePatchText(patchText: string): ValidationResult<ApplyPatchOperation
 
     if (line?.startsWith("*** Update File: ")) {
       const path = line.slice("*** Update File: ".length).trim();
-      if (!isSafeRelativePath(path)) return { ok: false, message: `update path must stay inside the workspace: ${path}` };
+      if (!isPatchPath(path)) return { ok: false, message: `update path must be a non-empty path: ${path}` };
       index++;
 
       let movePath: string | undefined;
       const moveLine = lines[index];
       if (moveLine?.startsWith("*** Move to: ")) {
         movePath = moveLine.slice("*** Move to: ".length).trim();
-        if (!isSafeRelativePath(movePath)) return { ok: false, message: `move path must stay inside the workspace: ${movePath}` };
+        if (!isPatchPath(movePath)) return { ok: false, message: `move path must be a non-empty path: ${movePath}` };
         index++;
       }
 
@@ -356,6 +370,11 @@ function parsePatchText(patchText: string): ValidationResult<ApplyPatchOperation
   return { ok: true, value: operations };
 }
 
+/** Location is classified (workspace, outside, protected) at execution, not by syntax. */
+function isPatchPath(path: string): boolean {
+  return path.length > 0 && !path.includes("\0");
+}
+
 function pushChunk(chunks: RawPatchChunk[], chunk: RawPatchChunk, hasChange: boolean): void {
   if (!hasChange) return;
   chunks.push(chunk);
@@ -372,24 +391,23 @@ function isPatchBoundary(line: string | undefined): boolean {
 }
 
 async function createFile(
-  workspace: string,
-  target: WorkspacePath,
+  target: PatchTarget,
   operation: CreateFileOperation,
   authorize?: () => Promise<void>,
 ): Promise<AppliedOperation> {
-  const existing = await readTextIfExists(target.absolutePath);
+  const existing = await readTextIfExists(target.path);
   if (existing !== undefined && !operation.overwrite) {
-    throw new Error(`Refusing to overwrite existing file: ${target.relativePath}`);
+    throw new Error(`Refusing to overwrite existing file: ${target.display}`);
   }
 
-  await assertDirectWritablePathInsideWorkspace(workspace, target, operation.path);
+  await target.recheck();
   await authorize?.();
-  await mkdir(dirname(target.absolutePath), { recursive: true });
-  await writeFileTextIfUnchanged(target.absolutePath, operation.content, existing, authorize);
+  await mkdir(dirname(target.path), { recursive: true });
+  await writeFileTextIfUnchanged(target.path, operation.content, existing, authorize);
 
   return {
     type: operation.type,
-    path: target.relativePath,
+    path: target.display,
     changed: existing !== operation.content,
     detail: existing === undefined ? "created" : "overwritten",
   };
@@ -397,139 +415,145 @@ async function createFile(
 
 async function assertPatchReadState(
   workspace: string,
-  target: WorkspacePath,
+  target: PatchTarget,
+  destination: PatchTarget | undefined,
   operation: ApplyPatchOperation,
   fileReads: ChiliToolExecutionContext["fileReads"],
 ): Promise<void> {
   if (!fileReads) return;
 
   if (operation.type === "create") {
-    const existing = await readTextIfExists(target.absolutePath);
-    if (existing !== undefined) await fileReads.assertFresh(workspace, target.absolutePath);
+    const existing = await readTextIfExists(target.path);
+    if (existing !== undefined) await fileReads.assertFresh(workspace, target.logicalPath);
     return;
   }
 
   if (operation.type === "replace") {
-    await fileReads.assertObservedText(workspace, target.absolutePath, operation.oldText);
+    await fileReads.assertObservedText(workspace, target.logicalPath, operation.oldText);
     return;
   }
 
   if (operation.type === "delete") {
-    await fileReads.assertFresh(workspace, target.absolutePath);
+    await fileReads.assertFresh(workspace, target.logicalPath);
     return;
   }
 
   for (const chunk of operation.chunks) {
-    await fileReads.assertObservedText(workspace, target.absolutePath, chunk.oldLines.join("\n"));
+    await fileReads.assertObservedText(workspace, target.logicalPath, chunk.oldLines.join("\n"));
   }
-  if (operation.type === "raw_update" && operation.movePath) {
-    const outputPath = resolveWorkspacePath(workspace, operation.movePath);
-    if (outputPath.absolutePath !== target.absolutePath) {
-      const existingOutput = await readTextIfExists(outputPath.absolutePath);
-      if (existingOutput !== undefined) await fileReads.assertFresh(workspace, outputPath.absolutePath);
-    }
+  if (destination && destination.path !== target.path) {
+    const existingOutput = await readTextIfExists(destination.path);
+    if (existingOutput !== undefined) await fileReads.assertFresh(workspace, destination.logicalPath);
   }
 }
 
 async function updatePatchReadState(
   workspace: string,
+  target: PatchTarget,
+  destination: PatchTarget | undefined,
   operation: ApplyPatchOperation,
   fileReads: ChiliToolExecutionContext["fileReads"],
 ): Promise<void> {
   if (!fileReads) return;
 
   if (operation.type === "delete") {
-    const target = resolveWorkspacePath(workspace, operation.path);
-    await fileReads.forget(workspace, target.absolutePath);
+    await fileReads.forget(workspace, target.logicalPath);
     return;
   }
 
-  const outputPath = operation.type === "raw_update" && operation.movePath ? operation.movePath : operation.path;
-  const target = resolveWorkspacePath(workspace, outputPath);
-  const content = await readTextIfExists(target.absolutePath);
-  if (content !== undefined) await fileReads.recordTextRead(workspace, target.absolutePath, content);
-  if (operation.type === "raw_update" && operation.movePath) {
-    const source = resolveWorkspacePath(workspace, operation.path);
-    if (source.absolutePath !== target.absolutePath) await fileReads.forget(workspace, source.absolutePath);
-  }
+  const output = destination ?? target;
+  const content = await readTextIfExists(output.path);
+  if (content !== undefined) await fileReads.recordTextRead(workspace, output.logicalPath, content);
+  if (destination && destination.path !== target.path) await fileReads.forget(workspace, target.logicalPath);
 }
 
 async function deleteFile(
-  workspace: string,
-  target: WorkspacePath,
+  target: PatchTarget,
   operation: DeleteFileOperation,
   authorize?: () => Promise<void>,
 ): Promise<AppliedOperation> {
-  await assertDirectWritablePathInsideWorkspace(workspace, target, operation.path);
+  await assertRegularFile(target);
+  await target.recheck();
   await authorize?.();
-  await rm(target.absolutePath);
-  await recordOwnedFileVersion(target.absolutePath, null);
+  // Unlinking removes only this directory entry; other hard links keep their content.
+  await rm(target.path);
+  await recordOwnedFileVersion(target.path, null);
   return {
     type: operation.type,
-    path: target.relativePath,
+    path: target.display,
     changed: true,
     detail: "deleted",
   };
 }
 
 async function replaceText(
-  workspace: string,
-  target: WorkspacePath,
+  target: PatchTarget,
   operation: ReplaceTextOperation,
   authorize?: () => Promise<void>,
 ): Promise<AppliedOperation> {
-  const current = await readFile(target.absolutePath, "utf8");
+  const current = await readFile(target.path, "utf8");
   const occurrences = countOccurrences(current, operation.oldText);
   if (occurrences === 0) {
-    throw new Error(`Text to replace was not found in ${target.relativePath}`);
+    throw new Error(`Text to replace was not found in ${target.display}`);
   }
   if (!operation.replaceAll && occurrences !== 1) {
-    throw new Error(`Text to replace occurs ${occurrences} times in ${target.relativePath}; set replaceAll to replace every occurrence`);
+    throw new Error(`Text to replace occurs ${occurrences} times in ${target.display}; set replaceAll to replace every occurrence`);
   }
 
   const next = operation.replaceAll
     ? current.split(operation.oldText).join(operation.newText)
     : current.replace(operation.oldText, operation.newText);
 
-  await assertDirectWritablePathInsideWorkspace(workspace, target, operation.path);
-  await writeFileTextIfUnchanged(target.absolutePath, next, current, authorize);
+  await target.recheck();
+  await writeFileTextIfUnchanged(target.path, next, current, authorize);
 
   return {
     type: operation.type,
-    path: target.relativePath,
+    path: target.display,
     changed: next !== current,
     detail: `replaced ${operation.replaceAll ? occurrences : 1} occurrence(s)`,
   };
 }
 
-async function applyRawUpdate(workspace: string, target: WorkspacePath, operation: RawPatchUpdateOperation, authorize?: () => Promise<void>): Promise<AppliedOperation> {
-  const source = await readFile(target.absolutePath, "utf8");
+async function applyRawUpdate(
+  target: PatchTarget,
+  destination: PatchTarget | undefined,
+  operation: RawPatchUpdateOperation,
+  authorize?: () => Promise<void>,
+): Promise<AppliedOperation> {
+  const source = await readFile(target.path, "utf8");
   const lineEnding = detectLineEnding(source);
   let next = normalizeLineEndings(source);
 
   for (const chunk of operation.chunks) {
-    next = applyRawChunk(next, chunk, target.relativePath);
+    next = applyRawChunk(next, chunk, target.display);
   }
 
-  await assertPatchWorkspacePath(workspace, target, operation);
-  const outputPath = operation.movePath ? resolveWorkspacePath(workspace, operation.movePath) : target;
+  const output = destination ?? target;
+  await target.recheck();
+  if (destination) await destination.recheck();
   await authorize?.();
-  await mkdir(dirname(outputPath.absolutePath), { recursive: true });
-  const outputBefore = outputPath.absolutePath === target.absolutePath ? source : await readTextIfExists(outputPath.absolutePath);
-  await assertFileTextUnchanged(target.absolutePath, source);
-  await writeFileTextIfUnchanged(outputPath.absolutePath, convertToLineEnding(next, lineEnding), outputBefore, authorize);
-  if (operation.movePath && outputPath.absolutePath !== target.absolutePath) {
+  await mkdir(dirname(output.path), { recursive: true });
+  const outputBefore = output.path === target.path ? source : await readTextIfExists(output.path);
+  await assertFileTextUnchanged(target.path, source);
+  await writeFileTextIfUnchanged(output.path, convertToLineEnding(next, lineEnding), outputBefore, authorize);
+  if (destination && destination.path !== target.path) {
     await authorize?.();
-    await rm(target.absolutePath);
-    await recordOwnedFileVersion(target.absolutePath, null);
+    await rm(target.path);
+    await recordOwnedFileVersion(target.path, null);
   }
 
   return {
     type: operation.type,
-    path: operation.movePath ?? target.relativePath,
-    changed: normalizeLineEndings(source) !== next || Boolean(operation.movePath),
+    path: output.display,
+    changed: normalizeLineEndings(source) !== next || Boolean(destination),
     detail: `applied ${operation.chunks.length} chunk(s)`,
   };
+}
+
+async function assertRegularFile(target: PatchTarget): Promise<void> {
+  const info = await lstat(target.path);
+  if (!info.isFile()) throw new Error(`apply_patch only deletes regular files: ${target.display}`);
 }
 
 function applyRawChunk(content: string, chunk: RawPatchChunk, path: string): string {

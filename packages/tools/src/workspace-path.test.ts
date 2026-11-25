@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { link, mkdir, mkdtemp, realpath, rm, symlink, writeFile } from "node:fs/promises";
+import { chmod, link, mkdir, mkdtemp, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -19,6 +19,8 @@ test("workspace paths protect only root control metadata names", async () => {
       ".chili",
       ".chili/snapshots/manifest.json",
       "nested/../.chili/state.json",
+      ".agents/skills/x/SKILL.md",
+      ".codex/config.toml",
     ]) {
       const target = resolveWorkspacePath(workspace, path);
       await expect(assertDirectWritablePathInsideWorkspace(workspace, target)).rejects.toThrow(
@@ -55,7 +57,10 @@ test("workspace path checks reject protected targets and symlinked parents", asy
     await writeFile(join(workspace, ".git"), "gitdir: git-metadata-target\n", "utf8");
     const linkedTarget = join(workspace, "linked-hook-target");
     await writeFile(linkedTarget, "original\n", "utf8");
-    await symlink("../linked-hook-target", join(gitMetadataTarget, "hook-link"));
+    // Git would use this pointer target once completed, so its hooks stay protected,
+    // including workspace files that a hook symlink runs.
+    await mkdir(join(gitMetadataTarget, "hooks"));
+    await symlink("../../linked-hook-target", join(gitMetadataTarget, "hooks", "pre-commit"));
 
     const existingTarget = resolveWorkspacePath(workspace, "runtime-state/state.json");
     await assertExistingPathInsideWorkspace(workspace, existingTarget);
@@ -85,7 +90,7 @@ test("workspace path checks reject protected targets and symlinked parents", asy
   }
 });
 
-test("direct writes reject hard-link aliases of protected metadata", async () => {
+test("direct writes recognize hard-link aliases of protected metadata by identity", async () => {
   const workspace = await mkdtemp(join(tmpdir(), "chili-workspace-path-hardlink-metadata-"));
   try {
     await mkdir(join(workspace, ".git"));
@@ -96,6 +101,12 @@ test("direct writes reject hard-link aliases of protected metadata", async () =>
 
     const target = resolveWorkspacePath(workspace, "config-alias");
     await expect(assertDirectWritablePathInsideWorkspace(workspace, target)).rejects.toThrow(
+      "protected workspace metadata",
+    );
+    // An ordinary multi-link file is still refused by this workspace-only check.
+    await writeFile(join(workspace, "plain.txt"), "plain\n", "utf8");
+    await link(join(workspace, "plain.txt"), join(workspace, "plain-alias.txt"));
+    await expect(assertDirectWritablePathInsideWorkspace(workspace, resolveWorkspacePath(workspace, "plain-alias.txt"))).rejects.toThrow(
       "multi-link targets",
     );
   } finally {
@@ -103,17 +114,34 @@ test("direct writes reject hard-link aliases of protected metadata", async () =>
   }
 });
 
-test("direct writes fail closed when protected symlinks cannot be resolved", async () => {
+test("a dangling protected symlink protects the path it would create", async () => {
   const workspace = await mkdtemp(join(tmpdir(), "chili-workspace-path-dangling-metadata-"));
   try {
     await mkdir(join(workspace, ".chili"));
-    await symlink("missing-target", join(workspace, ".chili", "dangling"));
+    await symlink("../missing-target", join(workspace, ".chili", "dangling"));
+
+    await assertDirectWritablePathInsideWorkspace(workspace, resolveWorkspacePath(workspace, "ordinary.txt"));
+    await expect(assertDirectWritablePathInsideWorkspace(workspace, resolveWorkspacePath(workspace, "missing-target"))).rejects.toThrow(
+      "protected workspace metadata",
+    );
+  } finally {
+    await rm(workspace, { recursive: true, force: true });
+  }
+});
+
+test("direct writes fail closed when protected metadata cannot be inspected", async () => {
+  if (process.getuid?.() === 0) return;
+  const workspace = await mkdtemp(join(tmpdir(), "chili-workspace-path-unreadable-metadata-"));
+  try {
+    await mkdir(join(workspace, ".chili", "locked"), { recursive: true });
+    await chmod(join(workspace, ".chili", "locked"), 0o000);
 
     const ordinaryTarget = resolveWorkspacePath(workspace, "ordinary.txt");
     await expect(assertDirectWritablePathInsideWorkspace(workspace, ordinaryTarget)).rejects.toThrow(
       "Cannot safely inspect protected workspace metadata",
     );
   } finally {
+    await chmod(join(workspace, ".chili", "locked"), 0o700).catch(() => {});
     await rm(workspace, { recursive: true, force: true });
   }
 });

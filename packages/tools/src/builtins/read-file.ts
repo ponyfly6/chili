@@ -1,11 +1,12 @@
-import { canonicalResourcePattern } from "../resource-policy.js";
+import { canonicalResourcePattern, isOutsideWorkspaceResource } from "../resource-policy.js";
+import { assertReadableFileResources } from "../file-resource-access.js";
 import { readFileContentVersion } from "../file-read-state.js";
 import { withFileOperationLocks } from "../file-operation-lock.js";
 import { createReadStream } from "node:fs";
 import { open, stat } from "node:fs/promises";
 import { StringDecoder } from "node:string_decoder";
 import type { ChiliToolDefinition, ValidationResult } from "../types.js";
-import { assertExistingPathInsideWorkspace, resolveWorkspacePath } from "../workspace-path.js";
+import { resolveReadablePath } from "../workspace-path.js";
 
 export interface ReadFileInput {
   filePath: string;
@@ -40,7 +41,7 @@ export function createReadFileTool(options: ReadFileToolOptions = {}): ChiliTool
       type: "object",
       required: ["path", "content", "bytes", "truncated", "offset", "limit"],
       properties: {
-        path: { type: "string", description: "Workspace-relative file path." },
+        path: { type: "string", description: "Workspace-relative file path, or the canonical absolute path of a file outside the workspace." },
         content: { type: "string", description: "Selected UTF-8 text, without display notices." },
         bytes: { type: "integer", description: "Total file size in bytes, not the selected text size." },
         truncated: { type: "boolean", description: "Whether the byte limit cut the requested selection." },
@@ -50,7 +51,7 @@ export function createReadFileTool(options: ReadFileToolOptions = {}): ChiliTool
     },
     aliases: ["read_file"],
     searchHint: "Read text files with optional line offsets and byte limits.",
-    description: "Read a UTF-8 text file within the current workspace.",
+    description: "Read a UTF-8 text file. Paths are relative to the workspace; absolute paths outside it are readable when the current user can read them.",
     risk: "read",
     resourcePolicy: "filesystem",
     isReadOnly: true,
@@ -102,21 +103,24 @@ export function createReadFileTool(options: ReadFileToolOptions = {}): ChiliTool
       };
     },
     async prepareInput(input, context) {
-      return { ...input, filePath: await canonicalResourcePattern(context.cwd, input.filePath, true) };
+      return { ...input, filePath: await canonicalResourcePattern(context.cwd, input.filePath, true, { allowOutsideWorkspace: true }) };
     },
     resources(input) {
       return {
         permission: "read",
         patterns: [input.filePath],
-        metadata: { filePath: input.filePath },
+        metadata: { filePath: input.filePath, outsideWorkspace: isOutsideWorkspaceResource(input.filePath) },
       };
     },
     async execute(input, context) {
       const workspace = context.cwd;
-      const target = resolveWorkspacePath(workspace, input.filePath);
-      return withFileOperationLocks([target.absolutePath], context.signal, async () => {
+      const lockPath = (await resolveReadablePath(workspace, input.filePath)).absolutePath;
+      return withFileOperationLocks([lockPath], context.signal, async () => {
         await context.assertCurrentAuthorization?.();
-        await assertExistingPathInsideWorkspace(workspace, target, input.filePath);
+        const target = await resolveReadablePath(workspace, input.filePath);
+        const info = await stat(target.absolutePath);
+        if (!info.isFile()) throw new Error(`read only supports regular files: ${target.displayPath}`);
+        await assertReadableFileResources(context, [target.absolutePath]);
 
         const maxBytes = input.maxBytes ?? defaultMaxBytes;
         if (maxBytes > maxBytesLimit) {
@@ -130,6 +134,8 @@ export function createReadFileTool(options: ReadFileToolOptions = {}): ChiliTool
           ? await readPrefix(target.absolutePath, maxBytes)
           : await readLineRange(target.absolutePath, rangeOptions);
         const { content, truncated, bytes } = selection;
+        // Explicit denials and delegation may have changed while reading.
+        await assertReadableFileResources(context, [target.absolutePath]);
         const fullRead = !truncated && input.offset === undefined && input.limit === undefined;
         if (fullRead) {
           await context.fileReads?.recordTextRead(workspace, target.absolutePath, content, observedVersion);
@@ -141,13 +147,14 @@ export function createReadFileTool(options: ReadFileToolOptions = {}): ChiliTool
         }
 
         return {
-          title: target.relativePath,
+          title: target.displayPath,
           output: truncated ? `${content}\n[truncated after ${maxBytes} bytes]` : content,
-          structuredData: { path: target.relativePath, content, bytes, truncated, offset: input.offset ?? 1, limit: input.limit ?? null },
+          structuredData: { path: target.displayPath, content, bytes, truncated, offset: input.offset ?? 1, limit: input.limit ?? null },
           metadata: {
-            path: target.relativePath,
+            path: target.displayPath,
             bytes,
             truncated,
+            outsideWorkspace: target.outsideWorkspace,
           },
         };
       });

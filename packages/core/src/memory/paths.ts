@@ -1,12 +1,9 @@
-import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { realpath } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
-import { promisify } from "node:util";
+import { probeGitProject } from "@chili/tools";
 import type { ChiliMemoryDirectories, ChiliMemoryOptions } from "./types.js";
-
-const execFileAsync = promisify(execFile);
 
 /** Resolve locations only. No directory creation, Memory reads, or database access. */
 export async function resolveChiliMemoryDirectories(options: ChiliMemoryOptions): Promise<ChiliMemoryDirectories> {
@@ -23,14 +20,10 @@ export function memoryProjectDirectoryName(id: string): string {
 
 async function currentProjectId(cwd: string): Promise<string> {
   let key = await realpath(resolve(cwd)).catch(() => resolve(cwd));
-  try {
-    const result = await execFileAsync("git", ["-C", key, "rev-parse", "--path-format=absolute", "--git-common-dir"], {
-      timeout: 1_000, maxBuffer: 16_000,
-    });
-    const common = result.stdout.trim();
-    if (common) key = await realpath(common);
-  } catch {
-    // Non-Git directories use their canonical project root, just like the Host.
-  }
+  // The Git common directory is read from files, never by running Git, so
+  // repository configuration cannot execute code here (design §3.2).
+  // Non-Git directories use their canonical project root, just like the Host.
+  const project = await probeGitProject(key);
+  if (project) key = project.commonDir;
   return memoryProjectDirectoryName(key);
 }

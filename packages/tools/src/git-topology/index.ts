@@ -1,0 +1,13 @@
+export { gitConfigKey, parseGitBoolean, parseGitConfig } from "./config-parser.js";
+export type { GitConfigEntry, GitConfigParseResult } from "./config-parser.js";
+export { loadGitConfig, lastEffective, GIT_MAX_INCLUDE_DEPTH } from "./config-loader.js";
+export type { GitConfigEnvironment, GitConfigRepositoryContext, LoadedGitConfig } from "./config-loader.js";
+export { discoverGitRepository, isGitDirectory, probeGitProject } from "./discover.js";
+export type { DiscoveredRepository, GitProjectProbe } from "./discover.js";
+export { resolveHooksPath } from "./hooks.js";
+export { findProtectedMatch } from "./protection.js";
+export type { ProtectedPathMatch, ProtectedPathQuery } from "./protection.js";
+export { AGENT_METADATA_DIRECTORIES, GIT_WORKING_DATA, gitConfigValue, resolveGitTopology } from "./topology.js";
+export type { GitTopologyLimits, ResolveGitTopologyOptions } from "./topology.js";
+export type * from "./types.js";
+export { wildmatch } from "./wildmatch.js";

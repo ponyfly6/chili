@@ -364,6 +364,10 @@ export class FileSystemSnapshotProvider implements SnapshotProvider {
 
 function resolvePattern(cwd: string, pattern: string): string | undefined {
   if (pattern.includes("*")) return undefined;
+  // Canonical file resources outside the workspace are absolute (an approved
+  // out-of-workspace write). The workspace snapshot store does not cover them;
+  // the direct-write tool still classifies and authorizes them itself.
+  if (isAbsolute(pattern) && !isSafeRelativePath(relative(cwd, pattern))) return undefined;
   if (pattern.includes("\n") || pattern.includes("\0") || pattern.trim().length === 0) {
     throw new Error("Unsafe snapshot pattern");
   }
