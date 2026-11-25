@@ -11,6 +11,10 @@ import { ProviderSettings } from "./ProviderSettings.js";
 import type { ControlTransport } from "./transport.js";
 import { connectionLabel, FULL_ACCESS_WARNING, modelConnectionChoices, needsFullAccessConfirmation, permissionProfileLabel } from "./composer-controls-model.js";
 import { settingsPages, type ReadingPreferences, type SettingsPage } from "./conversation-design.js";
+import {
+  CLASSIFIER_ENABLED_HINT, CLASSIFIER_FAST_PATH_HINT, CLASSIFIER_REPORT_HINT, CLASSIFIER_THRESHOLD_HINT,
+  classifierReportCommand, formatClassifierThreshold,
+} from "./classifier-settings-model.js";
 import { modelKey } from "./task-console-model.js";
 
 export interface SessionSettingsValues {
@@ -60,7 +64,7 @@ export function DesktopSettings({ page, onPage, project, defaults, config, model
           <p className="settings-saved" role="status">{themeSaving ? "正在保存…" : "偏好自动保存在这台电脑上"}</p>
         </> : null}
         {page === "models" ? <ProviderSettings transport={transport} available={providersAvailable} onChanged={onProvidersChanged} /> : null}
-        {page === "permissions" ? defaults ? <SessionPreferencesForm key={`${config?.model.sessionId ?? ""}:${defaults.revision}`} permission={defaults} config={config} delegationReadOnly={delegationReadOnly} models={models} disabled={disabled} onSave={onSave} />
+        {page === "permissions" ? defaults ? <SessionPreferencesForm key={`${config?.model.sessionId ?? ""}:${defaults.revision}`} permission={defaults} config={config} delegationReadOnly={delegationReadOnly} models={models} disabled={disabled} onSave={onSave} project={project} />
           : <p>正在读取个人默认设置…</p> : null}
         {page === "tools" ? <>
           <SettingsSection title="工具连接 · MCP" scope="当前目录与会话">
@@ -110,9 +114,9 @@ function ModelConnectionSelect({ catalog, value, fallback, disabled, label, onCh
   </select></label>;
 }
 
-function SessionPreferencesForm({ permission, config, models, disabled, delegationReadOnly, onSave }: {
+function SessionPreferencesForm({ permission, config, models, disabled, delegationReadOnly, onSave, project }: {
   permission: RuntimePermissionConfig; config: DesktopSessionConfig | undefined; models: readonly RuntimeModelDescriptor[];
-  disabled: boolean; delegationReadOnly: boolean; onSave: (values: SessionSettingsValues) => void;
+  disabled: boolean; delegationReadOnly: boolean; onSave: (values: SessionSettingsValues) => void; project: string;
 }) {
   const catalog = models.length ? models : config?.model.models ?? [];
   const [values, setValues] = useState<SessionSettingsValues>(() => ({
@@ -139,8 +143,6 @@ function SessionPreferencesForm({ permission, config, models, disabled, delegati
         <input type="checkbox" aria-label="确认开启完全访问" checked={fullAccessAcknowledged} disabled={disabled} onChange={(event) => setFullAccessAcknowledged(event.target.checked)} /></label> : null}
       <p className="settings-note">新建会话时使用这些默认设置。</p>
       {values.permissionProfile === "auto-review" ? <>
-        <label className="settings-row"><span>风险分类器<small>记录影子评分，供后续比较。</small></span><input type="checkbox" checked={values.classifier.enabled} disabled={disabled} onChange={(event) => setValues({ ...values, classifier: { ...values.classifier, enabled: event.target.checked } })} /></label>
-        <label className="settings-row"><span>低风险快速通道</span><input type="checkbox" checked={values.classifier.fastPath} disabled={disabled || !values.classifier.enabled} onChange={(event) => setValues({ ...values, classifier: { ...values.classifier, fastPath: event.target.checked } })} /></label>
         <div className="settings-row"><span>审查模型<small>独立判断即将执行的操作。</small></span><ModelPicker label="审查模型" models={catalog}
           value={values.reviewerModelKey} disabled={disabled} defaultLabel="使用默认模型"
           fallback={reviewerFallback} onChange={setReviewer} /></div>
@@ -150,6 +152,8 @@ function SessionPreferencesForm({ permission, config, models, disabled, delegati
         {!values.reviewInstructions.trim() ? <p className="field-error">请填写审查说明，或恢复默认说明。</p> : null}
       </> : null}
     </SettingsSection>
+    <ClassifierSettings value={values.classifier} disabled={disabled} project={project}
+      onChange={(classifier) => setValues((current) => ({ ...current, classifier }))} />
     {config ? <SettingsSection title="分工协作" scope="当前会话">
       <label className="settings-row"><span>允许其他助手参与<small>复杂需求可以由多个助手分工处理。</small></span><select aria-label="Task delegation" value={values.delegationPolicy} disabled={disabled || delegationReadOnly} onChange={(event) => setValues({ ...values, delegationPolicy: event.target.value as DelegationPolicy })}>
         <option value="explicit">仅当我要求</option><option value="proactive">按需分工</option><option value="off">关闭</option>
@@ -157,4 +161,34 @@ function SessionPreferencesForm({ permission, config, models, disabled, delegati
     </SettingsSection> : null}
     <div className="settings-save"><button className="primary" type="submit" disabled={disabled || !valid}>{disabled ? "暂不可修改" : "保存设置"}</button></div>
   </form>;
+}
+
+/** Design §9.4: shadow mode by default, fast path off until the shadow report says otherwise. */
+export function ClassifierSettings({ value, disabled, project, onChange }: {
+  value: RuntimeClassifierSettings; disabled: boolean; project: string;
+  onChange: (value: RuntimeClassifierSettings) => void;
+}) {
+  const [reportOpen, setReportOpen] = useState(false);
+  const [copied, setCopied] = useState(false);
+  const command = classifierReportCommand(project);
+  return <SettingsSection title="风险分类器" scope="个人默认设置 · 帮我批准">
+    <label className="settings-row"><span>启用风险分类器<small>{CLASSIFIER_ENABLED_HINT}</small></span>
+      <input type="checkbox" aria-label="启用风险分类器" checked={value.enabled} disabled={disabled}
+        onChange={(event) => onChange({ ...value, enabled: event.target.checked, ...(event.target.checked ? {} : { fastPath: false }) })} /></label>
+    <label className="settings-row"><span>低风险快速通道<small>{CLASSIFIER_FAST_PATH_HINT}</small></span>
+      <input type="checkbox" aria-label="低风险快速通道" checked={value.fastPath} disabled={disabled || !value.enabled}
+        onChange={(event) => onChange({ ...value, fastPath: event.target.checked })} /></label>
+    <div className="settings-row"><span>低风险阈值<small>{CLASSIFIER_THRESHOLD_HINT}</small></span>
+      <output aria-label="低风险阈值">{formatClassifierThreshold(value.threshold)}</output></div>
+    <div className="settings-row"><span>影子报告<small>{CLASSIFIER_REPORT_HINT}</small></span>
+      <button type="button" className="secondary" aria-expanded={reportOpen} onClick={() => setReportOpen(!reportOpen)}>查看影子报告</button></div>
+    {reportOpen ? <div className="settings-classifier-report" role="region" aria-label="影子报告">
+      <p className="settings-note">报告读取这个目录的会话记录，在 Chili 源码目录中运行：</p>
+      <pre><code>{command}</code></pre>
+      <div className="settings-row"><p className="settings-note">输出为 JSON；费用缺少用量数据时记为「未知」。完整审批的拒绝不等于人工确认的结论。</p>
+        <button type="button" className="secondary" onClick={() => {
+          void navigator.clipboard?.writeText(command).then(() => setCopied(true), () => setCopied(false));
+        }}>{copied ? "已复制" : "复制命令"}</button></div>
+    </div> : null}
+  </SettingsSection>;
 }

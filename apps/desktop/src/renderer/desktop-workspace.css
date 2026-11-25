@@ -107,3 +107,4 @@
 @media (pointer: coarse) {
   .conversation-panel-trigger, .conversation-activity button, .composer-result-target button { min-height: 40px; }
 }
+.composer-backend-notice { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: center; gap: 4px 10px; margin: 9px 5px 0; color: var(--yellow); font-size: 12px; line-height: 1.6; text-align: center; overflow-wrap: anywhere; }

@@ -190,6 +190,12 @@ export class DesktopProjectManager {
       entry.inputs.delete(String(event.payload.inputId));
       this.publishState();
     }
+    // A decidable approval card needs the person just like a question does; count it on its root.
+    if (event.type === "approval.requested" && event.payload.card && event.payload.revision !== undefined) {
+      entry.inputs.set(`approval:${String(event.payload.approvalId)}`, String(event.payload.card.rootSessionId));
+      this.publishState();
+    }
+    if (event.type === "approval.resolved" && entry.inputs.delete(`approval:${String(event.payload.approvalId)}`)) this.publishState();
     if (event.type.startsWith("session.") || event.type === "turn.completed") this.scheduleTasks(id);
   }
 

@@ -1,4 +1,4 @@
-import type { ModelSelection, ReasoningLevel, RuntimeModelDescriptor, RuntimePermissionProfileId, ServiceTier } from "@chili/protocol";
+import type { ModelSelection, ReasoningLevel, RuntimeModelDescriptor, RuntimePermissionConfig, RuntimePermissionProfileId, ServiceTier } from "@chili/protocol";
 import { modelFromKey, modelKey } from "./task-console-model.js";
 
 /** The single primary composer button either sends a draft or stops the running turn. */
@@ -76,3 +76,16 @@ export function needsFullAccessConfirmation(current: RuntimePermissionProfileId 
 }
 
 export const FULL_ACCESS_WARNING = "开启后，Chili 会直接执行所有操作，包括修改和删除文件、运行任意命令、访问网络，不再由独立模型逐项审查。";
+
+/**
+ * Restricted modes run Bash only inside a probed OS sandbox (design §8). When
+ * the host has none, say so next to the composer and point at full access.
+ */
+export function bashDisabledNotice(
+  config: Pick<RuntimePermissionConfig, "backendCapabilities"> | undefined,
+  profile: RuntimePermissionProfileId | undefined,
+): string | undefined {
+  const backend = config?.backendCapabilities;
+  if (!backend || backend.available || !profile || profile === "full-access") return undefined;
+  return `Bash 已停用：${backend.disabledReason?.trim() || "这台机器没有可用的沙箱后端"}，可切换到完全访问`;
+}

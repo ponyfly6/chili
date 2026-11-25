@@ -36,7 +36,13 @@ import {
   parseRuntimePermissionConfig as parseProtocolPermissionConfig,
   parseRuntimeReviewInstructions,
   parseRuntimeClassifierSettings,
+  parseApprovalCard,
+  validateApprovalRequestedExtension,
+  validateApprovalResolvedExtension,
+  APPROVAL_LIMITS,
+  HUMAN_APPROVAL_ACTIONS,
   RUNTIME_PERMISSION_PROFILE_IDS,
+  type ApprovalDecisionAction,
   type ChiliEvent,
   type DelegationPolicy,
   type ModelSelection,
@@ -251,6 +257,10 @@ type DesktopOperation =
   | { type: "agent.stop"; sessionId: string; agentId: string }
   | { type: "agent.resume"; sessionId: string; agentId: string }
   | { type: "user-input.resolve"; inputId: string; answers: Record<string, string[]> }
+  | ({ type: "approval.resolve" } & DesktopApprovalDecision)
+  | { type: "tool-call.correct"; rootSessionId: string; callId: string; idempotencyKey: string }
+  | { type: "process.stop"; sessionId: string; processId: string }
+  | { type: "runtime.features" }
   | { type: "events.resync.complete"; barrierId: string }
   | { type: "result.read"; path: string }
   | { type: "diff.get"; scope: DiffScope; sessionId: string; turnId?: string };
@@ -262,6 +272,30 @@ export type DesktopProviderChange =
   | { action: "create"; provider: CreateProviderRequest }
   | { action: "update"; provider: CustomProviderDefinition }
   | { action: "delete"; id: string };
+
+/** One click on a human approval card (design §6.1): CAS on `approvalId + revision`. */
+export interface DesktopApprovalDecision {
+  /** Root conversation that shows and decides the card, including sub-agent requests. */
+  rootSessionId: string;
+  approvalId: string;
+  revision: number;
+  action: ApprovalDecisionAction;
+  /** Required for `deny_with_feedback`. */
+  feedback?: string;
+  /** Stable per card and button, so a repeated click is one decision. */
+  idempotencyKey: string;
+}
+
+export type DesktopApprovalResolveResult =
+  | { status: "resolved" | "replayed"; decision: ApprovalDecisionAction }
+  /** Another client decided first, or the approval closed (cancelled, session closed, host restart). */
+  | { status: "conflict" | "not_found"; message: string };
+
+/** Optional runtime capabilities the renderer hides controls for when absent. */
+export interface DesktopRuntimeFeatures {
+  /** Mis-denial correction (design §6.2). */
+  correctDeniedCall: boolean;
+}
 
 /** Every runtime operation can name its owning project independently of the visible project. */
 export type DesktopRequest = DesktopOperation & { projectId?: string };
@@ -319,6 +353,10 @@ export interface DesktopResponseMap {
   "agent.stop": { agentId: string };
   "agent.resume": { agentId: string; inputId?: string };
   "user-input.resolve": { resolved: boolean };
+  "approval.resolve": DesktopApprovalResolveResult;
+  "tool-call.correct": { status: "recorded" };
+  "process.stop": { stopped: boolean };
+  "runtime.features": DesktopRuntimeFeatures;
   "events.resync.complete": { status: "completed" | "retry" };
   "result.read": DesktopResultRead;
   "diff.get": { scope: DiffScope; text: string; truncated: boolean };
@@ -392,7 +430,8 @@ function parseDesktopOperation(value: unknown): DesktopOperation {
     if (!Object.keys(patch).length) throw new TypeError("Appearance update must include a preference");
     return { type, ...patch };
   }
-  if (type === "app.state" || type === "workspace.select" || type === "permissions.notice.consume" || type === "permissions.get") {
+  if (type === "app.state" || type === "workspace.select" || type === "permissions.notice.consume" || type === "permissions.get"
+    || type === "runtime.features") {
     return { type };
   }
   if (type === "sessions.list") {
@@ -557,6 +596,28 @@ function parseDesktopOperation(value: unknown): DesktopOperation {
     }
     const answers = Object.fromEntries(answerEntries) as Record<string, string[]>;
     return { type, inputId: requireIdentifier(record.inputId, "inputId"), answers };
+  }
+  if (type === "approval.resolve") {
+    const action = requireEnum(record.action, HUMAN_APPROVAL_ACTIONS, "action") as ApprovalDecisionAction;
+    const feedback = record.feedback === undefined ? undefined
+      : requireString(record.feedback, "feedback", APPROVAL_LIMITS.feedbackChars, true).trim();
+    if (action === "deny_with_feedback" && !feedback) throw new TypeError("Explain how to change the action before denying with feedback");
+    return {
+      type,
+      rootSessionId: requireIdentifier(record.rootSessionId, "rootSessionId"),
+      approvalId: requireIdentifier(record.approvalId, "approvalId"),
+      revision: requirePositiveInteger(record.revision, "revision"),
+      action,
+      ...(feedback && (action === "deny" || action === "deny_with_feedback") ? { feedback } : {}),
+      idempotencyKey: requireIdentifier(record.idempotencyKey, "idempotencyKey"),
+    };
+  }
+  if (type === "tool-call.correct") {
+    return { type, rootSessionId: requireIdentifier(record.rootSessionId, "rootSessionId"),
+      callId: requireIdentifier(record.callId, "callId"), idempotencyKey: requireIdentifier(record.idempotencyKey, "idempotencyKey") };
+  }
+  if (type === "process.stop") {
+    return { type, sessionId: requireIdentifier(record.sessionId, "sessionId"), processId: requireIdentifier(record.processId, "processId") };
   }
   if (type === "events.resync.complete") {
     return { type, barrierId: requireIdentifier(record.barrierId, "barrierId") };
@@ -814,6 +875,21 @@ export function parseDesktopResponse<Request extends DesktopRequest>(
     };
   } else if (request.type === "user-input.resolve") {
     response = { resolved: requireBoolean(requireRecord(value, "resolve response").resolved, "resolved") };
+  } else if (request.type === "approval.resolve") {
+    response = parseApprovalResolveResult(value);
+  } else if (request.type === "tool-call.correct") {
+    const record = requireRecord(value, "correction response");
+    assertOnlyKeys(record, ["status"]);
+    if (record.status !== "recorded") throw new TypeError("Invalid correction status");
+    response = { status: "recorded" };
+  } else if (request.type === "process.stop") {
+    const record = requireRecord(value, "process stop response");
+    assertOnlyKeys(record, ["stopped"]);
+    response = { stopped: requireBoolean(record.stopped, "stopped") };
+  } else if (request.type === "runtime.features") {
+    const record = requireRecord(value, "runtime features");
+    assertOnlyKeys(record, ["correctDeniedCall"]);
+    response = { correctDeniedCall: requireBoolean(record.correctDeniedCall, "correctDeniedCall") };
   } else if (request.type === "events.resync.complete") {
     const status = requireRecord(value, "resync completion response").status;
     if (status !== "completed" && status !== "retry") throw new TypeError("Invalid resync completion status");
@@ -833,6 +909,17 @@ export function parseDesktopResponse<Request extends DesktopRequest>(
   }
   assertDesktopResponseScope(request, response);
   return response as DesktopResponse<Request>;
+}
+
+function parseApprovalResolveResult(value: unknown): DesktopApprovalResolveResult {
+  const record = requireRecord(value, "approval resolve response");
+  if (record.status === "resolved" || record.status === "replayed") {
+    assertOnlyKeys(record, ["status", "decision"]);
+    return { status: record.status, decision: requireEnum(record.decision, HUMAN_APPROVAL_ACTIONS, "decision") as ApprovalDecisionAction };
+  }
+  assertOnlyKeys(record, ["status", "message"]);
+  const status = requireEnum(record.status, ["conflict", "not_found"], "status") as "conflict" | "not_found";
+  return { status, message: requireString(record.message, "message", 2_000) };
 }
 
 function parseResultRead(value: unknown): DesktopResultRead {
@@ -1047,6 +1134,16 @@ function parsePendingApprovalRequest(value: unknown): RuntimePendingApprovalRequ
     const metadata = requireRecord(approval.metadata, "pending approval.metadata");
     assertJsonValue(metadata, "pending approval.metadata", 0, { remaining: 64_000 });
     parsed.metadata = metadata;
+  }
+  // Decidable human approvals (design §6.1) carry their card and CAS revision.
+  if (approval.revision !== undefined) parsed.revision = requirePositiveInteger(approval.revision, "pending approval.revision");
+  if (approval.rootSessionId !== undefined) parsed.rootSessionId = requireIdentifier(approval.rootSessionId, "pending approval.rootSessionId") as never;
+  if (approval.actorSessionId !== undefined) parsed.actorSessionId = requireIdentifier(approval.actorSessionId, "pending approval.actorSessionId") as never;
+  if (approval.card !== undefined) {
+    parsed.card = parseApprovalCard(approval.card, "pending approval.card");
+    if (parsed.rootSessionId !== undefined && parsed.rootSessionId !== parsed.card.rootSessionId) {
+      throw new TypeError("pending approval.rootSessionId does not match its card");
+    }
   }
   return parsed;
 }
@@ -1320,7 +1417,8 @@ function requestKeys(type: string): readonly string[] {
   if (type === "result.read") return ["type", "path"];
   if (type === "appearance.get") return ["type"];
   if (type === "appearance.set") return ["type", "theme", "palette", "font", "textSize"];
-  if (type === "app.state" || type === "workspace.select" || type === "permissions.notice.consume" || type === "permissions.get") return ["type"];
+  if (type === "app.state" || type === "workspace.select" || type === "permissions.notice.consume" || type === "permissions.get"
+    || type === "runtime.features") return ["type"];
   if (type === "sessions.list") return ["type", "query", "status"];
   if (type === "sessions.create") {
     return [
@@ -1369,6 +1467,9 @@ function requestKeys(type: string): readonly string[] {
   if (type === "agent.send") return ["type", "sessionId", "agentId", "text", "mode"];
   if (type === "agent.stop" || type === "agent.resume") return ["type", "sessionId", "agentId"];
   if (type === "user-input.resolve") return ["type", "inputId", "answers"];
+  if (type === "approval.resolve") return ["type", "rootSessionId", "approvalId", "revision", "action", "feedback", "idempotencyKey"];
+  if (type === "tool-call.correct") return ["type", "rootSessionId", "callId", "idempotencyKey"];
+  if (type === "process.stop") return ["type", "sessionId", "processId"];
   if (type === "events.resync.complete") return ["type", "barrierId"];
   if (type === "diff.get") return ["type", "scope", "sessionId", "turnId"];
   return ["type"];
@@ -1596,12 +1697,15 @@ function assertRuntimePayloadSchema(type: string, payload: Record<string, unknow
     requirePayloadStringArray(payload.patterns, "event.payload.patterns", false);
     if (payload.maxApprovalScope !== undefined) requireEnum(payload.maxApprovalScope, ["once", "session", "persistent"], "event.payload.maxApprovalScope");
     if (payload.metadata !== undefined) requireRecord(payload.metadata, "event.payload.metadata");
+    // Human approval cards (design §6.1): the card and CAS revision a client renders and echoes.
+    validateApprovalRequestedExtension(payload, "event.payload");
     return;
   }
   if (type === "approval.resolved") {
     requirePayloadString(payload.approvalId, "event.payload.approvalId");
-    requireEnum(payload.decision, ["allow_once", "allow_session", "allow_always", "deny"], "event.payload.decision");
+    requireEnum(payload.decision, HUMAN_APPROVAL_ACTIONS, "event.payload.decision");
     optionalPayloadString(payload.feedback, "event.payload.feedback", true);
+    validateApprovalResolvedExtension(payload, "event.payload");
     return;
   }
 
