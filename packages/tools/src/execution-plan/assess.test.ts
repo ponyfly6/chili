@@ -101,3 +101,14 @@ test("MCP calls follow their adapter's approval route", () => {
   expect(assessExecution(mcp(undefined), context())).toMatchObject({ kind: "escalation", reason: expect.stringContaining("no verified approval route") });
   expect(assessExecution(mcp({ route: "direct" }, { annotationSource: "model" }), context())).toMatchObject({ kind: "escalation" });
 });
+
+test("explicit empty caps and narrow read scopes are honored for sub-agents", () => {
+  expect(assessExecution(shell("ls", { delegation: { read: [] } }), context())).toMatchObject({ kind: "refused", refusal: "not_authorizable", reason: expect.stringContaining("read scope") });
+  expect(assessExecution(shell("ls", { delegation: { read: ["*"] } }), context())).toMatchObject({ kind: "sandboxed" });
+  expect(assessExecution(shell("x", { targets: loopback(3000), delegation: { network: [] } }), context())).toMatchObject({ kind: "refused", refusal: "not_authorizable" });
+  const write = (path: string) => assessExecution(shell("x", { targets: { network: [], write: [{ path, kind: "file" }] }, delegation: { writeScope: ["/repo/src"], extraWrite: [] } }), context());
+  // Persisted (absolute) write scopes admit in-scope grants; extraWrite: [] admits nothing outside.
+  expect(write("/repo/src/a.ts")).toMatchObject({ kind: "escalation" });
+  expect(write("/repo/lib/a.ts")).toMatchObject({ kind: "refused" });
+  expect(write("/tmp/a")).toMatchObject({ kind: "refused" });
+});

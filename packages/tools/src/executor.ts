@@ -540,7 +540,7 @@ export class ToolExecutor {
     const executionPolicy = await executionPolicyFor(input.cwd, policies);
     if (policies.length === 0) return { delegation };
     const callerToolPolicy: ToolAccessPolicy = { ...executionPolicy };
-    for (const key of ["network", "extraWrite"] as const) {
+    for (const key of ["read", "network", "extraWrite"] as const) {
       if (delegation[key] !== undefined) callerToolPolicy[key] = [...delegation[key]!];
     }
     if (policies.some((policy) => policy.allowedTools !== undefined)) {

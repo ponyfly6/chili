@@ -370,7 +370,8 @@ export class AgentControlService implements AgentToolController {
 /** Conservative scope intersection: unmatched patterns are denied, never broadened. */
 export function intersectAgentPolicies(policies: readonly (ToolAccessPolicy | undefined)[]): PersistedToolPolicy {
   const result: PersistedToolPolicy = {};
-  for (const key of ["allowedTools", "writeScope", "executeScope"] as const) {
+  // An explicit empty cap (for example `network: []`) is kept: it means "none of this permission".
+  for (const key of ["allowedTools", "writeScope", "executeScope", "read", "network", "extraWrite"] as const) {
     const sets = policies.flatMap((policy) => policy?.[key] === undefined ? [] : [policy[key]!.map((value) =>
       key === "allowedTools" ? value.trim().toLowerCase() : value.trim(),
     )]);

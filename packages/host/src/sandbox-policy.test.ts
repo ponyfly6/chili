@@ -60,3 +60,18 @@ test("MCP stdio policies grant only the declared targets and none to delegated A
     await expect(compileMcpSandboxPolicy({}, { network: [{ kind: "internet" }], write: [] }, workspace, signal)).rejects.toThrow("internet");
   } finally { await rm(root, { recursive: true, force: true }); }
 });
+
+test("a sub-agent's MCP stdio server is bound by that sub-agent's delegation", async () => {
+  const { root, workspace } = await repository();
+  try {
+    const signal = new AbortController().signal;
+    await mkdir(join(workspace, "src"));
+    const none = { network: [], write: [] };
+    const scoped = await compileMcpSandboxPolicy({}, none, workspace, signal, { writeScope: [join(workspace, "src")] });
+    expect(scoped.filesystem.writeRoots).toEqual([{ path: join(workspace, "src"), kind: "tree", origin: "workspace" }]);
+    await expect(compileMcpSandboxPolicy({}, none, workspace, signal, { read: [] })).rejects.toThrow("read scope");
+    const loopback = { network: [{ kind: "loopback" as const, protocol: "tcp" as const, port: 4200, operation: "connect" as const }], write: [] };
+    await expect(compileMcpSandboxPolicy({}, loopback, workspace, signal, { network: [] })).rejects.toThrow("exceed");
+    expect((await compileMcpSandboxPolicy({}, loopback, workspace, signal, { network: ["loopback"] })).network.loopback).toHaveLength(1);
+  } finally { await rm(root, { recursive: true, force: true }); }
+});

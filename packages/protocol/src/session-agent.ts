@@ -7,6 +7,10 @@ export interface PersistedToolPolicy {
   deniedTools?: readonly string[];
   writeScope?: readonly string[];
   executeScope?: readonly string[];
+  /** Delegated caps (design §2.1). Absent inherits the parent's cap; an explicit `[]` grants none. */
+  read?: readonly string[];
+  network?: readonly string[];
+  extraWrite?: readonly string[];
 }
 
 /** Stable child identity and authority; the containing SessionId is the AgentId. */

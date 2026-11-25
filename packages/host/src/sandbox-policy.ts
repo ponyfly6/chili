@@ -2,7 +2,11 @@ import { realpath } from "node:fs/promises";
 import { isAbsolute, relative, sep } from "node:path";
 import {
   canonicalAbsoluteResourcePath,
+  delegatedTargetsRefusal,
+  isNarrowReadDelegation,
+  isNarrowWriteDelegation,
   parsePermissionTargets,
+  type ExecutionDelegation,
   resolveGitTopology,
   SandboxLaunchRefusedError,
   type ExecutionGrant,
@@ -93,18 +97,27 @@ export async function compileSandboxPolicy(input: CompileSandboxPolicyInput): Pr
  */
 export async function compileMcpSandboxPolicy(
   session: { restrictedDelegation?: boolean }, targets: PermissionTargets, workspace: string, signal: AbortSignal,
+  /** The starting actor's delegation caps `D`; a child's server is bound by them, not by the root's. */
+  delegation?: ExecutionDelegation,
 ): Promise<SandboxPolicy> {
   signal.throwIfAborted();
   const parsed = parsePermissionTargets(targets);
   if (!parsed.ok) throw new Error(`MCP server permissions are invalid: ${parsed.message}`);
-  if (session.restrictedDelegation && parsed.value.network.length + parsed.value.write.length > 0) {
+  if (isNarrowReadDelegation(delegation)) {
+    throw new Error("A delegated Agent with a limited read scope cannot start a local MCP server: the sandbox cannot confine its reads.");
+  }
+  const workspaceRoot = await realpath(workspace);
+  const refusal = delegatedTargetsRefusal(parsed.value, delegation, workspaceRoot);
+  if (refusal) throw new Error(`This MCP server's declared permissions exceed the Agent's delegation: ${refusal}`);
+  if (session.restrictedDelegation && !delegation && parsed.value.network.length + parsed.value.write.length > 0) {
     throw new Error("A delegated Agent cannot start an MCP server that declares extra permissions.");
   }
   if (parsed.value.network.some((target) => target.kind === "internet" || target.kind === "lan")) {
     throw new Error("MCP servers cannot be granted internet or LAN access by this sandbox yet.");
   }
   const write = await Promise.all(parsed.value.write.map(async (target) => ({ ...target, path: await canonicalAbsoluteResourcePath("/", target.path) })));
-  return compileSandboxPolicy({ approved: { network: parsed.value.network, write }, workspaceRoot: await realpath(workspace) });
+  return compileSandboxPolicy({ approved: { network: parsed.value.network, write }, workspaceRoot,
+    ...(isNarrowWriteDelegation(delegation) ? { executionPolicy: { writeScope: [...delegation!.writeScope!], executeScope: ["*"] } } : {}) });
 }
 
 /** Re-resolves approved write targets right before launch; a replaced target invalidates the approval. */

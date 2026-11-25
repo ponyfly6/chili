@@ -1,6 +1,6 @@
 import type { EventEnvelope, RuntimeEvent, SessionId, TurnId } from "@chili/protocol";
 import type { EventStore, SessionInputStore } from "@chili/store";
-import type { ExecutionPlanIdentityFacts } from "@chili/tools";
+import { intersectToolAccessPolicies, type ExecutionDelegation, type ExecutionPlanIdentityFacts } from "@chili/tools";
 
 const PAGE = 256;
 const MAX_PAGES = 400;
@@ -42,6 +42,19 @@ export function createPlanIdentityResolver(store: EventStore & Partial<SessionIn
       ...(actor ? { actorLabel: `${actor.name} (${actor.path})` } : {}),
     };
   };
+}
+
+/** The effective delegation caps `D` of a session: the intersection of every ancestor agent's policy. */
+export async function resolveSessionDelegation(store: Pick<EventStore, "sessions">, sessionId: SessionId): Promise<ExecutionDelegation> {
+  const sessions = new Map((await store.sessions()).map((session) => [session.id, session]));
+  const policies = [];
+  const seen = new Set<SessionId>();
+  for (let current: SessionId | undefined = sessionId; current && !seen.has(current); current = sessions.get(current)?.agent?.parentSessionId) {
+    seen.add(current);
+    const policy = sessions.get(current)?.agent?.policy;
+    if (policy) policies.push(policy);
+  }
+  return intersectToolAccessPolicies(policies);
 }
 
 /** The root's claimed human input is its current turn; automatic notice runs continue the latest human turn. */

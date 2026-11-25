@@ -94,7 +94,7 @@ import { buildToolReviewContext } from "./review-context.js";
 import { createPermissionProfileControl, type HostPermissionProfileControl } from "./session-permissions.js";
 import { createHostBashRunner, createSandboxedHelperLauncher, unavailableHelperLauncher } from "./bash-runner.js";
 import { PermissionCoordinator } from "./permission-coordinator.js";
-import { createPlanIdentityResolver } from "./plan-identity.js";
+import { createPlanIdentityResolver, resolveSessionDelegation } from "./plan-identity.js";
 import { compileMcpSandboxPolicy } from "./sandbox-policy.js";
 import { loadHostConfig, type HostAgentConfig } from "./config.js";
 import { resolveAgentAncestry } from "./agent-expansion.js";
@@ -708,7 +708,10 @@ export async function createChiliHost(options: ChiliHostOptions): Promise<ChiliH
       registries: [registry, childRegistry],
       ...(options.userInputQueue ? { userInputQueue: options.userInputQueue } : {}),
       ...(options.mcpSandbox ? { sandbox: options.mcpSandbox }
-        : sandboxBackend ? { sandbox: { backend: sandboxBackend, compilePolicy: compileMcpSandboxPolicy } } : {}),
+        : sandboxBackend ? { sandbox: { backend: sandboxBackend,
+          // A sub-agent's local server is bound by that sub-agent's delegation, not the root's.
+          compilePolicy: async (session, targets, launchCwd, signal) => compileMcpSandboxPolicy(session, targets, launchCwd, signal,
+            session.actorSessionId ? await resolveSessionDelegation(eventStore, session.actorSessionId as SessionId) : undefined) } } : {}),
       resolveSession: options.resolveMcpSession ?? (async (actor) => {
         const ancestry = await resolveAgentAncestry(eventStore, actor);
         const session = await eventStore.session(actor);

@@ -157,10 +157,14 @@ function assessShell(request: ToolReviewRequest, plan: ExecutionPlan | undefined
   if (!capabilities?.available) {
     return { kind: "refused", refusal: "backend_unavailable", reason: `Bash is disabled: no usable shell sandbox on this machine${capabilities?.disabledReason ? ` (${capabilities.disabledReason})` : ""}. The user can switch this session to Full Access to run shell commands directly.` };
   }
+  if (isNarrowReadDelegation(plan?.authority.delegation)) {
+    // The OS sandbox reads the whole disk; it cannot confine a shell to a delegated read scope.
+    return { kind: "refused", refusal: "not_authorizable", reason: "This Agent was delegated a limited read scope, which a shell cannot be confined to. Use the file tools, or ask the parent to widen the delegation." };
+  }
   const sandbox = plan?.authority.sandbox ?? "use_default";
   if (sandbox !== "require_escalated") return { kind: "sandboxed", reason: "Bash runs inside the OS sandbox." };
   const requested = plan?.authority.requested ?? EMPTY_PERMISSION_TARGETS;
-  const delegated = delegationRefusal(requested, plan);
+  const delegated = plan ? delegatedTargetsRefusal(requested, plan.authority.delegation, plan.action.workspaceRoot) : undefined;
   if (delegated) return { kind: "refused", refusal: "not_authorizable", reason: delegated };
   const hostPort = requested.network.find((target) => target.kind === "loopback" && context.hostOwnedPorts?.has(target.port));
   if (hostPort && hostPort.kind === "loopback") {
@@ -187,8 +191,16 @@ export function isNarrowWriteDelegation(delegation: ExecutionDelegation | undefi
   return delegation?.writeScope !== undefined && !delegation.writeScope.includes("*");
 }
 
-function delegationRefusal(requested: PermissionTargets, plan: ExecutionPlan | undefined): string | undefined {
-  const delegation = plan?.authority.delegation;
+/** A delegated read cap narrower than the whole disk (an explicit `[]` grants no reads). */
+export function isNarrowReadDelegation(delegation: ExecutionDelegation | undefined): boolean {
+  return delegation?.read !== undefined && !delegation.read.includes("*");
+}
+
+/**
+ * Why requested increments exceed the delegation caps `D` (design §2.1), or
+ * undefined. Shared by Bash plans and local MCP stdio launches.
+ */
+export function delegatedTargetsRefusal(requested: PermissionTargets, delegation: ExecutionDelegation | undefined, workspace: string | undefined): string | undefined {
   if (!delegation) return undefined;
   if (delegation.network && !delegation.network.includes("*")) {
     for (const target of requested.network) {
@@ -197,13 +209,14 @@ function delegationRefusal(requested: PermissionTargets, plan: ExecutionPlan | u
       }
     }
   }
-  const workspace = plan?.action.workspaceRoot;
   for (const target of requested.write) {
     const local = workspace ? posix.relative(workspace, target.path) : undefined;
     const inside = local !== undefined && (local === "" || (!local.startsWith("..") && !posix.isAbsolute(local)));
     if (inside) {
+      // Persisted scopes are absolute; tool-level scopes may be workspace-relative.
+      const scopes = (delegation.writeScope ?? []).map((scope) => scope === "." ? workspace! : posix.isAbsolute(scope) ? posix.normalize(scope) : posix.join(workspace!, scope));
       if (delegation.writeScope && !delegation.writeScope.includes("*")
-        && !delegation.writeScope.some((scope) => scope === "." || local === scope || local!.startsWith(`${scope}/`))) {
+        && !scopes.some((scope) => target.path === scope || target.path.startsWith(`${scope.replace(/\/$/, "")}/`))) {
         return `Write target ${target.path} exceeds this Agent's delegated write scope; it cannot be approved.`;
       }
       continue;
