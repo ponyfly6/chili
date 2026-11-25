@@ -102,7 +102,7 @@ import { ProcessLeaseRecords, processLeaseDirectory } from "./process-leases.js"
 import { resolveClassifierApiKey } from "./classifier/credentials.js";
 import { PermissionCoordinator } from "./permission-coordinator.js";
 import { createPlanIdentityResolver, resolveSessionDelegation } from "./plan-identity.js";
-import { compileMcpSandboxPolicy } from "./sandbox-policy.js";
+import { chiliStatePaths, compileMcpSandboxPolicy } from "./sandbox-policy.js";
 import { loadHostConfig, type HostAgentConfig } from "./config.js";
 import { resolveAgentAncestry } from "./agent-expansion.js";
 import { createIdFactory } from "./id.js";
@@ -464,7 +464,7 @@ export async function createChiliHost(options: ChiliHostOptions): Promise<ChiliH
     });
     // Restricted plans start fixed rg/Git helpers only through the backend; without one they are refused.
     const helperLauncher = (grant: ExecutionGrant) => sandboxBackend
-      ? createSandboxedHelperLauncher({ backend: sandboxBackend, grant, hostState: [chiliHome] })
+      ? createSandboxedHelperLauncher({ backend: sandboxBackend, grant, hostState: () => chiliStatePaths(chiliHome) })
       : unavailableHelperLauncher;
     const reviewModule = createExecutionReviewModule({
       classifier,
@@ -490,7 +490,7 @@ export async function createChiliHost(options: ChiliHostOptions): Promise<ChiliH
     const bashRunner = createHostBashRunner({
       permits: permissionCoordinator.permits,
       leases: processLeases,
-      hostState: [chiliHome],
+      hostState: () => chiliStatePaths(chiliHome),
       ...(sandboxBackend ? { backend: sandboxBackend } : {}),
       settings: (sessionId) => permissions.settings(sessionId),
       launches: permissionCoordinator,
@@ -778,7 +778,7 @@ export async function createChiliHost(options: ChiliHostOptions): Promise<ChiliH
           // A sub-agent's local server is bound by that sub-agent's delegation, not the root's.
           compilePolicy: async (session, targets, launchCwd, signal) => compileMcpSandboxPolicy(session, targets, launchCwd, signal,
             session.actorSessionId ? await resolveSessionDelegation(eventStore, session.actorSessionId as SessionId) : undefined,
-            { hostOwnedPorts: allHostOwnedPorts(), hostState: [chiliHome] }) } } : {}),
+            { hostOwnedPorts: allHostOwnedPorts(), hostState: chiliStatePaths(chiliHome) }) } } : {}),
       resolveSession: options.resolveMcpSession ?? (async (actor) => {
         const ancestry = await resolveAgentAncestry(eventStore, actor);
         const session = await eventStore.session(actor);

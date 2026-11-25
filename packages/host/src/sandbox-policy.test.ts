@@ -3,7 +3,7 @@ import { execFileSync } from "node:child_process";
 import { mkdir, mkdtemp, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { compileMcpSandboxPolicy, compileSandboxPolicy } from "./sandbox-policy.js";
+import { chiliStatePaths, compileMcpSandboxPolicy, compileSandboxPolicy } from "./sandbox-policy.js";
 
 async function repository() {
   const root = await realpath(await mkdtemp(join(tmpdir(), "chili-policy-")));
@@ -60,12 +60,20 @@ test("Chili's own state stays protected inside a write root, even against an app
   try {
     const chiliHome = join(workspace, "chili-home");
     await mkdir(join(chiliHome, "run", "leases"), { recursive: true });
+    await mkdir(join(chiliHome, "memory"), { recursive: true });
+    const { writeFile } = await import("node:fs/promises");
+    await writeFile(join(chiliHome, "auth.json"), "{}");
     const lease = join(chiliHome, "run", "leases", "1-lease_x.json");
-    const policy = await compileSandboxPolicy({ workspaceRoot: workspace, hostState: [chiliHome],
+    const state = chiliStatePaths(chiliHome);
+    // Every state entry, also known files that do not exist yet; Memory stays approvable (decision §2).
+    expect(state).toEqual(expect.arrayContaining([join(chiliHome, "run"), join(chiliHome, "auth.json"), join(chiliHome, "review-settings.json")]));
+    expect(state).not.toContain(join(chiliHome, "memory"));
+    const policy = await compileSandboxPolicy({ workspaceRoot: workspace, hostState: state,
       approved: { network: [], write: [{ path: lease, kind: "file" }] } });
-    expect(policy.filesystem.protectedObjects).toContainEqual({ path: chiliHome, kind: "tree", reason: "agent-metadata" });
-    const mcp = await compileMcpSandboxPolicy({}, { network: [], write: [] }, workspace, new AbortController().signal, undefined, { hostState: [chiliHome] });
-    expect(mcp.filesystem.protectedObjects).toContainEqual({ path: chiliHome, kind: "tree", reason: "agent-metadata" });
+    expect(policy.filesystem.protectedObjects).toContainEqual({ path: join(chiliHome, "run"), kind: "tree", reason: "agent-metadata" });
+    expect(policy.filesystem.protectedObjects).toContainEqual({ path: join(chiliHome, "review-settings.json"), kind: "tree", reason: "agent-metadata" });
+    const mcp = await compileMcpSandboxPolicy({}, { network: [], write: [] }, workspace, new AbortController().signal, undefined, { hostState: state });
+    expect(mcp.filesystem.protectedObjects).toContainEqual({ path: join(chiliHome, "run"), kind: "tree", reason: "agent-metadata" });
   } finally { await rm(root, { recursive: true, force: true }); }
 });
 

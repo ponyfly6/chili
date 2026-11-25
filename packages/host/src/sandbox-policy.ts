@@ -1,5 +1,6 @@
+import { readdirSync } from "node:fs";
 import { realpath } from "node:fs/promises";
-import { isAbsolute, relative, sep } from "node:path";
+import { isAbsolute, join, relative, sep } from "node:path";
 import {
   canonicalAbsoluteResourcePath,
   delegatedTargetsRefusal,
@@ -43,6 +44,20 @@ export interface CompileSandboxPolicyInput {
    * when it lies inside a write root.
    */
   hostState?: readonly string[];
+}
+
+/** Files Chili reads its own configuration and run state from, protected even before they exist. */
+const CHILI_STATE_NAMES = ["run", "config.toml", "mcp.json", "review-settings.json", "providers.json", ".env.local"] as const;
+
+/**
+ * Chili's own state under `CHILI_HOME` (settings, credentials, `run/` leases
+ * and ports): every top-level entry except Memory, which an approval may
+ * change (decision §2), plus the known state files even before they exist.
+ */
+export function chiliStatePaths(chiliHome: string): string[] {
+  let entries: string[] = [];
+  try { entries = readdirSync(chiliHome); } catch { /* Not created yet: the known names below still apply. */ }
+  return [...new Set([...entries, ...CHILI_STATE_NAMES])].filter((name) => name !== "memory").map((name) => join(chiliHome, name)).sort();
 }
 
 /**
