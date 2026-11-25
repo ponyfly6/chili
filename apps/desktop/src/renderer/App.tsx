@@ -16,6 +16,8 @@ import { SidebarActivityMemory } from "./sidebar-activity-memory.js";
 import { UserInputCard } from "./UserInputCard.js";
 import { ApprovalDock } from "./ApprovalDock.js";
 import { decidableApprovals } from "./approval-card-model.js";
+import { ProcessList } from "./ProcessList.js";
+import { processList } from "./process-list-model.js";
 import { createUserInputDraft, type UserInputDraft } from "./user-input-drafts.js";
 import { ComposerAddMenu, ComposerModelChip, ComposerPermissionChip, ComposerSubmitButton } from "./ComposerControls.js";
 import { ComposerStats, useSessionStats } from "./ComposerStats.js";
@@ -130,7 +132,7 @@ import {
 type DesktopProjection = CoordinatedProjection<DesktopState, RuntimeSessionSummary, RuntimeSnapshot>;
 const MAX_OUTER_RESYNC_RETRIES = 4;
 const OUTER_RESYNC_RETRY_DELAY_MS = 500;
-type ConversationPanel = "progress" | "files" | "changes";
+type ConversationPanel = "progress" | "files" | "changes" | "processes";
 
 const ActionNoticeContext = createContext<ReactNode>(null);
 
@@ -428,6 +430,9 @@ export function App({ transport: hostTransport }: { transport: ControlTransport 
     return { ...(output ? { output } : {}), ...(finished && call.startedAt ? { durationMs: Math.max(0, call.updatedAt - call.startedAt) } : {}),
       ...(correctable || corrected ? { correction: { status: corrected ?? { kind: "available" }, correct: () => void correctDeniedCall(callId) } } : {}) };
   }, [conversationScope, correctDeniedCall, corrections, presentation, runtimeFeatures, selectedReadOnly]);
+  const processes = useMemo(() => presentation && selectedId
+    ? processList({ runtime: presentation.runtime, rootSessionId: selectedId, agents: descendantAgents }) : undefined,
+  [descendantAgents, presentation, selectedId]);
   const activePanel = sidePanel?.scope === conversationScope ? sidePanel : undefined;
   const narrowPanel = viewportWidth <= 1000;
   const workItems = useMemo(() => timelineItems.filter((item): item is DesktopWorkItem => item.kind === "work"), [timelineItems]);
@@ -1468,6 +1473,7 @@ export function App({ transport: hostTransport }: { transport: ControlTransport 
         <div className="titlebar-actions">
           {selectedId ? <button type="button" className="conversation-panel-trigger" aria-pressed={activePanel?.view === "progress"} onClick={() => activePanel?.view === "progress" ? closePanel() : openPanel("progress")}><Icon name="activity" />进展</button> : null}
           {hasResults ? <button type="button" className="conversation-panel-trigger" aria-pressed={activePanel?.view === "files"} onClick={() => activePanel?.view === "files" ? closePanel() : openPanel("files")}>交付文件</button> : null}
+          {processes?.rows.length ? <button type="button" className="conversation-panel-trigger" aria-pressed={activePanel?.view === "processes"} onClick={() => activePanel?.view === "processes" ? closePanel() : openPanel("processes")}>进程{processes.running ? ` ${processes.running}` : ""}</button> : null}
           {changeTarget ? <button type="button" className="conversation-panel-trigger" aria-pressed={activePanel?.view === "changes"} onClick={() => activePanel?.view === "changes" ? closePanel() : openPanel("changes")}>改动{turnChanges?.files.length ? ` ${turnChanges.files.length}` : ""}</button> : null}
           {selectedId && !selectedReadOnly ? <button className="icon-button" aria-label="Task runtime settings" title="会话设置" disabled={runtimeActionsDisabled || !sessionConfig} onClick={() => openSettings("models")}><Icon name="more" /></button> : null}
         </div>
@@ -1814,13 +1820,15 @@ export function App({ transport: hostTransport }: { transport: ControlTransport 
             ].map(([label, prompt]) => <button key={label} disabled={!composerEditable} onClick={() => { setComposer(prompt!); composerRef.current?.focus(); }}>{label}</button>)}</div> : null}
           </div>
           </div>
-          {activePanel && selectedId ? <ConversationSidePanel key={conversationScope} title={activePanel.view === "progress" ? "进展" : activePanel.view === "files" ? "交付文件" : "改动"}
+          {activePanel && selectedId ? <ConversationSidePanel key={conversationScope} title={activePanel.view === "progress" ? "进展" : activePanel.view === "files" ? "交付文件" : activePanel.view === "processes" ? "后台进程" : "改动"}
             narrow={narrowPanel} onClose={closePanel} returnFocus={panelReturnFocus.current}>
             {activePanel.view === "progress" ? <ProgressPanel projectId={desktop.projectId} sessionId={selectedId} agents={descendantAgents}
               renderHistory={transport.conversationPage ? (agentId) => <ConversationTimeline key={`${conversationScope}:${agentId}`} transport={projectTransport(desktop)} sessionId={selectedId} targetSessionId={agentId} revision={snapshot} /> : undefined}
               workItems={workItems} pendingQuestions={presentation?.pendingInputs.length ?? 0} {...(presentation ? { runtime: presentation.runtime } : {})}
               inputQueues={Object.fromEntries(Object.entries(presentation?.runtime.sessions ?? {})
                 .flatMap(([id, session]) => session.inputQueue ? [[id, session.inputQueue]] : []))} /> : null}
+            {activePanel.view === "processes" && processes ? <ProcessList list={processes} stop={transport.stopProcess && !selectedReadOnly
+              ? async (row) => { await transport.stopProcess!(row.sessionId, row.id); } : undefined} /> : null}
             {activePanel.view === "changes" ? <ChangesPanel transport={transport} sessionId={changeTarget?.sessionId ?? selectedId}
               {...(changeTarget ? { turnId: changeTarget.turnId } : {})} revision={projection.diffRevision} /> : null}
             {activePanel.view === "files" && desktop.workspace ? <ResultsPanel key={conversationScope} transport={transport} sessionId={selectedId} workspace={desktop.workspace}
