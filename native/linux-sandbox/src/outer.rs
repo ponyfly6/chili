@@ -78,7 +78,8 @@ fn run_outer(options: RunOptions) -> Result<i32> {
     let network = options.policy.network_plan()?;
     let mount_options = MountOptions {
         mount_proc: options.mount_proc,
-        disable_userns: bwrap_supports(&options.bwrap, "--disable-userns"),
+        // bwrap implements this through the fresh /proc; seccomp covers the rest.
+        disable_userns: options.mount_proc && bwrap_supports(&options.bwrap, "--disable-userns"),
         mask_wsl: wsl,
         hardlink_prescan: options.hardlink_prescan,
     };

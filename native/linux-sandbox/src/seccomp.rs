@@ -155,8 +155,6 @@ pub fn build(mode: NetworkMode) -> io::Result<Vec<libc::sock_filter>> {
         // x32 shares AUDIT_ARCH_X86_64; refuse the whole x32 ABI.
         p.insns.push(Insn::Jump { code: BPF_JMP_JSET_K, k: 0x4000_0000, jt: Target::Label(deny), jf: Target::Next });
     }
-    #[cfg(not(target_arch = "x86_64"))]
-    let _ = BPF_JMP_JSET_K;
 
     // Always: no tracing other processes, no io_uring (it can create and
     // connect sockets without the syscalls filtered below), no stealing
@@ -173,6 +171,19 @@ pub fn build(mode: NetworkMode) -> io::Result<Vec<libc::sock_filter>> {
     ] {
         p.syscall_action(nr, errno(libc::EPERM));
     }
+
+    // No nested user namespaces (they reopen kernel attack surface and are
+    // only partly blocked by `--disable-userns`, which needs a fresh /proc).
+    // clone3 passes its flags in memory, so it reports ENOSYS and libc falls
+    // back to clone(2), whose flags are visible here.
+    for nr in [libc::SYS_unshare, libc::SYS_clone] {
+        let skip = p.label();
+        p.jeq(nr as u32, Target::Next, Target::Label(skip));
+        p.stmt(BPF_LD_W_ABS, offset_arg_low(0));
+        p.insns.push(Insn::Jump { code: BPF_JMP_JSET_K, k: libc::CLONE_NEWUSER as u32, jt: Target::Label(deny), jf: Target::Label(allow) });
+        p.place(skip);
+    }
+    p.syscall_action(libc::SYS_clone3, errno(libc::ENOSYS));
 
     let (connect, bind, listen_accept, inet) = match mode {
         NetworkMode::Offline => (errno(libc::EPERM), errno(libc::EPERM), errno(libc::EPERM), false),
