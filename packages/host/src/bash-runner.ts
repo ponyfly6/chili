@@ -1,4 +1,4 @@
-import { mkdtemp, realpath, rm } from "node:fs/promises";
+import { lstat, mkdtemp, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import type { ProcessLeaseSummary, RuntimePermissionProfileId, SessionId, TurnId } from "@chili/protocol";
@@ -71,6 +71,8 @@ export interface HostBashRunnerOptions {
   launches?: { beginLaunch(input: { rootSessionId: SessionId; profile: RuntimePermissionProfileId; rootTurnId?: TurnId; permitId?: string }): { signal: AbortSignal; end(): void } };
   /** Durable lease records, so a restarted Host can release what a crashed one left (design §5.2). */
   leases?: ProcessLeaseRecords;
+  /** Chili's own state directories (`CHILI_HOME`), protected in every launch. */
+  hostState?: readonly string[];
   resolveResourceDenials?: (request: BashRunRequest) => Promise<ToolResourceDenials | undefined> | ToolResourceDenials | undefined;
 }
 
@@ -100,7 +102,7 @@ export const unavailableHelperLauncher: HelperProcessLauncher = async (helper) =
  * workspace and Git working data like an in-sandbox Bash command.
  */
 export function createSandboxedHelperLauncher(options: {
-  backend: SandboxBackend; grant: ExecutionGrant; tempRoot?: string;
+  backend: SandboxBackend; grant: ExecutionGrant; tempRoot?: string; hostState?: readonly string[];
 }): HelperProcessLauncher {
   return async (helper) => {
     const capabilities = await options.backend.probe(helper.options.signal ? { signal: helper.options.signal } : {});
@@ -112,6 +114,7 @@ export function createSandboxedHelperLauncher(options: {
       const policy = await compileSandboxPolicy({
         approved: EMPTY_PERMISSION_TARGETS, workspaceRoot, privateTmp, readOnly: helper.purpose !== "git",
         ...(executionPolicy ? { executionPolicy } : {}),
+        ...(options.hostState ? { hostState: options.hostState } : {}),
       });
       const prepared = await options.backend.prepareLaunch({
         argv: [helper.command, ...helper.args], cwd: helper.options.cwd, workspaceRoot,
@@ -209,8 +212,10 @@ export function createHostBashRunner(options: HostBashRunnerOptions): BashRunner
       const workspaceRoot = await realpath(resolve(request.workspaceRoot));
       const privateTmp = await realpath(await mkdtemp(join(options.tempRoot ?? tmpdir(), "chili-sandbox-")));
       const leaseId = request.leaseId ?? `lease_${grant.permitId.replace(/^permit_/, "")}`;
+      const tmpStat = await lstat(privateTmp);
+      // The record names the exact directory this Host created, so a restart deletes only that object.
       const releaseRecord = options.leases?.open({ leaseId, rootSessionId: grant.plan.identity.rootSessionId,
-        actorSessionId: grant.plan.identity.actorSessionId, privateTmp });
+        actorSessionId: grant.plan.identity.actorSessionId, privateTmp, privateTmpIdentity: { dev: tmpStat.dev, ino: tmpStat.ino } });
       // A proxy lease for public-internet / LAN increments; it lives exactly as long as this process tree.
       let lease: Awaited<ReturnType<EgressLeaseProvider["openGrant"]>> | undefined;
       // Reclaim order (design §5.2): 1 freeze new connections, 2 end the tree, 3 close forwarding, 4 release.
@@ -231,6 +236,7 @@ export function createHostBashRunner(options: HostBashRunnerOptions): BashRunner
           ...(executionPolicy ? { executionPolicy } : {}),
           ...(hasDenials ? { resourceDenials: denials } : {}),
           ...(lease ? { egressProxy: { port: lease.port, leaseId } } : {}),
+          ...(options.hostState ? { hostState: options.hostState } : {}),
         });
         const commandEnv = lease ? applyEgressProxyEnv(sandboxCommandEnv(request.env), lease) : stripInheritedProxyEnv(sandboxCommandEnv(request.env));
         let prepared: Awaited<ReturnType<SandboxBackend["prepareLaunch"]>>;

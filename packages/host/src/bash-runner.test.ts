@@ -387,32 +387,52 @@ test("a background launch reports its lease before spawn and reclaims in order: 
   } finally { await rm(leaseDir, { recursive: true, force: true }); }
 });
 
-test("after a crash, a restarted Host releases orphaned lease records and temp directories without signaling old PIDs", async () => {
+test("after a crash, a restarted Host deletes only the private temp directories its records exactly identify", async () => {
   const root = await realpath(await mkdtemp(join(tmpdir(), "chili-orphans-")));
   try {
     const directory = join(root, "leases");
+    const temps = join(root, "temps");
     await mkdir(directory);
+    await mkdir(temps);
     const exited = Bun.spawn(["true"]);
     await exited.exited;
-    const orphanTmp = join(root, "chili-sandbox-orphan");
-    await mkdir(orphanTmp);
-    await writeFile(join(orphanTmp, "scratch"), "left behind");
-    const record = (hostPid: number, leaseId: string, privateTmp: string) => writeFile(join(directory, `${hostPid}-${leaseId}.json`),
-      JSON.stringify({ leaseId, hostPid, rootSessionId: "session_root", actorSessionId: "session_root", privateTmp, startedAt: 1 }));
-    await record(exited.pid, "lease_orphan", orphanTmp);
-    // A live Host's lease (this process) and a directory not named like a sandbox temp are never touched.
-    const liveTmp = join(root, "chili-sandbox-live");
-    await mkdir(liveTmp);
-    await record(process.pid, "lease_live", liveTmp);
-    const foreign = join(root, "not-a-sandbox");
-    await mkdir(foreign);
-    await record(exited.pid, "lease_foreign", foreign);
-    const leases = new ProcessLeaseRecords(directory);
+    const identity = async (path: string) => { const info = await stat(path); return { dev: info.dev, ino: info.ino }; };
+    const record = async (hostPid: number, leaseId: string, privateTmp: string, privateTmpIdentity: unknown, fileLease = leaseId) =>
+      writeFile(join(directory, `${hostPid}-${fileLease}.json`), JSON.stringify({ leaseId, hostPid, rootSessionId: "session_root",
+        actorSessionId: "session_root", privateTmp, privateTmpIdentity, startedAt: 1 }));
+    const own = join(temps, "chili-sandbox-AbC123");
+    await mkdir(own);
+    await writeFile(join(own, "scratch"), "left behind");
+    await record(exited.pid, "lease_own", own, await identity(own));
+    // Same name and place, but a different object than the one the Host created.
+    const replaced = join(temps, "chili-sandbox-Rep001");
+    await mkdir(replaced);
+    await record(exited.pid, "lease_replaced", replaced, { dev: 1, ino: 2 });
+    // A symlink planted under the expected name is never followed.
+    const victim = join(root, "victim");
+    await mkdir(victim);
+    await writeFile(join(victim, "keep"), "x");
+    const planted = join(temps, "chili-sandbox-Sym001");
+    await symlink(victim, planted);
+    await record(exited.pid, "lease_symlink", planted, await identity(victim));
+    // Outside the Host's temp root, even with a matching identity.
+    const outside = join(root, "chili-sandbox-Out001");
+    await mkdir(outside);
+    await record(exited.pid, "lease_outside", outside, await identity(outside));
+    // File name and content disagree: ignored entirely.
+    const mismatched = join(temps, "chili-sandbox-Mis001");
+    await mkdir(mismatched);
+    await record(exited.pid, "lease_claimed", mismatched, await identity(mismatched), "lease_other");
+    // A live Host's (this process's) lease is never touched.
+    const live = join(temps, "chili-sandbox-Liv001");
+    await mkdir(live);
+    await record(process.pid, "lease_live", live, await identity(live));
+
+    const leases = new ProcessLeaseRecords(directory, { tempRoots: [temps] });
     const reclaimed = await leases.reclaimOrphans();
-    expect(reclaimed.map((item) => item.leaseId).sort()).toEqual(["lease_foreign", "lease_orphan"]);
-    expect(await stat(orphanTmp).catch(() => undefined)).toBeUndefined();
-    expect((await stat(liveTmp)).isDirectory()).toBe(true);
-    expect((await stat(foreign)).isDirectory()).toBe(true);
+    expect(reclaimed.map((item) => item.leaseId).sort()).toEqual(["lease_outside", "lease_own", "lease_replaced", "lease_symlink"]);
+    expect(await stat(own).catch(() => undefined)).toBeUndefined();
+    for (const kept of [replaced, outside, mismatched, live, join(victim, "keep")]) expect(await stat(kept).catch(() => undefined)).toBeDefined();
     expect(leases.active().map((item) => item.leaseId)).toEqual(["lease_live"]);
   } finally { await rm(root, { recursive: true, force: true }); }
 });

@@ -55,6 +55,20 @@ test("approving an exact Git control file opens it and its lock companion only, 
   } finally { await rm(root, { recursive: true, force: true }); }
 });
 
+test("Chili's own state stays protected inside a write root, even against an approval", async () => {
+  const { root, workspace } = await repository();
+  try {
+    const chiliHome = join(workspace, "chili-home");
+    await mkdir(join(chiliHome, "run", "leases"), { recursive: true });
+    const lease = join(chiliHome, "run", "leases", "1-lease_x.json");
+    const policy = await compileSandboxPolicy({ workspaceRoot: workspace, hostState: [chiliHome],
+      approved: { network: [], write: [{ path: lease, kind: "file" }] } });
+    expect(policy.filesystem.protectedObjects).toContainEqual({ path: chiliHome, kind: "tree", reason: "agent-metadata" });
+    const mcp = await compileMcpSandboxPolicy({}, { network: [], write: [] }, workspace, new AbortController().signal, undefined, { hostState: [chiliHome] });
+    expect(mcp.filesystem.protectedObjects).toContainEqual({ path: chiliHome, kind: "tree", reason: "agent-metadata" });
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
+
 test("approved write targets keep their object identity in the compiled policy", async () => {
   const { root, workspace } = await repository();
   try {

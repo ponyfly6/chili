@@ -1,5 +1,6 @@
 import { existsSync } from "node:fs";
 import { mkdir, realpath } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { createHostToolExposure } from "./tool-surface.js";
 import { isAbsolute, join, relative, resolve } from "node:path";
 import {
@@ -463,7 +464,7 @@ export async function createChiliHost(options: ChiliHostOptions): Promise<ChiliH
     });
     // Restricted plans start fixed rg/Git helpers only through the backend; without one they are refused.
     const helperLauncher = (grant: ExecutionGrant) => sandboxBackend
-      ? createSandboxedHelperLauncher({ backend: sandboxBackend, grant })
+      ? createSandboxedHelperLauncher({ backend: sandboxBackend, grant, hostState: [chiliHome] })
       : unavailableHelperLauncher;
     const reviewModule = createExecutionReviewModule({
       classifier,
@@ -482,12 +483,14 @@ export async function createChiliHost(options: ChiliHostOptions): Promise<ChiliH
       assertRequestCurrent: async (request) => { await resolveAgentAncestry(eventStore, request.sessionId); },
       ...(options.reviewTimeoutMs === undefined ? {} : { timeoutMs: options.reviewTimeoutMs }),
     });
-    const processLeases = new ProcessLeaseRecords(processLeaseDirectory(chiliHome));
+    // Private temp directories live directly under the system temp root; only those may be reclaimed.
+    const processLeases = new ProcessLeaseRecords(processLeaseDirectory(chiliHome), { tempRoots: [await realpath(tmpdir())] });
     // Before any launch: release what leases of a crashed Host left behind (design §5.2).
     await processLeases.reclaimOrphans();
     const bashRunner = createHostBashRunner({
       permits: permissionCoordinator.permits,
       leases: processLeases,
+      hostState: [chiliHome],
       ...(sandboxBackend ? { backend: sandboxBackend } : {}),
       settings: (sessionId) => permissions.settings(sessionId),
       launches: permissionCoordinator,
@@ -775,7 +778,7 @@ export async function createChiliHost(options: ChiliHostOptions): Promise<ChiliH
           // A sub-agent's local server is bound by that sub-agent's delegation, not the root's.
           compilePolicy: async (session, targets, launchCwd, signal) => compileMcpSandboxPolicy(session, targets, launchCwd, signal,
             session.actorSessionId ? await resolveSessionDelegation(eventStore, session.actorSessionId as SessionId) : undefined,
-            { hostOwnedPorts: allHostOwnedPorts() }) } } : {}),
+            { hostOwnedPorts: allHostOwnedPorts(), hostState: [chiliHome] }) } } : {}),
       resolveSession: options.resolveMcpSession ?? (async (actor) => {
         const ancestry = await resolveAgentAncestry(eventStore, actor);
         const session = await eventStore.session(actor);

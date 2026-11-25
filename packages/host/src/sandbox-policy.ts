@@ -37,6 +37,12 @@ export interface CompileSandboxPolicyInput {
    * LAN targets are enforced by the proxy, not by the backend.
    */
   egressProxy?: { port: number; leaseId: string };
+  /**
+   * Chili's own state (`CHILI_HOME`: settings, store, `run/` leases and ports).
+   * Always protected, like `.chili`: no launch or approval may change it, even
+   * when it lies inside a write root.
+   */
+  hostState?: readonly string[];
 }
 
 /**
@@ -91,6 +97,9 @@ export async function compileSandboxPolicy(input: CompileSandboxPolicyInput): Pr
   for (const path of [...(input.resourceDenials?.writePaths ?? []), ...(input.resourceDenials?.readPaths ?? [])]) {
     protectedObjects.push({ path, kind: "tree", reason: "explicit-deny" });
   }
+  for (const path of input.hostState ?? []) {
+    protectedObjects.push({ path: await canonicalAbsoluteResourcePath("/", path), kind: "tree", reason: "agent-metadata" });
+  }
   // Per-command increments outside the shared roots; the backend isolates their inodes.
   // The approval's object identity travels with the root so the backend can refuse a replaced object.
   for (const target of approved.write) {
@@ -126,7 +135,7 @@ export async function compileMcpSandboxPolicy(
   session: { restrictedDelegation?: boolean }, targets: PermissionTargets, workspace: string, signal: AbortSignal,
   /** The starting actor's delegation caps `D`; a child's server is bound by them, not by the root's. */
   delegation?: ExecutionDelegation,
-  options: { hostOwnedPorts?: Iterable<number> } = {},
+  options: { hostOwnedPorts?: Iterable<number>; hostState?: readonly string[] } = {},
 ): Promise<SandboxPolicy> {
   signal.throwIfAborted();
   const parsed = parsePermissionTargets(targets);
@@ -153,6 +162,7 @@ export async function compileMcpSandboxPolicy(
   }
   const write = canonicalWrites;
   return compileSandboxPolicy({ approved: { network: parsed.value.network, write }, workspaceRoot,
+    ...(options.hostState ? { hostState: options.hostState } : {}),
     ...(isNarrowWriteDelegation(delegation) ? { executionPolicy: { writeScope: [...delegation!.writeScope!], executeScope: ["*"] } } : {}) });
 }
 
