@@ -606,16 +606,18 @@ export class ToolExecutor {
     const gate = this.options.gate;
     if (!gate.preauthorize) return { decision: "continue", waited: false };
     let waited = false;
-    const approvalWait = async (): Promise<() => Promise<void>> => {
+    const approvalWait = async (): Promise<(options?: { reacquire?: boolean }) => Promise<void>> => {
       waited = true;
       await this.publish("tool.call_updated", input, { callId: request.callId, status: "waiting_for_approval" });
       const resumeBudget = input.onApprovalWait?.();
       slot.release();
       let resumed = false;
-      return async () => {
+      return async (options = {}) => {
         if (resumed) return;
         resumed = true;
         resumeBudget?.();
+        // A denied call ends without queueing for the slot again.
+        if (options.reacquire === false) return;
         await slot.reacquire();
         await this.update(input, request.callId, "validating");
       };

@@ -14,7 +14,8 @@ const escalated = (command: string) => ({ command, sandbox_permissions: "require
   permission_targets: { network: [{ kind: "loopback", protocol: "tcp", port: 3000, operation: "connect" }] } });
 
 function fixture(options: { profile?: RuntimePermissionProfileId; decisions?: HumanApprovalDecision[]; reviewer?: Array<"allow" | "deny">;
-  extensions?: HostModule[]; actor?: { label: string }; onCard?: (card: HumanApprovalRequest) => void | Promise<void> } = {}) {
+  extensions?: HostModule[]; actor?: { label: string }; onCard?: (card: HumanApprovalRequest) => void | Promise<void>;
+  block?: (command: string) => Promise<void> | undefined; maxConcurrentCalls?: number } = {}) {
   let settings: ReviewSettings = { profile: options.profile ?? "request-approval", reviewInstructions: DEFAULT_REVIEW_INSTRUCTIONS, revision: 1, globalRevision: 1 };
   const cards: HumanApprovalRequest[] = [];
   let reviews = 0;
@@ -37,6 +38,7 @@ function fixture(options: { profile?: RuntimePermissionProfileId; decisions?: Hu
   const gate = createModuleExecutionGate({ modules, settings: () => settings, coordinator });
   const runs: string[] = [];
   const runner: BashRunner = { async run(request) {
+    await options.block?.(request.command);
     const grant = coordinator.permits.consume(request.permit, { shell: { command: request.command, cwd: request.cwd, background: false } });
     runs.push(`${request.command} [${grant.source}] ${grant.approved.network.map((target) => target.kind === "loopback" ? target.port : "").join(",")}`);
     return { exitCode: 0, signal: null, stdout: "", stderr: "", stdoutTruncated: false, stderrTruncated: false, stdoutBytes: 0, stderrBytes: 0,
@@ -50,7 +52,7 @@ function fixture(options: { profile?: RuntimePermissionProfileId; decisions?: Hu
       delegationChain: sessionId === "session_root" ? [sessionId] : ["session_root" as SessionId, sessionId],
       ...(options.actor && sessionId !== "session_root" ? { actorLabel: options.actor.label } : {}), ...(turnId ? {} : {}) }) });
   const guard = new ToolReviewFailureGuard();
-  const scope = new ToolDispatchScope({ reviewFailures: guard });
+  const scope = new ToolDispatchScope({ reviewFailures: guard, ...(options.maxConcurrentCalls ? { maxConcurrentCalls: options.maxConcurrentCalls } : {}) });
   const run = (input: unknown, sessionId = "session_root") => executor.execute({ sessionId: sessionId as SessionId, turnId: "turn_actor" as TurnId,
     cwd: process.cwd(), toolName: "bash", input, dispatchScope: scope });
   return { run, cards, runs, guard, coordinator, get reviews() { return reviews; }, setSettings(next: Partial<ReviewSettings>) { settings = { ...settings, ...next }; } };
@@ -116,4 +118,32 @@ test("Full Access runs escalations without review or cards", async () => {
   expect(await state.run(escalated("curl localhost:3000"))).toMatchObject({ status: "completed" });
   expect(state.reviews + state.cards.length).toBe(0);
   expect(state.runs).toEqual(["curl localhost:3000 [policy] "]);
+});
+
+test("deny_with_feedback stops the root turn at once: a call queued for the busy slot never starts", async () => {
+  let releaseCard!: () => void;
+  const cardDecided = new Promise<void>((resolve) => { releaseCard = resolve; });
+  let releaseBusy!: () => void;
+  const busy = new Promise<void>((resolve) => { releaseBusy = resolve; });
+  let cardShown!: () => void;
+  const shown = new Promise<void>((resolve) => { cardShown = resolve; });
+  const state = fixture({ decisions: [{ action: "deny_with_feedback", feedback: "Stop and use the fixture" }], maxConcurrentCalls: 1,
+    onCard: async () => { cardShown(); await cardDecided; },
+    block: (command) => command === "busy" ? busy : undefined });
+  const asked = state.run(escalated("curl localhost:3000"));
+  await shown;
+  const holder = state.run({ command: "busy" });
+  while (!state.coordinator) await Bun.sleep(1);
+  await Bun.sleep(20);
+  const queued = state.run({ command: "queued sibling" });
+  await Bun.sleep(20);
+  releaseCard();
+  // The denied call returns without waiting for the busy slot.
+  expect(await asked).toMatchObject({ status: "failed", error: { message: expect.stringContaining("Stop and use the fixture") } });
+  expect(state.guard.signal.aborted).toBe(true);
+  releaseBusy();
+  // The busy call had not reached spawn either: its unused permit was revoked.
+  expect(await holder).toMatchObject({ status: "failed", error: { message: expect.stringContaining("revoked") } });
+  expect(await queued).toMatchObject({ status: "failed" });
+  expect(state.runs).toEqual([]);
 });

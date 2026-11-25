@@ -247,6 +247,13 @@ export class PermissionCoordinator {
     };
     signal?.throwIfAborted();
     const resume = await hooks?.approvalWait?.();
+    let resumed = false;
+    // Approval re-queues for the dispatch slot; a denial never waits for one.
+    const finish = async (reacquire: boolean): Promise<void> => {
+      if (resumed) return;
+      resumed = true;
+      await resume?.({ reacquire });
+    };
     let outcome: Awaited<ReturnType<HumanApprovalBroker["request"]>>;
     try {
       const waitSignal = signal ?? new AbortController().signal;
@@ -255,14 +262,31 @@ export class PermissionCoordinator {
         ? await mcp.requestToolApproval(broker, card, { server: assessment.mcp.server, tool: assessment.mcp.tool, identity: assessment.mcp.identity }, waitSignal)
         : await broker.request(card, waitSignal);
     } catch (error) {
+      await finish(false);
       if (error instanceof HumanApprovalClosedError && !signal?.aborted) {
         return { kind: "denied", reason: `${error.message} The action was not run.` };
       }
       throw error;
-    } finally {
-      await resume?.();
     }
+    const resolution = this.resolveHuman(plan, outcome, settings, approvalId, mcp !== undefined);
+    await finish(resolution.kind === "approved" && !signal?.aborted);
     signal?.throwIfAborted();
+    const feedback = resolution.kind === "denied" && "feedback" in resolution ? resolution.feedback : undefined;
+    if (feedback !== undefined) {
+      try {
+        await this.options.onDenyWithFeedback?.({
+          rootSessionId: plan.identity.rootSessionId, rootTurnId: plan.identity.rootTurnId, callId: plan.identity.callId, feedback,
+        });
+      } catch { /* The turn is already interrupted; feedback delivery failure cannot authorize anything. */ }
+    }
+    return resolution.kind === "denied" ? { kind: "denied", reason: resolution.reason } : resolution;
+  }
+
+  /** Synchronous: a deny-with-feedback ends the root turn before anything else is scheduled. */
+  private resolveHuman(
+    plan: ExecutionPlan, outcome: Awaited<ReturnType<HumanApprovalBroker["request"]>>,
+    settings: { revision: number; globalRevision?: number }, approvalId: string, mcp: boolean,
+  ): HumanResolution | { kind: "denied"; reason: string; feedback: string } {
     if (!outcome || typeof outcome !== "object") return { kind: "denied", reason: "The approval client returned an invalid outcome; the action was not run." };
     if (outcome.status === "unavailable") {
       return { kind: "denied", reason: `This action needs the user's approval, but no interactive client can decide (${String(outcome.reason).slice(0, 500)}); it was not run.` };
@@ -282,16 +306,11 @@ export class PermissionCoordinator {
         const feedback = typeof outcome.decision.feedback === "string" ? outcome.decision.feedback.trim() : "";
         if (!feedback) return { kind: "denied", reason: "The user denied this action." };
         const error = new Error(`The user denied ${plan.action.toolName} and asked for a different approach: ${feedback.slice(0, 4_000)}`);
-        // End the root turn now: revoke unused permits, stop unstarted nested calls,
-        // then deliver the feedback as the next input.
+        // End the root turn now, before this call re-queues for anything: revoke
+        // unused permits and stop every nested call that has not started.
         this.permits.revokeRoot(plan.identity.rootSessionId, "the user denied an action with feedback");
         this.interruptRootTurn(plan.identity.rootSessionId, plan.identity.rootTurnId, error);
-        try {
-          await this.options.onDenyWithFeedback?.({
-            rootSessionId: plan.identity.rootSessionId, rootTurnId: plan.identity.rootTurnId, callId: plan.identity.callId, feedback,
-          });
-        } catch { /* The turn is already interrupted; feedback delivery failure cannot authorize anything. */ }
-        return { kind: "denied", reason: `${error.message} This turn was stopped.` };
+        return { kind: "denied", reason: `${error.message} This turn was stopped.`, feedback };
       }
       case "deny":
         return { kind: "denied", reason: "The user denied this action." };
