@@ -153,6 +153,20 @@ export function permissionGrantSummaries(targets: PermissionTargets): SandboxGra
   return grants;
 }
 
+/** Short labels for process lists ("可连接 localhost:3000"); cards use `permissionGrantSummaries`. */
+export function shortGrantLabels(targets: PermissionTargets): string[] {
+  const labels = targets.network.map((target) => {
+    switch (target.kind) {
+      case "loopback": return `${target.operation === "connect" ? "可连接" : "可监听"} localhost:${target.port}${target.protocol === "udp" ? "/UDP" : ""}`;
+      case "unix_socket": return `可连接 ${target.path}`;
+      case "lan": return `经代理${target.operation === "connect" ? "连接" : "监听"} ${target.address}:${target.port}`;
+      case "internet": return "可访问公网（经代理）";
+    }
+  });
+  for (const target of targets.write) labels.push(`可写 ${target.path}${target.kind === "tree" ? "/" : ""}`);
+  return labels;
+}
+
 function parseNetworkTarget(value: unknown, label: string): TargetParseResult<SandboxNetworkTarget> {
   if (!isPlainRecord(value)) return { ok: false, message: `${label} must be an object` };
   switch (value.kind) {

@@ -95,6 +95,7 @@ import { createPermissionProfileControl, type HostPermissionProfileControl } fro
 import { createHostBashRunner, createSandboxedHelperLauncher, unavailableHelperLauncher } from "./bash-runner.js";
 import { createEgressProxyManager, type EgressProxyManagerOptions } from "./egress-proxy/index.js";
 import { HostClassifier, type DecisionsFetch } from "./classifier/host-classifier.js";
+import { ProcessLeaseRecords, processLeaseDirectory } from "./process-leases.js";
 import { resolveClassifierApiKey } from "./classifier/credentials.js";
 import { PermissionCoordinator } from "./permission-coordinator.js";
 import { createPlanIdentityResolver, resolveSessionDelegation } from "./plan-identity.js";
@@ -474,8 +475,12 @@ export async function createChiliHost(options: ChiliHostOptions): Promise<ChiliH
       assertRequestCurrent: async (request) => { await resolveAgentAncestry(eventStore, request.sessionId); },
       ...(options.reviewTimeoutMs === undefined ? {} : { timeoutMs: options.reviewTimeoutMs }),
     });
+    const processLeases = new ProcessLeaseRecords(processLeaseDirectory(chiliHome));
+    // Before any launch: release what leases of a crashed Host left behind (design §5.2).
+    await processLeases.reclaimOrphans();
     const bashRunner = createHostBashRunner({
       permits: permissionCoordinator.permits,
+      leases: processLeases,
       ...(sandboxBackend ? { backend: sandboxBackend } : {}),
       settings: (sessionId) => permissions.settings(sessionId),
       launches: permissionCoordinator,

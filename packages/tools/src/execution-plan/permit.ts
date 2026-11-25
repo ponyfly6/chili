@@ -12,6 +12,8 @@ export interface ExecutionGrant {
   readonly plan: ExecutionPlan;
   readonly profile: RuntimePermissionProfileId;
   readonly source: ToolReviewSource;
+  /** A person's approval scope when `source` is `user` (process lists show it). */
+  readonly humanScope?: "once" | "session" | "memory";
   /** Approved increments ("本次已批准"); empty for in-sandbox actions. */
   readonly approved: PermissionTargets;
   readonly settingsRevision?: number;

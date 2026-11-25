@@ -364,6 +364,19 @@ describe("grant lifecycle", () => {
     await grant.close(); // idempotent
   });
 
+  test("freeze() refuses new connections while existing tunnels keep working until close()", async () => {
+    const grant = await fixture.manager.openGrant({ leaseId: "lease-freeze" });
+    const tunnel = await openConnectTunnel(grant.port, "alpha.public.test:80");
+    expect(tunnel.response.status).toBe(200);
+    grant.freeze();
+    const refused = await connectTcp(grant.port);
+    await waitForClose(refused);
+    expect((await tunnelRequest(tunnel.socket, "alpha.public.test", "/after-freeze", true)).body).toStartWith("origin=A GET /after-freeze");
+    await grant.close();
+    await waitForClose(tunnel.socket);
+    expect(await probeConnect(grant.port)).toBe("ECONNREFUSED");
+  });
+
   test("two grants have independent ports; closing one leaves the other working", async () => {
     const first = await fixture.manager.openGrant({ leaseId: "lease-one" });
     const second = await fixture.manager.openGrant({ leaseId: "lease-two" });

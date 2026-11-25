@@ -7,7 +7,9 @@ import {
   createMacOsSeatbeltBackend, ExecutionPermitIssuer, observeProcessGuardianLifecycle,
   type BashRunRequest, type BashRunResult, type BashRunner, type PermissionTargets, type SandboxBackend,
 } from "@chili/tools";
+import type { ProcessLeaseSummary } from "@chili/protocol";
 import { createHostBashRunner, createSandboxedHelperLauncher } from "./bash-runner.js";
+import { ProcessLeaseRecords } from "./process-leases.js";
 import { fakeSandboxBackend, issueTestPermit, type TestPermitOptions } from "./permission-testing.js";
 
 const macOsTest = process.platform === "darwin" ? test : test.skip;
@@ -337,4 +339,80 @@ test("internet and LAN increments open one egress lease per launch, route the en
   expect(opened).toHaveLength(2);
   expect(launches[2]!.env).not.toHaveProperty("HTTPS_PROXY");
   expect(launches[2]!.env).toMatchObject({ MODE: "ci" });
+});
+
+test("a background launch reports its lease before spawn and reclaims in order: freeze, tree, forwarding, ACL, record", async () => {
+  const order: string[] = [];
+  const egress = { async openGrant() {
+    return { port: 45_100, env: { HTTPS_PROXY: "http://127.0.0.1:45100" }, grants: [{ kind: "internet" as const, label: "via proxy" }],
+      freeze() { order.push("freeze new connections"); }, async close() { order.push("close forwarding"); } };
+  } };
+  const backend = fakeSandboxBackend();
+  const prepare = backend.prepareLaunch.bind(backend);
+  let privateTmp: string | undefined;
+  backend.prepareLaunch = async (launch) => {
+    privateTmp = launch.policy.filesystem.privateTmp;
+    const prepared = await prepare(launch);
+    return { ...prepared, cleanup: async () => { order.push("release ACL"); await prepared.cleanup(); } };
+  };
+  const started = Promise.withResolvers<void>();
+  const launcher: BashRunner = { async run(input) {
+    started.resolve();
+    await new Promise<void>((resolve) => input.signal.addEventListener("abort", () => resolve(), { once: true }));
+    order.push("tree ended");
+    return { ...ok(input), aborted: true };
+  } };
+  const leaseDir = await mkdtemp(join(tmpdir(), "chili-leases-"));
+  const leases = new ProcessLeaseRecords(leaseDir);
+  const permits = new ExecutionPermitIssuer();
+  const runner = createHostBashRunner({ permits, backend, launcher, egress, leases });
+  const reported: ProcessLeaseSummary[] = [];
+  const controller = new AbortController();
+  try {
+    const approved: PermissionTargets = { network: [{ kind: "internet", purpose: "registry" },
+      { kind: "loopback", protocol: "tcp", port: 3000, operation: "connect" }], write: [] };
+    const run = runner.run({ ...request(repo, "npm run dev"), background: true, signal: controller.signal,
+      onLease: (lease) => { reported.push(lease); order.push("lease reported"); },
+      permit: issueTestPermit(permits, { command: "npm run dev", cwd: repo, background: true, approved, source: "user", humanScope: "once" }) });
+    await started.promise;
+    expect(reported).toEqual([expect.objectContaining({ profile: "request-approval", source: "user", scope: "once", backend: "macos-seatbelt",
+      grants: ["可访问公网（经代理）", "可连接 localhost:3000"], label: "本次 · 可访问公网（经代理） · 可连接 localhost:3000" })]);
+    expect(leases.active().map((record) => record.leaseId)).toEqual([reported[0]!.leaseId]);
+    controller.abort(new Error("Process stopped"));
+    await run;
+    expect(order).toEqual(["lease reported", "freeze new connections", "tree ended", "close forwarding", "release ACL"]);
+    expect(leases.active()).toEqual([]);
+    expect(privateTmp).toContain("chili-sandbox-");
+    expect(await stat(privateTmp!).catch(() => undefined)).toBeUndefined();
+  } finally { await rm(leaseDir, { recursive: true, force: true }); }
+});
+
+test("after a crash, a restarted Host releases orphaned lease records and temp directories without signaling old PIDs", async () => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "chili-orphans-")));
+  try {
+    const directory = join(root, "leases");
+    await mkdir(directory);
+    const exited = Bun.spawn(["true"]);
+    await exited.exited;
+    const orphanTmp = join(root, "chili-sandbox-orphan");
+    await mkdir(orphanTmp);
+    await writeFile(join(orphanTmp, "scratch"), "left behind");
+    const record = (hostPid: number, leaseId: string, privateTmp: string) => writeFile(join(directory, `${hostPid}-${leaseId}.json`),
+      JSON.stringify({ leaseId, hostPid, rootSessionId: "session_root", actorSessionId: "session_root", privateTmp, startedAt: 1 }));
+    await record(exited.pid, "lease_orphan", orphanTmp);
+    // A live Host's lease (this process) and a directory not named like a sandbox temp are never touched.
+    const liveTmp = join(root, "chili-sandbox-live");
+    await mkdir(liveTmp);
+    await record(process.pid, "lease_live", liveTmp);
+    const foreign = join(root, "not-a-sandbox");
+    await mkdir(foreign);
+    await record(exited.pid, "lease_foreign", foreign);
+    const leases = new ProcessLeaseRecords(directory);
+    const reclaimed = await leases.reclaimOrphans();
+    expect(reclaimed.map((item) => item.leaseId).sort()).toEqual(["lease_foreign", "lease_orphan"]);
+    expect(await stat(orphanTmp).catch(() => undefined)).toBeUndefined();
+    expect((await stat(liveTmp)).isDirectory()).toBe(true);
+    expect((await stat(foreign)).isDirectory()).toBe(true);
+    expect(leases.active().map((item) => item.leaseId)).toEqual(["lease_live"]);
+  } finally { await rm(root, { recursive: true, force: true }); }
 });

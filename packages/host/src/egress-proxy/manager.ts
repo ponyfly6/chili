@@ -80,6 +80,8 @@ export interface EgressProxyGrant extends EgressProxyEnvironment {
   readonly closed: boolean;
   activeConnections(): number;
   recentConnections(): readonly EgressConnectionRecord[];
+  /** Refuses new connections; existing ones stay until `close` (lease reclaim step 1, design §5.2). */
+  freeze(): void;
   /** Stops listening and disconnects every connection of this grant. Idempotent. */
   close(): Promise<void>;
 }
@@ -140,6 +142,7 @@ export function createEgressProxyManager(options: EgressProxyManagerOptions = {}
     readonly #context: ConnectionContext;
     #nextConnectionId = 1;
     #closing: Promise<void> | undefined;
+    #frozen = false;
 
     constructor(
       readonly leaseId: string,
@@ -180,6 +183,10 @@ export function createEgressProxyManager(options: EgressProxyManagerOptions = {}
       return this.#recent.slice();
     }
 
+    freeze(): void {
+      this.#frozen = true;
+    }
+
     close(): Promise<void> {
       this.#closing ??= this.#shutdown();
       return this.#closing;
@@ -195,7 +202,7 @@ export function createEgressProxyManager(options: EgressProxyManagerOptions = {}
 
     #accept(socket: Socket): void {
       const id = this.#nextConnectionId++;
-      if (this.closed) {
+      if (this.closed || this.#frozen) {
         socket.destroy();
         return;
       }

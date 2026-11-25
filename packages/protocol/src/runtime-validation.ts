@@ -4,6 +4,7 @@ import {
   parseUserInputAnswers,
   parseUserInputQuestions,
   TOOL_REVIEW_DENIAL_SOURCES,
+  PROCESS_LEASE_LIMITS,
   type ChiliEvent,
   type RuntimeEvent,
   type PendingUserInputRequest,
@@ -927,6 +928,21 @@ export function parseChiliEventArray(value: unknown, path = "response"): ChiliEv
   return parseRuntimeArray(value, parseChiliEvent, path);
 }
 
+function validateProcessLeaseSummary(value: unknown, path: string): void {
+  const lease = parseRuntimeRecord(value, path);
+  rejectRuntimeUnknownFields(lease, ["leaseId", "rootSessionId", "actorSessionId", "profile", "source", "scope", "backend", "grants", "label"], path);
+  parseRuntimeIdentifier(lease.leaseId, `${path}.leaseId`);
+  parseRuntimeIdentifier(lease.rootSessionId, `${path}.rootSessionId`);
+  parseRuntimeIdentifier(lease.actorSessionId, `${path}.actorSessionId`);
+  parseRuntimeEnum(lease.profile, ["request-approval", "auto-review", "full-access"] as const, `${path}.profile`);
+  parseRuntimeEnum(lease.source, ["user", "model", "classifier", "policy", "extension"] as const, `${path}.source`);
+  if (lease.scope !== undefined) parseRuntimeEnum(lease.scope, ["once", "session"] as const, `${path}.scope`);
+  parseRuntimeString(lease.backend, `${path}.backend`, { maxChars: PROCESS_LEASE_LIMITS.backendChars });
+  const grants = parseRuntimeArray(lease.grants, (item, itemPath) => parseRuntimeString(item, itemPath, { maxChars: PROCESS_LEASE_LIMITS.grantChars }), `${path}.grants`);
+  if (grants.length > PROCESS_LEASE_LIMITS.grants) throw new RuntimeValidationError(`${path}.grants`, `must have at most ${PROCESS_LEASE_LIMITS.grants} items`);
+  parseRuntimeString(lease.label, `${path}.label`, { maxChars: PROCESS_LEASE_LIMITS.labelChars });
+}
+
 function validateProcess(payload: Record<string, unknown>, path: string): void {
   parseRuntimeIdentifier(payload.sessionId, `${path}.sessionId`);
   parseRuntimeIdentifier(payload.processId, `${path}.processId`);
@@ -934,6 +950,7 @@ function validateProcess(payload: Record<string, unknown>, path: string): void {
   parseRuntimeString(payload.cwd, `${path}.cwd`);
   parseRuntimeNonNegativeInteger(payload.startedAt, `${path}.startedAt`);
   const status = parseRuntimeEnum(payload.status, ["running", "exited", "failed", "stopped"] as const, `${path}.status`);
+  if (payload.leaseSummary !== undefined) validateProcessLeaseSummary(payload.leaseSummary, `${path}.leaseSummary`);
   if (status !== "running") {
     parseRuntimeNonNegativeInteger(payload.finishedAt, `${path}.finishedAt`);
     if (payload.exitCode !== undefined) parseRuntimeFiniteNumber(payload.exitCode, `${path}.exitCode`);

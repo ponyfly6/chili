@@ -174,6 +174,7 @@ export function createModuleExecutionGate(options: {
         profile: settings.profile,
         source: permit.source ?? "policy",
         approved: assessment.kind === "escalation" ? assessment.requested : EMPTY_PERMISSION_TARGETS,
+        ...(permit.source === "user" && prepared?.human ? { humanScope: prepared.human } : {}),
         settingsRevision: settings.revision,
         ...(settings.globalRevision === undefined ? {} : { globalRevision: settings.globalRevision }),
       }) : undefined;
