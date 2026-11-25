@@ -26,6 +26,7 @@ export * from "./file-read-state.js";
 export * from "./macos-seatbelt.js";
 export * from "./sandbox/contract.js";
 export * from "./approval-broker.js";
+export * from "./deferred-approval.js";
 export * from "./managed-process.js";
 export * from "./process.js";
 export * from "./registry.js";
