@@ -16,6 +16,7 @@ import { SandboxLaunchRefusedError, type SandboxPolicy } from "../contract.js";
 import { createMemoryProbeCache } from "../probe-cache.js";
 import { createMacOsSeatbeltBackend } from "./backend.js";
 import { allExited } from "./probe.js";
+import { SEATBELT_BASE_POLICY } from "./base-policy.js";
 
 const suite = process.platform === "darwin" && existsSync("/usr/bin/sandbox-exec") ? describe : describe.skip;
 const backend = createMacOsSeatbeltBackend();
@@ -286,6 +287,43 @@ suite("N2 (macOS): only the granted endpoint opens", () => {
     expect(out).toContain("LISTENING");
     expect(out).toContain(`ACCEPTED ${lan}`);
   }, 20_000);
+
+  // network-inbound is checked once, at listen(), before any peer exists: a
+  // remote filter either never applies (OR form) or never matches (listen
+  // fails). Manually confirmed with real non-loopback peers too (OrbStack
+  // container -> host LAN IP is accepted under the OR form; 2026-11-26).
+  test("measurement: network-inbound cannot filter by peer address, and adds no outbound", async () => {
+    const lan = Object.values(networkInterfaces()).flat().find((address) => address && address.family === "IPv4" && !address.internal)?.address;
+    const l = listeners();
+    const outbound = await l.tcp("outbound");
+    const free = () => new Promise<number>((resolve) => { const s = createServer(); s.listen(0, "127.0.0.1", () => { const p = (s.address() as { port: number }).port; s.close(() => resolve(p)); }); });
+    const variants: Array<[string, (port: number) => string, boolean]> = [
+      ["local OR remote", (p) => `(allow network-inbound (local ip "localhost:${p}") (remote ip "localhost:*"))`, true],
+      ["require-all local remote", (p) => `(allow network-inbound (require-all (local ip "localhost:${p}") (remote ip "localhost:*")))`, false],
+      ["remote only", () => `(allow network-inbound (remote ip "localhost:*"))`, false],
+      ["deny unless remote", (p) => `(allow network-inbound (local ip "localhost:${p}"))(deny network-inbound (require-not (remote ip "localhost:*")))`, false],
+    ];
+    for (const [name, inbound, listens] of variants) {
+      const port = await free();
+      const server = `const n=require("node:net");n.connect(${outbound},"127.0.0.1").on("error",()=>{});n.createServer((s)=>{console.log("ACCEPTED "+s.remoteAddress);s.destroy();}).on("error",(e)=>console.log("LISTEN_"+e.code)).listen(${port},"0.0.0.0",()=>console.log("LISTENING"));setTimeout(()=>process.exit(0),1500);`;
+      const profile = `${SEATBELT_BASE_POLICY}\n(allow network-bind (local ip "localhost:${port}"))\n${inbound(port)}`;
+      const child = spawn("/usr/bin/sandbox-exec", ["-p", profile, "--", process.execPath, "-e", server], { stdio: ["ignore", "pipe", "pipe"] });
+      let out = "";
+      child.stdout.on("data", (chunk: Buffer) => { out += chunk.toString(); });
+      const exited = new Promise((resolve) => child.once("close", resolve));
+      await new Promise((resolve) => setTimeout(resolve, 700));
+      if (lan) spawnSync("/usr/bin/nc", ["-z", "-G", "1", lan, String(port)]);
+      await exited;
+      if (listens) {
+        expect({ name, out }).toMatchObject({ name, out: expect.stringContaining("LISTENING") });
+        if (lan) expect(out).toContain(`ACCEPTED ${lan}`);
+      } else {
+        expect({ name, out }).toMatchObject({ name, out: expect.stringContaining("LISTEN_EPERM") });
+      }
+    }
+    await settle();
+    expect(l.received).toEqual([]);
+  }, 30_000);
 });
 
 suite("P1 (macOS): grants follow the whole tree, and the tree is reclaimed", () => {
