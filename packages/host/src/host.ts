@@ -1,3 +1,4 @@
+import { existsSync } from "node:fs";
 import { mkdir, realpath } from "node:fs/promises";
 import { createHostToolExposure } from "./tool-surface.js";
 import { isAbsolute, join, relative, resolve } from "node:path";
@@ -18,7 +19,7 @@ import {
   type RuntimePromptFragmentsProvider,
   type RuntimePromptTurnContext,
 } from "@chili/core";
-import type { ChiliEvent, ExecutionIdentity, ModelSelection, RuntimeEvent, RuntimePermissionConfig, RuntimePermissionProfileId, RuntimePermissionUpdateOptions, ServiceTier, SessionId } from "@chili/protocol";
+import type { ChiliEvent, ExecutionIdentity, ModelSelection, RuntimeEvent, RuntimePermissionProfileId, ServiceTier, SessionId } from "@chili/protocol";
 import { compactRuntimeEvent, processNoticeSource } from "@chili/protocol";
 import { HostOwnerClaim, ObservableEventStore, SqliteEventStore } from "@chili/store";
 import {
@@ -83,12 +84,9 @@ import { createFilesystemPromptCommandControl, type PromptCommandControl } from 
 import {
   assertSupportedPermissionProfile,
   createExecutionReviewModule,
-  DEFAULT_REVIEW_INSTRUCTIONS,
-  runtimePermissionConfig,
-  type ReviewSettings,
 } from "./approval.js";
 import { buildToolReviewContext } from "./review-context.js";
-import { readUserReviewSettings, writeUserReviewSettings, type UserReviewSettings } from "./user-review-state.js";
+import { createPermissionProfileControl, type HostPermissionProfileControl } from "./session-permissions.js";
 import { createHostBashRunner } from "./bash-runner.js";
 import { loadHostConfig, type HostAgentConfig } from "./config.js";
 import { resolveAgentAncestry } from "./agent-expansion.js";
@@ -180,10 +178,7 @@ export interface ChiliHost {
   close(): Promise<void>;
 }
 
-export interface HostPermissionProfileControl {
-  get(): RuntimePermissionConfig;
-  set(profile: RuntimePermissionProfileId, options?: RuntimePermissionUpdateOptions): Promise<RuntimePermissionConfig>;
-}
+export type { HostPermissionProfileControl } from "./session-permissions.js";
 
 export async function createChiliHost(options: ChiliHostOptions): Promise<ChiliHost> {
   assertSupportedPermissionProfile(options.permissionProfile ?? "auto-review");
@@ -212,6 +207,8 @@ export async function createChiliHost(options: ChiliHostOptions): Promise<ChiliH
   const baseCommands = createFilesystemPromptCommandControl({ cwd, chiliHome });
   let commands: PromptCommandControl = baseCommands;
   let sqliteStore: SqliteEventStore;
+  // Sessions recorded before this Host existed mean the user lived with per-call review.
+  const priorInstall = existsSync(join(stateDir, "chili.sqlite"));
   const owner = new HostOwnerClaim(join(stateDir, "chili.sqlite"));
   let unsubscribeGuardians: (() => void) | undefined;
   try {
@@ -327,13 +324,12 @@ export async function createChiliHost(options: ChiliHostOptions): Promise<ChiliH
       return discoverSkills({ cwd: canonicalCwd, chiliHome, projectRoot: current.projectRoot });
     };
     await skillRegistryForCwd(cwd);
-    const savedReviewSettings = await readUserReviewSettings({ chiliHome });
     let mcpRuntime: HostMcpRuntime | undefined;
-    const permissions = createPermissionProfileControl({
-      profile: options.permissionProfile ?? savedReviewSettings?.profile ?? "auto-review",
-      reviewInstructions: savedReviewSettings?.reviewInstructions ?? DEFAULT_REVIEW_INSTRUCTIONS,
-      ...(savedReviewSettings?.reviewerModel ? { reviewerModel: savedReviewSettings.reviewerModel } : {}),
-    }, chiliHome, async () => { await mcpRuntime?.invalidateSessionConnections(); });
+    const permissions = await createPermissionProfileControl(chiliHome, sqliteStore, eventStore, options.permissionProfile, {
+      priorInstall,
+      // Pools are partitioned by session authority; a mode change must not reuse old stdio servers.
+      onChanged: async () => { await mcpRuntime?.invalidateSessionConnections(); },
+    });
     const modelHooks: ModelLifecycleHooks = {
       ...(options.modules?.some((module) => module.model?.started) ? {
         started: (context) => hooks!.modelLifecycle.started?.(context),
@@ -359,7 +355,8 @@ export async function createChiliHost(options: ChiliHostOptions): Promise<ChiliH
     const reviewerModel = options.reviewerModelRouter
       ? withModelLifecycle(options.reviewerModelRouter, modelHooks, modelScope) : model;
     const reviewModule = createExecutionReviewModule({
-      settings: () => permissions.settings(),
+      settings: permissions.settings,
+      promptSettings: permissions.promptSettings,
       model: reviewerModel,
       contextForRequest: (request) => buildToolReviewContext(eventStore, request),
       modelSelectionForRequest: async (request) => {
@@ -373,7 +370,10 @@ export async function createChiliHost(options: ChiliHostOptions): Promise<ChiliH
       ...(options.reviewTimeoutMs === undefined ? {} : { timeoutMs: options.reviewTimeoutMs }),
     });
     const bashRunner = createHostBashRunner({
-      permissionProfile: () => permissions.get().profile,
+      permissionProfile: async (request) => {
+        if (!request.sessionId) throw new Error("Shell launch has no issuing session");
+        return permissions.settings(request.sessionId);
+      },
       ...(options.bashRunner ? { sandboxedRunner: options.bashRunner, unsandboxedRunner: options.bashRunner } : {}),
     });
     processes = new ManagedProcessManager({
@@ -441,7 +441,7 @@ export async function createChiliHost(options: ChiliHostOptions): Promise<ChiliH
       ],
       ...(options.onHookError ? { onError: options.onHookError } : {}),
     });
-    const executionGate = createModuleExecutionGate({ modules: hooks, settings: () => permissions.settings(),
+    const executionGate = createModuleExecutionGate({ modules: hooks, settings: permissions.settings,
       assertRequestCurrent: async (request) => { await resolveAgentAncestry(eventStore, request.sessionId); } });
     const promptFragments: RuntimePromptFragmentsProvider = ({ signal, ...context }) =>
       hooks!.collectPrompt({ ...context, agentKind: "root" }, signal);
@@ -548,6 +548,7 @@ export async function createChiliHost(options: ChiliHostOptions): Promise<ChiliH
       preserveRecentMessages: 12,
     };
     const runtime = new SingleAgentRuntime({
+      permissionDefaults: permissions.newSnapshot,
       store: eventStore,
       model,
       toolRegistry: registry,
@@ -571,6 +572,7 @@ export async function createChiliHost(options: ChiliHostOptions): Promise<ChiliH
       maxConcurrentToolCalls: DEV_MAX_CONCURRENT_TOOL_CALLS,
     });
     const service = new RuntimeService({
+      ensureSessionPermissions: permissions.getSession,
       providers,
       runtime,
       executionContext: (operation) => withProcessOwner(owner.token, operation),
@@ -643,9 +645,10 @@ export async function createChiliHost(options: ChiliHostOptions): Promise<ChiliH
       resolveSession: options.resolveMcpSession ?? (async (actor) => {
         const ancestry = await resolveAgentAncestry(eventStore, actor);
         const session = await eventStore.session(actor);
-        const settings = permissions.settings();
+        const settings = await permissions.settings(actor);
         return { rootSessionId: ancestry.rootSessionId, actorSessionId: actor, profile: settings.profile,
-          restrictedDelegation: Boolean(session?.agent?.policy), revision: JSON.stringify([settings.revision, session?.agent?.policy]) };
+          restrictedDelegation: Boolean(session?.agent?.policy),
+          revision: JSON.stringify([settings.revision, settings.globalRevision, session?.agent?.policy]) };
       }),
       guardianLifecycle: (event) => {
         if (event.type === "started") owner.registerGuardian(event.pid);
@@ -1121,36 +1124,4 @@ function stringArray(value: unknown): string[] | undefined {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-interface MutableHostPermissionProfileControl extends HostPermissionProfileControl {
-  settings(): ReviewSettings;
-}
-
-function createPermissionProfileControl(initial: UserReviewSettings, chiliHome: string, onChanged: () => Promise<void>): MutableHostPermissionProfileControl {
-  let settings: ReviewSettings = { ...initial, revision: 0 };
-  let pending = Promise.resolve();
-  const control: MutableHostPermissionProfileControl = {
-    get: () => runtimePermissionConfig(settings),
-    settings: () => ({ ...settings, ...(settings.reviewerModel ? { reviewerModel: { ...settings.reviewerModel } } : {}) }),
-    set(profile, update = {}) {
-      const change = pending.then(async () => {
-        assertSupportedPermissionProfile(profile);
-        const next: UserReviewSettings = {
-          profile,
-          reviewInstructions: update.reviewInstructions ?? settings.reviewInstructions,
-          ...(update.reviewerModel === null ? {} : update.reviewerModel
-            ? { reviewerModel: { provider: update.reviewerModel.provider.trim(), model: update.reviewerModel.model.trim() } }
-            : settings.reviewerModel ? { reviewerModel: { ...settings.reviewerModel } } : {}),
-        };
-        await writeUserReviewSettings(next, { chiliHome });
-        settings = { ...next, revision: settings.revision + 1 };
-        await onChanged();
-        return control.get();
-      });
-      pending = change.then(() => undefined, () => undefined);
-      return change;
-    },
-  };
-  return control;
 }

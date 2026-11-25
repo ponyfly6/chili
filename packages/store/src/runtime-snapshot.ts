@@ -290,7 +290,7 @@ export function readRuntimeStateSnapshot(
         if (recent.length > HISTORY_MESSAGES) markTruncated();
         history.push({ sessionId, ids: recent.slice(0, HISTORY_MESSAGES).reverse() });
       } else readTools(sessionId);
-      for (const type of ["session.forked", "session.model_changed", "session.reasoning_changed", "session.service_tier_changed", "session.delegation_changed"]) {
+      for (const type of ["session.forked", "session.permission_mode_changed", "session.model_changed", "session.reasoning_changed", "session.service_tier_changed", "session.delegation_changed"]) {
         const event = latest(sessionId, type); if (event) seedEvent(event, sessionId);
       }
       if (started) seedEvent(started, sessionId);

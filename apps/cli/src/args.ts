@@ -1,3 +1,4 @@
+import { parseRuntimeEnum, RUNTIME_PERMISSION_PROFILE_IDS, type RuntimePermissionProfileId } from "@chili/protocol";
 import { BUILTIN_PROVIDERS } from "@chili/providers";
 import type { CliModelName, CliReasoningLevel } from "./model.js";
 
@@ -47,6 +48,7 @@ export interface CliArgs {
   model?: CliModelName;
   reasoningLevel?: CliReasoningLevel;
   yes: boolean;
+  permissionMode?: RuntimePermissionProfileId;
   json: boolean;
   content: boolean;
   maxTurns: number;
@@ -153,6 +155,10 @@ export function parseArgs(argv: readonly string[]): CliArgs {
       result.reasoningLevel = parseReasoningLevel(requireValue(arg, args), arg);
       continue;
     }
+    if (arg === "--permission-mode") {
+      result.permissionMode = parseRuntimeEnum(requireValue(arg, args), RUNTIME_PERMISSION_PROFILE_IDS, arg);
+      continue;
+    }
     if (arg === "--yes" || arg === "-y") {
       result.yes = true;
       continue;
@@ -187,6 +193,7 @@ export function parseArgs(argv: readonly string[]): CliArgs {
   }
 
   if (prompt.length > 0) result.prompt = prompt.join(" ");
+  if (result.yes && result.permissionMode && result.permissionMode !== "full-access") throw new Error("--yes conflicts with --permission-mode");
   return result;
 }
 
@@ -244,6 +251,7 @@ export function usage(): string {
     "  --model <pattern>   Provider alias, provider/model, or bare model id; default last selected model, then minimax",
     "  --thinking <level>  Thinking level: off | minimal | low | medium | high | xhigh | max | ultra",
     "  --reasoning <level> Alias for --thinking",
+    "  --permission-mode <request-approval|auto-review|full-access>  Set this root session’s mode",
     "  --yes, -y           Full Access: execute tools without automatic review",
     "  --mcp               Connect configured MCP servers for this CLI run",
     "  --no-mcp            Do not connect configured MCP servers",

@@ -101,9 +101,9 @@ Preview 使用本地 ad-hoc 签名，不是已公证的正式发布包。打包�
 
 `/advanced` 按需打开高级任务对话框，一次配置标题、需求、model、模型能力允许的 reasoning/service tier、permission 和 delegation，配置完成后提交一次普通 prompt。没有公开 service tiers 的模型显示 provider default，并省略显式 tier。
 
-创建结果区分 `not_started`、`started` 和 `unknown`。启动前失败会保留可恢复的 session，并在安全时回滚 permission；最终启动请求若可能已经提交但确认丢失，则返回 `unknown`，不擅自 archive session 或改变一个可能正在运行的 task。
+创建结果区分 `not_started`、`started` 和 `unknown`。创建 session 时一并保存权限档位。后续配置失败会保留可恢复的 session；最终启动请求若可能已经提交但确认丢失，则返回 `unknown`，不擅自 archive session 或改变一个可能正在运行的 task。
 
-Permission profile 属于个人默认设置，保存到当前 Chili profile 的 `review-settings.json`，同时立即应用于当前目录 runtime 的所有会话。其他已经运行的目录保留当前设置，重启后读取新的个人默认。Desktop 会串行化 New Task 与 permission 写入。
+输入框的权限选择只作用于当前根会话，恢复会话时沿用已保存的档位。设置页把个人默认写入当前 Chili profile 的 `review-settings.json`，供以后新建的根会话使用。三档都可设为默认，切换至完全访问时需要确认。
 
 ## 停止、继续、恢复、归档与删除
 

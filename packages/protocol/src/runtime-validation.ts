@@ -27,7 +27,12 @@ import {
   type RuntimeMcpToolsResponse,
   type RuntimeModelConfig,
   type RuntimeModelDescriptor,
+  type RuntimeClassifierSettings,
   type RuntimePermissionConfig,
+  type RuntimePermissionDefaults,
+  type RuntimeSessionPermissions,
+  type RuntimeVersionedPermissions,
+  type PermissionWriteCondition,
   type RuntimePermissionUpdateOptions,
   type RuntimePromptAccepted,
   type RuntimePromptResult,
@@ -40,7 +45,7 @@ import type { ExecutionIdentity } from "./execution-identity.js";
 import type { PreparedModelIdentity } from "./prepared-request.js";
 import { assertAgentSegment, normalizeAgentPath, type AgentPath } from "./agent-path.js";
 import type { PersistedToolPolicy, SessionAgentMetadata } from "./session-agent.js";
-import type { MessageId } from "./ids.js";
+import type { MessageId, SessionId } from "./ids.js";
 
 const MAX_VALIDATION_PATH_CHARS = 512;
 const MAX_VALIDATION_EXPECTATION_CHARS = 512;
@@ -338,9 +343,24 @@ export function parseRuntimeDelegationConfig(value: unknown, path = "response"):
   };
 }
 
+export function parseRuntimeClassifierSettings(value: unknown, path = "classifier"): RuntimeClassifierSettings {
+  const record = parseRuntimeRecord(value, path);
+  rejectRuntimeUnknownFields(record, ["enabled", "fastPath", "threshold"], path);
+  if (typeof record.threshold !== "number" || !Number.isFinite(record.threshold) || record.threshold < 0 || record.threshold > 1) {
+    throw new RuntimeValidationError(path + ".threshold", "must be a probability between 0 and 1");
+  }
+  return { enabled: parseRuntimeBoolean(record.enabled, path + ".enabled"),
+    fastPath: parseRuntimeBoolean(record.fastPath, path + ".fastPath"), threshold: record.threshold };
+}
+
 export function parseRuntimePermissionConfig(value: unknown, path = "response"): RuntimePermissionConfig {
   const record = parseRuntimeRecord(value, path);
   return {
+    ...(record.rootSessionId === undefined ? {} : { rootSessionId: parseRuntimeIdentifier(record.rootSessionId, path + ".rootSessionId") as SessionId }),
+    ...(record.revision === undefined ? {} : { revision: parseRuntimeNonNegativeInteger(record.revision, path + ".revision") }),
+    ...(record.globalRevision === undefined ? {} : { globalRevision: parseRuntimeNonNegativeInteger(record.globalRevision, path + ".globalRevision") }),
+    ...(record.classifier === undefined ? {} : { classifier: parseRuntimeClassifierSettings(record.classifier, path + ".classifier") }),
+    ...(record.migrationNoticePending === undefined ? {} : { migrationNoticePending: parseRuntimeBoolean(record.migrationNoticePending, path + ".migrationNoticePending") }),
     profile: parseRuntimeEnum(record.profile, RUNTIME_PERMISSION_PROFILE_IDS, `${path}.profile`),
     reviewInstructions: parseRuntimeReviewInstructions(record.reviewInstructions, `${path}.reviewInstructions`),
     defaultReviewInstructions: parseRuntimeReviewInstructions(record.defaultReviewInstructions, `${path}.defaultReviewInstructions`),
@@ -358,6 +378,34 @@ export function parseRuntimePermissionConfig(value: unknown, path = "response"):
       }
       return parsed;
     }, `${path}.profiles`),
+  };
+}
+
+function parseVersionedPermissions(value: unknown, path: string): RuntimeVersionedPermissions {
+  const config = parseRuntimePermissionConfig(value, path);
+  if (config.revision === undefined || config.globalRevision === undefined || !config.classifier) {
+    throw new RuntimeValidationError(path, "must contain versioned permission settings");
+  }
+  return { ...config, revision: config.revision, globalRevision: config.globalRevision, classifier: config.classifier };
+}
+
+export function parseRuntimePermissionDefaults(value: unknown, path = "response"): RuntimePermissionDefaults {
+  const config = parseVersionedPermissions(value, path);
+  if (config.rootSessionId !== undefined || config.migrationNoticePending === undefined) throw new RuntimeValidationError(path, "must describe personal defaults");
+  return { ...config, migrationNoticePending: config.migrationNoticePending };
+}
+
+export function parseRuntimeSessionPermissions(value: unknown, path: string, sessionId: SessionId): RuntimeSessionPermissions {
+  const config = parseVersionedPermissions(value, path);
+  if (config.rootSessionId !== sessionId) throw new RuntimeValidationError(path + ".rootSessionId", "must match the requested root session");
+  return { ...config, rootSessionId: sessionId };
+}
+
+export function parsePermissionWriteCondition(value: unknown, path = "condition"): PermissionWriteCondition {
+  const record = parseRuntimeRecord(value, path);
+  return {
+    expectedRevision: parseRuntimeNonNegativeInteger(record.expectedRevision, path + ".expectedRevision"),
+    idempotencyKey: parseRuntimeIdentifier(record.idempotencyKey, path + ".idempotencyKey"),
   };
 }
 
@@ -381,8 +429,9 @@ export function parseRuntimeReviewInstructions(value: unknown, path = "reviewIns
 /** Parse only the customizable review settings; profile selection is validated separately. */
 export function parseRuntimePermissionUpdateOptions(value: unknown, path = "options"): RuntimePermissionUpdateOptions {
   const record = parseRuntimeRecord(value, path);
-  rejectRuntimeUnknownFields(record, ["reviewInstructions", "reviewerModel"], path);
+  rejectRuntimeUnknownFields(record, ["reviewInstructions", "reviewerModel", "classifier"], path);
   const options: RuntimePermissionUpdateOptions = {};
+  if (record.classifier !== undefined) options.classifier = parseRuntimeClassifierSettings(record.classifier, path + ".classifier");
   if (record.reviewInstructions !== undefined) {
     options.reviewInstructions = parseRuntimeReviewInstructions(record.reviewInstructions, `${path}.reviewInstructions`);
   }
@@ -686,6 +735,7 @@ const RUNTIME_EVENT_TYPES = [
   "session.forked",
   "session.renamed",
   "session.status_changed",
+  "session.permission_mode_changed",
   "session.model_changed",
   "session.reasoning_changed",
   "session.service_tier_changed",
@@ -741,6 +791,7 @@ const SESSION_SCOPED_EVENT_TYPES = new Set<ChiliEvent["type"]>([
   "session.forked",
   "session.renamed",
   "session.status_changed",
+  "session.permission_mode_changed",
   "session.model_changed",
   "session.reasoning_changed",
   "session.service_tier_changed",
@@ -967,6 +1018,20 @@ function validateRuntimeEventPayload(
       optionalEventIdentifier(payload.turnId, `${path}.turnId`);
       optionalEventString(payload.reason, `${path}.reason`);
       return;
+    case "session.permission_mode_changed": {
+      matchingEventSessionId(payload.sessionId, envelopeSessionId, path + ".sessionId");
+      const mode = parseRuntimeEnum(payload.mode, RUNTIME_PERMISSION_PROFILE_IDS, path + ".mode");
+      const snapshot = parseRuntimeRecord(payload.snapshot, path + ".snapshot");
+      if (snapshot.profile !== mode || payload.sessionOnly !== true) throw new RuntimeValidationError(path, "inconsistent session permission mode");
+      parseRuntimeReviewInstructions(snapshot.reviewInstructions, path + ".snapshot.reviewInstructions");
+      if (snapshot.reviewerModel !== undefined) parseRuntimeReviewerModelSelection(snapshot.reviewerModel, path + ".snapshot.reviewerModel");
+      parseRuntimeClassifierSettings(snapshot.classifier, path + ".snapshot.classifier");
+      const revision = parseRuntimeNonNegativeInteger(payload.expectedRevision, path + ".expectedRevision") + 1;
+      if (payload.revision !== revision) throw new RuntimeValidationError(path + ".revision", "must follow expectedRevision");
+      parseRuntimeEnum(payload.source, ["default", "migrated-default", "session", "fork"] as const, path + ".source");
+      optionalEventIdentifier(payload.idempotencyKey, path + ".idempotencyKey");
+      return;
+    }
     case "session.model_changed":
       matchingEventSessionId(payload.sessionId, envelopeSessionId, `${path}.sessionId`);
       parseRuntimeModelSelection(payload.modelSelection, `${path}.modelSelection`);

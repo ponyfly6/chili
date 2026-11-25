@@ -1,4 +1,4 @@
-import type { SessionId } from "@chili/protocol";
+import type { RuntimePermissionProfileId, SessionId } from "@chili/protocol";
 import type { RuntimeService } from "@chili/core";
 import type { EventStore } from "@chili/store";
 import type { CliArgs } from "./args.js";
@@ -11,14 +11,22 @@ export interface SessionRef {
 
 export async function resolveRunSession(
   harness: CliHarness,
-  args: Pick<CliArgs, "resume" | "provider" | "model">,
+  args: Pick<CliArgs, "resume" | "provider" | "model" | "permissionMode"> & { yes?: boolean },
 ): Promise<SessionRef> {
+  const profile = args.yes ? "full-access" : args.permissionMode;
   const session = await resolveSession({
+    ...(profile ? { permissionProfile: profile } : {}),
     service: harness.service,
     store: harness.store,
     cwd: harness.cwd,
     ...(args.resume ? { resume: args.resume } : {}),
   });
+  if (!session.isNew && profile) {
+    const current = await harness.permissions.getSession(session.sessionId);
+    if (current.profile !== profile) await harness.permissions.setSession(session.sessionId, profile, {
+      expectedRevision: current.revision, idempotencyKey: crypto.randomUUID(),
+    });
+  }
   // Only a command-line selection should supersede the session's saved history.
   const explicitModelSelection = args.provider !== undefined || args.model !== undefined;
   if (explicitModelSelection && harness.defaultModelSelection) {
@@ -36,6 +44,7 @@ export async function resolveSession(input: {
   store: Pick<EventStore, "sessions">;
   cwd: string;
   resume?: string;
+  permissionProfile?: RuntimePermissionProfileId;
 }): Promise<SessionRef> {
   if (input.resume) {
     const sessionId = input.resume as SessionId;
@@ -49,6 +58,6 @@ export async function resolveSession(input: {
     return { sessionId, isNew: false };
   }
 
-  const session = await input.service.createSession({ cwd: input.cwd });
+  const session = await input.service.createSession({ cwd: input.cwd, ...(input.permissionProfile ? { permissionProfile: input.permissionProfile } : {}) });
   return { sessionId: session.sessionId, isNew: true };
 }

@@ -40,7 +40,8 @@ describe("composer controls", () => {
   });
 
   test("permission profiles use the composer's plain-language names", () => {
-    expect(permissionProfileLabel("auto-review")).toBe("自动审查");
+    expect(permissionProfileLabel("request-approval")).toBe("请求批准");
+    expect(permissionProfileLabel("auto-review")).toBe("帮我批准");
     expect(permissionProfileLabel("full-access")).toBe("完全访问");
   });
 

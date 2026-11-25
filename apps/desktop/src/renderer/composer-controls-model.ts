@@ -61,13 +61,13 @@ function keyModelName(key: string): string {
 }
 
 export function permissionProfileLabel(profile: RuntimePermissionProfileId): string {
-  return profile === "full-access" ? "完全访问" : "自动审查";
+  return { "request-approval": "请求批准", "auto-review": "帮我批准", "full-access": "完全访问" }[profile];
 }
 
 export function permissionProfileDescription(profile: RuntimePermissionProfileId): string {
   return profile === "full-access"
     ? "直接执行操作，不再逐项审查。"
-    : "执行前由独立模型按审查说明判断。";
+    : profile === "request-approval" ? "越界动作由你批准。" : "越界动作由独立模型按审查说明判断。";
 }
 
 /** Leaving automated review is the one switch that needs an explicit acknowledgement. */
@@ -75,4 +75,4 @@ export function needsFullAccessConfirmation(current: RuntimePermissionProfileId 
   return next === "full-access" && current !== "full-access";
 }
 
-export const FULL_ACCESS_WARNING = "开启后，Chili 会直接执行所有操作，包括修改和删除文件、运行任意命令、访问网络，不再由独立模型逐项审查。适用于此目录的所有会话。";
+export const FULL_ACCESS_WARNING = "开启后，Chili 会直接执行所有操作，包括修改和删除文件、运行任意命令、访问网络，不再由独立模型逐项审查。";
