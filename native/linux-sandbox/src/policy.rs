@@ -20,6 +20,40 @@ pub enum TargetKind {
 pub struct WriteTarget {
     pub path: String,
     pub kind: TargetKind,
+    /// `grant`: a per-command increment outside the shared roots (contract `origin`).
+    #[serde(default)]
+    pub origin: Option<String>,
+    /// The object the approval is bound to (contract `SandboxObjectIdentity`).
+    #[serde(default)]
+    pub identity: Option<ObjectIdentity>,
+}
+
+impl WriteTarget {
+    pub fn is_grant(&self) -> bool {
+        self.origin.as_deref() == Some("grant")
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+pub struct ParentIdentity {
+    pub path: String,
+    pub dev: u64,
+    pub ino: u64,
+}
+
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(tag = "state", rename_all = "lowercase")]
+pub enum ObjectIdentity {
+    Existing {
+        dev: u64,
+        ino: u64,
+        #[serde(rename = "type")]
+        kind: String,
+    },
+    Pending {
+        parent: ParentIdentity,
+        remaining: Vec<String>,
+    },
 }
 
 /// `absent` and `reason` are advisory: the helper re-checks existence itself.
@@ -219,6 +253,21 @@ mod tests {
         assert_eq!(plan.connect_ports.iter().copied().collect::<Vec<_>>(), vec![3000, 8899]);
         assert_eq!(plan.listen_ports.iter().copied().collect::<Vec<_>>(), vec![4000]);
         assert!(!plan.is_offline());
+    }
+
+    #[test]
+    fn parses_object_identities() {
+        let policy = parse(
+            r#"{"filesystem":{"readAll":true,"writeRoots":[
+                {"path":"/a","kind":"file","origin":"grant","identity":{"state":"existing","dev":66306,"ino":1234,"nlink":1,"type":"file"}},
+                {"path":"/b/c/d","kind":"file","origin":"grant","identity":{"state":"pending","parent":{"path":"/b","dev":1,"ino":2},"remaining":["c","d"]}},
+                {"path":"/w","kind":"tree"}]},"network":{}}"#,
+        )
+        .unwrap();
+        let roots = &policy.filesystem.write_roots;
+        assert_eq!(roots[0].identity, Some(ObjectIdentity::Existing { dev: 66306, ino: 1234, kind: "file".into() }));
+        assert!(matches!(&roots[1].identity, Some(ObjectIdentity::Pending { remaining, .. }) if remaining == &["c", "d"]));
+        assert!(roots[0].is_grant() && !roots[2].is_grant() && roots[2].identity.is_none());
     }
 
     #[test]

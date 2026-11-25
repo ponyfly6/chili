@@ -16,6 +16,11 @@ import type { LinuxFailure, LinuxHelperInfo } from "./diagnostics.js";
 import { runHelper } from "./helper-process.js";
 
 export const HOST_TMP_VIEW = "/run/chili/host-tmp";
+/**
+ * The helper is bound read-only here inside every sandbox (native mounts.rs
+ * `HELPER_VIEW`), because its host path may be masked there (`/tmp`, `/dev/shm`).
+ */
+export const LINUX_HELPER_VIEW = "/run/chili/bin/chili-linux-sandbox";
 
 export interface LinuxProbeDetails {
   procMounted?: boolean;
@@ -206,7 +211,7 @@ export async function runLinuxProbe(options: {
       await writeFile(policyFile, JSON.stringify(runPolicy), { mode: 0o600 });
       const result = await runHelper(options.helperPath, [
         "run", "--policy-file", policyFile, "--cwd", ws, ...options.extraArgs, "--",
-        options.helperPath, "probe-client", ...args,
+        LINUX_HELPER_VIEW, "probe-client", ...args,
       ], { cwd: ws, timeoutMs: options.timeoutMs, ...(options.signal ? { signal: options.signal } : {}) });
       let report: ProbeReport | undefined;
       try { report = JSON.parse(result.stdout.trim().split("\n").at(-1) ?? "") as ProbeReport; } catch { report = undefined; }

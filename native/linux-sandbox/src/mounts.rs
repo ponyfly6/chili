@@ -25,8 +25,13 @@ use crate::error::{Error, Result};
 use crate::placeholders::{self, Claim, PlaceholderKind, Registration};
 use crate::policy::{normalized_absolute, SandboxPolicy, TargetKind};
 use crate::prescan;
+use crate::write_targets::{self, Created};
 
 pub const HOST_TMP_VIEW: &str = "/run/chili/host-tmp";
+/// The helper itself, read-only at a fixed path inside every sandbox. Its host
+/// location may be masked there (`/tmp`, `/dev/shm`, ...), and the probe runs
+/// it as the sandboxed command.
+pub const HELPER_VIEW: &str = "/run/chili/bin/chili-linux-sandbox";
 
 #[derive(Debug, Clone)]
 pub struct MountOptions {
@@ -34,6 +39,8 @@ pub struct MountOptions {
     pub disable_userns: bool,
     pub mask_wsl: bool,
     pub hardlink_prescan: bool,
+    /// Host path of this helper binary, bound at `HELPER_VIEW`.
+    pub helper_exe: Option<PathBuf>,
 }
 
 pub struct MountPlan {
@@ -41,6 +48,10 @@ pub struct MountPlan {
     /// Mount points whose disappearance means a protection was lost.
     pub expected_mounts: Vec<PathBuf>,
     pub placeholders: Vec<Registration>,
+    /// Each write root and the inode the sandbox must see mounted there.
+    pub root_identities: Vec<(PathBuf, u64, u64)>,
+    /// Objects created on the host for pending grants.
+    pub created: Vec<Created>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -131,6 +142,10 @@ fn run_rebuild_args(args: &mut Vec<OsString>, options: &MountOptions) {
     if Path::new("/tmp").is_dir() {
         push(args, &["--ro-bind", "/tmp", HOST_TMP_VIEW]);
     }
+    if let Some(exe) = &options.helper_exe {
+        push(args, &["--dir", "/run/chili/bin"]);
+        push_path(args, "--ro-bind", exe, Path::new(HELPER_VIEW));
+    }
     push(args, &["--remount-ro", "/run"]);
 }
 
@@ -167,29 +182,29 @@ fn cwd_view(cwd: &Path, roots: &[WriteRoot], private_tmp: Option<&Path>) -> Path
 }
 
 pub fn plan(policy: &SandboxPolicy, cwd: &Path, options: &MountOptions) -> Result<MountPlan> {
+    let mut created = Vec::new();
+    match plan_with(policy, cwd, options, &mut created) {
+        Ok(mut plan) => {
+            plan.created = created;
+            Ok(plan)
+        }
+        Err(err) => {
+            // Nothing will run: undo the pending grants created so far.
+            write_targets::remove_untouched(created);
+            Err(err)
+        }
+    }
+}
+
+fn plan_with(policy: &SandboxPolicy, cwd: &Path, options: &MountOptions, created: &mut Vec<Created>) -> Result<MountPlan> {
     let fs = &policy.filesystem;
     if !fs.read_all {
         return Err(Error::unsupported("filesystem.readAll=false is not supported (phase one is whole-disk read)".into()));
     }
 
-    let mut roots: Vec<WriteRoot> = Vec::new();
-    for root in &fs.write_roots {
-        let path = canonical_existing(&root.path, "write root")?;
-        for reserved in ["/", "/tmp", "/run", "/dev", "/proc", "/sys", "/run/chili"] {
-            if path == Path::new(reserved) {
-                return Err(Error::policy(format!("write root {reserved} is not allowed")));
-            }
-        }
-        if path.starts_with("/proc") || path.starts_with("/dev") || path.starts_with("/sys") || path.starts_with("/run/chili") {
-            return Err(Error::policy(format!("write root {} is not allowed", path.display())));
-        }
-        let meta = std::fs::metadata(&path).map_err(|err| Error::io(format!("stat {}", path.display()), err))?;
-        let kind = if meta.is_dir() { TargetKind::Tree } else { root.kind };
-        if root.kind == TargetKind::Tree && !meta.is_dir() {
-            return Err(Error::policy(format!("write root {} is not a directory", path.display())));
-        }
-        roots.push(WriteRoot { path, kind });
-    }
+    let resolved = fs.write_roots.iter().map(|root| write_targets::resolve(root, created)).collect::<Result<Vec<_>>>()?;
+    let root_identities: Vec<(PathBuf, u64, u64)> = resolved.iter().map(|root| (root.path.clone(), root.dev, root.ino)).collect();
+    let mut roots: Vec<WriteRoot> = resolved.into_iter().map(|root| WriteRoot { path: root.path, kind: root.kind }).collect();
     roots.sort_by_key(|root| depth(&root.path));
     let private_tmp = fs.private_tmp.as_deref().map(|raw| canonical_existing(raw, "privateTmp")).transpose()?;
     if let Some(tmp) = &private_tmp {
@@ -354,10 +369,9 @@ pub fn plan(policy: &SandboxPolicy, cwd: &Path, options: &MountOptions) -> Resul
         expected.push(view);
     }
 
-    push(&mut args, &["--setenv", "TMPDIR", "/tmp"]);
     let cwd = normalized_absolute(cwd.to_str().ok_or_else(|| Error::policy("cwd must be UTF-8".into()))?, "cwd")?;
     args.push("--chdir".into());
     args.push(cwd_view(&cwd, &roots, private_tmp.as_deref()).into_os_string());
 
-    Ok(MountPlan { args, expected_mounts: expected, placeholders })
+    Ok(MountPlan { args, expected_mounts: expected, placeholders, root_identities, created: Vec::new() })
 }
