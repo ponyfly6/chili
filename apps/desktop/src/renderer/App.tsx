@@ -14,6 +14,8 @@ import { SidebarResizeHandle } from "./SidebarResizeHandle.js";
 import { SessionActivityBadge, SessionList } from "./SessionList.js";
 import { SidebarActivityMemory } from "./sidebar-activity-memory.js";
 import { UserInputCard } from "./UserInputCard.js";
+import { ApprovalDock } from "./ApprovalDock.js";
+import { decidableApprovals } from "./approval-card-model.js";
 import { createUserInputDraft, type UserInputDraft } from "./user-input-drafts.js";
 import { ComposerAddMenu, ComposerModelChip, ComposerPermissionChip, ComposerSubmitButton } from "./ComposerControls.js";
 import { ComposerStats, useSessionStats } from "./ComposerStats.js";
@@ -379,7 +381,10 @@ export function App({ transport: hostTransport }: { transport: ControlTransport 
   const quotes = quoteDrafts[conversationScope] ?? [];
   const hasDraft = Boolean(composer.trim() || images.length || quotes.length);
   const resultTarget = resultTargets[conversationScope];
+  const approvalCards = useMemo(() => selectedId && snapshot?.sessionId === selectedId && !selectedReadOnly
+    ? decidableApprovals(snapshot.pendingApprovals, selectedId) : [], [selectedId, selectedReadOnly, snapshot]);
   const activity = conversationActivity({ status: presentation?.chat.status, paused: snapshot?.inputQueue?.paused ?? false,
+    pendingApprovals: approvalCards.length,
     pendingQuestions: presentation?.pendingInputs.length ?? 0, readOnly: selectedReadOnly });
   const results = useMemo(() => desktop.workspace && presentation
     ? discoverDesktopResults(presentation.chat.items, desktop.workspace) : [], [desktop.workspace, presentation]);
@@ -1646,6 +1651,11 @@ export function App({ transport: hostTransport }: { transport: ControlTransport 
           </>}
           </div>
           </div>
+
+          {presentation && transport.resolveApproval ? (
+            <ApprovalDock key={conversationScope} approvals={approvalCards} records={presentation.runtime.approvals}
+              disabled={runtimeActionsDisabled} resolve={transport.resolveApproval.bind(transport)} />
+          ) : null}
 
           {presentation && presentation.pendingInputs.length > 0 ? (
             <div className="blocking-dock">

@@ -104,6 +104,10 @@ export function createElectronTransport(api: ChiliDesktopApi, projectId?: string
     stopAgent: (sessionId, agentId) => invoke({ type: "agent.stop", sessionId, agentId }),
     resumeAgent: (sessionId, agentId) => invoke({ type: "agent.resume", sessionId, agentId }),
     resolveUserInput: (inputId, answers) => invoke({ type: "user-input.resolve", inputId, answers }),
+    resolveApproval: (decision) => invoke({ type: "approval.resolve", ...decision }),
+    correctDeniedCall: (rootSessionId, callId, idempotencyKey) => invoke({ type: "tool-call.correct", rootSessionId, callId, idempotencyKey }),
+    stopProcess: (sessionId, processId) => invoke({ type: "process.stop", sessionId, processId }),
+    runtimeFeatures: () => invoke({ type: "runtime.features" }),
     completeResync: (barrierId) => invoke({ type: "events.resync.complete", barrierId }),
     diff: (scope, sessionId, turnId) => invokeAfterWorkspaceSelection({
       type: "diff.get",
