@@ -5,14 +5,14 @@
  * real listeners and real process ids.
  */
 import { spawn, spawnSync } from "node:child_process";
-import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { createServer, type Server } from "node:net";
 import { createSocket } from "node:dgram";
 import { networkInterfaces, tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, test } from "bun:test";
 import { runProcess } from "../../process.js";
-import { SandboxLaunchRefusedError, type SandboxPolicy } from "../contract.js";
+import { SandboxLaunchRefusedError, type SandboxGrantViolation, type SandboxObjectIdentity, type SandboxPolicy } from "../contract.js";
 import { createMemoryProbeCache } from "../probe-cache.js";
 import { createMacOsSeatbeltBackend } from "./backend.js";
 import { allExited } from "./probe.js";
@@ -396,6 +396,117 @@ suite("P1 (macOS): grants follow the whole tree, and the tree is reclaimed", () 
     const killed = await run(policy(), "kill -TERM $$");
     expect(killed.signal).toBe("SIGTERM");
   }, 20_000);
+});
+
+suite("single-file grants stay bound to the approved object", () => {
+  function grantFixture(options: { absent?: boolean } = {}) {
+    const root = tempRoot();
+    const ws = join(root, "ws");
+    const outside = join(root, "outside");
+    mkdirSync(ws);
+    mkdirSync(outside);
+    const approved = join(outside, "approved.txt");
+    const other = join(outside, "other.txt");
+    if (!options.absent) writeFileSync(approved, "APPROVED\n");
+    writeFileSync(other, "OTHER\n");
+    writeFileSync(join(ws, "x"), "WSX\n");
+    linkSync(join(ws, "x"), join(ws, "x2"));
+    writeFileSync(join(ws, "single"), "SINGLE\n");
+    const identity: SandboxObjectIdentity = options.absent
+      ? { state: "pending", parent: { path: outside, dev: lstatSync(outside).dev, ino: lstatSync(outside).ino }, remaining: ["approved.txt"] }
+      : { state: "existing", dev: lstatSync(approved).dev, ino: lstatSync(approved).ino, nlink: 1, type: "file" };
+    const grantPolicy = policy({ filesystem: { writeRoots: [{ path: ws, kind: "tree", origin: "workspace" }, { path: approved, kind: "file", origin: "grant", identity }] } });
+    return { ws, outside, approved, other, identity, grantPolicy };
+  }
+  const tryAll = (lines: string[]) => lines.map((line) => `( ${line} ) 2>/dev/null`).join("; ");
+
+  test("case 1: the sandboxed process can write or delete the approved file but never point its name at another object", async () => {
+    const f = grantFixture();
+    const ino = statSync(f.approved).ino;
+    await run(f.grantPolicy, tryAll([
+      `echo OVERWRITE > "${f.approved}"`, `echo APPEND >> "${f.approved}"`, `/usr/bin/touch "${f.approved}"`, `/bin/chmod 600 "${f.approved}"`,
+    ]), { cwd: f.ws });
+    expect(statSync(f.approved).ino).toBe(ino);
+    expect(readFileSync(f.approved, "utf8")).toBe("OVERWRITE\nAPPEND\n");
+    expect(statSync(f.approved).mode & 0o777).toBe(0o600);
+    const result = await run(f.grantPolicy, tryAll([
+      `ln -sf "${f.other}" "${f.approved}"`, `ln -f "${f.other}" "${f.approved}"`, `/usr/bin/chflags uchg "${f.approved}"`,
+      `mkdir "${f.approved}"`, `ln "${f.ws}/x" "${f.approved}"`, `mv "${f.ws}/x" "${f.approved}"`,
+      `echo PWN >> "${f.approved}"`, `rm -f "${f.approved}"`,
+      `mv -f "${f.ws}/single" "${f.approved}"`, `echo MORE >> "${f.approved}"`, "echo done",
+    ]), { cwd: f.ws });
+    expect(result.stdout).toContain("done");
+    // Whatever happened to the name, it only ever held a regular single-link file the sandbox wrote.
+    expect(lstatSync(f.approved).isFile()).toBe(true);
+    expect(statSync(f.approved).nlink).toBe(1);
+    expect(readFileSync(f.approved, "utf8")).toBe("SINGLE\nMORE\n");
+    expect(readFileSync(f.other, "utf8")).toBe("OTHER\n");
+    expect(statSync(f.other).nlink).toBe(1);
+    expect(statSync(join(f.ws, "x")).nlink).toBe(2);
+  }, 30_000);
+
+  test("case 3: a pending file can only come into being as a regular single-link file", async () => {
+    const f = grantFixture({ absent: true });
+    const attempts = [`ln -s "${f.other}" "${f.approved}"`, `mkdir "${f.approved}"`, `ln "${f.other}" "${f.approved}"`, `ln "${f.ws}/x" "${f.approved}"`,
+      `mv "${f.ws}/x" "${f.approved}"`, `/usr/bin/mkfifo "${f.approved}"`];
+    for (const attempt of attempts) {
+      await run(f.grantPolicy, tryAll([attempt]), { cwd: f.ws });
+      expect({ attempt, created: existsSync(f.approved) || (() => { try { lstatSync(f.approved); return true; } catch { return false; } })() })
+        .toEqual({ attempt, created: false });
+    }
+    const result = await run(f.grantPolicy, tryAll([
+      `echo NEW > "${f.approved}"`, `rm -f "${f.approved}"`, `echo MORE >> "${f.approved}"`, `echo PWN >> "${f.approved}"`, "echo done",
+    ]), { cwd: f.ws });
+    expect(result.stdout).toContain("done");
+    expect(lstatSync(f.approved).isFile()).toBe(true);
+    expect(statSync(f.approved).nlink).toBe(1);
+    expect(readFileSync(f.approved, "utf8")).toBe("MORE\nPWN\n");
+    expect(readFileSync(f.other, "utf8")).toBe("OTHER\n");
+    expect(statSync(join(f.ws, "x")).nlink).toBe(2);
+  }, 30_000);
+
+  test("case 2a: an object swapped outside the sandbox after approval is refused before launch", async () => {
+    const swaps: Array<[string, (f: ReturnType<typeof grantFixture>) => void, boolean?]> = [
+      ["hard link to another file", (f) => { unlinkSync(f.approved); linkSync(f.other, f.approved); }],
+      ["rename of another file", (f) => { renameSync(f.other, f.approved); }],
+      ["symlink", (f) => { unlinkSync(f.approved); symlinkSync(f.other, f.approved); }],
+      ["new alias", (f) => { linkSync(f.approved, join(f.outside, "alias")); }],
+      ["pending file created by someone else", (f) => { writeFileSync(f.approved, "planted\n"); }, true],
+    ];
+    for (const [name, swap, absent] of swaps) {
+      const f = grantFixture(absent ? { absent: true } : {});
+      swap(f);
+      const error = await backend.prepareLaunch({ argv: ["/usr/bin/true"], cwd: f.ws, env: {}, policy: f.grantPolicy }).catch((e: unknown) => e);
+      expect({ name, refused: error instanceof SandboxLaunchRefusedError && error.kind }).toEqual({ name, refused: "not_authorizable" });
+    }
+  }, 30_000);
+
+  test("case 2b: a swap outside the sandbox during the run is detected and ends the whole tree", async () => {
+    const f = grantFixture();
+    const prepared = await backend.prepareLaunch({
+      argv: ["/bin/bash", "-c", `for i in $(seq 1 60); do echo W$i >> "${f.approved}" 2>/dev/null; sleep 0.1; done; echo finished`],
+      cwd: f.ws, env: { PATH: "/usr/bin:/bin" }, policy: f.grantPolicy,
+    });
+    expect(prepared.watchGrantedObjects).toBeFunction();
+    const replacement = new AbortController();
+    const violations: SandboxGrantViolation[] = [];
+    const stop = prepared.watchGrantedObjects!((violation) => { violations.push(violation); replacement.abort(); });
+    const started = Date.now();
+    const running = runProcess(prepared.executable, prepared.args, { cwd: prepared.cwd, env: prepared.env, timeoutMs: 20_000, maxOutputBytes: 65_536, signal: replacement.signal })
+      .then((result) => result, (error: unknown) => error);
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    unlinkSync(f.approved);
+    linkSync(f.other, f.approved);
+    const outcome = await running;
+    stop();
+    await prepared.cleanup();
+    expect(violations).toHaveLength(1);
+    expect(violations[0]!.reason).toContain("replaced");
+    expect(Date.now() - started).toBeLessThan(3_000);
+    expect(JSON.stringify(outcome)).not.toContain("finished");
+    // Residual race: a write may land between the swap and termination; it is bounded, not zero.
+    expect(readFileSync(f.other, "utf8").split("\n").filter((line) => line.startsWith("W")).length).toBeLessThan(5);
+  }, 30_000);
 });
 
 suite("launch hygiene", () => {
