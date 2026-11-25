@@ -91,6 +91,16 @@ test("direct writes outside the workspace or into protected metadata become exac
   });
 });
 
+test("a delegated Agent's direct write beyond extraWrite is not authorizable, like a Bash increment", () => {
+  const write = (patterns: string[], delegation: ExecutionDelegation): ToolReviewRequest => ({ ...shell("unused", { delegation }), toolName: "write", risk: "write",
+    builtin: { staticallyReadOnly: false, resourcePolicy: "filesystem" }, resources: { permission: "write", patterns, metadata: {} } });
+  expect(assessExecution(write(["/elsewhere/a.txt"], { extraWrite: [] }), context("auto-review"))).toMatchObject({ kind: "refused", refusal: "not_authorizable" });
+  expect(assessExecution(write(["/data/out/a.txt"], { extraWrite: ["/data/out"] }), context("auto-review"))).toMatchObject({ kind: "escalation" });
+  expect(assessExecution(write(["/data/other.txt"], { extraWrite: ["/data/out"] }), context())).toMatchObject({ kind: "refused", refusal: "not_authorizable" });
+  // Inside the workspace the write scope still decides.
+  expect(assessExecution(write([".agents/skill.md"], { writeScope: ["src"] }), context())).toMatchObject({ kind: "refused" });
+});
+
 test("MCP calls follow their adapter's approval route", () => {
   const mcp = (approval: unknown, extra: Record<string, unknown> = {}): ToolReviewRequest => ({ ...shell("unused"), toolName: "docs__search", risk: "read",
     resources: { permission: "mcp", patterns: ["docs/search"], metadata: { server: "docs", tool: "search", resourceIdentity: "id1", annotationSource: "tools/list", approval, ...extra } } });

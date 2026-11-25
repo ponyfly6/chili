@@ -17,6 +17,8 @@ import {
   type SandboxCapabilities,
   type SandboxWriteTarget,
   type PermissionTargets,
+  canonicalAbsoluteResourcePath,
+  delegatedTargetsRefusal,
   envCardLines,
   redactToolInputEnv,
   withObjectIdentities,
@@ -150,7 +152,16 @@ export class PermissionCoordinator {
       egressAvailable: this.options.egressAvailable?.() ?? false, ...(capabilities ? { capabilities } : {}),
       ...(breadth ? { workspaceBreadth: breadth } : {}) });
     if (assessment.kind === "escalation" && !request.plan?.action.shell && assessment.requested.write.length) {
-      // Direct-tool Δ.write: bind each target to its current object identity.
+      // Direct-tool Δ.write: the delegation caps judge the canonical object (a symlink cannot leave them), so a
+      // write beyond `extraWrite` is not authorizable, also for a later correction (design §2.1, §6.2).
+      if (request.plan) {
+        const workspace = await canonicalAbsoluteResourcePath("/", request.plan.action.workspaceRoot);
+        const canonical = await Promise.all(assessment.requested.write.map(async (target) => ({ ...target,
+          path: await canonicalAbsoluteResourcePath(workspace, target.path) })));
+        const refusal = delegatedTargetsRefusal({ network: [], write: canonical }, request.plan.authority.delegation, workspace);
+        if (refusal) return { kind: "refused", refusal: "not_authorizable", reason: refusal };
+      }
+      // Bind each target to its current object identity.
       const write = await withObjectIdentities(assessment.requested.write);
       assessment = { ...assessment, requested: { ...assessment.requested, write } };
     }

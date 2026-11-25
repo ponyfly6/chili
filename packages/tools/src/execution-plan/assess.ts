@@ -134,6 +134,9 @@ export function assessExecution(request: ToolReviewRequest, context: ExecutionAs
     });
     if (write.length !== crossing.length) return escalation(`Write target ${crossing[0]} is outside the workspace or in protected metadata.`);
     const requested = { network: [], write };
+    // Direct writes beyond a delegated cap are as unauthorizable as Bash increments (design §2.1).
+    const delegated = plan ? delegatedTargetsRefusal(requested, plan.authority.delegation, workspace) : undefined;
+    if (delegated) return { kind: "refused", refusal: "not_authorizable", reason: delegated };
     return { kind: "escalation", reason: `Write targets outside the workspace or in protected metadata: ${write.map((target) => target.path).join(", ")}`,
       requested, grants: permissionGrantSummaries(requested) };
   }
