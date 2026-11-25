@@ -4,6 +4,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import type { EventEmitter } from "node:events";
 import { StringDecoder } from "node:string_decoder";
 import { spawnGuardedProcess } from "./process-guardian.js";
+import { terminateWindowsProcessTree } from "./windows-process-tree.js";
 export { PROCESS_GUARDIAN_MODE, runProcessGuardianEntrypoint } from "./process-guardian.js";
 
 export type RunProcessOutputStream = "stdout" | "stderr";
@@ -522,6 +523,12 @@ async function awaitProcessAuthorization(options: RunProcessOptions): Promise<vo
 function terminateProcessGroup(child: ReturnType<typeof spawn>, signal: NodeJS.Signals): void {
   if (child.exitCode !== null || child.signalCode !== null) return;
 
+  if (process.platform === "win32" && child.pid !== undefined) {
+    // No process groups or graceful signals on Windows: end the whole tree, not just bash.exe.
+    void terminateWindowsProcessTree(child);
+    return;
+  }
+
   if (process.platform !== "win32" && child.pid !== undefined) {
     try {
       process.kill(-child.pid, signal);
@@ -538,6 +545,7 @@ function terminateProcessGroup(child: ReturnType<typeof spawn>, signal: NodeJS.S
 }
 
 async function terminateResidualProcessGroup(pid: number, graceMs: number): Promise<void> {
+  // win32: orphans of an exited root need the Job Object helper; taskkill /T cannot find them.
   if (process.platform === "win32" || !processGroupStillExists(pid)) return;
   signalProcessGroup(pid, "SIGTERM");
   if (await waitForProcessGroupExit(pid, graceMs)) return;
