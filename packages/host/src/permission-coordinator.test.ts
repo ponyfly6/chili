@@ -150,11 +150,19 @@ test("MCP escalations use the MCP runtime's scoped approval path and its session
     .toMatchObject({ kind: "denied", reason: expect.stringContaining("MCP runtime is not available") });
 });
 
-test("recent loopback grants are exposed so egress never allocates a proxy on them", () => {
+test("loopback grants are held from approval until the permit lapses or its process tree has ended", () => {
   const coordinator = new PermissionCoordinator();
-  coordinator.issuePermit({ plan: request("curl").plan!, profile: "request-approval", source: "user",
-    approved: { network: [{ kind: "loopback", protocol: "tcp", port: 4000, operation: "connect" }], write: [] } });
-  expect(coordinator.activeLoopbackPorts()).toEqual([4000]);
+  const loopback = (port: number) => ({ network: [{ kind: "loopback" as const, protocol: "tcp" as const, port, operation: "connect" as const }], write: [] });
+  const unused = coordinator.issuePermit({ plan: request("curl").plan!, profile: "request-approval", source: "user", approved: loopback(4000) });
+  const running = coordinator.issuePermit({ plan: request("serve").plan!, profile: "request-approval", source: "user", approved: loopback(4001) });
+  expect(coordinator.activeLoopbackPorts()).toEqual([4000, 4001]);
+  // The permit becomes a process tree: the port stays held however long the tree runs.
+  const launch = coordinator.beginLaunch({ rootSessionId: root, profile: "request-approval", permitId: running.permitId });
+  coordinator.permits.consume(running);
+  coordinator.permits.revoke(unused, "test");
+  expect(coordinator.activeLoopbackPorts()).toEqual([4001]);
+  launch.end();
+  expect(coordinator.activeLoopbackPorts()).toEqual([]);
 });
 
 test("loopback increments to any Host-owned port are not authorizable and never reach a card", async () => {

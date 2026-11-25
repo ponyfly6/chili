@@ -368,13 +368,37 @@ describe("grant lifecycle", () => {
     const grant = await fixture.manager.openGrant({ leaseId: "lease-freeze" });
     const tunnel = await openConnectTunnel(grant.port, "alpha.public.test:80");
     expect(tunnel.response.status).toBe(200);
+    // A client connection accepted before the freeze, still without a request.
+    const accepted = await connectTcp(grant.port);
+    await waitFor(() => grant.activeConnections() === 2, 3_000, "accepted before freeze");
+    const dialsBefore = fixture.dials.length;
     grant.freeze();
     const refused = await connectTcp(grant.port);
     await waitForClose(refused);
+    // It cannot open a new upstream after the freeze either.
+    accepted.write("CONNECT alpha.public.test:80 HTTP/1.1\r\nHost: alpha.public.test:80\r\n\r\n");
+    expect((await readHttpResponse(accepted, 3_000, { connect: true })).status).toBe(503);
+    expect(fixture.dials.length).toBe(dialsBefore);
     expect((await tunnelRequest(tunnel.socket, "alpha.public.test", "/after-freeze", true)).body).toStartWith("origin=A GET /after-freeze");
     await grant.close();
     await waitForClose(tunnel.socket);
     expect(await probeConnect(grant.port)).toBe("ECONNREFUSED");
+  });
+
+  test("a grant's port is published to the cross-process registry while it listens", async () => {
+    const registered: number[] = [];
+    const released: number[] = [];
+    const current = await createFixture({}, { registerPort: (port) => {
+      registered.push(port);
+      return () => { released.push(port); };
+    } });
+    try {
+      const grant = await current.manager.openGrant({ leaseId: "lease-registry" });
+      expect(registered).toEqual([grant.port]);
+      expect(released).toEqual([]);
+      await grant.close();
+      expect(released).toEqual([grant.port]);
+    } finally { await destroyFixture(current); }
   });
 
   test("two grants have independent ports; closing one leaves the other working", async () => {

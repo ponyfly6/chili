@@ -11,6 +11,8 @@ import {
   SnapshotRecoveryService,
   withModelLifecycle,
   chiliBasePromptFragment,
+  hostOwnedPorts as registeredHostOwnedPorts,
+  reserveHostOwnedPort,
   resolveChiliMemoryDirectories,
   type ModelRouter,
   type ModelLifecycleHooks,
@@ -415,7 +417,12 @@ export async function createChiliHost(options: ChiliHostOptions): Promise<ChiliH
       ...options.egressProxy,
       // Never place a proxy on a port a command may already reach directly.
       avoidPorts: () => [...(options.egressProxy?.avoidPorts?.() ?? []), ...permissionCoordinator.activeLoopbackPorts()],
+      // Every Chili process refuses loopback grants to this lease's port, not only this Host.
+      registerPort: (port) => reserveHostOwnedPort(port, { chiliHome, purpose: "egress-proxy" }),
     });
+    /** Every port Chili listens on, across processes sharing this CHILI_HOME (and the default one). */
+    const allHostOwnedPorts = (): number[] => [...new Set([...registeredHostOwnedPorts({ chiliHome }), ...registeredHostOwnedPorts(),
+      ...(options.hostOwnedPorts?.() ?? []), ...egress.reservedPorts()])];
     initializationDrains.push(() => egress.close());
     const sandboxBackend = options.sandboxBackend === null ? undefined
       : options.sandboxBackend ?? (process.platform === "darwin" ? createMacOsSeatbeltBackend()
@@ -437,7 +444,7 @@ export async function createChiliHost(options: ChiliHostOptions): Promise<ChiliH
       mcp: () => mcpRuntime,
       capabilities: async (probe) => sandboxBackend ? await sandboxBackend.probe(probe) : undefined,
       // Every proxy port is Chili's own: a loopback grant must never borrow a lease.
-      hostOwnedPorts: () => [...(options.hostOwnedPorts?.() ?? []), ...egress.reservedPorts()],
+      hostOwnedPorts: allHostOwnedPorts,
       egressAvailable: () => true,
       createId,
       onDenyWithFeedback: ({ rootSessionId, feedback }) => {
@@ -767,7 +774,8 @@ export async function createChiliHost(options: ChiliHostOptions): Promise<ChiliH
         : sandboxBackend ? { sandbox: { backend: sandboxBackend,
           // A sub-agent's local server is bound by that sub-agent's delegation, not the root's.
           compilePolicy: async (session, targets, launchCwd, signal) => compileMcpSandboxPolicy(session, targets, launchCwd, signal,
-            session.actorSessionId ? await resolveSessionDelegation(eventStore, session.actorSessionId as SessionId) : undefined) } } : {}),
+            session.actorSessionId ? await resolveSessionDelegation(eventStore, session.actorSessionId as SessionId) : undefined,
+            { hostOwnedPorts: allHostOwnedPorts() }) } } : {}),
       resolveSession: options.resolveMcpSession ?? (async (actor) => {
         const ancestry = await resolveAgentAncestry(eventStore, actor);
         const session = await eventStore.session(actor);

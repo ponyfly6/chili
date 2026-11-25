@@ -126,6 +126,7 @@ export async function compileMcpSandboxPolicy(
   session: { restrictedDelegation?: boolean }, targets: PermissionTargets, workspace: string, signal: AbortSignal,
   /** The starting actor's delegation caps `D`; a child's server is bound by them, not by the root's. */
   delegation?: ExecutionDelegation,
+  options: { hostOwnedPorts?: Iterable<number> } = {},
 ): Promise<SandboxPolicy> {
   signal.throwIfAborted();
   const parsed = parsePermissionTargets(targets);
@@ -143,6 +144,12 @@ export async function compileMcpSandboxPolicy(
   }
   if (parsed.value.network.some((target) => target.kind === "internet" || target.kind === "lan")) {
     throw new Error("MCP servers cannot be granted internet or LAN access by this sandbox yet.");
+  }
+  // Chili's own listeners (runtime HTTP, control, remote control, egress proxies) are never an MCP target.
+  const owned = new Set(options.hostOwnedPorts ?? []);
+  const borrowed = parsed.value.network.find((target) => target.kind === "loopback" && owned.has(target.port));
+  if (borrowed && borrowed.kind === "loopback") {
+    throw new Error(`This MCP server declares loopback port ${borrowed.port}, which Chili itself listens on (runtime, control or proxy); it cannot be granted. Use a different port.`);
   }
   const write = canonicalWrites;
   return compileSandboxPolicy({ approved: { network: parsed.value.network, write }, workspaceRoot,

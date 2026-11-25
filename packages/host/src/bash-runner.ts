@@ -68,7 +68,7 @@ export interface HostBashRunnerOptions {
    */
   egress?: EgressLeaseProvider;
   /** Running-launch registry; a tightening mode change ends launches beyond the new boundary. */
-  launches?: { beginLaunch(input: { rootSessionId: SessionId; profile: RuntimePermissionProfileId; rootTurnId?: TurnId }): { signal: AbortSignal; end(): void } };
+  launches?: { beginLaunch(input: { rootSessionId: SessionId; profile: RuntimePermissionProfileId; rootTurnId?: TurnId; permitId?: string }): { signal: AbortSignal; end(): void } };
   /** Durable lease records, so a restarted Host can release what a crashed one left (design §5.2). */
   leases?: ProcessLeaseRecords;
   resolveResourceDenials?: (request: BashRunRequest) => Promise<ToolResourceDenials | undefined> | ToolResourceDenials | undefined;
@@ -145,7 +145,7 @@ export function createHostBashRunner(options: HostBashRunnerOptions): BashRunner
       if (!permit) throw new Error("Bash requires a Host execution permit; this call was not admitted by the Host execution gate.");
       const registered = options.permits.inspect(permit);
       const launch = options.launches?.beginLaunch({ rootSessionId: registered.plan.identity.rootSessionId, profile: registered.profile,
-        rootTurnId: registered.plan.identity.rootTurnId });
+        rootTurnId: registered.plan.identity.rootTurnId, permitId: registered.permitId });
       try {
         return await runPermitted(launch ? { ...input, signal: AbortSignal.any([input.signal, launch.signal]) } : input);
       } finally {

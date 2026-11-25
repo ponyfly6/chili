@@ -7,6 +7,7 @@ import {
   assessExecution,
   canonicalJson,
   ExecutionPermitIssuer,
+  type ExecutionPermit,
   HumanApprovalClosedError,
   type ExecutionAssessment,
   type ExecutionPlan,
@@ -35,7 +36,6 @@ export const AUTO_REVIEW_MAX_CONSECUTIVE_DENIALS = 3;
 export const AUTO_REVIEW_MAX_RECENT_DENIALS = 10;
 export const AUTO_REVIEW_DENIAL_WINDOW = 50;
 
-const LOOPBACK_GRANT_TTL_MS = 6 * 60 * 60_000;
 const MAX_DELEGATED_TURNS = 4_096;
 const MAX_CORRECTABLE_DENIALS = 1_024;
 
@@ -110,8 +110,9 @@ export class PermissionCoordinator {
   /** Model denials by `root\0callId`; corrections by `root\0fingerprint` (in memory: a Host restart forgets both). */
   private readonly modelDenials = new Map<string, CorrectableDenial>();
   private readonly corrections = new Map<string, { denial: CorrectableDenial }>();
-  private readonly launches = new Set<{ rootSessionId: SessionId; profile: RuntimePermissionProfileId; controller: AbortController; settled: Promise<void> }>();
-  private readonly loopbackGrants = new Map<number, number>();
+  private readonly launches = new Set<{ rootSessionId: SessionId; profile: RuntimePermissionProfileId; controller: AbortController;
+    settled: Promise<void>; loopbackPorts: readonly number[] }>();
+  private readonly pendingLoopback = new Map<string, { permit: ExecutionPermit; ports: readonly number[] }>();
   private readonly hardDeny: HardDenyContext;
 
   constructor(private readonly options: PermissionCoordinatorOptions = {}) {
@@ -124,22 +125,26 @@ export class PermissionCoordinator {
 
   /** Issues the one-time permit and remembers approved loopback ports for egress port allocation. */
   issuePermit(grant: Parameters<ExecutionPermitIssuer["issue"]>[0]): ReturnType<ExecutionPermitIssuer["issue"]> {
-    const now = Date.now();
-    for (const target of grant.approved.network) {
-      if (target.kind === "loopback") this.loopbackGrants.set(target.port, now);
-    }
-    return this.permits.issue(grant);
+    const permit = this.permits.issue(grant);
+    const ports = grant.approved.network.flatMap((target) => target.kind === "loopback" ? [target.port] : []);
+    // Held from approval until the permit lapses unused, or until its process tree has ended.
+    if (ports.length) this.pendingLoopback.set(permit.permitId, { permit, ports });
+    return permit;
   }
 
   /**
-   * Loopback ports recently granted to commands. The egress manager must not
-   * allocate a proxy on one (`avoidPorts`), or that command could borrow it.
-   * Approximate lifetime: a background process may outlive it (see report).
+   * Loopback ports approved to commands that may still reach them: unused
+   * permits and running process trees (released only when the tree has ended).
+   * The egress manager never allocates a proxy on one (`avoidPorts`).
    */
   activeLoopbackPorts(): number[] {
-    const cutoff = Date.now() - LOOPBACK_GRANT_TTL_MS;
-    for (const [port, at] of this.loopbackGrants) if (at < cutoff) this.loopbackGrants.delete(port);
-    return [...this.loopbackGrants.keys()].sort((left, right) => left - right);
+    const ports = new Set<number>();
+    for (const [permitId, pending] of this.pendingLoopback) {
+      try { this.permits.assertUsable(pending.permit); } catch { this.pendingLoopback.delete(permitId); continue; }
+      for (const port of pending.ports) ports.add(port);
+    }
+    for (const launch of this.launches) for (const port of launch.loopbackPorts) ports.add(port);
+    return [...ports].sort((left, right) => left - right);
   }
 
   async assess(request: ToolReviewRequest, profile: RuntimePermissionProfileId): Promise<ExecutionAssessment> {
@@ -249,11 +254,14 @@ export class PermissionCoordinator {
    * Registers a running command so a later tightening can end it (design §2.2
    * step 5). The returned signal aborts the launch; call `end` when it settles.
    */
-  beginLaunch(input: { rootSessionId: SessionId; profile: RuntimePermissionProfileId; rootTurnId?: TurnId }): { signal: AbortSignal; end(): void } {
+  beginLaunch(input: { rootSessionId: SessionId; profile: RuntimePermissionProfileId; rootTurnId?: TurnId; permitId?: string }): { signal: AbortSignal; end(): void } {
     const controller = new AbortController();
     let settle!: () => void;
     const settled = new Promise<void>((resolve) => { settle = resolve; });
-    const launch = { ...input, controller, settled };
+    // The permit's loopback ports now belong to this process tree until it has ended.
+    const pending = input.permitId ? this.pendingLoopback.get(input.permitId) : undefined;
+    if (input.permitId) this.pendingLoopback.delete(input.permitId);
+    const launch = { rootSessionId: input.rootSessionId, profile: input.profile, controller, settled, loopbackPorts: pending?.ports ?? [] };
     this.launches.add(launch);
     // A running process keeps its root turn alive for the breaker and turn guards.
     const leave = input.rootTurnId ? this.activity.enter(input.rootSessionId, input.rootTurnId) : () => undefined;

@@ -95,6 +95,18 @@ test("MCP stdio policies grant only the declared targets and none to delegated A
   } finally { await rm(root, { recursive: true, force: true }); }
 });
 
+test("an MCP server declaring a Host-owned loopback port is refused with the reason", async () => {
+  const { root, workspace } = await repository();
+  try {
+    const targets = { network: [{ kind: "loopback" as const, protocol: "tcp" as const, port: 4777, operation: "connect" as const }], write: [] };
+    await expect(compileMcpSandboxPolicy({}, targets, workspace, new AbortController().signal, undefined, { hostOwnedPorts: [4777, 51_000] }))
+      .rejects.toThrow("loopback port 4777, which Chili itself listens on");
+    const other = { network: [{ kind: "loopback" as const, protocol: "tcp" as const, port: 5432, operation: "connect" as const }], write: [] };
+    expect((await compileMcpSandboxPolicy({}, other, workspace, new AbortController().signal, undefined, { hostOwnedPorts: [4777] })).network.loopback)
+      .toEqual([{ protocol: "tcp", port: 5432, operation: "connect" }]);
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
+
 test("a sub-agent's MCP stdio server is bound by that sub-agent's delegation", async () => {
   const { root, workspace } = await repository();
   try {
