@@ -1,43 +1,41 @@
-# Linux sandbox backend (design §8.3, §11): real bubblewrap + seccomp processes.
+# Linux sandbox backend (design §8.3, §10, §11): real bubblewrap + seccomp processes.
 #
-# Draft: GitHub Actions is currently locked for this account (billing), so this
-# job has not run yet. It is written to exercise what the local spike could not:
+# Called from ci.yml (job `linux-sandbox`) on every push and pull request, and
+# runnable by hand. Draft: GitHub Actions is currently locked for this account
+# (billing), so it has not run yet. It covers what the local runs could not:
 # Ubuntu's own kernel with AppArmor's unprivileged-userns restriction (the
 # OrbStack kernel used for native/linux-sandbox/SPIKE.md has no AppArmor), and
-# to re-check kernel.yama.ptrace_scope=1 on a stock kernel (the user-notify
-# broker reads /proc/<pid>/mem and uses pidfd_getfd on its descendants).
+# kernel.yama.ptrace_scope=1 on a stock kernel (the user-notify broker reads
+# /proc/<pid>/mem and uses pidfd_getfd on its descendants).
 #
-# AppArmor handling on ubuntu-24.04:
-# 1. Probe once as shipped. If kernel.apparmor_restrict_unprivileged_userns=1
-#    blocks bwrap, the probe must report available=false with the AppArmor
-#    repair hint (the degradation users will see).
+# AppArmor on ubuntu-24.04 (kernel.apparmor_restrict_unprivileged_userns=1):
+# 1. Probe once as shipped. bwrap is then denied user namespaces, and the probe
+#    must report available=false with the AppArmor repair hint, which is what
+#    users will see.
 # 2. Install the documented AppArmor profile for /usr/bin/bwrap (`userns,`),
-#    reload it, and require the probe to pass. We do not flip the sysctl
-#    globally, so the rest of the runner keeps Ubuntu's default policy.
+#    reload it, and require every real-process test to pass. The sysctl is not
+#    flipped globally, so the rest of the runner keeps Ubuntu's default policy.
+# If the restriction is off (other images), step 1 only records the result.
 name: Linux Sandbox
 
 on:
-  push:
-    branches: [main, dev]
-  pull_request:
-    paths:
-      - "native/linux-sandbox/**"
-      - "packages/tools/src/sandbox/**"
-      - ".github/workflows/linux-sandbox.yml"
+  workflow_call:
   workflow_dispatch:
-
-concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
 
 permissions:
   contents: read
+
+env:
+  HELPER_TRIPLE: x86_64-unknown-linux-musl
 
 jobs:
   linux-sandbox:
     name: Linux sandbox (ubuntu-24.04, real processes)
     runs-on: ubuntu-24.04
     timeout-minutes: 20
+    env:
+      # Development builds are only used when named explicitly (never searched in a workspace).
+      CHILI_LINUX_SANDBOX_HELPER: ${{ github.workspace }}/native/linux-sandbox/target/x86_64-unknown-linux-musl/release/chili-linux-sandbox
     steps:
       - name: Checkout repository
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
@@ -52,33 +50,33 @@ jobs:
       - name: Install dependencies
         run: bun install --frozen-lockfile
 
-      - name: Install bubblewrap
+      - name: Install bubblewrap and ripgrep
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends bubblewrap
+          sudo apt-get install -y --no-install-recommends bubblewrap ripgrep
           ls -l /usr/bin/bwrap
           bwrap --version
+          rg --version
 
       - name: Record kernel, AppArmor and ptrace policy
         run: |
           uname -a
           for f in kernel/apparmor_restrict_unprivileged_userns kernel/unprivileged_userns_clone user/max_user_namespaces kernel/yama/ptrace_scope; do
-            echo "$f=$(cat /proc/sys/$f 2>/dev/null || echo n/a)"
+            echo "$f=$(cat "/proc/sys/$f" 2>/dev/null || echo n/a)"
           done
           cat /proc/sys/kernel/seccomp/actions_avail
-          sudo aa-status --enabled && echo "AppArmor enabled" || echo "AppArmor not enabled"
+          if sudo aa-status --enabled; then echo "AppArmor enabled"; else echo "AppArmor not enabled"; fi
 
-      - name: Build (static musl) and unit-test the helper
+      - name: Build the static helper (musl, rust-lld) and run its unit tests
         working-directory: native/linux-sandbox
         run: |
-          sudo apt-get install -y --no-install-recommends musl-tools
-          rustup target add x86_64-unknown-linux-musl
-          # Static: no dynamic loader, so no LD_* variable can load code into the host-side helper.
-          cargo build --release --locked --target x86_64-unknown-linux-musl
-          file target/x86_64-unknown-linux-musl/release/chili-linux-sandbox | tee /dev/stderr | grep -q "statically linked"
+          rustup target add "$HELPER_TRIPLE"
+          # Same link mode as scripts/release/linux-helper.ts: no dynamic loader in the host-side helper.
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=rust-lld cargo build --release --locked --target "$HELPER_TRIPLE"
+          file "$CHILI_LINUX_SANDBOX_HELPER" | tee /dev/stderr | grep -q "statically linked"
           cargo test --release --locked
 
-      - name: Probe as shipped (AppArmor restriction must map to a repair hint)
+      - name: Probe as shipped (the AppArmor restriction must map to a repair hint)
         run: |
           bun -e '
             const { createLinuxBwrapBackend } = await import("./packages/tools/src/sandbox/linux/index.ts");
@@ -107,16 +105,19 @@ jobs:
             sudo apparmor_parser -r /etc/apparmor.d/bwrap
           fi
 
-      - name: Linux sandbox acceptance (F1, F2/F3 Linux part, N1, N2, P1)
+      - name: Linux sandbox acceptance (F1, F2/F3 Linux part, N1, N2, P1, helper trust)
         env:
           CHILI_REQUIRE_LINUX_SANDBOX: "1"
         run: bun test packages/tools/src/sandbox/linux
+
+      - name: Release packaging tests (helper beside the CLI, npm and shell installers)
+        run: bun test scripts/release
 
       - name: Container without user namespaces degrades instead of running unsandboxed
         run: |
           set +e
           out=$(docker run --rm \
-            -v "$PWD/native/linux-sandbox/target/x86_64-unknown-linux-musl/release/chili-linux-sandbox:/usr/local/bin/chili-linux-sandbox:ro" \
+            -v "$CHILI_LINUX_SANDBOX_HELPER:/usr/local/bin/chili-linux-sandbox:ro" \
             ubuntu:24.04 bash -c '
               apt-get update -qq && apt-get install -y -qq --no-install-recommends bubblewrap >/dev/null
               mkdir -p /tmp/w && chown 1000:1000 /tmp/w
