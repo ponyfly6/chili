@@ -90,31 +90,49 @@ for (const { name, flags, expected } of [
   },
   { name: "new session without provider or model flags", flags: [], expected: minimax },
   {
-    name: "resume replayable history with provider and model",
+    name: "resume with separate provider and model flags",
     flags: ["--resume", priorSession, "--provider", codex.provider, "--model", `${codex.model}:high`],
     expected: codex,
   },
+  ...["openai-codex", "codex-api"].map((provider) => ({
+    name: `resume phase-less history with explicit ${provider} model`,
+    flags: ["--resume", priorSession, "--model", `${provider}/${codex.model}`],
+    expected: { provider, model: codex.model },
+  })),
 ]) {
   test(`CLI provider request with saved MiniMax history: ${name}`, async () => {
     const root = await mkdtemp(join(tmpdir(), "chili-cli-model-"));
     const cwd = join(root, "repo");
     const chiliHome = join(root, "profile");
-    const minimaxUrl = "https://minimax.test/v1/responses";
-    const codexUrl = "https://chatgpt.com/backend-api/codex/responses";
+    const endpoints: Record<string, string> = {
+      minimax: "https://minimax.test/v1/responses",
+      "openai-codex": "https://chatgpt.com/backend-api/codex/responses",
+      "codex-api": "https://gateway.test/v1/responses",
+    };
     const args = parseArgs(["--cwd", cwd, "--chili-home", chiliHome, "--json", ...flags, "next task"]);
-    const requests: { url: string; model: string; effort?: string }[] = [];
+    const requests: { url: string; model: string; effort?: string; assistantHistory: Record<string, unknown>[] }[] = [];
     const transport = (async (url, init) => {
-      const body = JSON.parse(String(init?.body)) as { model: string; reasoning?: { effort: string } };
-      requests.push({ url: String(url), model: body.model, ...(body.reasoning ? { effort: body.reasoning.effort } : {}) });
-      // The Codex serializer requires an explicit phase on replayed assistant text.
-      const phase = args.resume || String(url) === codexUrl ? "final_answer" : undefined;
-      return responsesResponse(body.model, phase);
+      const body = JSON.parse(String(init?.body)) as {
+        model: string;
+        reasoning?: { effort: string };
+        input: Record<string, unknown>[];
+      };
+      requests.push({
+        url: String(url),
+        model: body.model,
+        assistantHistory: body.input.filter((item) => item.role === "assistant"),
+        ...(body.reasoning ? { effort: body.reasoning.effort } : {}),
+      });
+      return responsesResponse(body.model, String(url) === endpoints.minimax ? undefined : "final_answer");
     }) as typeof fetch;
     const openHarness = async (defaults: CliEnvironmentDefaultSelection) => createCliHarness({
       cwd, chiliHome, quiet: true, ...defaults,
       modelRouter: await createCliModel(defaults, {
         fetch: transport, authStorage: oauthStorage(),
-        env: { MINIMAX_API_KEY: "fixture-key", MINIMAX_BASE_URL: "https://minimax.test/v1" },
+        env: {
+          MINIMAX_API_KEY: "fixture-key", MINIMAX_BASE_URL: "https://minimax.test/v1",
+          CODEX_API_KEY: "fixture-key", CODEX_API_BASE_URL: "https://gateway.test/v1",
+        },
       }),
       mcpConnectMode: "manual",
       mcpRuntimeFactory: (options, commands) => createHostMcpRuntime({
@@ -131,7 +149,7 @@ for (const { name, flags, expected } of [
       } finally {
         await seed.close();
       }
-      expect(requests.splice(0)).toMatchObject([{ url: minimaxUrl, model: minimax.model }]);
+      expect(requests.splice(0)).toMatchObject([{ url: endpoints.minimax, model: minimax.model }]);
       expect(await readUserModelSelection({ chiliHome })).toEqual(minimax);
 
       // Environment defaults yield to history when neither selection flag is present.
@@ -147,9 +165,12 @@ for (const { name, flags, expected } of [
         });
         expect(result).toMatchObject({ status: "completed" });
         expect(requests).toMatchObject([{
-          url: expected.provider === "minimax" ? minimaxUrl : codexUrl, model: expected.model,
+          url: endpoints[expected.provider], model: expected.model,
           ...(args.reasoningLevel ? { effort: args.reasoningLevel } : {}),
         }]);
+        expect(requests[0]?.assistantHistory).toEqual(args.resume
+          ? [{ role: "assistant", content: [{ type: "output_text", text: "ok" }] }]
+          : []);
         expect(await readUserModelSelection({ chiliHome })).toEqual(minimax);
         const changes = await harness.store.events({ sessionId, type: "session.model_changed" });
         expect(changes.map((event) => event.payload)).toEqual([

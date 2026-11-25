@@ -15,10 +15,11 @@ ChatGPT account, originator or beta headers. Explicit official OpenAI options
 precede its own environment variables. A custom base URL retains the official
 Responses wire format; support for arbitrary gateways is not inferred.
 
-The official API accepts assistant history without `phase`, accepts a missing
-or null output phase, and preserves a supplied phase. ChatGPT Codex and Codex-compatible gateways retain their stricter
-phase contract. Official API and gateway requests send `max_output_tokens`;
-ChatGPT Codex keeps its existing request behavior.
+All three providers replay assistant history with its stored `phase` when present
+and omit the field when it is absent. For newly streamed assistant messages,
+Chili requires a valid phase from ChatGPT Codex and Codex-compatible gateways.
+The official API adapter also accepts a missing or null output phase.
+Official API and gateway requests send `max_output_tokens`.
 
 All modes preserve finalized opaque reasoning items, tool call IDs and matching
 tool results for stateless continuation. Opaque encrypted continuation data is

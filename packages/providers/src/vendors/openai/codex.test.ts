@@ -236,26 +236,46 @@ test("adds controlled execution context to Codex function outputs", () => {
   });
 });
 
-test("rejects phase-less assistant text when building Codex history", () => {
-  expect(() => buildOpenAICodexResponsesRequestBody(
-    {
-      messages: [message("assistant", [{ type: "text", text: "ambiguous" }])],
-      tools: [],
-      system: [],
-    },
-    { model: "gpt-6-sol" },
-  )).toThrow("assistant text part is missing phase");
+test("Codex replays stored assistant phases across tool calls and inline declarations", () => {
+  const tool = { name: "inspect", description: "Inspect a record", inputSchema: { type: "object" } };
+  const input = {
+    messages: [
+      message("assistant", [
+        { type: "text", text: "Checking." },
+        { type: "tool_call", callId: "call_lookup", toolName: "lookup", input: {}, status: "completed" },
+      ]),
+      message("user", [{ type: "tool_result", callId: "call_lookup", output: "Found." }]),
+      message("assistant", [{ type: "text", text: "Done." }]),
+      message("user", [{ type: "text", text: "Check again." }]),
+      message("assistant", [
+        { type: "text", text: "Checking again.", phase: "commentary" },
+        { type: "text", text: "Confirmed.", phase: "final_answer" },
+      ]),
+    ],
+    toolDeclarations: { baseline: [], additions: [{ messageIndex: 2, tools: [tool] }] },
+  };
+  const options = { model: "gpt-6.2-astra" };
+  const body = buildOpenAICodexResponsesRequestBody(input, options);
+  expect(body.input).toEqual([
+    { role: "assistant", content: [{ type: "output_text", text: "Checking." }] },
+    { type: "function_call", call_id: "call_lookup", name: "lookup", arguments: "{}" },
+    { type: "function_call_output", call_id: "call_lookup", output: "Found." },
+    { type: "additional_tools", role: "developer", tools: [
+      { type: "function", name: "inspect", description: tool.description, parameters: tool.inputSchema, strict: null },
+    ] },
+    { role: "assistant", content: [{ type: "output_text", text: "Done." }] },
+    { role: "user", content: [{ type: "input_text", text: "Check again." }] },
+    { role: "assistant", phase: "commentary", content: [{ type: "output_text", text: "Checking again." }] },
+    { role: "assistant", phase: "final_answer", content: [{ type: "output_text", text: "Confirmed." }] },
+  ]);
+  expect(JSON.stringify(buildOpenAICodexResponsesRequestBody(input, options))).toBe(JSON.stringify(body));
+});
 
-  expect(() => buildOpenAICodexResponsesRequestBody(
-    {
-      messages: [message("assistant", [
-        { type: "tool_call", callId: "call_only", toolName: "lookup", input: {}, status: "completed" },
-      ])],
-      tools: [],
-      system: [],
-    },
-    { model: "gpt-6-sol" },
-  )).not.toThrow();
+test("Codex rejects invalid stored assistant phases", () => {
+  for (const phase of ["unknown", "", null]) {
+    const messages = [message("assistant", [{ type: "text", text: "Invalid stored phase", phase }])];
+    expect(() => buildOpenAICodexResponsesRequestBody({ messages }, { model: "gpt-6.2-astra" })).toThrow("invalid phase");
+  }
 });
 
 test("adds developer fragments to instructions and contextual fragments to input", () => {

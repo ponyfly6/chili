@@ -139,7 +139,7 @@ export interface ResponsesModelRuntimeOptions {
   backpressureCoordinator?: ProviderBackpressureCoordinator;
   providerLabel: string;
   oauthPlanErrors?: boolean;
-  /** ChatGPT/Codex require phase; the public Responses API also allows omission. */
+  /** Require a phase on incoming assistant message output items. */
   requireAssistantPhase?: boolean;
   /** Migration-only compatibility for history written before connection scoping. */
   allowUnscopedReasoningReplay?: boolean;
@@ -619,7 +619,12 @@ function scopeResponsesReplay(
   return changed ? { ...input, messages } : input;
 }
 
-export function toResponsesInput(messages: readonly Message[], includeImageContent = true, requireAssistantPhase: boolean | "omit" = true, normalizeToolCallId: (id: string) => string = normalizeResponsesId): CodexResponseInputItem[] {
+export function toResponsesInput(
+  messages: readonly Message[],
+  includeImageContent = true,
+  assistantPhase: "preserve" | "omit" = "preserve",
+  normalizeToolCallId: (id: string) => string = normalizeResponsesId,
+): CodexResponseInputItem[] {
   const output: CodexResponseInputItem[] = [];
   const toolImages: CodexResponseInputItem[] = [];
   const flushToolImages = () => {
@@ -639,7 +644,7 @@ export function toResponsesInput(messages: readonly Message[], includeImageConte
           if (!part.text) continue;
           output.push({
             role: "assistant",
-            ...(requireAssistantPhase === "omit" ? {} : requireAssistantPhase ? { phase: requireCodexHistoryPhase(part.phase) } : part.phase === undefined ? {} : { phase: requireCodexHistoryPhase(part.phase) }),
+            ...(assistantPhase === "preserve" && part.phase !== undefined ? { phase: validateHistoryPhase(part.phase) } : {}),
             content: [{ type: "output_text", text: part.text }],
           });
           continue;
@@ -841,10 +846,7 @@ function recordCodexAssistantPhase(
   phases.set(index, phase);
 }
 
-function requireCodexHistoryPhase(phase: AssistantMessagePhase | undefined): AssistantMessagePhase {
-  if (phase === undefined) {
-    throw new Error("OpenAI Codex assistant text part is missing phase");
-  }
+function validateHistoryPhase(phase: AssistantMessagePhase): AssistantMessagePhase {
   if (phase !== "commentary" && phase !== "final_answer") {
     throw new Error(`OpenAI Codex assistant text part has invalid phase ${JSON.stringify(phase)}`);
   }

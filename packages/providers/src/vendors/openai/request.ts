@@ -81,7 +81,7 @@ export function buildCodexResponsesRequestBody(
   transformed[0] = prependContextualUserMessage(transformed[0]!, input.contextualUser);
   const images = supportsImageInput(options.inputCapabilities);
   const responseInput = transformed.flatMap((group, index) => {
-    const items: Array<Record<string, unknown>> = toResponsesInput(group, images, provider !== OPENAI_PROVIDER_ID);
+    const items: Array<Record<string, unknown>> = toResponsesInput(group, images);
     const addition = additions[index];
     if (addition) items.push({ type: "additional_tools", role: "developer", tools: toResponsesTools(addition.tools) });
     return items;
