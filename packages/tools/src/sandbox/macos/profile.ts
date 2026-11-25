@@ -1,0 +1,160 @@
+import { dirname } from "node:path";
+import type { SandboxGrantSummary } from "../contract.js";
+import { isInside } from "../hardlinks.js";
+import { SEATBELT_BASE_POLICY, SEATBELT_MUTATING_FCNTL_DENY } from "./base-policy.js";
+import { assertRepresentable, regexEscape } from "./paths.js";
+
+/** Fully normalized input: every path is spelled the way the kernel sees it. */
+export interface SeatbeltProfileInput {
+  writeRoots: readonly { path: string; kind: "file" | "tree"; origin?: "workspace" | "git" | "grant" }[];
+  privateTmp?: string;
+  /** Every spelling of each deny-read path. */
+  denyRead: readonly string[];
+  /** Existing protected objects (every spelling). */
+  protectedExisting: readonly { path: string; kind: "file" | "tree" }[];
+  /** Paths whose creation is refused: the topmost missing ancestor of each absent object. */
+  protectedAbsent: readonly string[];
+  /** Directories that must not be renamed, deleted or replaced. */
+  protectedAncestors: readonly string[];
+  network: {
+    tcpConnect: readonly number[];
+    /** Only emitted in the opt-in port-scoped listen mode; see backend.ts. */
+    tcpListen: readonly number[];
+    unixSockets: readonly string[];
+    egressProxyPort?: number;
+  };
+}
+
+export interface CompiledSeatbeltProfile {
+  profile: string;
+  /** `-D<name>=<value>` definitions consumed by `(param "<name>")`. */
+  parameters: readonly (readonly [string, string])[];
+  grants: readonly SandboxGrantSummary[];
+}
+
+/**
+ * Order matters: Seatbelt applies the last matching rule, so every deny that
+ * protects an object comes after the allowances it carves out of.
+ */
+export function compileSeatbeltProfile(input: SeatbeltProfileInput): CompiledSeatbeltProfile {
+  const parameters: [string, string][] = [];
+  const param = (prefix: string, value: string): string => {
+    assertRepresentable(value);
+    const name = `${prefix}_${parameters.length}`;
+    parameters.push([name, value]);
+    return `(param "${name}")`;
+  };
+  const grants: SandboxGrantSummary[] = [];
+  const sections: string[] = [SEATBELT_BASE_POLICY];
+
+  // Reads: whole disk minus explicit denies.
+  const denyRead = unique(input.denyRead);
+  if (denyRead.length) {
+    const filters = denyRead.map((path) => { const p = param("DENY_READ", path); return `(literal ${p}) (subpath ${p})`; });
+    sections.push(`; Explicit read denies; renames and links must not create readable aliases either.\n(deny file-read* ${filters.join(" ")})`);
+  }
+
+  // Writes.
+  const writeLines: string[] = [];
+  const linkIsolated: string[] = [];
+  const anchorDirectories = new Set<string>();
+  for (const root of input.writeRoots) {
+    const p = param(root.kind === "tree" ? "WRITE_TREE" : "WRITE_FILE", root.path);
+    writeLines.push(root.kind === "tree" ? `(subpath ${p})` : `(literal ${p})`);
+    if (root.kind === "tree") anchorDirectories.add(root.path);
+    if (root.origin === "grant") linkIsolated.push(root.kind === "tree" ? `(literal ${p}) (subpath ${p})` : `(literal ${p})`);
+    grants.push({ kind: "write", label: writeLabel(root) });
+  }
+  if (input.privateTmp) {
+    const p = param("PRIVATE_TMP", input.privateTmp);
+    writeLines.push(`(subpath ${p})`);
+    anchorDirectories.add(input.privateTmp);
+    grants.push({ kind: "write", label: `可写私有临时目录 ${input.privateTmp}` });
+  }
+  sections.push(writeLines.length
+    ? `; Write roots.\n(allow file-write*\n  ${writeLines.join("\n  ")})`
+    : "; No write roots are authorized for this launch.");
+
+  // Network: nothing at all unless a grant names it (design §5).
+  const networkLines: string[] = [];
+  for (const port of unique(input.network.tcpConnect)) {
+    networkLines.push(`(allow network-outbound (remote tcp "localhost:${assertPort(port)}"))`);
+    grants.push({ kind: "loopback", label: `允许本命令及其子进程连接 localhost:${port}/TCP` });
+  }
+  for (const port of unique(input.network.tcpListen)) {
+    networkLines.push(`(allow network-bind (local tcp "localhost:${assertPort(port)}"))`);
+    networkLines.push(`(allow network-inbound (local tcp "localhost:${port}"))`);
+    grants.push({ kind: "loopback", label: `允许本命令监听 TCP 端口 ${port}（macOS 无法限定为回环：局域网主机也可能连入）` });
+  }
+  for (const path of unique(input.network.unixSockets)) {
+    // Exactly this socket, never its directory (design §5 / §8.2).
+    networkLines.push(`(allow network-outbound (remote unix-socket (path-literal ${param("UNIX_SOCKET", path)})))`);
+    grants.push({ kind: "unix_socket", label: `允许本命令及其子进程连接 Unix socket ${path}` });
+  }
+  if (input.network.egressProxyPort !== undefined) {
+    const port = assertPort(input.network.egressProxyPort);
+    networkLines.push(`(allow network-outbound (remote tcp "localhost:${port}"))`);
+    // TLS clients verify certificates through these services.
+    networkLines.push('(allow mach-lookup (global-name "com.apple.SecurityServer") (global-name "com.apple.trustd.agent") (global-name "com.apple.ocspd"))');
+    grants.push({
+      kind: "internet",
+      label: `此命令及其子进程可经 Chili 代理（localhost:${port}）访问任意公网地址；本机服务、局域网和 Unix socket 仍受限`,
+    });
+  }
+  sections.push(networkLines.length ? `; Network grants.\n${networkLines.join("\n")}` : "; Offline: no network rules.");
+
+  // Protections, last.
+  const denies: string[] = [];
+  if (denyRead.length) {
+    denies.push(`(deny file-write* ${denyRead.map((path) => { const p = param("DENY_READ_WRITE", path); return `(literal ${p}) (subpath ${p})`; }).join(" ")})`);
+  }
+  for (const object of uniqueBy(input.protectedExisting, (o) => `${o.kind}:${o.path}`)) {
+    const p = param("PROTECTED", object.path);
+    denies.push(object.kind === "tree" ? `(deny file-write* (literal ${p}) (subpath ${p}))` : `(deny file-write* (literal ${p}))`);
+  }
+  for (const path of unique(input.protectedAbsent)) {
+    assertRepresentable(path);
+    const regex = `^${regexEscape(path)}(/.*)?$`.replaceAll('"', '\\"');
+    denies.push(`(deny file-write* (regex #"${regex}"))`);
+  }
+  if (linkIsolated.length) {
+    denies.push(`; Per-command roots must not gain names inside shared roots.\n(deny file-link ${linkIsolated.join(" ")})`);
+  }
+  // Ancestors of everything protected, inside write roots, plus the roots themselves.
+  const protectedPaths = [...denyRead, ...input.protectedExisting.map((o) => o.path), ...input.protectedAbsent];
+  const writeTrees = [...input.writeRoots.filter((r) => r.kind === "tree").map((r) => r.path), ...(input.privateTmp ? [input.privateTmp] : [])];
+  for (const path of protectedPaths) {
+    for (let ancestor = dirname(path); ancestor !== dirname(ancestor); ancestor = dirname(ancestor)) {
+      if (!writeTrees.some((root) => isInside(root, ancestor))) break;
+      anchorDirectories.add(ancestor);
+    }
+  }
+  for (const path of input.protectedAncestors) anchorDirectories.add(path);
+  for (const path of [...anchorDirectories].sort()) {
+    denies.push(`(deny file-write-unlink (require-all (vnode-type DIRECTORY) (literal ${param("ANCESTOR", path)})))`);
+  }
+  denies.push(SEATBELT_MUTATING_FCNTL_DENY);
+  sections.push(`; Protected objects, aliases and anchors. Keep last.\n${denies.join("\n")}`);
+
+  return { profile: `${sections.join("\n\n")}\n`, parameters, grants };
+}
+
+function writeLabel(root: SeatbeltProfileInput["writeRoots"][number]): string {
+  const noun = root.kind === "file" ? "文件" : "目录";
+  return root.origin === "grant" ? `允许写入区外${noun} ${root.path}` : `可写${noun} ${root.path}`;
+}
+
+function assertPort(port: number): number {
+  if (!Number.isInteger(port) || port < 1 || port > 65_535) throw new Error(`Invalid port: ${port}`);
+  return port;
+}
+
+function unique<T>(values: readonly T[]): T[] {
+  return [...new Set(values)];
+}
+
+function uniqueBy<T>(values: readonly T[], key: (value: T) => string): T[] {
+  const seen = new Map<string, T>();
+  for (const value of values) if (!seen.has(key(value))) seen.set(key(value), value);
+  return [...seen.values()];
+}

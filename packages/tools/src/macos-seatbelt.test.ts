@@ -1,4 +1,4 @@
-import { access, link, mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
+import { access, link, mkdir, mkdtemp, readFile, realpath, rm, stat, symlink, writeFile } from "node:fs/promises";
 import type { EventEmitter } from "node:events";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -18,7 +18,8 @@ type TestServerEvents = Pick<EventEmitter<{
 }>, "on" | "once">;
 
 test("macOS Seatbelt runner uses a fixed executable and forwards process controls", async () => {
-  const workspace = "/tmp";
+  // A dedicated directory: the runner now scans the whole writable workspace for hard links.
+  const workspace = await mkdtemp(join(tmpdir(), "chili-seatbelt-forward-"));
   const canonicalWorkspace = await realpath(workspace);
   let seen: { command: string; args: readonly string[]; options: RunProcessOptions } | undefined;
   const runner = createMacOsSeatbeltBashRunner({
@@ -63,6 +64,7 @@ test("macOS Seatbelt runner uses a fixed executable and forwards process control
     onRawOutput,
   });
   expect(result.sandbox).toBe("macos-seatbelt");
+  await rm(workspace, { recursive: true, force: true });
 });
 
 test("macOS Seatbelt profile is deny-first and protects workspace metadata", () => {
@@ -202,6 +204,41 @@ macOsTest("macOS scoped writes reject existing hard links and cannot create cros
     await expect(runner.run({ ...request, command: "printf unsafe > allowed/existing" }))
       .rejects.toThrow("writable file has hard-link aliases");
     expect(await readFile(join(workspace, "denied"), "utf8")).toBe("original");
+  } finally { await rm(workspace, { recursive: true, force: true }); }
+});
+
+macOsTest("macOS full-workspace writes cannot reach an outside inode through a pre-existing hard link", async () => {
+  const root = await mkdtemp(join(tmpdir(), "chili-seatbelt-ws-hardlink-"));
+  try {
+    const workspace = join(root, "workspace");
+    await mkdir(join(workspace, "src"), { recursive: true });
+    await writeFile(join(root, "outside.txt"), "original");
+    await link(join(root, "outside.txt"), join(workspace, "src", "alias.txt"));
+    await writeFile(join(workspace, "inside-a"), "a");
+    await link(join(workspace, "inside-a"), join(workspace, "inside-b"));
+    const runner = createMacOsSeatbeltBashRunner();
+    const result = await runner.run(bashRequest(workspace, [
+      "printf unsafe >> src/alias.txt", ": > src/alias.txt", "chmod 600 src/alias.txt", "mv src src2",
+      "printf ok >> inside-a", "printf done > fresh.txt",
+    ].map((line) => `(${line}) 2>/dev/null`).join("; ")));
+    expect(result.exitCode).toBe(0);
+    expect(await readFile(join(root, "outside.txt"), "utf8")).toBe("original");
+    expect((await stat(join(root, "outside.txt"))).mode & 0o777).toBe(0o644);
+    await access(join(workspace, "src", "alias.txt"));
+    // Aliases whose names are all inside the workspace keep working.
+    expect(await readFile(join(workspace, "inside-b"), "utf8")).toBe("aok");
+    expect(await readFile(join(workspace, "fresh.txt"), "utf8")).toBe("done");
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
+
+macOsTest("macOS Seatbelt shells can write to /dev/stderr and cannot change protection classes", async () => {
+  const workspace = await mkdtemp(join(tmpdir(), "chili-seatbelt-devfd-"));
+  try {
+    const result = await createMacOsSeatbeltBashRunner().run(bashRequest(workspace, "echo to-stderr > /dev/stderr; echo to-stdout > /dev/stdout"));
+    expect(result.exitCode).toBe(0);
+    expect(result.stderr).toContain("to-stderr");
+    expect(result.stdout).toContain("to-stdout");
+    expect(buildMacOsSeatbeltProfile(workspace)).toContain("(deny system-fcntl (fcntl-command 64 80 110))");
   } finally { await rm(workspace, { recursive: true, force: true }); }
 });
 

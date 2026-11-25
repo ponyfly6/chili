@@ -18,6 +18,13 @@ export interface SandboxWriteTarget {
   /** Absolute, canonical path once normalized by the host. */
   path: string;
   kind: "file" | "tree";
+  /**
+   * Where the authority comes from. `grant` marks a per-command increment
+   * outside the shared roots; backends refuse hard links into or out of it so
+   * its inodes cannot gain names inside roots that other sessions share.
+   * Omitted means a shared root (workspace, Git work data).
+   */
+  origin?: "workspace" | "git" | "grant";
 }
 
 export interface PermissionTargets {
@@ -109,6 +116,8 @@ export interface SandboxCapabilities {
     internetViaProxy: SandboxFeatureStatus;
     processTree: SandboxFeatureStatus;
   };
+  /** Why a feature is `partial`/`unsupported`, for diagnostics and settings UI. */
+  featureNotes?: Partial<Record<keyof SandboxCapabilities["features"], string>>;
 }
 
 /** One human-readable statement of what the compiled launch actually opens. */
@@ -139,7 +148,11 @@ export interface PreparedSandboxLaunch {
 
 export interface SandboxBackend {
   readonly id: SandboxBackendId;
-  probe(options?: { signal?: AbortSignal }): Promise<SandboxCapabilities>;
+  /**
+   * `writeRoots` additionally checks workspace-specific preconditions (for
+   * example the hard-link scan limit) and reports them through `available`.
+   */
+  probe(options?: { signal?: AbortSignal; writeRoots?: readonly SandboxWriteTarget[] }): Promise<SandboxCapabilities>;
   prepareLaunch(request: SandboxLaunchRequest): Promise<PreparedSandboxLaunch>;
 }
 
@@ -151,3 +164,11 @@ export interface BashDenial {
 
 /** Structured refusal before any review or side effect (design §2.1 "无法授权"). */
 export type PlanRefusalKind = "not_authorizable" | "backend_unavailable" | "unsupported_target" | "hard_deny";
+
+/** Thrown by `prepareLaunch` when the policy cannot be enforced exactly as requested. */
+export class SandboxLaunchRefusedError extends Error {
+  override readonly name = "SandboxLaunchRefusedError";
+  constructor(readonly kind: PlanRefusalKind, message: string) {
+    super(message);
+  }
+}
