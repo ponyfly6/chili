@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
-import { lstat, open, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { constants } from "node:fs";
+import { access, lstat, open, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { recordOwnedFileVersion } from "./file-operation-lock.js";
 
@@ -35,6 +36,8 @@ export async function writeFileTextIfUnchanged(
 async function replaceFileText(path: string, content: string, expected: string, authorize?: () => Promise<void>): Promise<void> {
   const before = await lstat(path);
   if (!before.isFile()) throw new Error(`Direct writes only replace regular files: ${path}`);
+  // Replacing the directory entry must not bypass the file's own write permission.
+  await access(path, constants.W_OK);
   await assertFileTextUnchanged(path, expected);
   const temporary = join(dirname(path), `.${basename(path)}.chili-${randomUUID()}.tmp`);
   const handle = await open(temporary, "wx", 0o600);

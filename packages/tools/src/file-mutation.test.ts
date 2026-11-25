@@ -122,3 +122,14 @@ test("F3: a link created after the read is still never written through", async (
   // A concurrent creation is never overwritten by an exclusive create.
   await expect(writeFileTextIfUnchanged(target, "again\n", undefined)).rejects.toThrow("EEXIST");
 });
+
+test("replacement keeps the file's own write permission", async () => {
+  if (process.getuid?.() === 0) return;
+  const { workspace } = await layout();
+  const target = join(workspace, "readonly.txt");
+  await writeFile(target, "original\n", "utf8");
+  await chmod(target, 0o444);
+  await expect(writeFileTextIfUnchanged(target, "changed\n", "original\n")).rejects.toThrow("EACCES");
+  expect(await readFile(target, "utf8")).toBe("original\n");
+  expect((await readdir(workspace)).filter((entry) => entry.includes(".chili-"))).toEqual([]);
+});
