@@ -863,6 +863,10 @@ export class HttpRuntimeClient implements RuntimeClient {
     const decoder = new TextDecoder();
     let buffer = "";
     let attached = false;
+    // Detach promptly even when the transport does not propagate the abort to reads.
+    const detach = (): void => { void reader.cancel().catch(() => {}); };
+    input.signal.addEventListener("abort", detach, { once: true });
+    if (input.signal.aborted) detach();
     try {
       while (true) {
         const chunk = await reader.read();
@@ -877,6 +881,7 @@ export class HttpRuntimeClient implements RuntimeClient {
       if (input.signal.aborted) return;
       throw error;
     } finally {
+      input.signal.removeEventListener("abort", detach);
       try { await reader.cancel(); } catch { /* already closed */ }
       reader.releaseLock();
     }
