@@ -47,6 +47,12 @@ async function main(): Promise<void> {
     runProcessGuardianEntrypoint();
     return;
   }
+  if (process.argv[2] === "--chili-sandbox-probe") {
+    // Diagnostics and release smoke: the probe the Host runs, with this executable's helper lookup.
+    const { runSandboxProbeEntrypoint } = await import("@chili/tools");
+    await runSandboxProbeEntrypoint();
+    return;
+  }
   const args = parseArgs(process.argv.slice(2));
   if (args.command === "run" && args.json && !args.prompt) {
     throw new Error("--json requires a prompt for a non-interactive task.");

@@ -25,3 +25,4 @@ export {
 } from "./diagnostics.js";
 export { readLinuxHelperInfo } from "./helper-process.js";
 export { HOST_TMP_VIEW as LINUX_HOST_TMP_VIEW, LINUX_HELPER_VIEW, sandboxViewOf as linuxSandboxViewOf, type LinuxProbeDetails } from "./probe.js";
+export { runSandboxProbeEntrypoint, SANDBOX_PROBE_MODE } from "./probe-entry.js";

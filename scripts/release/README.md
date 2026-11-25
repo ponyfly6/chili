@@ -27,6 +27,16 @@ version in `apps/cli/package.json`; set the matching version in `npm/usechili` a
 the host platform and, with Docker available, both Linux targets in disposable
 containers. It uses fake models and temporary workspaces only.
 
+Linux archives also contain the static sandbox helper `chili-linux-sandbox`
+(mode 0755) beside `chili`, where the CLI looks for it. Building them needs
+Rust with `rustup target add x86_64-unknown-linux-musl aarch64-unknown-linux-musl`;
+the helper links with `rust-lld`, so this works from macOS too, and a missing
+target stops the build with that command. `install.sh` and the npm package
+install the helper next to the CLI on Linux. The release smoke checks that it
+is static and, on a Linux host with bubblewrap, that the packaged CLI passes
+the real sandbox probe (`chili --chili-sandbox-probe`); see
+`native/linux-sandbox/README.md`.
+
 The initial release supports macOS arm64 and Linux glibc arm64/x64. Linux x64
 uses Bun's baseline CPU target. Windows, macOS Intel, and musl are not advertised.
 The CLI embeds Bun, SQLite, Code Mode WASM/workers, schema validation workers,
