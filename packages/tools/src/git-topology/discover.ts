@@ -260,3 +260,30 @@ function ceilingDirectories(value: string | undefined): string[] {
 export function isDotGitName(name: string): boolean {
   return basename(name) === ".git";
 }
+
+export interface GitProjectProbe {
+  /** `git rev-parse --show-toplevel`; absent for bare repositories and inside a Git directory. */
+  worktree?: string;
+  /** `git rev-parse --path-format=absolute --git-common-dir`, canonical. */
+  commonDir: string;
+}
+
+/**
+ * Answer the Host's project-identity questions without executing Git, so a
+ * repository's `core.fsmonitor`, hooks or other configuration can never run
+ * outside the sandbox. Unreadable layouts are treated as "not a repository".
+ */
+export async function probeGitProject(start: string, options: DiscoverOptions = {}): Promise<GitProjectProbe | undefined> {
+  let discovered: DiscoveredRepository;
+  try {
+    // Like the `git rev-parse` it replaces, discovery honors the Host's GIT_CEILING_DIRECTORIES.
+    discovered = await discoverGitRepository(start, { env: options.env ?? process.env });
+  } catch (error) {
+    if (error instanceof GitInspectionError) return undefined;
+    throw error;
+  }
+  const layout = discovered.layout;
+  if (!layout) return undefined;
+  const commonDir = (await realpathIfExists(layout.commonDir).catch(() => undefined)) ?? layout.commonDir;
+  return discovered.insideGitDir || !layout.worktree ? { commonDir } : { worktree: layout.worktree, commonDir };
+}

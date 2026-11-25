@@ -2,8 +2,8 @@ export { gitConfigKey, parseGitBoolean, parseGitConfig } from "./config-parser.j
 export type { GitConfigEntry, GitConfigParseResult } from "./config-parser.js";
 export { loadGitConfig, lastEffective, GIT_MAX_INCLUDE_DEPTH } from "./config-loader.js";
 export type { GitConfigEnvironment, GitConfigRepositoryContext, LoadedGitConfig } from "./config-loader.js";
-export { discoverGitRepository, isGitDirectory } from "./discover.js";
-export type { DiscoveredRepository } from "./discover.js";
+export { discoverGitRepository, isGitDirectory, probeGitProject } from "./discover.js";
+export type { DiscoveredRepository, GitProjectProbe } from "./discover.js";
 export { resolveHooksPath } from "./hooks.js";
 export { findProtectedMatch } from "./protection.js";
 export type { ProtectedPathMatch, ProtectedPathQuery } from "./protection.js";
