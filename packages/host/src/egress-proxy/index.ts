@@ -8,16 +8,23 @@ export {
   type ParsedIpAddress,
 } from "./address-policy.js";
 export {
+  admissionCandidate,
   admitEgressTarget,
+  createDnsLookupSlots,
   normalizeTargetHost,
+  sanitizeTargetHost,
   systemResolver,
+  type AdmissionCandidate,
   type AdmittedAddress,
+  type DestinationPolicy,
+  type DnsLookupSlots,
   type EgressAddressPredicate,
   type EgressAdmission,
   type EgressDenyReason,
   type EgressResolver,
   type EgressTarget,
   type RejectedAddress,
+  type RejectedRange,
 } from "./admission.js";
 export {
   DEFAULT_EGRESS_PROXY_LIMITS,
@@ -36,16 +43,38 @@ export {
   type EgressUpstreamConnector,
 } from "./connector.js";
 export {
+  internetPolicy,
+  lanPolicy,
+  normalizeLanTarget,
+  unionPolicy,
+  type LanTarget,
+  type NormalizedLanTarget,
+} from "./destination-policy.js";
+export {
   applyEgressProxyEnv,
+  assertSafeSshTool,
   detectSshProxyTool,
   egressProxyEnv,
+  isRootOwnedExecutable,
+  normalizeNoProxy,
+  shellQuote,
+  SSH_TOOL_SYSTEM_DIRS,
   stripInheritedProxyEnv,
   type DetectSshProxyToolOptions,
   type EgressProxyEnvironment,
   type EgressProxyEnvOptions,
+  type EgressProxyScope,
   type EgressSshRoute,
   type SshProxyTool,
 } from "./env.js";
+export {
+  cachedLocalNetworks,
+  localNetworkSnapshot,
+  type LocalNetwork,
+  type LocalNetworkSnapshot,
+  type LocalNetworkSource,
+  type NetworkInterfaceTable,
+} from "./local-networks.js";
 export {
   createEgressProxyManager,
   EgressProxyError,

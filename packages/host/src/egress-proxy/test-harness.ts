@@ -81,6 +81,51 @@ export async function startOrigin(name: string, options: OriginOptions = {}): Pr
   };
 }
 
+export interface RecorderServer {
+  readonly port: number;
+  /** Raw bytes received, per accepted connection. */
+  received(): readonly string[];
+  /** Resolves once every accepted connection has closed. */
+  allClosed(): Promise<void>;
+  close(): Promise<void>;
+}
+
+/**
+ * Records raw upstream bytes and answers once `respondWhen(raw)` holds. It never
+ * closes on its own (a keep-alive origin), so the proxy must end the exchange.
+ */
+export async function startRecorder(respondWhen: (raw: string) => boolean, response: string): Promise<RecorderServer> {
+  const received: string[] = [];
+  const sockets = new Set<Socket>();
+  const closed: Promise<void>[] = [];
+  const server = createServer((socket) => {
+    const index = received.push("") - 1;
+    sockets.add(socket);
+    socket.on("error", () => {});
+    closed.push(new Promise((resolve) => socket.on("close", () => {
+      sockets.delete(socket);
+      resolve();
+    })));
+    let answered = false;
+    socket.on("data", (chunk: Buffer) => {
+      received[index] += chunk.toString("latin1");
+      if (!answered && respondWhen(received[index]!)) {
+        answered = true;
+        socket.write(response);
+      }
+    });
+  });
+  const port = await listenLocal(server);
+  return {
+    port,
+    received: () => received.slice(),
+    allClosed: async () => {
+      await Promise.all(closed);
+    },
+    close: () => closeServer(server, sockets),
+  };
+}
+
 export interface TrapServer {
   readonly port: number;
   connections(): number;

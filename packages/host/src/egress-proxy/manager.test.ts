@@ -3,7 +3,12 @@ import { isPublicAddress, parseIpLiteral } from "./address-policy.js";
 import type { EgressResolver } from "./admission.js";
 import type { EgressConnectionRecord, EgressProxyLimits } from "./connection.js";
 import { directConnector, type EgressUpstreamConnector } from "./connector.js";
-import { createEgressProxyManager, EgressProxyError, type EgressProxyManager } from "./manager.js";
+import {
+  createEgressProxyManager,
+  EgressProxyError,
+  type EgressProxyManager,
+  type EgressProxyManagerOptions,
+} from "./manager.js";
 import {
   connectTcp,
   openConnectTunnel,
@@ -12,6 +17,7 @@ import {
   readHttpResponse,
   socks5Connect,
   startOrigin,
+  startRecorder,
   startTrap,
   tunnelRequest,
   waitFor,
@@ -30,6 +36,8 @@ import {
 const PUBLIC_A = "198.51.100.10";
 const PUBLIC_B = "198.51.100.20";
 const PUBLIC_A6 = "2001:db8::10";
+/** A third simulated public address, outside the "local" networks some tests inject. */
+const PUBLIC_C = "203.0.113.30";
 
 const PRIVATE_TARGETS = [
   "127.0.0.1",
@@ -57,17 +65,18 @@ interface Fixture {
 let fixture: Fixture;
 let extraManagers: EgressProxyManager[] = [];
 
-async function createFixture(limits: Partial<EgressProxyLimits> = {}): Promise<Fixture> {
+async function createFixture(limits: Partial<EgressProxyLimits> = {}, extra: Partial<EgressProxyManagerOptions> = {}): Promise<Fixture> {
   const originA = await startOrigin("A", { redirectTo: "http://private.redirect.test/landing" });
   const originB = await startOrigin("B");
   const trap = await startTrap();
-  const simulated = new Map<string, number>([[PUBLIC_A, originA.port], [PUBLIC_B, originB.port], [PUBLIC_A6, originA.port]]);
+  const simulated = new Map<string, number>([[PUBLIC_A, originA.port], [PUBLIC_B, originB.port], [PUBLIC_A6, originA.port], [PUBLIC_C, originB.port]]);
   const dials: string[] = [];
   const records: EgressConnectionRecord[] = [];
   const answers = new Map<string, string[] | (() => string[])>([
     ["alpha.public.test", [PUBLIC_A]],
     ["beta.public.test", [PUBLIC_B]],
     ["v6.public.test", [PUBLIC_A6]],
+    ["gamma.public.test", [PUBLIC_C]],
     ["mixed.public.test", ["10.0.0.7", "::1", PUBLIC_B]],
     ["private.redirect.test", ["10.20.30.40"]],
   ]);
@@ -91,6 +100,9 @@ async function createFixture(limits: Partial<EgressProxyLimits> = {}): Promise<F
     sshTool: { kind: "openbsd-nc", path: "/usr/bin/nc" },
     onConnection: (record) => records.push(record),
     limits,
+    // Deterministic: the simulated "public" blocks are not on this host unless a test says so.
+    networkInterfaces: () => ({}),
+    ...extra,
   });
   return { originA, originB, trap, dials, records, answers, resolverCalls, manager };
 }
@@ -112,7 +124,7 @@ afterEach(async () => {
 
 function expectNoPrivateDial(current: Fixture = fixture): void {
   expect(current.trap.connections()).toBe(0);
-  for (const address of current.dials) expect([PUBLIC_A, PUBLIC_B, PUBLIC_A6]).toContain(address);
+  for (const address of current.dials) expect([PUBLIC_A, PUBLIC_B, PUBLIC_A6, PUBLIC_C]).toContain(address);
 }
 
 function ipv6Bytes(address: string): Uint8Array {
@@ -256,6 +268,8 @@ describe("non-public destinations are refused without any connection attempt", (
     const manager = createEgressProxyManager({
       resolver: async () => ["127.0.0.1"],
       isPublicAddress: (address) => address === "127.0.0.1",
+      // lo0 is a local network and would (correctly) refuse 127.0.0.1; hide it for this connector test.
+      networkInterfaces: () => ({}),
       sshTool: null,
     });
     extraManagers.push(manager);
@@ -319,7 +333,9 @@ describe("DNS rebinding and redirects", () => {
       const response = await readHttpResponse(socket);
       expect(response.headers.connection).toBe("close");
       expect(response.headers["keep-alive"]).toBeUndefined();
-      socket.destroy();
+      // The proxy ends the exchange itself once the framed response is complete.
+      await waitForClose(socket);
+      await waitFor(() => sticky.sockets().length === 0, 3_000, "upstream closed by the proxy");
     } finally {
       await sticky.close();
     }
@@ -407,6 +423,22 @@ describe("resource limits", () => {
     expect(next.response.status).toBe(200);
     held.socket.destroy();
     next.socket.destroy();
+  });
+
+  test("a refused connection frees its slot as soon as the client hangs up", async () => {
+    await destroyFixture(fixture);
+    fixture = await createFixture({ maxConnectionsPerGrant: 1 });
+    const grant = await fixture.manager.openGrant({ leaseId: "lease-prompt-release" });
+    const started = Date.now();
+    for (let index = 0; index < 5; index += 1) {
+      // Each refusal must be fully released before the next connection, or the limit of 1 would reject it.
+      const refused = await openConnectTunnel(grant.port, `private-0.evil.test:80`);
+      expect(refused.response.status).toBe(403);
+      refused.socket.destroy();
+      await waitFor(() => grant.activeConnections() === 0, 500, "slot released");
+    }
+    expect(Date.now() - started).toBeLessThan(1_000);
+    expect(fixture.records.map((record) => record.reason)).toEqual(Array(5).fill("non_public_address"));
   });
 
   test("handshake timeout closes silent and slow clients", async () => {
@@ -627,7 +659,7 @@ describe("diagnostics", () => {
     expect(grant.host).toBe("127.0.0.1");
     expect(grant.env.ALL_PROXY).toBe(`socks5h://127.0.0.1:${grant.port}`);
     expect(grant.env.NO_PROXY).toBe("localhost:3000");
-    expect(grant.env.GIT_SSH_COMMAND).toBe(`ssh -o ProxyCommand='/usr/bin/nc -X 5 -x 127.0.0.1:${grant.port} %h %p'`);
+    expect(grant.env.GIT_SSH_COMMAND).toBe(`ssh -o 'ProxyCommand=/usr/bin/nc -X 5 -x 127.0.0.1:${grant.port} %h %p'`);
     expect(grant.ssh.status).toBe("proxied");
     expect(grant.grants[0]?.kind).toBe("internet");
   });
