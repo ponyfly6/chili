@@ -116,6 +116,8 @@ pub fn claim(path: &Path, kind: PlaceholderKind) -> Result<Claim> {
         return Err(Error::last_os("lock placeholder"));
     }
     let exists = std::fs::symlink_metadata(path).is_ok();
+    // Re-check under the lock: a placeholder seen during planning may have
+    // been removed by its owner meanwhile; then bubblewrap recreates it.
     let claim = if !exists {
         write_marker(&mut lock, true);
         true

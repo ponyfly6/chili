@@ -212,11 +212,25 @@ pub fn plan(policy: &SandboxPolicy, cwd: &Path, options: &MountOptions) -> Resul
         match first_missing_component(&path, &root_path)? {
             None => {
                 let meta = std::fs::symlink_metadata(&path).map_err(|err| Error::io(format!("stat {}", path.display()), err))?;
-                if meta.is_dir() {
-                    protected_trees.push(path.clone());
+                // An empty file/dir here may be another helper's placeholder:
+                // share it through the refcount instead of binding a source
+                // that the other helper may delete before bwrap uses it.
+                let kind = if meta.is_dir() { PlaceholderKind::Dir } else { PlaceholderKind::File };
+                let empty = if meta.is_dir() { std::fs::read_dir(&path).map(|mut it| it.next().is_none()).unwrap_or(false) } else { meta.is_file() && meta.len() == 0 };
+                let claimed = if empty { placeholders::claim(&path, kind)? } else { Claim::Exists };
+                match claimed {
+                    Claim::Placeholder(registration) => {
+                        ops.insert(path.clone(), if kind == PlaceholderKind::File { Op::PlaceholderFile } else { Op::PlaceholderDir });
+                        placeholders.push(registration);
+                    }
+                    Claim::Exists => {
+                        if meta.is_dir() {
+                            protected_trees.push(path.clone());
+                        }
+                        ops.insert(path.clone(), Op::ReadOnly);
+                    }
                 }
                 skip_scan.insert(path.clone());
-                ops.insert(path.clone(), Op::ReadOnly);
                 ancestors_for.push((path, root_path));
             }
             Some(missing) => {
