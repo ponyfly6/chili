@@ -141,6 +141,8 @@ export interface ChiliHostOptions {
   chiliHome?: string;
   projectRoot?: string;
   deferMcpConnect?: boolean;
+  mcpSandbox?: HostMcpRuntimeOptions["sandbox"];
+  resolveMcpSession?: HostMcpRuntimeOptions["resolveSession"];
   mcpConnectMode?: "eager" | "background" | "manual";
   bashRunner?: BashRunner;
   modelRouter?: ModelRouter;
@@ -322,7 +324,12 @@ export async function createChiliHost(options: ChiliHostOptions): Promise<ChiliH
       return discoverSkills({ cwd: canonicalCwd, chiliHome, projectRoot: current.projectRoot });
     };
     await skillRegistryForCwd(cwd);
-    const permissions = await createPermissionProfileControl(chiliHome, sqliteStore, eventStore, options.permissionProfile, { priorInstall });
+    let mcpRuntime: HostMcpRuntime | undefined;
+    const permissions = await createPermissionProfileControl(chiliHome, sqliteStore, eventStore, options.permissionProfile, {
+      priorInstall,
+      // Pools are partitioned by session authority; a mode change must not reuse old stdio servers.
+      onChanged: async () => { await mcpRuntime?.invalidateSessionConnections(); },
+    });
     const modelHooks: ModelLifecycleHooks = {
       ...(options.modules?.some((module) => module.model?.started) ? {
         started: (context) => hooks!.modelLifecycle.started?.(context),
@@ -401,7 +408,6 @@ export async function createChiliHost(options: ChiliHostOptions): Promise<ChiliH
       builtinTools.register(registry, userInputTool);
       builtinTools.register(childRegistry, userInputTool);
     }
-    let mcpRuntime: HostMcpRuntime | undefined;
     cleanupMcp = () => mcpRuntime?.close();
     hooks = new HostModuleRegistry({
       builtins: [{
@@ -511,7 +517,10 @@ export async function createChiliHost(options: ChiliHostOptions): Promise<ChiliH
       sessionAccess: "child",
       stopRuntimeResources: () => stopRuntimeProcesses(true),
       stopManagedProcess: (sessionId, processId) => processes.stopProcess(sessionId, processId),
-      stopSessionResources: (sessionId, reason) => processes.stopSession(sessionId, reason),
+      stopSessionResources: async (sessionId, reason) => {
+        const [stopped] = await Promise.all([processes.stopSession(sessionId, reason), mcpRuntime?.releaseSession(sessionId, reason === "session_archived" || reason === "session_deleted")]);
+        return stopped;
+      },
       onSessionDeleteCleanupError,
       runInput: async (sessionId, signal, run) => {
         const permit = await childRunLimiter.acquireRun(sessionId, signal);
@@ -581,7 +590,10 @@ export async function createChiliHost(options: ChiliHostOptions): Promise<ChiliH
       agentLifecycle: hooks.agentLifecycle,
       stopRuntimeResources: () => stopRuntimeProcesses(false),
       stopManagedProcess: (sessionId, processId) => processes.stopProcess(sessionId, processId),
-      stopSessionResources: (sessionId, reason) => processes.stopSession(sessionId, reason),
+      stopSessionResources: async (sessionId, reason) => {
+        const [stopped] = await Promise.all([processes.stopSession(sessionId, reason), mcpRuntime?.releaseSession(sessionId, reason === "session_archived" || reason === "session_deleted")]);
+        return stopped;
+      },
       onSessionDeleteCleanupError,
       ...(options.sessionClaimLeaseMs !== undefined ? { sessionClaimLeaseMs: options.sessionClaimLeaseMs } : {}),
       ...(options.sessionClaimHeartbeatMs !== undefined ? { sessionClaimHeartbeatMs: options.sessionClaimHeartbeatMs } : {}),
@@ -629,6 +641,15 @@ export async function createChiliHost(options: ChiliHostOptions): Promise<ChiliH
       chiliHome,
       registries: [registry, childRegistry],
       ...(options.userInputQueue ? { userInputQueue: options.userInputQueue } : {}),
+      ...(options.mcpSandbox ? { sandbox: options.mcpSandbox } : {}),
+      resolveSession: options.resolveMcpSession ?? (async (actor) => {
+        const ancestry = await resolveAgentAncestry(eventStore, actor);
+        const session = await eventStore.session(actor);
+        const settings = await permissions.settings(actor);
+        return { rootSessionId: ancestry.rootSessionId, actorSessionId: actor, profile: settings.profile,
+          restrictedDelegation: Boolean(session?.agent?.policy),
+          revision: JSON.stringify([settings.revision, settings.globalRevision, session?.agent?.policy]) };
+      }),
       guardianLifecycle: (event) => {
         if (event.type === "started") owner.registerGuardian(event.pid);
         else owner.unregisterGuardian(event.pid);

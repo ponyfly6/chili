@@ -128,3 +128,96 @@ Injected custom clients remain responsible for their own external processes.
 
 Tests use fake credentials/transports and controlled local fixture processes;
 they do not exercise a real account or external MCP service.
+
+## Approval routing (§7.1)
+
+The effective mode is `tools[rawToolName].approval_mode`, then
+`default_tools_approval_mode`, then `auto`. Both fields accept
+`auto`, `prompt`, and `approve`. For example, this user entry keeps
+`update` on complete approval even when its server advertises it as read-only.
+
+```json
+{
+  "mcpServers": {
+    "docs": {
+      "command": "/usr/local/bin/docs-mcp",
+      "default_tools_approval_mode": "auto",
+      "tools": { "update": { "approval_mode": "prompt" } },
+      "permissions": {
+        "network": [{ "kind": "loopback", "protocol": "tcp", "operation": "connect", "port": 4200 }],
+        "write": [{ "kind": "file", "path": "/private/tmp/docs-index" }]
+      }
+    }
+  }
+}
+```
+
+For the core execution gate, use these steps on MCP tool calls.
+
+1. Check the actor's delegation and the prepared tool revision. The adapter's
+   resource metadata carries `server`, `tool`, `source`, `resourceIdentity`,
+   `annotationSource: "tools/list"` and `approval: { route, reason }`.
+   The adapter computes the latter with the pure `resolveMcpApprovalRoute`,
+   passing both prepared and current identity digests. Discard stale
+   preparations. Treat missing route metadata, including resource reads, as
+   requiring review. The metadata comes from the registry.
+2. Apply the active root profile and query
+   `runtime.sessionApprovals.has({ rootSessionId, identity, tool })`. A remembered
+   human decision changes the policy for that tool during the root session.
+   With no remembered change, `direct` skips call review, `review` uses the
+   profile's usual reviewer, and `always_review` uses the complete reviewer
+   on every call. The classifier is eligible only for `review`. Remote HTTP
+   remains a Host transport.
+3. On the human path use
+   `runtime.requestToolApproval(broker, request, { server, tool, identity }, signal)`.
+   It obtains the decision from the human broker, shows the scope-change notice
+   for `prompt`, rechecks identity and session authority, and applies the chosen
+   scope. On `allow_always` it locks and atomically updates the target tool in
+   the user file, including its `approval_identity`. Keep the model-review
+   callback independent of this API. The execution gate owns revalidation and
+   dispatch after the decision. Session archive/deletion clears session grants.
+
+Project-supplied `approve` is ignored. A user's permanent decision for a
+project tool is read from the user file and matched against the full digest.
+Project stdio requires `trusted_project_identity` on the matching entry in
+the **user** file. Inspect the project command, arguments, environment,
+effective cwd and permission declarations before copying the digest from
+the `project_stdio_requires_user_approval` reload diagnostic. A user entry
+can contain just this pin and tool settings. Legacy project trust requires
+confirmation once. Changing the project file location, command, environment,
+working directory or permission declaration requires fresh confirmation.
+
+## Local process authority (§7.2)
+
+Supply the authoritative session snapshot with `HostMcpRuntimeOptions.resolveSession`
+(`ChiliHostOptions.resolveMcpSession`). Include the root, effective profile,
+actor/delegation and its revision. The standalone Host currently derives this
+from the persisted ancestry and existing settings. Phase A supplies per-root
+settings here. Call `releaseSession(actor, false)` on a delegation change,
+and `releaseSession(root, false)` on a root authority change to revoke running
+groups immediately. Sessionless inventories defer stdio. Manual connect
+accepts a session ID, including via the existing HTTP session query.
+
+Inject `HostMcpRuntimeOptions.sandbox` (`ChiliHostOptions.mcpSandbox`) with
+the platform `SandboxBackend` and execution planner's `compilePolicy`. The
+planner receives the snapshot, **only** the configured `PermissionTargets`
+(empty on upgrade), workspace and cancellation signal. It compiles the root
+baseline, validates targets against delegation, canonicalizes paths, protects
+metadata and allocates any egress lease. The backend probe gates preparation.
+An unavailable backend reports its reason and the full-access option.
+Windows stdio remains disabled.
+
+Every Host stdio factory, including custom clients, receives a guardian command
+for the prepared launch. Both SDK discovery and the session process pass the
+guardian authority check. A custom factory consumes the supplied command,
+arguments, environment and cwd. The guardian transmits the filtered environment
+to the service and cleanup waits for its registered groups. Partitions include
+actor, root, profile, authority revision, workspace, configuration and target
+identities. On a likely network denial during initialization the UI receives
+`mcp.diagnostic` with code `mcp_network_permission_missing`.
+
+Run the real socket and Seatbelt integration outside the enclosing sandbox on
+macOS with `CHILI_MCP_SEATBELT_TEST=1 bun test packages/host/src/mcp-control-seatbelt.test.ts`.
+It checks the SDK discovery and session processes under all three connect
+modes, compares them to a concurrent full-access session, reconnects and checks
+workspace writes, denied external writes, loopback access, and child key presence.

@@ -5,6 +5,7 @@ import type { McpServerConfig } from "./config.js";
 import type { McpCallToolResult, McpTool, McpToolAnnotations, McpElicitationRequest, McpElicitationResult } from "./client.js";
 import type { McpClientManager } from "./manager.js";
 import { mcpServerIdentity, mcpDefinitionFingerprint } from "./identity.js";
+import { resolveMcpApprovalRoute } from "./approval.js";
 import { createMcpModelToolName } from "./names.js";
 
 const MAX_MCP_CONTENT_ITEMS = 64;
@@ -37,6 +38,7 @@ export interface McpToolAdapterOptions {
   manager: Pick<McpClientManager, "callTool"> & Partial<Pick<McpClientManager, "getToolRevision">>;
   modelName?: string;
   elicitation?: McpToolElicitationHandler;
+  assertActor?: (actor: ChiliToolExecutionContext["sessionId"]) => Promise<void>;
 }
 
 export function createMcpChiliTool(options: McpToolAdapterOptions): McpChiliToolDefinition {
@@ -44,8 +46,9 @@ export function createMcpChiliTool(options: McpToolAdapterOptions): McpChiliTool
   const modelName = options.modelName ?? names.modelName;
   const annotations = options.tool.annotations ?? {};
   const preparedRevision = options.manager.getToolRevision?.(options.server.name, options.tool.name);
-  const isReadOnly = annotations.readOnlyHint === true;
-  const isConcurrencySafe = inferConcurrencySafe(annotations);
+  const identity = mcpServerIdentity(options.server);
+  const isReadOnly = options.server.source === "user" && annotations.readOnlyHint === true;
+  const isConcurrencySafe = isReadOnly && inferConcurrencySafe(annotations);
 
   return {
     name: modelName,
@@ -59,7 +62,7 @@ export function createMcpChiliTool(options: McpToolAdapterOptions): McpChiliTool
       options.server.name,
       options.tool.name,
     ) + "\n\nToolResult.structuredData preserves valid MCP structuredContent up to 4 MiB of serialized JSON. Invalid or larger structuredContent fails validation. If the server supplies no structuredContent, structuredData is absent; rendered output and content may be bounded previews. Code-mode result transport has its own size limit.",
-    risk: inferRisk(annotations),
+    risk: inferRisk({ ...annotations, readOnlyHint: isReadOnly }),
     inputSchema: options.tool.inputSchema ?? { type: "object" },
     inputSchemaSource: "external",
     shouldDefer: true,
@@ -82,15 +85,23 @@ export function createMcpChiliTool(options: McpToolAdapterOptions): McpChiliTool
           tool: options.tool.name,
           modelName,
           annotations,
-          resourceIdentity: mcpServerIdentity(options.server),
+          source: options.server.source,
+          annotationSource: "tools/list",
+          resourceIdentity: identity,
+          approval: resolveMcpApprovalRoute({ server: options.server, tool: options.tool.name, annotations,
+            configSource: options.server.source, identity: { prepared: identity, current: mcpServerIdentity(options.server) } }),
         },
       };
     },
     async execute(input: unknown, context: ChiliToolExecutionContext): Promise<ToolResult> {
       try {
+        await options.assertActor?.(context.sessionId);
         const rawResult = await options.manager.callTool(options.server.name, options.tool.name, input, context.signal, preparedRevision, {
           ...(options.elicitation ? { elicitation: (request, signal) => options.elicitation!(options.server, request, { ...context, signal }) } : {}),
-          ...(context.assertCurrentAuthorization ? { beforeRetry: context.assertCurrentAuthorization } : {}),
+          ...(context.assertCurrentAuthorization || options.assertActor ? { beforeRetry: async () => {
+            await context.assertCurrentAuthorization?.();
+            await options.assertActor?.(context.sessionId);
+          } } : {}),
         });
         const result = boundMcpToolResult(rawResult);
         if (result.isError) {
@@ -145,11 +156,12 @@ export function createMcpChiliTools(
   tools: readonly McpTool[],
   manager: Pick<McpClientManager, "callTool"> & Partial<Pick<McpClientManager, "getToolRevision">>,
   elicitation?: McpToolElicitationHandler,
+  assertActor?: McpToolAdapterOptions["assertActor"],
 ): McpChiliToolDefinition[] {
   const modelNames = uniqueModelNames(server, tools);
   return tools.map((tool, index) => {
     const modelName = modelNames[index];
-    return createMcpChiliTool({ server, tool, manager, ...(modelName ? { modelName } : {}), ...(elicitation ? { elicitation } : {}) });
+    return createMcpChiliTool({ server, tool, manager, ...(assertActor ? { assertActor } : {}), ...(modelName ? { modelName } : {}), ...(elicitation ? { elicitation } : {}) });
   });
 }
 

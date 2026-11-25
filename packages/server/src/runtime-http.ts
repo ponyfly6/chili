@@ -238,7 +238,7 @@ export function createRuntimeHttpHandler(options: RuntimeHttpHandlerOptions): (r
         await options.service.assertSessionReadAllowed(route.sessionId);
         const session = await requireSession(options.store, route.sessionId);
         const cwd = await authoritativeRequestCwd(session.cwd, undefined);
-        return json(await requireCommandControl(options).list({ cwd }));
+        return json(await requireCommandControl(options).list({ cwd, ...(session.status === "active" ? { sessionId: route.sessionId } : {}) }));
       }
 
       if (route.name === "commandsReload") {
@@ -247,7 +247,7 @@ export function createRuntimeHttpHandler(options: RuntimeHttpHandlerOptions): (r
         const session = await requireSession(options.store, route.sessionId);
         const cwd = await authoritativeRequestCwd(session.cwd, undefined);
         await options.service.acquireSession?.(route.sessionId);
-        return json(await requireCommandControl(options).reload({ cwd }));
+        return json(await requireCommandControl(options).reload({ cwd, sessionId: route.sessionId }));
       }
 
       if (route.name === "mcpList") {
@@ -681,7 +681,7 @@ export function createRuntimeHttpHandler(options: RuntimeHttpHandlerOptions): (r
           if (previous) return json(previous, 202);
         }
         const command = await preparePromptCommandSubmission(requireCommandControl(options), {
-          commandId: body.commandId.trim(),
+          commandId: body.commandId.trim(), sessionId: route.sessionId,
           ...(body.args ? { args: body.args } : {}),
           cwd,
         });
@@ -1967,7 +1967,7 @@ async function mcpScopeFromRequest(
 
   await options.service.assertSessionReadAllowed(sessionId);
   const session = await requireSession(options.store, sessionId);
-  return { cwd: await authoritativeRequestCwd(session.cwd, undefined) };
+  return { ...(session.status === "active" ? { sessionId } : {}), cwd: await authoritativeRequestCwd(session.cwd, undefined) };
 }
 
 async function withMcpMutationScope<T>(
@@ -1982,7 +1982,7 @@ async function withMcpMutationScope<T>(
   return options.service.withSessionOperation(sessionId, async (operation) => {
     await options.service.assertSessionTurnAllowed(sessionId);
     const session = await requireSession(options.store, sessionId);
-    const scope = { cwd: await authoritativeRequestCwd(session.cwd, undefined) };
+    const scope = { sessionId, cwd: await authoritativeRequestCwd(session.cwd, undefined) };
     operation.assertCurrent();
     return mutate(scope);
   });
