@@ -18,6 +18,15 @@ test("native notifications only request clarification and never include untruste
   expect(approval).toBeUndefined();
   expect(input).toEqual({ title: "Chili 需要你的回复", body: "有任务在等你回答。" });
   expect(JSON.stringify([approval, input])).not.toContain(secret);
+
+  // A decidable human card asks for the person, still without its untrusted action text.
+  const card = desktopNotificationForEvent(event("approval.requested", {
+    approvalId: "approval_2", permission: "bash", patterns: [], revision: 1,
+    card: { rootSessionId: "root", rootTurnId: "turn", actorSessionId: "root", toolName: "bash", action: secret,
+      cwd: "/private/workspace", background: false, grants: [], options: ["allow_once", "deny"], planDigest: "plan" },
+  }));
+  expect(card).toEqual({ title: "Chili 需要你的批准", body: "有操作在等你批准。" });
+  expect(JSON.stringify(card)).not.toContain(secret);
 });
 
 test("native notification gate suppresses generation replay and duplicate events", () => {

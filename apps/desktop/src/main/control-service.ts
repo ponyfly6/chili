@@ -13,6 +13,7 @@ import type {
   RuntimeSessionSummary,
 } from "@chili/sdk";
 import type {
+  DesktopApprovalResolveResult,
   DesktopCreateSessionResult,
   DesktopCreateSessionStage,
   DesktopRequest,
@@ -28,6 +29,18 @@ import { readDesktopResult } from "./result-reader.js";
 import { issueResultPreview } from "./result-preview-protocol.js";
 import type { SidecarManager } from "./sidecar-manager.js";
 import { projectRendererRuntimeEvent } from "./renderer-event-projection.js";
+import { DesktopApprovalPresence } from "./approval-presence.js";
+
+/**
+ * Mis-denial correction (design §6.2) is being added to the SDK in parallel;
+ * the desktop detects it instead of assuming it.
+ */
+interface CorrectionCapableClient {
+  correctDeniedCall?(input: { rootSessionId: SessionId; callId: string; idempotencyKey?: string; signal?: AbortSignal }): Promise<unknown>;
+}
+
+const APPROVAL_CONFLICT_MESSAGE = "该审批已被处理或已关闭";
+const APPROVAL_CLOSED_MESSAGE = "该审批已关闭";
 
 interface BusySessionState {
   controlEpoch: number;
@@ -55,6 +68,7 @@ export interface DesktopControlServiceOptions {
   processGroups?: DetachedProcessGroupRegistry;
   /** Test/embedding override may shorten, but never extend, the five-second read bound. */
   controlReadTimeoutMs?: number;
+  approvalPresence?: DesktopApprovalPresence;
 }
 
 /** Main-process-only scope; its client lease is deliberately not exposed. */
@@ -138,6 +152,10 @@ export class DesktopControlService {
   private workspaceActor: Promise<void> = Promise.resolve();
   private readonly observedEventIds = new Map<string, Set<string>>();
   private readonly remoteDeliveryUnknown = new Set<string>();
+  /** Holds the desktop's interactive approval presence per root conversation. */
+  private readonly approvalPresence: DesktopApprovalPresence;
+  /** Root conversations listed by this sidecar; only these gain presence from observed work. */
+  private readonly knownRoots = new Set<string>();
   private controlEpoch = 0;
   private controlEpochController = new AbortController();
   private switchingWorkspace = false;
@@ -161,6 +179,7 @@ export class DesktopControlService {
 
   constructor(private readonly options: DesktopControlServiceOptions) {
     this.mainProcessGroups = options.processGroups ?? new DetachedProcessGroupRegistry();
+    this.approvalPresence = options.approvalPresence ?? new DesktopApprovalPresence();
     this.controlReadTimeoutMs = options.controlReadTimeoutMs ?? 5_000;
     if (!Number.isSafeInteger(this.controlReadTimeoutMs) || this.controlReadTimeoutMs < 1 || this.controlReadTimeoutMs > 5_000) {
       throw new TypeError("Control read timeout must be between 1 and 5000 milliseconds");
@@ -375,6 +394,7 @@ export class DesktopControlService {
     if (this.closing) return;
     this.closing = true;
     this.remoteDeliveryUnknown.clear();
+    this.approvalPresence.reset();
     this.controlEpochController.abort(new Error("Desktop is closing"));
     this.mainProcessContainment = this.mainProcessGroups.close();
     void this.mainProcessContainment.catch(() => undefined);
@@ -411,6 +431,12 @@ export class DesktopControlService {
         return;
       }
       const current = this.busySessions.get(sessionId);
+      if ((event.type === "turn.started" || (event.type === "session.status_changed" && event.payload.status === "running"))
+        && this.knownRoots.has(sessionId)) {
+        // Work started elsewhere (a phone, a queued input) still needs someone to answer its cards.
+        const lease = this.tryCaptureClientLease(controlEpoch, sidecarGeneration);
+        if (lease) void this.holdApprovalPresence(sessionId, lease, false);
+      }
       if (event.type === "turn.started") {
         if (!current || !current.baselineEventIds.has(event.id)) {
           this.busySessions.set(sessionId, {
@@ -454,6 +480,7 @@ export class DesktopControlService {
     void boundedControlRead(lease, (signal) => lease.client.listSessions({ signal })).then(async (sessions) => {
       for (const session of sessions) {
         if (isChildAgentSession(session) || session.status !== "active") continue;
+        this.knownRoots.add(String(session.id));
         const queue = await boundedControlRead(lease, (signal) => lease.client.inputQueue({ sessionId: session.id, signal }));
         this.assertClientLease(lease);
         this.observeInputQueue(queue);
@@ -470,6 +497,8 @@ export class DesktopControlService {
 
   clearQueues(): void {
     this.hydratedGeneration = undefined;
+    this.approvalPresence.reset();
+    this.knownRoots.clear();
     for (const sessionId of this.inputQueues.keys()) this.updateQueueCount(sessionId, 0);
     this.inputQueues.clear();
     this.busySessions.clear();
@@ -529,6 +558,9 @@ export class DesktopControlService {
       const lease = this.captureClientLease();
       const sessions = await lease.client.listSessions();
       this.assertClientLease(lease);
+      for (const session of sessions) {
+        if (!isChildAgentSession(session) && session.status === "active") this.knownRoots.add(String(session.id));
+      }
       const query = request.query?.trim().toLowerCase();
       return sessions.filter((session) => {
         if (isChildAgentSession(session)) return false;
@@ -618,6 +650,7 @@ export class DesktopControlService {
       return this.withSessionActor(request.agentId, async () => {
         this.assertClientLease(lease);
         const target = { sessionId: request.sessionId as SessionId, agentId: request.agentId, signal: lease.signal };
+        if (request.type !== "agent.stop") await this.holdApprovalPresence(request.sessionId, lease, true);
         const result = request.type === "agent.send"
           ? await lease.client.sendAgent({ ...target, text: request.text, ...(request.mode === undefined ? {} : { mode: request.mode }) })
           : request.type === "agent.stop"
@@ -637,8 +670,10 @@ export class DesktopControlService {
         if (isChildAgentSession(session)) throw new Error("Use Agent controls to open a child Agent");
         const sessionId = request.sessionId as SessionId;
         if (session.status === "active") {
+          this.knownRoots.add(request.sessionId);
           await lease.client.openSession(sessionId, lease.signal);
           this.assertClientLease(lease);
+          void this.holdApprovalPresence(request.sessionId, lease, false);
         }
         return this.sessionSnapshot(sessionId, lease);
       });
@@ -653,8 +688,11 @@ export class DesktopControlService {
         if (isChildAgentSession(session)) throw new Error("Use Agent controls to resume a child Agent");
         if (session.status !== "active") throw new Error("Archived tasks cannot be resumed");
         const sessionId = request.sessionId as SessionId;
+        this.knownRoots.add(request.sessionId);
         await lease.client.openSession(sessionId, lease.signal);
         this.assertClientLease(lease);
+        // Resumed work may ask for approval at once; be attached before it starts.
+        await this.holdApprovalPresence(request.sessionId, lease, true);
         const queue = await lease.client.resumeInputs({ sessionId, signal: lease.signal });
         this.assertClientLease(lease);
         this.observeInputQueue(queue);
@@ -691,6 +729,8 @@ export class DesktopControlService {
         const sessionId = request.sessionId as SessionId;
         await lease.client.archiveSession(sessionId);
         this.assertClientLease(lease);
+        this.approvalPresence.release(request.sessionId);
+        this.knownRoots.delete(request.sessionId);
         this.clearSessionQueue(request.sessionId);
         this.busySessions.delete(request.sessionId);
         return { archived: true };
@@ -704,6 +744,8 @@ export class DesktopControlService {
         }
         await lease.client.deleteSession(request.sessionId as SessionId);
         this.assertClientLease(lease);
+        this.approvalPresence.release(request.sessionId);
+        this.knownRoots.delete(request.sessionId);
         this.clearSessionQueue(request.sessionId);
         this.busySessions.delete(request.sessionId);
         this.observedEventIds.delete(request.sessionId);
@@ -874,6 +916,29 @@ export class DesktopControlService {
       const lease = this.captureClientLease();
       return this.resolveUserInput(request.inputId, request.answers, lease);
     }
+    if (request.type === "approval.resolve") {
+      // Not serialized behind sends: a decision must never wait for an unrelated write.
+      return this.resolveApproval(request, this.captureClientLease());
+    }
+    if (request.type === "tool-call.correct") {
+      const lease = this.captureClientLease();
+      const correct = (lease.client as CorrectionCapableClient).correctDeniedCall;
+      if (typeof correct !== "function") throw new Error("当前运行时不支持纠正误拒，请升级 Chili");
+      await correct.call(lease.client, { rootSessionId: request.rootSessionId as SessionId, callId: request.callId,
+        idempotencyKey: request.idempotencyKey, signal: lease.signal });
+      this.assertClientLease(lease);
+      return { status: "recorded" };
+    }
+    if (request.type === "process.stop") {
+      const lease = this.captureClientLease();
+      const result = await lease.client.stopProcess({ sessionId: request.sessionId as SessionId, processId: request.processId, signal: lease.signal });
+      this.assertClientLease(lease);
+      return { stopped: result.stopped };
+    }
+    if (request.type === "runtime.features") {
+      const lease = this.captureClientLease();
+      return { correctDeniedCall: typeof (lease.client as CorrectionCapableClient).correctDeniedCall === "function" };
+    }
     if (request.type === "diff.get") {
       const lease = this.captureClientLease();
       const result = await desktopDiff({
@@ -899,6 +964,38 @@ export class DesktopControlService {
     const result = await lease.client.resolveUserInput({ inputId: inputId as never, answers, signal: lease.signal });
     this.assertClientLease(lease);
     return { resolved: result.resolved };
+  }
+
+  /** Shared by every card button; the host consumes each approval at most once. */
+  private async resolveApproval(
+    request: Extract<DesktopRequest, { type: "approval.resolve" }>,
+    lease: ClientLease,
+  ): Promise<DesktopApprovalResolveResult> {
+    this.assertClientLease(lease);
+    if (typeof lease.client.resolveApproval !== "function") throw new Error("当前运行时不支持审批，请升级 Chili");
+    try {
+      const result = await lease.client.resolveApproval({
+        rootSessionId: request.rootSessionId as SessionId,
+        approvalId: request.approvalId,
+        revision: request.revision,
+        action: request.action,
+        ...(request.feedback === undefined ? {} : { feedback: request.feedback }),
+        idempotencyKey: request.idempotencyKey,
+        signal: lease.signal,
+      });
+      this.assertClientLease(lease);
+      return { status: result.status, decision: result.decision };
+    } catch (error) {
+      if (error instanceof RuntimeHttpError && error.status === 409) return { status: "conflict", message: APPROVAL_CONFLICT_MESSAGE };
+      if (error instanceof RuntimeHttpError && error.status === 404) return { status: "not_found", message: APPROVAL_CLOSED_MESSAGE };
+      throw error;
+    }
+  }
+
+  /** Never rejects: a root without presence only makes request-approval cards unavailable. */
+  private holdApprovalPresence(sessionId: string, lease: ClientLease, wait: boolean): Promise<boolean> {
+    if (!this.isClientLeaseCurrent(lease)) return Promise.resolve(false);
+    return this.approvalPresence.ensure(lease.client, sessionId, wait).catch(() => false);
   }
 
   private async createConfiguredSession(
@@ -960,8 +1057,10 @@ export class DesktopControlService {
       return partial(error);
     }
 
+    this.knownRoots.add(String(sessionId));
     if (request.prompt !== undefined || request.images?.length) {
       stage = "prompt";
+      await this.holdApprovalPresence(String(sessionId), lease, true);
       try {
         await lease.client.submitPromptAsync({ sessionId, text: request.prompt ?? "", ...(request.images ? { images: request.images } : {}), signal: lease.signal });
         this.assertClientLease(lease);
@@ -1049,7 +1148,8 @@ export class DesktopControlService {
       this.observeInputQueue(inputQueue);
       const allowed = new Set([String(sessionId), ...agents.map((agent) => agent.agentId)]);
       return { sessionId, events: [...conversationDisplayEvents(page), ...state.events].flatMap((event) => { const projected = projectRendererRuntimeEvent(event); return projected ? [projected] : []; }), agents,
-        pendingApprovals: pendingApprovals.filter((item) => item.sessionId && allowed.has(item.sessionId)),
+        pendingApprovals: pendingApprovals.filter((item) => (item.sessionId && allowed.has(item.sessionId))
+          || (item.rootSessionId ?? item.card?.rootSessionId) === sessionId),
         pendingInputs: pendingInputs.filter((item) => allowed.has(item.sessionId)), inputQueue };
     }
     let inputQueue = await boundedControlRead(lease, (signal) => lease.client.inputQueue({ sessionId, signal }));
@@ -1231,6 +1331,9 @@ export class DesktopControlService {
     sessionId: string, text: string, mode: SendMode | "followup", lease: ClientLease,
     origin: string = "local", submissionId: string = crypto.randomUUID(), images?: DesktopPromptImage[],
   ): Promise<{ status: "accepted" | "queued"; position?: number }> {
+    this.assertClientLease(lease);
+    // The first out-of-bounds call of this turn must find an interactive client.
+    await this.holdApprovalPresence(sessionId, lease, true);
     this.assertClientLease(lease);
     const input = { sessionId: sessionId as SessionId, text, mode, submissionId, ...(images ? { images } : {}), inputSource: origin, signal: lease.signal };
     let accepted;
