@@ -21,6 +21,7 @@ import type {
 import type { DelegationPolicy, ModelSelection, ReasoningLevel, ServiceTier, ModelMetadataPayload, RuntimeStatusPayload } from "./runtime.js";
 import type { ApprovalDecisionAction, ApprovalScope, ToolDeclaration, ToolCallStatus, ToolOutputStream } from "./tool.js";
 import type { PersistedErrorDetails } from "./persisted-error.js";
+import type { ApprovalCard, ApprovalClosureReason } from "./approval.js";
 import type { RuntimeInputQueue } from "./session-input.js";
 import type { PreparedModelIdentity, PreparedModelRequest } from "./prepared-request.js";
 import type { ExecutionIdentity } from "./execution-identity.js";
@@ -172,10 +173,34 @@ export type ToolEvent =
     reviewDenialReason?: string;
   }>;
 
-/** Historical manual approvals. New tool execution uses automatic review metadata. */
+/**
+ * Human approvals (design §6.1). Requests are written to the issuing
+ * (actor) session; `card.rootSessionId` names the conversation that shows and
+ * decides them. Records without `card`/`revision` are historical and read-only.
+ */
 export type ApprovalEvent =
-  | EventEnvelope<"approval.requested", { approvalId: ApprovalId; callId?: ToolCallId; permission: string; patterns: string[]; maxApprovalScope?: ApprovalScope; metadata?: Record<string, unknown> }>
-  | EventEnvelope<"approval.resolved", { approvalId: ApprovalId; decision: ApprovalDecisionAction; feedback?: string }>;
+  | EventEnvelope<"approval.requested", {
+    approvalId: ApprovalId;
+    callId?: ToolCallId;
+    permission: string;
+    patterns: string[];
+    maxApprovalScope?: ApprovalScope;
+    metadata?: Record<string, unknown>;
+    /** CAS token clients must echo when resolving; starts at 1. */
+    revision?: number;
+    card?: ApprovalCard;
+  }>
+  | EventEnvelope<"approval.resolved", {
+    approvalId: ApprovalId;
+    decision: ApprovalDecisionAction;
+    feedback?: string;
+    /** Revision being resolved; the store rejects a resolution of any other revision. */
+    revision?: number;
+    /** Present when the approval closed without a human decision; `decision` is then `deny`. */
+    closure?: ApprovalClosureReason;
+    /** Client idempotency key of the winning submission. */
+    requestKey?: string;
+  }>;
 
 export const USER_INPUT_LIMITS = {
   questions: 3,
