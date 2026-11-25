@@ -65,11 +65,13 @@ if ($SetupNetGroups -or $RemoveNetGroups) {
   if (-not (Test-Elevated)) { throw "-SetupNetGroups / -RemoveNetGroups need an elevated PowerShell (Run as administrator)." }
   $user = [Security.Principal.WindowsIdentity]::GetCurrent().Name
   foreach ($group in $netGroups) {
+    # cmd.exe swallows net.exe's stderr ("already a member"), which Windows PowerShell 5.1
+    # would otherwise turn into a terminating error under $ErrorActionPreference = "Stop".
     if ($SetupNetGroups) {
-      if (-not (Get-GroupSid $group)) { & net.exe localgroup $group /add /comment:"Chili Windows spike (safe to delete)" | Out-Null }
-      & net.exe localgroup $group $user /add 2>$null | Out-Null
+      if (-not (Get-GroupSid $group)) { & cmd.exe /d /c "net localgroup `"$group`" /add /comment:`"Chili Windows spike (safe to delete)`" >nul 2>&1" }
+      & cmd.exe /d /c "net localgroup `"$group`" `"$user`" /add >nul 2>&1"
     } else {
-      if (Get-GroupSid $group) { & net.exe localgroup $group /delete | Out-Null }
+      if (Get-GroupSid $group) { & cmd.exe /d /c "net localgroup `"$group`" /delete >nul 2>&1" }
     }
   }
   if ($SetupNetGroups) {
