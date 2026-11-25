@@ -37,6 +37,8 @@ import {
   parseRuntimeReviewInstructions,
   parseRuntimeClassifierSettings,
   parseApprovalCard,
+  validateApprovalRequestedExtension,
+  validateApprovalResolvedExtension,
   APPROVAL_LIMITS,
   HUMAN_APPROVAL_ACTIONS,
   RUNTIME_PERMISSION_PROFILE_IDS,
@@ -1695,12 +1697,15 @@ function assertRuntimePayloadSchema(type: string, payload: Record<string, unknow
     requirePayloadStringArray(payload.patterns, "event.payload.patterns", false);
     if (payload.maxApprovalScope !== undefined) requireEnum(payload.maxApprovalScope, ["once", "session", "persistent"], "event.payload.maxApprovalScope");
     if (payload.metadata !== undefined) requireRecord(payload.metadata, "event.payload.metadata");
+    // Human approval cards (design §6.1): the card and CAS revision a client renders and echoes.
+    validateApprovalRequestedExtension(payload, "event.payload");
     return;
   }
   if (type === "approval.resolved") {
     requirePayloadString(payload.approvalId, "event.payload.approvalId");
-    requireEnum(payload.decision, ["allow_once", "allow_session", "allow_always", "deny"], "event.payload.decision");
+    requireEnum(payload.decision, HUMAN_APPROVAL_ACTIONS, "event.payload.decision");
     optionalPayloadString(payload.feedback, "event.payload.feedback", true);
+    validateApprovalResolvedExtension(payload, "event.payload");
     return;
   }
 

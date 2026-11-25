@@ -752,3 +752,20 @@ test("provider account changes are validated before they reach the sidecar", () 
   const leaked = { ...list, providers: [{ ...list.providers[0], credential: { configured: true, source: "auth-file", hint: "sk-full-secret" } }] };
   expect(() => parseDesktopResponse({ type: "providers.list" }, leaked)).toThrow();
 });
+
+test("human approval cards and every decision, including deny with feedback, cross the renderer boundary", () => {
+  const card = { rootSessionId: "session_1", rootTurnId: "turn_1", actorSessionId: "session_1", toolName: "bash",
+    action: "printf ok > /outside/file", cwd: "/repo", background: false, grants: [{ kind: "write", label: "允许写入文件 /outside/file" }],
+    options: ["allow_once", "allow_session", "deny", "deny_with_feedback"], planDigest: "plan_1" };
+  const requested = runtimeEnvelope("approval.requested", { approvalId: "approval_1", callId: "call_1", permission: "bash", patterns: [], revision: 1, card }, "requested");
+  expect(parseDesktopEvent({ type: "runtime.event", event: requested })).toMatchObject({ event: { payload: { card } } });
+  expect(() => parseDesktopEvent({ type: "runtime.event", event: { ...requested, payload: { ...requested.payload, card: { ...card, options: [] } } } })).toThrow();
+  for (const decision of ["allow_once", "allow_session", "allow_always", "deny", "deny_with_feedback"]) {
+    const resolved = runtimeEnvelope("approval.resolved", { approvalId: "approval_1", decision, revision: 1,
+      ...(decision === "deny_with_feedback" ? { feedback: "只写工作区" } : {}) }, `resolved_${decision}`);
+    expect(parseDesktopEvent({ type: "runtime.event", event: resolved })).toMatchObject({ event: { payload: { decision } } });
+  }
+  const closed = runtimeEnvelope("approval.resolved", { approvalId: "approval_1", decision: "deny", revision: 1, closure: "host_closed" }, "closed");
+  expect(parseDesktopEvent({ type: "runtime.event", event: closed })).toMatchObject({ event: { payload: { closure: "host_closed" } } });
+  expect(() => parseDesktopEvent({ type: "runtime.event", event: { ...closed, payload: { ...closed.payload, closure: "vanished" } } })).toThrow();
+});

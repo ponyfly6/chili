@@ -13,6 +13,7 @@ import { dirname, isAbsolute, join, resolve } from "node:path";
 import type { Readable } from "node:stream";
 import { assertDesktopAppearance, assertDesktopAppearanceRestored } from "./appearance.js";
 import { assertDelegatedConversation } from "./delegated-conversation.js";
+import { APPROVAL_TITLE, assertHumanApprovalCards } from "./approval-cards.js";
 import { assertResponsiveNavigation } from "./responsive-navigation.js";
 import { assertTimelineFollowStream, TIMELINE_FOLLOW_PROMPT, TimelineFollowFixture } from "./timeline-follow-stream.js";
 import { assertTimelineNavigation } from "./timeline-navigation.js";
@@ -219,6 +220,7 @@ try {
     await assertConversationDeletion(currentLaunch.page, workspace, artifacts);
     await assertPinAndFork(currentLaunch.page, artifacts);
     await assertDelegatedConversation(currentLaunch.page, workspace, artifacts);
+    await assertHumanApprovalCards(currentLaunch.page, temporaryRoot, artifacts);
     await closeDesktop(currentLaunch);
     currentLaunch = undefined;
 
@@ -1738,8 +1740,15 @@ async function assertDurablePostconditions(): Promise<void> {
     2,
     "Only the composer's explicit 快速 and 标准 choices persist a service tier; provider defaults never do",
   );
-  assert.equal(eventCounts.get("approval.requested") ?? 0, 0, "Automatic review must never create manual approval requests");
-  assert.equal(eventCounts.get("approval.resolved") ?? 0, 0, "Automatic review must never persist manual approval decisions");
+  const approvalEvents = await querySqliteRows<{ type: string; title: string | null; count: number }>(
+    `select events.type as type, sessions.title as title, count(*) as count from events
+       join sessions on sessions.id = events.session_id
+      where events.type in ('approval.requested', 'approval.resolved') group by events.type, sessions.title`,
+  );
+  assert.deepEqual(approvalEvents.filter((row) => row.title !== APPROVAL_TITLE), [],
+    "Automatic review must never create or persist manual approval requests");
+  assert.deepEqual(approvalEvents.filter((row) => row.title === APPROVAL_TITLE).map((row) => [row.type, row.count]).sort(),
+    [["approval.requested", 2], ["approval.resolved", 2]], "Each request-approval card is requested and resolved exactly once");
   const reviewedCalls = await querySqliteRows<{ count: number }>(
     `select count(*) as count from events
        where type = 'tool.call_updated' and json_extract(payload_json, '$.metadata.review.decision') = 'allow'`,

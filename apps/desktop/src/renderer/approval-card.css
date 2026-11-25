@@ -191,3 +191,13 @@
   color: var(--text-secondary);
   font-size: 13px;
 }
+
+/* The card carries every fact needed to decide; give it room so its buttons stay in view. */
+.blocking-dock.approval-dock,
+.conversation-dialogue > .blocking-dock.approval-dock {
+  max-height: min(68vh, 760px);
+}
+
+.approval-facts code {
+  color: var(--text-secondary);
+}

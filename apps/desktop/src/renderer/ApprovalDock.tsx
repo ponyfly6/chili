@@ -76,6 +76,8 @@ type Phase =
   | { kind: "feedback"; text: string; error?: string }
   | { kind: "submitting"; action: ApprovalDecisionAction }
   | { kind: "submitted"; action: ApprovalDecisionAction }
+  /** Another client decided first or the approval closed; the dock explains it once the card leaves. */
+  | { kind: "superseded"; message: string }
   | { kind: "failed"; action: ApprovalDecisionAction; message: string; feedback?: string };
 
 function ApprovalCardView({ approval, remaining, disabled, submit }: {
@@ -97,7 +99,7 @@ function ApprovalCardView({ approval, remaining, disabled, submit }: {
   const buttons = approvalButtons(card);
   const promptMode = isMcpPromptMode(card);
   const internetWarning = approvalInternetWarning(card);
-  const busy = disabled || phase.kind === "submitting" || phase.kind === "submitted";
+  const busy = disabled || phase.kind === "submitting" || phase.kind === "submitted" || phase.kind === "superseded";
   useEffect(() => { if (phase.kind === "feedback") feedbackRef.current?.focus(); }, [phase.kind]);
 
   async function decide(chosen: ApprovalDecisionAction, feedback?: string) {
@@ -106,8 +108,9 @@ function ApprovalCardView({ approval, remaining, disabled, submit }: {
     const outcome = await submitter.decide(chosen, feedback);
     if (outcome.status === "ignored") return;
     // A conflict leaves the card to the dock's settled notice; keep buttons closed.
-    if (outcome.status === "submitted") setPhase({ kind: "submitted", action: "decision" in outcome.result ? outcome.result.decision : chosen });
-    else setPhase({ kind: "failed", action: chosen, message: outcome.message, ...(feedback ? { feedback } : {}) });
+    if (outcome.status === "submitted") {
+      setPhase("decision" in outcome.result ? { kind: "submitted", action: outcome.result.decision } : { kind: "superseded", message: outcome.result.message });
+    } else setPhase({ kind: "failed", action: chosen, message: outcome.message, ...(feedback ? { feedback } : {}) });
   }
 
   return <section className="request-card approval-card" aria-label="需要你的批准">
@@ -155,6 +158,7 @@ function ApprovalCardView({ approval, remaining, disabled, submit }: {
       </span>)}
     </div>}
     {phase.kind === "submitted" ? <p className="approval-status" role="status">已提交，等待 Chili 继续…</p> : null}
+    {phase.kind === "superseded" ? <p className="approval-status" role="status">未生效：{phase.message}</p> : null}
     {phase.kind === "failed" ? <p className="field-error" role="alert">提交失败，可重试：{phase.message}</p> : null}
   </section>;
 }
