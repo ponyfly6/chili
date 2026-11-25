@@ -29,6 +29,7 @@ const EXPECTED_PATHS = [
   "/processes",
   "/processes list",
   "/processes stop",
+  "/approve-once",
   "/memory",
   "/memory show",
   "/memory add",

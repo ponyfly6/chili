@@ -29,6 +29,7 @@ export function createTuiCommandRegistry(runtimeCatalog?: RuntimeCommandCatalog)
     status: { run: () => ({ type: "open_view", view: "status" }) },
     theme: { run: () => ({ type: "open_theme_picker" }) },
     permissions: { run: () => ({ type: "open_permissions_picker" }) },
+    "approve-once": { complete: correctableCompletions, run: (context, input) => approveOnceResult(context, input.raw) },
     rename: {
       run: (_context, input) => input.raw.trim()
         ? { type: "rename_session", title: input.raw.trim().replace(/\s+/g, " ") }
@@ -361,6 +362,18 @@ function reasoningDescription(level: ReasoningLevel): string {
     case "max": return "Maximum reasoning for the hardest problems";
     case "ultra": return "Maximum reasoning with proactive agents";
   }
+}
+
+function correctableCompletions(context: TuiCommandContext, input: CommandCompletionInput): CommandSuggestion[] {
+  const query = input.query.toLowerCase();
+  return [...(context.correctableCalls ?? [])].reverse()
+    .filter((call) => !query || fuzzy(`${call.id} ${call.summary}`.toLowerCase(), query))
+    .map((call) => suggestion(`${input.invocation} ${call.id}`, call.id, `${call.toolName}: ${call.summary}`, "general"));
+}
+
+function approveOnceResult(context: TuiCommandContext, raw: string): TuiCommandResult {
+  const callId = raw.trim() || context.correctableCalls?.at(-1)?.id;
+  return callId ? { type: "correct_denied_call", callId } : localError("No call denied by the automatic reviewer can be approved here.");
 }
 
 function processStopResult(raw: string): TuiCommandResult {

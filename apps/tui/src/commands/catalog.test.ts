@@ -230,3 +230,23 @@ test("TUI opens the process list and stops one or all running processes", async 
   expect(completeCommandsSync(registry, running, "/processes stop ").map((item) => item.label)).toEqual(["all", "process_dev"]);
   expect(completeCommandsSync(registry, context, "/processes stop ")).toEqual([]);
 });
+
+test("TUI /approve-once corrects the latest or a named automatic-review denial", async () => {
+  const registry = createTuiCommandRegistry();
+  const denied = {
+    ...context,
+    correctableCalls: [
+      { id: "toolcall_old", toolName: "bash", summary: "curl http://127.0.0.1:9/" },
+      { id: "toolcall_new", toolName: "write", summary: "Write /tmp/out.txt" },
+    ],
+  } as TuiCommandContext;
+  const run = async (ctx: TuiCommandContext, input: string) => {
+    const match = resolveCommand(registry, ctx, input);
+    if (match.status !== "matched" || !match.command.run) throw new Error("Missing approve-once command");
+    return match.command.run(ctx, match.args);
+  };
+  expect(await run(denied, "/approve-once")).toEqual({ type: "correct_denied_call", callId: "toolcall_new" });
+  expect(await run(denied, "/approve-once toolcall_old")).toEqual({ type: "correct_denied_call", callId: "toolcall_old" });
+  expect(await run(context, "/approve-once")).toMatchObject({ type: "local_message", level: "error" });
+  expect(completeCommandsSync(registry, denied, "/approve-once ").map((item) => item.label)).toEqual(["toolcall_new", "toolcall_old"]);
+});

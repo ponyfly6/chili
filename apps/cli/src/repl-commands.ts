@@ -35,6 +35,8 @@ export interface CliReplCommandContext {
   showMemory(cwd: string, scope: string): Promise<void>;
   addMemory(cwd: string, input: string): Promise<void>;
   runPromptCommand(sessionId: SessionId, commandId: string, args: string): Promise<void>;
+  /** Approve once an action the automatic reviewer denied; the latest one without a call id (design §6.2). */
+  approveOnce(sessionId: SessionId, callId: string): Promise<void>;
 }
 
 export interface CliReplDispatchResult {
@@ -57,13 +59,15 @@ type CliReplCommandAction =
   | { type: "agent_resume"; agentId: string }
   | { type: "memory_show"; scope: string }
   | { type: "memory_add"; input: string }
-  | { type: "prompt"; commandId: string; args: string };
+  | { type: "prompt"; commandId: string; args: string }
+  | { type: "approve_once"; callId: string };
 
 export type CliReplCommandRegistry = CommandRegistry<CliReplCommandContext, CliReplCommandAction>;
 
 export function createCliReplCommandRegistry(runtimeCatalog?: RuntimeCommandCatalog): CliReplCommandRegistry {
   const builtins = bindBuiltinCommands<CliReplCommandContext, CliReplCommandAction>({
     help: { run: () => ({ type: "help" }) },
+    "approve-once": { run: (_context, input) => ({ type: "approve_once", callId: input.raw.trim() }) },
     "model.select": { run: (_context, input) => ({ type: "set_model", selection: parseModelSelection(input.raw) }) },
     "model.service": { run: (_context, input) => ({
       type: "set_service_tier",
@@ -178,6 +182,9 @@ async function executeAction(
       break;
     case "prompt":
       await context.runPromptCommand(context.sessionId, action.commandId, action.args);
+      break;
+    case "approve_once":
+      await context.approveOnce(context.sessionId, action.callId);
       break;
   }
   return { status: "handled" };

@@ -1032,6 +1032,7 @@ async function repl(input: {
       const result = await input.harness.agents.forSession(sessionId).resumeAgent({ agentId: agentId as SessionId });
       console.log(jsonStringify(result));
     },
+    approveOnce: async (sessionId, callId) => approveDeniedCallOnce(input.harness, sessionId, callId, input.shutdownSignal),
     showMemory: async (cwd, scope) => handleMemoryReplCommand(input.harness, `show ${scope}`.trim(), cwd),
     addMemory: async (cwd, value) => input.harness.service.withSessionOperation(input.sessionId,
       () => handleMemoryReplCommand(input.harness, `add ${value}`.trim(), cwd)),
@@ -1089,6 +1090,7 @@ async function repl(input: {
       }
 
       const interrupt = installReplInterruptHandler(input.shutdownSignal);
+      const correctableBefore = new Set(input.harness.correctableDenials(input.sessionId).map((denial) => denial.callId));
       try {
         await runSessionPrompt({
           harness: input.harness,
@@ -1102,6 +1104,12 @@ async function repl(input: {
         console.error(`[turn:failed] ${normalizePersistedError(error).message}`);
       } finally {
         interrupt.dispose();
+      }
+      const denied = input.harness.correctableDenials(input.sessionId).filter((denial) => !correctableBefore.has(denial.callId));
+      if (denied.length > 0) {
+        console.log(`[review] The automatic reviewer denied ${denied.length === 1 ? "a call" : `${denied.length} calls`}. `
+          + "Type /approve-once to approve the latest exact action once, or /approve-once <call-id>: "
+          + denied.map((denial) => `${denial.callId} (${denial.toolName})`).join(", "));
       }
     }
   } finally {
@@ -1146,6 +1154,37 @@ function parseReplMemoryAdd(input: string): { scope: MemoryScopeArg; text: strin
   }
   if (flag?.startsWith("--")) throw new Error("memory add requires --user or --project followed by text");
   return { scope: "project", text: input.trim() };
+}
+
+/**
+ * `/approve-once` (design §6.2): approves the exact action once without running
+ * it, then waits for the turn the note starts, like a typed prompt.
+ */
+async function approveDeniedCallOnce(
+  harness: Awaited<ReturnType<typeof createCliHarness>>,
+  rootSessionId: SessionId,
+  callId: string,
+  shutdownSignal: AbortSignal,
+): Promise<void> {
+  const target = callId || harness.correctableDenials(rootSessionId).at(-1)?.callId;
+  if (!target) {
+    console.log("[approve-once] No call denied by the automatic reviewer can be approved in this conversation.");
+    return;
+  }
+  const result = await harness.correctDeniedCall({ rootSessionId, callId: target });
+  if ("message" in result) {
+    console.error(`[approve-once] ${result.message}`);
+    return;
+  }
+  console.log(`[approve-once] Approved this exact action once (${target}). Nothing ran now; only an identical call is approved, once.`);
+  const interrupt = installReplInterruptHandler(shutdownSignal);
+  try {
+    const stopped = new Promise<void>((resolve) => interrupt.signal.addEventListener("abort", () => resolve(), { once: true }));
+    await Promise.race([harness.service.waitForIdle(), stopped]);
+    if (interrupt.signal.aborted && !shutdownSignal.aborted) await harness.service.interrupt(rootSessionId);
+  } finally {
+    interrupt.dispose();
+  }
 }
 
 function installReplInterruptHandler(shutdownSignal: AbortSignal): { signal: AbortSignal; dispose(): void } {

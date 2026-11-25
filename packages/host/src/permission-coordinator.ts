@@ -313,6 +313,13 @@ export class PermissionCoordinator {
     } };
   }
 
+  /** Model denials of this root conversation not corrected yet, oldest first. */
+  correctableDenials(rootSessionId: SessionId): Array<{ callId: string; actorSessionId: SessionId; toolName: string; summary: string }> {
+    const prefix = `${rootSessionId}\0`;
+    return [...this.modelDenials].filter(([key, denial]) => key.startsWith(prefix) && denial.state === "denied")
+      .map(([key, denial]) => ({ callId: key.slice(prefix.length), actorSessionId: denial.actorSessionId, toolName: denial.toolName, summary: denial.summary }));
+  }
+
   /** Atomically consumes the one-time correction for this exact action and actor, if any. */
   consumeCorrection(plan: ExecutionPlan, increments: PermissionTargets): boolean {
     const key = `${plan.identity.rootSessionId}\0${this.actionKeys.correctionKeyFor(plan, increments)}`;

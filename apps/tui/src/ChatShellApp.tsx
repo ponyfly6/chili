@@ -477,6 +477,26 @@ export function ChatShellSurface(props: {
       .map((process) => ({ id: process.id, command: process.command, sessionId: process.sessionId })),
     [processExperience],
   );
+  const correctableRows = useMemo(
+    () => props.runtime.chatView.items.flatMap((item) => item.kind === "tool" && item.correctable ? [item] : []),
+    [props.runtime.chatView.items],
+  );
+  const correctableCalls = useMemo(
+    () => correctableRows.map((item) => ({ id: item.id, toolName: item.toolName, summary: item.inputSummary.command ?? item.inputSummary.title })),
+    [correctableRows],
+  );
+  // Denials replayed on mount or after a session switch are not announced; each new one gets a hint once.
+  const correctableHints = useRef({ sessionKey, since: Date.now(), announced: new Set<string>() });
+  useEffect(() => {
+    const hints = correctableHints.current;
+    if (hints.sessionKey !== sessionKey) correctableHints.current = { sessionKey, since: Date.now(), announced: new Set() };
+    const current = correctableHints.current;
+    for (const row of correctableRows) {
+      if (current.announced.has(row.id) || row.updatedAt < current.since) continue;
+      current.announced.add(row.id);
+      appendLocalItem("info", `The automatic reviewer denied ${row.toolName}. /approve-once approves this exact action once.`);
+    }
+  }, [appendLocalItem, correctableRows, sessionKey]);
   const statusPage = statusPageModel({
     runtime: props.runtime,
     options: statusOptions,
@@ -503,7 +523,8 @@ export function ChatShellSurface(props: {
     mcpServers: props.runtime.mcpStatus?.servers ?? [],
     commandDiagnostics: props.runtime.commandList?.diagnostics ?? [],
     runningProcesses,
-  }), [availableReasoningLevels, cwd, modelCandidates, modelSelection, props.allSkills, props.runtime.chatView.status, props.runtime.commandList?.diagnostics, props.runtime.mcpStatus?.servers, props.skills, reasoningConfigurable, reasoningLevel, runningProcesses, serviceTier, serviceTierConfigurable]);
+    correctableCalls,
+  }), [availableReasoningLevels, correctableCalls, cwd, modelCandidates, modelSelection, props.allSkills, props.runtime.chatView.status, props.runtime.commandList?.diagnostics, props.runtime.mcpStatus?.servers, props.skills, reasoningConfigurable, reasoningLevel, runningProcesses, serviceTier, serviceTierConfigurable]);
   const skillTrigger = activeSkillMentionTrigger(prompt);
   const skillCompletionItems = skillTrigger && !prompt.startsWith("/") && !shellInputActive
     ? skillCompletions(props.skills ?? [], skillTrigger.query)
@@ -3515,6 +3536,13 @@ async function applyCommandResult(
   }
   if (result.type === "process_stop") {
     await stopProcessesFromCommand(result.target, ctx, runtime, actions.appendLocalItem);
+    return;
+  }
+  if (result.type === "correct_denied_call") {
+    if (!runtime.correctDeniedCall) actions.appendLocalItem("error", "Approving a denied call is unavailable in this runtime.");
+    else if (await runtime.correctDeniedCall(result.callId)) {
+      actions.appendLocalItem("info", `Approved ${result.callId} once. Nothing ran now; only an identical call is approved, once.`);
+    }
     return;
   }
   if (result.type === "agent_action") {

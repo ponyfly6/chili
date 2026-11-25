@@ -39,6 +39,7 @@ export type TuiCommandResult =
   | McpTuiCommandResult
   | { type: "agent_action"; action: "stop" | "resume"; agentId: string }
   | { type: "process_stop"; target: string }
+  | { type: "correct_denied_call"; callId: string }
   | { type: "confirm"; title: string; result: TuiCommandResult };
 
 export type McpTuiCommandResult =
@@ -62,6 +63,8 @@ export interface TuiCommandContext {
   mcpServers?: readonly RuntimeMcpServerDescriptor[];
   commandDiagnostics?: readonly RuntimeCommandDiagnostic[];
   runningProcesses?: readonly { id: string; command: string; sessionId: SessionId }[];
+  /** Calls the automatic reviewer denied that the user may approve once, oldest first (design §6.2). */
+  correctableCalls?: readonly { id: string; toolName: string; summary: string }[];
 }
 
 export type TuiCommand = CommandDefinition<TuiCommandContext, TuiCommandResult>;

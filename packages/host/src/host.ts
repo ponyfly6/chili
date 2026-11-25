@@ -207,6 +207,8 @@ export interface ChiliHost {
    * the model review, once.
    */
   correctDeniedCall(input: { rootSessionId: SessionId; callId: string }): Promise<DeniedCallCorrectionOutcome>;
+  /** Model denials of a root conversation that can still be corrected, oldest first (Host memory only). */
+  correctableDenials(rootSessionId: SessionId): Array<{ callId: string; actorSessionId: SessionId; toolName: string; summary: string }>;
   waitForAgents(): Promise<void>;
   close(): Promise<void>;
 }
@@ -880,6 +882,7 @@ export async function createChiliHost(options: ChiliHostOptions): Promise<ChiliH
         }
         return { status: "corrected", callId, actorSessionId: begun.actorSessionId };
       },
+      correctableDenials: (rootSessionId) => permissionCoordinator.correctableDenials(rootSessionId),
       waitForAgents: () => childService.waitForIdle(),
       close,
     };
