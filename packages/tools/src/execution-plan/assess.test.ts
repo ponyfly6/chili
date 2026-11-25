@@ -30,9 +30,9 @@ function shell(command: string, options: { targets?: PermissionTargets; delegati
 }
 
 const context = (profile: RuntimePermissionProfileId = "request-approval", extra: { [K in keyof ExecutionAssessmentContext]?: ExecutionAssessmentContext[K] | undefined } = {}): ExecutionAssessmentContext => {
-  const merged = { profile, capabilities, hardDeny: { homeDirectory: "/Users/me", username: "me" }, ...extra };
+  const merged: Record<string, unknown> = { profile, capabilities, hardDeny: { homeDirectory: "/Users/me", username: "me" }, ...extra };
   if (merged.capabilities === undefined) delete merged.capabilities;
-  return merged as ExecutionAssessmentContext;
+  return merged as unknown as ExecutionAssessmentContext;
 };
 const loopback = (port: number, extra: Record<string, unknown> = {}) => ({ network: [{ kind: "loopback", protocol: "tcp", port, operation: "connect", ...extra }], write: [] }) as PermissionTargets;
 
