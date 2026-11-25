@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { redactEnvDeep } from "@chili/tools";
 import type { ClassifierCredential } from "./credentials.js";
 import { RULE_VERSION } from "./policy.js";
 
@@ -59,7 +60,8 @@ function entry(event: EvidenceEvent): string {
   const { seq, messageId, partId, source, content } = event;
   const trust = source === "human_user" || source === "human_answer" ? "human"
     : source === "approval" || source === "delegation" ? "host_record" : "untrusted";
-  return JSON.stringify({ seq, messageId, partId, source, trust, content: canonical(content) });
+  // Credential-like env override values are masked wherever they appear in evidence.
+  return JSON.stringify({ seq, messageId, partId, source, trust, content: canonical(redactEnvDeep(content)) });
 }
 interface StoredEntry {
   source: EvidenceSource;
@@ -114,7 +116,7 @@ export class ClassifierEvidence {
     let actionText: string;
     try {
       actionText = JSON.stringify({ source: "prepared_action", toolName: action.toolName,
-        parameters: canonical(action.parameters), permissionDelta: canonical(action.permissionDelta) });
+        parameters: canonical(redactEnvDeep(action.parameters)), permissionDelta: canonical(action.permissionDelta) });
     } catch {
       return { ready: false, skipReason: "incomplete_evidence" };
     }

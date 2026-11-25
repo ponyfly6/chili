@@ -1,6 +1,6 @@
 import type { Message, RuntimeEvent, SessionId } from "@chili/protocol";
 import type { EventStore, SessionInputStore } from "@chili/store";
-import type { ToolReviewRequest } from "@chili/tools";
+import { redactToolInputEnv, type ToolReviewRequest } from "@chili/tools";
 import { resolveAgentAncestry } from "./agent-expansion.js";
 import { ToolReviewError, type ToolReviewContext } from "./approval.js";
 
@@ -91,7 +91,8 @@ function contextualEvidence(message: Message, rootSessionId: SessionId, store: E
       if (human && (part.displayText === undefined || part.displayText === part.text)) return [];
       return [{ type: human ? "expanded_prompt_command" : "text", text: part.text, synthetic: part.synthetic ?? false }];
     }
-    if (part.type === "tool_call") return [{ type: part.type, name: part.toolName, input: part.input }];
+    // Credential-like env override values never reach the reviewer, even from history.
+    if (part.type === "tool_call") return [{ type: part.type, name: part.toolName, input: redactToolInputEnv(part.input) }];
     if (part.type === "tool_result") return [{ type: part.type, callId: part.callId, output: part.output, error: part.error }];
     return [];
   });

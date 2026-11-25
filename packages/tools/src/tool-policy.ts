@@ -82,11 +82,15 @@ export async function authorizeToolByPolicy<Input>(input: {
     if (executeScope.length === 0) {
       throw new ToolDeniedError(input.tool.name, "This worker does not have execute scope.");
     }
-    // The same command text can run a different program under another PATH, loader or startup file.
+    // An allowlisted command means its exact text under the inherited environment. Any override can
+    // change what runs (PATH, loaders, startup files) or what an expanded argument becomes ($VAR).
     const env = input.validatedInput && typeof input.validatedInput === "object" ? (input.validatedInput as { env?: unknown }).env : undefined;
-    const override = !executeScope.includes("*") && env && typeof env === "object" ? programResolutionOverride(env as Record<string, unknown>) : undefined;
-    if (override) {
-      throw new ToolDeniedError(input.tool.name, `The ${override} environment override changes which program runs, so it is outside this worker's execute scope.`);
+    const overrides = !executeScope.includes("*") && env && typeof env === "object" ? Object.keys(env) : [];
+    if (overrides.length) {
+      const resolution = programResolutionOverride(env as Record<string, unknown>);
+      throw new ToolDeniedError(input.tool.name, resolution
+        ? `The ${resolution} environment override changes which program runs, so it is outside this worker's execute scope.`
+        : `Environment overrides (${overrides.slice(0, 5).join(", ")}) can change an allowlisted command's arguments, so they are outside this worker's execute scope.`);
     }
     const denied = input.resourceSpec.patterns.find((pattern) => !commandWithinScopes(pattern, executeScope));
     if (denied) {
