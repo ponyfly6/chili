@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { classifyLanAddress, networkTargetKey, parseBashPermissionRequest, parsePermissionTargets, permissionGrantSummaries } from "./targets.js";
 
-const loopback = { kind: "loopback", protocol: "tcp", port: 3000, operation: "connect" };
+const loopback = { kind: "loopback" as const, protocol: "tcp" as const, port: 3000, operation: "connect" as const };
 
 test("sandbox_permissions defaults to use_default and rejects reasons or increments with it", () => {
   expect(parseBashPermissionRequest({})).toEqual({ ok: true, value: { sandbox: "use_default", targets: { network: [], write: [] } } });
