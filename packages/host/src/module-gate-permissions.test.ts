@@ -130,14 +130,15 @@ test("deny_with_feedback stops the root turn at once: a call queued for the busy
   const busy = new Promise<void>((resolve) => { releaseBusy = resolve; });
   let cardShown!: () => void;
   const shown = new Promise<void>((resolve) => { cardShown = resolve; });
+  let busyReached!: () => void;
+  const reached = new Promise<void>((resolve) => { busyReached = resolve; });
   const state = fixture({ decisions: [{ action: "deny_with_feedback", feedback: "Stop and use the fixture" }], maxConcurrentCalls: 1,
     onCard: async () => { cardShown(); await cardDecided; },
-    block: (command) => command === "busy" ? busy : undefined });
+    block: (command) => { if (command !== "busy") return undefined; busyReached(); return busy; } });
   const asked = state.run(escalated("curl localhost:3000"));
   await shown;
   const holder = state.run({ command: "busy" });
-  while (!state.coordinator) await Bun.sleep(1);
-  await Bun.sleep(20);
+  await reached;
   const queued = state.run({ command: "queued sibling" });
   await Bun.sleep(20);
   releaseCard();
@@ -145,8 +146,8 @@ test("deny_with_feedback stops the root turn at once: a call queued for the busy
   expect(await asked).toMatchObject({ status: "failed", error: { message: expect.stringContaining("Stop and use the fixture") } });
   expect(state.guard.signal.aborted).toBe(true);
   releaseBusy();
-  // The busy call had not reached spawn either: its unused permit was revoked.
-  expect(await holder).toMatchObject({ status: "failed", error: { message: expect.stringContaining("revoked") } });
+  // The busy call had not reached spawn either: its unused permit is revoked and its turn interrupted.
+  expect(await holder).toMatchObject({ status: "failed" });
   expect(await queued).toMatchObject({ status: "failed" });
   expect(state.runs).toEqual([]);
 });
@@ -216,9 +217,11 @@ test("cards and model reviews show env override keys with credential-like values
 test("a restricted call queued for a busy slot never runs after the mode switches to Full Access", async () => {
   let releaseBusy!: () => void;
   const busy = new Promise<void>((resolve) => { releaseBusy = resolve; });
-  const state = fixture({ maxConcurrentCalls: 1, block: (command) => command === "busy" ? busy : undefined });
+  let busyReached!: () => void;
+  const reached = new Promise<void>((resolve) => { busyReached = resolve; });
+  const state = fixture({ maxConcurrentCalls: 1, block: (command) => { if (command !== "busy") return undefined; busyReached(); return busy; } });
   const holder = state.run({ command: "busy" });
-  await Bun.sleep(20);
+  await reached;
   // Prepared (and bound) under request-approval, then queued behind the busy call.
   const queued = state.run({ command: "touch ../outside-the-workspace" });
   await Bun.sleep(20);

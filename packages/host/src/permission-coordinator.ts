@@ -37,6 +37,8 @@ const LOOPBACK_GRANT_TTL_MS = 6 * 60 * 60_000;
 const MAX_DELEGATED_TURNS = 4_096;
 /** Recent root turns kept per root session; interleaved decisions of older turns still count correctly. */
 const TURNS_PER_ROOT = 16;
+/** A root turn without any call for this long, and nothing in flight, has ended. */
+const TURN_IDLE_MS = 30 * 60_000;
 const HUMAN_OPTIONS: readonly HumanApprovalAction[] = Object.freeze(["allow_once", "allow_session", "deny", "deny_with_feedback"]);
 
 /** The MCP runtime's approval surface (design §7.1, `packages/mcp/README.md`). */
@@ -86,8 +88,10 @@ interface RememberedAction {
 export class PermissionCoordinator {
   readonly permits: ExecutionPermitIssuer;
   readonly actionKeys: ActionKeyer;
-  readonly breaker = new ReviewDenialBreaker();
-  private readonly turns = new RootTurnGuards();
+  /** Which root turns are still running work; only idle turns may be pruned. */
+  readonly activity = new TurnActivity();
+  readonly breaker = new ReviewDenialBreaker(this.activity);
+  private readonly turns = new RootTurnGuards(this.activity);
   private readonly memory = new Map<SessionId, Map<string, RememberedAction>>();
   private readonly pendingInterruptions = new Map<string, Error>();
   private readonly delegatedTurns = new Map<string, TurnId>();
@@ -221,13 +225,20 @@ export class PermissionCoordinator {
    * Registers a running command so a later tightening can end it (design §2.2
    * step 5). The returned signal aborts the launch; call `end` when it settles.
    */
-  beginLaunch(input: { rootSessionId: SessionId; profile: RuntimePermissionProfileId }): { signal: AbortSignal; end(): void } {
+  beginLaunch(input: { rootSessionId: SessionId; profile: RuntimePermissionProfileId; rootTurnId?: TurnId }): { signal: AbortSignal; end(): void } {
     const controller = new AbortController();
     let settle!: () => void;
     const settled = new Promise<void>((resolve) => { settle = resolve; });
     const launch = { ...input, controller, settled };
     this.launches.add(launch);
-    return { signal: controller.signal, end: () => { this.launches.delete(launch); settle(); } };
+    // A running process keeps its root turn alive for the breaker and turn guards.
+    const leave = input.rootTurnId ? this.activity.enter(input.rootSessionId, input.rootTurnId) : () => undefined;
+    return { signal: controller.signal, end: () => { this.launches.delete(launch); leave(); settle(); } };
+  }
+
+  /** Marks a gate operation of this plan's root turn as in flight until the returned function runs. */
+  enterTurn(plan: ExecutionPlan | undefined): () => void {
+    return plan ? this.activity.enter(plan.identity.rootSessionId, plan.identity.rootTurnId) : () => undefined;
   }
 
   /**
@@ -381,6 +392,8 @@ export class PermissionCoordinator {
 export class ReviewDenialBreaker {
   private readonly turns = new Map<string, { consecutive: number; recent: boolean[]; triggered: boolean; seen: Set<string> }>();
 
+  constructor(private readonly activity = new TurnActivity()) {}
+
   /** Atomic per `(rootSessionId, rootTurnId)`; a decision id is counted once. */
   record(rootSessionId: SessionId, rootTurnId: TurnId, decisionId: string, denied: boolean): { trip: boolean; consecutive: number; recentDenials: number } {
     const key = turnKey(rootSessionId, rootTurnId);
@@ -388,8 +401,9 @@ export class ReviewDenialBreaker {
     if (!state) {
       state = { consecutive: 0, recent: [], triggered: false, seen: new Set() };
       this.turns.set(key, state);
-      pruneTurns(this.turns, rootSessionId);
+      pruneTurns(this.turns, rootSessionId, this.activity);
     }
+    this.activity.touch(rootSessionId, rootTurnId);
     if (state.seen.has(decisionId)) return { trip: false, consecutive: state.consecutive, recentDenials: state.recent.filter(Boolean).length };
     state.seen.add(decisionId);
     state.consecutive = denied ? state.consecutive + 1 : 0;
@@ -405,6 +419,8 @@ export class ReviewDenialBreaker {
 
 class RootTurnGuards {
   private readonly turns = new Map<string, { guards: Set<ToolReviewFailureGuard>; interrupted?: Error }>();
+
+  constructor(private readonly activity: TurnActivity) {}
 
   track(rootSessionId: SessionId, rootTurnId: TurnId, guard: ToolReviewFailureGuard): Error | undefined {
     const state = this.state(rootSessionId, rootTurnId);
@@ -425,17 +441,66 @@ class RootTurnGuards {
     if (!state) {
       state = { guards: new Set() };
       this.turns.set(key, state);
-      pruneTurns(this.turns, rootSessionId);
+      pruneTurns(this.turns, rootSessionId, this.activity);
     }
+    this.activity.touch(rootSessionId, rootTurnId);
     return state;
   }
 }
 
-/** Keep only the most recent turns of one root (insertion order is creation order). */
-function pruneTurns(turns: Map<string, unknown>, rootSessionId: SessionId): void {
+/**
+ * Activity of root turns: in-flight gate operations and running launches, plus
+ * the time of the last call. A turn with work in flight, or used recently by
+ * any of its calls or sub-agents, is active.
+ */
+export class TurnActivity {
+  private readonly turns = new Map<string, { inFlight: number; last: number }>();
+
+  constructor(private readonly now: () => number = Date.now) {}
+
+  touch(rootSessionId: SessionId, rootTurnId: TurnId): void {
+    const key = turnKey(rootSessionId, rootTurnId);
+    const state = this.turns.get(key) ?? { inFlight: 0, last: 0 };
+    state.last = this.now();
+    this.turns.set(key, state);
+  }
+
+  enter(rootSessionId: SessionId, rootTurnId: TurnId): () => void {
+    this.touch(rootSessionId, rootTurnId);
+    const state = this.turns.get(turnKey(rootSessionId, rootTurnId))!;
+    state.inFlight++;
+    let left = false;
+    return () => {
+      if (left) return;
+      left = true;
+      state.inFlight--;
+      state.last = this.now();
+    };
+  }
+
+  isActive(key: string): boolean {
+    const state = this.turns.get(key);
+    return state !== undefined && (state.inFlight > 0 || this.now() - state.last < TURN_IDLE_MS);
+  }
+
+  forget(key: string): void {
+    const state = this.turns.get(key);
+    if (state && state.inFlight === 0) this.turns.delete(key);
+  }
+}
+
+/** Prune only ended (idle) turns of one root beyond the newest few; active turns are never evicted. */
+function pruneTurns(turns: Map<string, unknown>, rootSessionId: SessionId, activity: TurnActivity): void {
   const prefix = `${rootSessionId}\0`;
   const keys = [...turns.keys()].filter((key) => key.startsWith(prefix));
-  for (const key of keys.slice(0, Math.max(0, keys.length - TURNS_PER_ROOT))) turns.delete(key);
+  let excess = keys.length - TURNS_PER_ROOT;
+  for (const key of keys) {
+    if (excess <= 0) break;
+    if (activity.isActive(key)) continue;
+    turns.delete(key);
+    activity.forget(key);
+    excess--;
+  }
 }
 
 /** The home directory as the Host determines it; a call's HOME override is never trusted. */

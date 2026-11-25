@@ -226,3 +226,24 @@ test("restricted Bash refuses a workspace that is an alias of the home directory
       .toMatchObject({ kind: "refused", refusal: "not_authorizable", reason: expect.stringContaining("home directory") });
   } finally { await rm(root, { recursive: true, force: true }); }
 });
+
+test("an active root turn keeps its breaker counts across many newer turns; only idle turns are pruned", async () => {
+  const { TurnActivity } = await import("./permission-coordinator.js");
+  let now = 0;
+  const activity = new TurnActivity(() => now);
+  const breaker = new ReviewDenialBreaker(activity);
+  const longTurn = "turn_long" as TurnId;
+  breaker.record(root, longTurn, "l1", true);
+  breaker.record(root, longTurn, "l2", true);
+  const running = activity.enter(root, longTurn); // a sub-agent or process of this turn is still working
+  now += 60 * 60_000;
+  for (let index = 0; index < 40; index++) breaker.record(root, `turn_${index}` as TurnId, `n${index}`, false);
+  expect(breaker.record(root, longTurn, "l3", true)).toMatchObject({ trip: true, consecutive: 3 });
+  running();
+  // Once ended and idle, an old turn is pruned and starts from zero if seen again.
+  const idle = "turn_idle" as TurnId;
+  breaker.record(root, idle, "i1", true);
+  now += 60 * 60_000;
+  for (let index = 0; index < 40; index++) breaker.record(root, `turn_later_${index}` as TurnId, `m${index}`, false);
+  expect(breaker.record(root, idle, "i2", true)).toMatchObject({ consecutive: 1 });
+});

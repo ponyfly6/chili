@@ -52,6 +52,17 @@ export function createModuleExecutionGate(options: {
 
   return {
     async preauthorize(request, signal, hooks, failures): Promise<ToolPreauthorization> {
+      const leave = coordinator.enterTurn(request.plan);
+      try { return await preauthorizeCall(request, signal, hooks, failures); } finally { leave(); }
+    },
+
+    async review(request, signal, failures, preauthorization): Promise<ToolReviewResult> {
+      const leave = coordinator.enterTurn(request.plan);
+      try { return await reviewCall(request, signal, failures, preauthorization); } finally { leave(); }
+    },
+  };
+
+  async function preauthorizeCall(...[request, signal, hooks, failures]: Parameters<NonNullable<ToolExecutionGate["preauthorize"]>>): Promise<ToolPreauthorization> {
       const waitSignal = failures && signal ? AbortSignal.any([signal, failures.signal]) : failures?.signal ?? signal;
       const interrupted = coordinator.track(request, failures);
       if (interrupted) return { decision: "deny", source: "policy", reason: `This turn was stopped: ${interrupted.message}` };
@@ -78,9 +89,9 @@ export function createModuleExecutionGate(options: {
       const resolution = await coordinator.requestHuman(request, assessment, settings, waitSignal, hooks);
       if (resolution.kind === "denied") return { decision: "deny", source: "user", reason: resolution.reason };
       return mint(resolution.scope);
-    },
+  }
 
-    async review(request, signal, failures, preauthorization): Promise<ToolReviewResult> {
+  async function reviewCall(...[request, signal, failures, preauthorization]: Parameters<ToolExecutionGate["review"]>): Promise<ToolReviewResult> {
       const reviewSignal = failures && signal ? AbortSignal.any([signal, failures.signal]) : failures?.signal ?? signal;
       coordinator.track(request, failures);
       const settings = await options.settings(request.sessionId);
@@ -153,8 +164,7 @@ export function createModuleExecutionGate(options: {
         if ("assertCurrent" in permit) await permit.assertCurrent?.();
         await assertSettingsCurrent();
       } };
-    },
-  };
+  }
 }
 
 function sameIncrements(before: PermissionTargets, after: PermissionTargets): boolean {
