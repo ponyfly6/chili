@@ -53,6 +53,8 @@ export interface ExecutionPlanAction {
 export interface ExecutionDelegation {
   readonly allowedTools?: readonly string[];
   readonly deniedTools?: readonly string[];
+  /** Delegated read upper bound (files workstream); undefined inherits. */
+  readonly read?: readonly string[];
   readonly writeScope?: readonly string[];
   readonly executeScope?: readonly string[];
   /** Delegable network targets (`networkTargetKey`, kind names or `*`). Undefined inherits. */
@@ -135,7 +137,7 @@ export function digestOf(value: unknown): string {
 /** Mirrors `intersectAgentPolicies` (core/agent-control.ts) and adds the network and extra-write caps. */
 export function intersectToolAccessPolicies(policies: readonly (ToolAccessPolicy | undefined)[]): ExecutionDelegation {
   const result: Record<string, string[]> = {};
-  for (const key of ["allowedTools", "writeScope", "executeScope", "network", "extraWrite"] as const) {
+  for (const key of ["allowedTools", "read", "writeScope", "executeScope", "network", "extraWrite"] as const) {
     const sets = policies.flatMap((policy) => policy?.[key] === undefined ? [] : [policy[key]!.map((value) =>
       key === "allowedTools" ? value.trim().toLowerCase() : value.trim())]);
     const restricted = sets.filter((set) => !set.includes("*"));

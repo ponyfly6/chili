@@ -1,0 +1,62 @@
+import { expect, test } from "bun:test";
+import { execFileSync } from "node:child_process";
+import { mkdir, mkdtemp, realpath, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { compileMcpSandboxPolicy, compileSandboxPolicy } from "./sandbox-policy.js";
+
+async function repository() {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "chili-policy-")));
+  const workspace = join(root, "ws");
+  await mkdir(workspace);
+  execFileSync("git", ["init", "-q", "-b", "main"], { cwd: workspace });
+  return { root, workspace };
+}
+
+test("the compiled policy combines the workspace, verified Git working data, grants and protected objects", async () => {
+  const { root, workspace } = await repository();
+  try {
+    const policy = await compileSandboxPolicy({
+      workspaceRoot: workspace, privateTmp: join(root, "tmp"),
+      approved: { network: [{ kind: "loopback", protocol: "tcp", port: 3000, operation: "connect" }, { kind: "unix_socket", path: "/tmp/agent.sock" }],
+        write: [{ path: join(root, "extra.txt"), kind: "file" }] },
+    });
+    expect(policy.filesystem.writeRoots).toEqual(expect.arrayContaining([
+      { path: workspace, kind: "tree", origin: "workspace" },
+      expect.objectContaining({ origin: "git" }),
+      { path: join(root, "extra.txt"), kind: "file", origin: "grant" },
+    ]));
+    const protectedPaths = policy.filesystem.protectedObjects.map((object) => object.path);
+    expect(protectedPaths).toEqual(expect.arrayContaining([join(workspace, ".git", "config"), join(workspace, ".chili"), join(workspace, ".agents"), join(workspace, ".codex")]));
+    expect(protectedPaths.some((path) => path.startsWith(join(workspace, ".git", "hooks")))).toBe(true);
+    expect(policy.filesystem.protectedAncestors).toContain(workspace);
+    expect(policy.network).toEqual({ loopback: [{ protocol: "tcp", port: 3000, operation: "connect" }], unixSockets: ["/tmp/agent.sock"], lan: [] });
+    expect(policy.filesystem.privateTmp).toBe(join(root, "tmp"));
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
+
+test("read-only, narrowly scoped and explicitly denied launches lose the shared write roots", async () => {
+  const { root, workspace } = await repository();
+  try {
+    const empty = { network: [], write: [] };
+    expect((await compileSandboxPolicy({ workspaceRoot: workspace, approved: empty, readOnly: true })).filesystem.writeRoots).toEqual([]);
+    await mkdir(join(workspace, "src"));
+    const scoped = await compileSandboxPolicy({ workspaceRoot: workspace, approved: empty, executionPolicy: { writeScope: ["src"], executeScope: ["*"] } });
+    expect(scoped.filesystem.writeRoots).toEqual([{ path: join(workspace, "src"), kind: "tree", origin: "workspace" }]);
+    const denied = await compileSandboxPolicy({ workspaceRoot: workspace, approved: empty, resourceDenials: { readPaths: [join(workspace, "secret")], writePaths: [] } });
+    expect(denied.filesystem.denyRead).toEqual([join(workspace, "secret")]);
+    expect(denied.filesystem.writeRoots.some((root) => root.origin === "git")).toBe(false);
+    expect(denied.filesystem.protectedObjects).toEqual(expect.arrayContaining([{ path: join(workspace, "secret"), kind: "tree", reason: "explicit-deny" }]));
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
+
+test("MCP stdio policies grant only the declared targets and none to delegated Agents", async () => {
+  const { root, workspace } = await repository();
+  try {
+    const signal = new AbortController().signal;
+    const declared = { network: [{ kind: "loopback" as const, protocol: "tcp" as const, port: 4200, operation: "connect" as const }], write: [] };
+    expect((await compileMcpSandboxPolicy({}, declared, workspace, signal)).network.loopback).toEqual([{ protocol: "tcp", port: 4200, operation: "connect" }]);
+    await expect(compileMcpSandboxPolicy({ restrictedDelegation: true }, declared, workspace, signal)).rejects.toThrow("delegated Agent");
+    await expect(compileMcpSandboxPolicy({}, { network: [{ kind: "internet" }], write: [] }, workspace, signal)).rejects.toThrow("internet");
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
