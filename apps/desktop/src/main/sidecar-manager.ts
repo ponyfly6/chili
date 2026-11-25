@@ -375,7 +375,7 @@ export class SidecarManager {
             : process.env.CHILI_BUN_PATH?.trim() || "bun",
           this.options.isPackaged
             ? []
-            : ["run", resolve(this.options.repositoryRoot, "apps/desktop/src/sidecar/entry.ts")],
+            : ["--no-env-file", "run", resolve(this.options.repositoryRoot, "apps/desktop/src/sidecar/entry.ts")],
           {
             cwd: workspace,
             env,

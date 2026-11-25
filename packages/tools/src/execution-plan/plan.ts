@@ -12,6 +12,7 @@ import type { ToolAccessPolicy, ToolResourceDenials, ToolResourceSpecWithDefault
  */
 export interface ExecutionPlanIdentity {
   readonly rootSessionId: SessionId;
+  readonly callSeq?: number;
   /** The root session's current human input; nested and child calls share it. */
   readonly rootTurnId: TurnId;
   readonly actorSessionId: SessionId;

@@ -2,7 +2,7 @@ import type { Message, RuntimeEvent, SessionId } from "@chili/protocol";
 import type { EventStore, SessionInputStore } from "@chili/store";
 import type { ToolReviewRequest } from "@chili/tools";
 import { resolveAgentAncestry } from "./agent-expansion.js";
-import { ToolReviewError, type ToolReviewContext } from "./approval.js";
+import { ReviewEvidenceChangedError, ToolReviewError, type ToolReviewContext } from "./approval.js";
 
 interface ReviewEvidence {
   source: "human_user" | "human_answer" | "agent_instruction" | "assistant" | "tool";
@@ -30,6 +30,19 @@ export async function buildToolReviewContext(store: EventStore & Partial<Session
   const rootMessages = await store.messages(ancestry.rootSessionId);
   const localMessages = ancestry.rootSessionId === request.sessionId ? rootMessages : await store.messages(request.sessionId);
   const humans = rootMessages.flatMap((message) => humanEvidence(message, store));
+  // A full review restarted after a stale classification must see newly queued human restrictions.
+  const promoted = new Set(rootMessages.map(message => message.id));
+  for (const item of store.sessionInputQueue?.(ancestry.rootSessionId).items ?? []) {
+    if (item.notice || item.state === "settled" || (item.messageId && promoted.has(item.messageId))) continue;
+    const record = store.sessionInputById?.(ancestry.rootSessionId, item.inputId);
+    if (!record || record.source.startsWith("agent:") || record.source.startsWith("notice:")) continue;
+    // The queue's display text is bounded. Use the original durable payload for authority.
+    const pending = JSON.parse(record.payload) as { text?: string; displayText?: string; images?: unknown[] };
+    const text = pending.displayText ?? pending.text;
+    if (typeof text !== "string" || pending.images?.length) throw new ToolReviewError("Pending human input cannot be fully reviewed.");
+    humans.push({ source: "human_user", sessionId: ancestry.rootSessionId, time: item.acceptedAt, content: [{ type: "text", text }] });
+  }
+  humans.sort((a, b) => a.time - b.time);
   const selectedHumans: ReviewEvidence[] = [];
   let humanBytes = 0;
   for (const entry of humans.toReversed()) {
@@ -56,7 +69,7 @@ export async function buildToolReviewContext(store: EventStore & Partial<Session
   }
   return {
     assertCurrent: async () => {
-      if (await version() !== capturedVersion) throw new ToolReviewError("Conversation changed during automatic review; prepare and review this action again.");
+      if (await version() !== capturedVersion) throw new ReviewEvidenceChangedError("Conversation changed during automatic review; prepare and review this action again.");
     },
     evidence: {
       rootSessionId: ancestry.rootSessionId,

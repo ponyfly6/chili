@@ -16,7 +16,7 @@ const child = Bun.spawn({
   cmd: [
     process.execPath,
     "build",
-    "--compile",
+    "--compile", "--no-compile-autoload-dotenv",
     "--production",
     `--root=${workspaceRoot}`,
     `--target=${target}`,

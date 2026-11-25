@@ -49,7 +49,7 @@ export function reviewWithClassifier<T extends FullDecision>(options: {
       if (settled && classDone) parentSignal.removeEventListener("abort", cancel);
     };
     const cancel = () => {
-      if (!settled) { settled = true; reject(new DOMException("Review cancelled", "AbortError")); }
+      if (!settled) { settled = true; reject(parentSignal.reason ?? new DOMException("Review cancelled", "AbortError")); }
       reviewer.abort();
       classifier.abort();
       cleanup();
@@ -81,7 +81,7 @@ export function reviewWithClassifier<T extends FullDecision>(options: {
     try { void options.fullReview(reviewer.signal).then(finishFull, failFull).catch(failFull); }
     catch (error) { failFull(error); }
 
-    const base: ClassifierMetadata = { mode, threshold, ruleVersion: RULE_VERSION, outcome: "error",
+    const base: ClassifierMetadata = { purpose: "classify", mode, threshold, ruleVersion: RULE_VERSION, outcome: "error",
       latencyMs: 0, costUsd: "unknown", fastPathTaken: false };
     if (!eligibility.eligible || outstanding >= maxConcurrent || !validProbability(threshold)) {
       classDone = true;
@@ -104,7 +104,9 @@ export function reviewWithClassifier<T extends FullDecision>(options: {
       if (mode !== "fast") return { ...meta, outcome: "low" };
       if (settled || signal.aborted) return { ...meta, outcome: "skipped", skipReason: "cancelled" };
       const binding = Object.freeze({ ...sample.binding });
-      const invalid = revalidateScore(binding, await options.revalidate());
+      let invalid;
+      try { invalid = revalidateScore(binding, await options.revalidate()); }
+      catch { return { ...meta, outcome: "review", skipReason: "auth_changed" }; }
       if (invalid) return { ...meta, outcome: "review", skipReason: invalid };
       if (settled || signal.aborted) return { ...meta, outcome: "skipped", skipReason: "cancelled" };
       settled = true;

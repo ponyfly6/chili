@@ -30,7 +30,7 @@ import type { InMemoryToolRegistry } from "./registry.js";
 import { ToolDispatchScope } from "./dispatch-scope.js";
 import { authorizeToolByPolicy, filterToolsByPolicy, executionPolicyFor, toolPolicyContext } from "./tool-policy.js";
 import { createExecutionPlan, intersectToolAccessPolicies, shellEnvDigest, type ExecutionDelegation, type ExecutionPlan } from "./execution-plan/plan.js";
-import type { ExecutionPermit, ToolReviewSource } from "./execution-plan/permit.js";
+import { ClassifierScoreExpiredError, type ExecutionPermit, type ToolReviewSource } from "./execution-plan/permit.js";
 import { EMPTY_PERMISSION_TARGETS } from "./sandbox/contract.js";
 import type { HelperProcessLauncher } from "./helper-launcher.js";
 import { redactToolInputEnv } from "./execution-plan/env.js";
@@ -297,7 +297,11 @@ export class ToolExecutor {
         }
 
         lifecycle.phase = "reviewing";
-        const review = await this.review(tool, request, input, callId, preauthorization.token);
+        const requestFullReview = () => this.review(tool, { ...request, fullReviewOnly: true }, input, callId, preauthorization.token);
+        let review = await this.review(tool, request, input, callId, preauthorization.token).catch((error: unknown) => {
+          if (error instanceof ClassifierScoreExpiredError) return requestFullReview();
+          throw error;
+        });
         if (review.decision === "deny") {
           reviewDenialReason = review.reason ? toolErrorSummary(toError(review.reason).message) : "";
           throw ToolDeniedError.fromReview(tool.name, review.reason);
@@ -307,9 +311,32 @@ export class ToolExecutor {
           const grant = permits.inspect(review.permit);
           if (grant.plan.digest !== plan.digest) throw new ToolDeniedError(tool.name, "Execution permit does not match the prepared plan.");
         }
-        const assertCurrentAuthorization = () => this.assertExecutionAuthorized(
-          prepared, input, review, workerAuthorization,
-        );
+        let context: ChiliToolExecutionContext | undefined;
+        let fullReview: Promise<void> | undefined;
+        const replaceExpiredScore = async (expired: ToolReviewResult) => {
+          const consumed = expired.permit && permits?.isConsumed(expired.permit);
+          if (expired.permit) permits?.revoke(expired.permit, "classifier score expired");
+          const fresh = await requestFullReview();
+          if (fresh.decision === "deny") {
+            reviewDenialReason = toolErrorSummary(fresh.reason ?? "");
+            throw ToolDeniedError.fromReview(tool.name, fresh.reason);
+          }
+          // Each later check uses the full decision. The handler itself is never restarted.
+          if (consumed && fresh.permit) permits!.consume(fresh.permit, { callId, planDigest: plan.digest });
+          review = fresh;
+          if (context && fresh.permit) context.permit = fresh.permit;
+          if (context && fresh.source) context.reviewSource = fresh.source;
+        };
+        const assertCurrentAuthorization = async () => {
+          if (fullReview) await fullReview;
+          const captured = review;
+          try { await this.assertExecutionAuthorized(prepared, input, captured, workerAuthorization); }
+          catch (error) {
+            if (!(error instanceof ClassifierScoreExpiredError) || captured.source !== "classifier") throw error;
+            await (fullReview ??= replaceExpiredScore(captured));
+            await this.assertExecutionAuthorized(prepared, input, review, workerAuthorization);
+          }
+        };
         lifecycle.phase = "snapshotting";
         await this.createSnapshotIfNeeded(tool, input, callId, validated, spec, assertCurrentAuthorization);
         throwIfAborted(input.signal);
@@ -334,7 +361,7 @@ export class ToolExecutor {
             throw error;
           }
         };
-        const context = this.context(tool, validated, input, callId, outputArtifactId, registerPersistedOutput,
+        context = this.context(tool, validated, input, callId, outputArtifactId, registerPersistedOutput,
           executionPolicy, assertCurrentAuthorization, callerToolPolicy, review.permit, review.source);
         if (review.permit && permits) {
           // Direct file tools enforce exactly the approved Δ.write, or none of the sandbox in Full Access.
@@ -701,6 +728,7 @@ export class ToolExecutor {
         rootSessionId: facts?.rootSessionId ?? input.sessionId,
         rootTurnId: facts?.rootTurnId ?? input.turnId,
         actorSessionId: input.sessionId,
+        ...(facts?.callSeq !== undefined ? { callSeq: facts.callSeq } : {}),
         delegationChain: facts?.delegationChain ?? [input.sessionId],
         ...(facts?.actorLabel ? { actorLabel: facts.actorLabel } : {}),
         turnId: input.turnId,
@@ -1079,10 +1107,13 @@ export class ToolExecutor {
     if (rawStatus !== undefined && rawStatus !== "running") {
       throw new ToolValidationError("metadata", "Tool metadata updates may only report running status.");
     }
+    const metadata = isPlainRecord(rawMetadata) ? boundToolEventMetadata(rawMetadata) : undefined;
+    // These fields describe decisions of the Host execution gate. Tool output has its own provenance.
+    if (metadata) { delete metadata.review; delete metadata.reviewObservation; }
     await this.publish("tool.call_updated", input, {
       callId,
       status: "running",
-      ...(isPlainRecord(rawMetadata) ? { metadata: boundToolEventMetadata(rawMetadata) } : {}),
+      ...(metadata ? { metadata } : {}),
     });
   }
 

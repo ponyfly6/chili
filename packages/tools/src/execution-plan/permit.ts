@@ -34,6 +34,10 @@ export interface ExecutionPermitBinding {
   shell?: { command: string; cwd: string; background: boolean; env?: Readonly<Record<string, string>> };
 }
 
+export class ClassifierScoreExpiredError extends Error {
+  constructor() { super("The classifier score expired; this action requires full review."); }
+}
+
 export class ExecutionPermitError extends Error {
   override readonly name = "ExecutionPermitError";
 }
@@ -92,6 +96,14 @@ export class ExecutionPermitIssuer {
     state.status = "consumed";
     this.unconsumed.get(state.grant.plan.identity.rootSessionId)?.delete(permit as ExecutionPermit);
     return state.grant;
+  }
+
+  revoke(permit: ExecutionPermit, reason: string): void {
+    const state = this.states.get(permit);
+    if (state?.status !== "issued") return;
+    state.status = "revoked";
+    state.reason = reason;
+    this.unconsumed.get(state.grant.plan.identity.rootSessionId)?.delete(permit);
   }
 
   /** Revokes every unused permit of a root session (deny-with-feedback, policy tightening). */

@@ -26,6 +26,8 @@ export interface EvidenceCursor {
 export interface EvidenceEvent extends EvidenceCursor {
   source: EvidenceSource;
   content: Json;
+  /** Repository expansion accompanying a literal human prompt command in the same part. */
+  repositoryExpansion?: string;
 }
 export interface ExactAction {
   toolName: string;
@@ -59,7 +61,10 @@ function entry(event: EvidenceEvent): string {
   const { seq, messageId, partId, source, content } = event;
   const trust = source === "human_user" || source === "human_answer" ? "human"
     : source === "approval" || source === "delegation" ? "host_record" : "untrusted";
-  return JSON.stringify({ seq, messageId, partId, source, trust, content: canonical(content) });
+  const primary = { seq, messageId, partId, source, trust, content: canonical(content) };
+  return JSON.stringify(event.repositoryExpansion === undefined ? primary : [primary, {
+    seq, messageId, partId, source: "repository", trust: "untrusted", content: event.repositoryExpansion,
+  }]);
 }
 interface StoredEntry {
   source: EvidenceSource;

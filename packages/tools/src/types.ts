@@ -190,6 +190,8 @@ export interface ToolEventSink {
 
 /** The host reviews the exact immutable operation prepared by the executor. */
 export interface ToolReviewRequest {
+  /** Host-only reroute of an expired score for this same prepared call. */
+  readonly fullReviewOnly?: true;
   /** Selection of the issuing model. Null explicitly selects the task router default. */
   readonly modelSelection?: ModelSelection | null;
   readonly sessionId: SessionId;
@@ -215,7 +217,9 @@ export interface ToolReviewResult {
   decision: "allow" | "deny";
   source?: ToolReviewSource;
   reason?: string;
-  /** Check revocation/configuration changes without calling the model again. */
+  /** Host-only digest of the prepared plan and exact increments covered by a classifier winner. */
+  classifierActionKey?: string;
+  /** Revalidate at each pre-effect boundary. */
   assertCurrent?: () => Promise<void>;
   /** Host-issued, unforgeable one-time permit bound to the reviewed plan. */
   permit?: ExecutionPermit;
@@ -246,6 +250,7 @@ export interface ToolExecutionGate {
 
 /** Host-resolved identity facts for an execution plan. */
 export interface ExecutionPlanIdentityFacts {
+  callSeq?: number;
   rootSessionId: SessionId;
   rootTurnId: TurnId;
   delegationChain: readonly SessionId[];
