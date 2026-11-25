@@ -280,6 +280,12 @@ export interface ChatToolCallRow {
   approvalId?: ApprovalId;
   approvalStatus?: RuntimeApprovalView["status"];
   approvalDecision?: RuntimeApprovalView["decision"];
+  /**
+   * The complete automatic reviewer explicitly denied this call, so the user may
+   * approve this exact action once (`correctDeniedCall`, design §6.2). Hard
+   * denials, extension vetoes and review failures are never correctable.
+   */
+  correctable?: true;
 }
 
 export interface ChatApprovalRow {
@@ -1254,7 +1260,14 @@ function chatToolCallRow(
   assignOptional(row, "approvalId", pendingApproval?.id ?? latestApproval?.id);
   assignOptional(row, "approvalStatus", pendingApproval?.status ?? latestApproval?.status);
   assignOptional(row, "approvalDecision", latestApproval?.decision);
+  if (isModelReviewDenial(toolCall)) row.correctable = true;
   return row;
+}
+
+function isModelReviewDenial(toolCall: RuntimeToolCallView): boolean {
+  const review = toolCall.metadata?.review;
+  return toolCall.status === "failed" && toolCall.reviewDenialReason !== undefined && typeof review === "object" && review !== null
+    && (review as Record<string, unknown>).decision === "deny" && (review as Record<string, unknown>).source === "model";
 }
 
 function chatToolExecutionFailed(context: ChatToolExecutionContext | undefined): boolean {

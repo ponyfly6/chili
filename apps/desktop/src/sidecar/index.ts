@@ -191,6 +191,7 @@ try {
     userInputs: userInputQueue,
     // Desktop cards come later; until a renderer attaches, request-approval reports unavailable.
     approvals: host.approvals,
+    corrections: host,
     permissions: host.permissions,
     commands: host.commands,
     mcp: host.mcp,

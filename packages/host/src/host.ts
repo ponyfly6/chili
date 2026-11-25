@@ -19,7 +19,7 @@ import {
   type RuntimePromptFragmentsProvider,
   type RuntimePromptTurnContext,
 } from "@chili/core";
-import type { ChiliEvent, ExecutionIdentity, ModelSelection, RuntimeEvent, RuntimePermissionProfileId, ServiceTier, SessionId } from "@chili/protocol";
+import type { ChiliEvent, ExecutionIdentity, ModelSelection, RuntimeDeniedCallCorrectionResult, RuntimeEvent, RuntimePermissionProfileId, ServiceTier, SessionId } from "@chili/protocol";
 import { compactRuntimeEvent, processNoticeSource } from "@chili/protocol";
 import { HostOwnerClaim, ObservableEventStore, SqliteEventStore } from "@chili/store";
 import {
@@ -200,9 +200,20 @@ export interface ChiliHost {
   defaultModelSelection?: ModelSelection;
   defaultReasoningLevel?: HostReasoningLevel;
   defaultServiceTier?: ServiceTier;
+  /**
+   * Approve once an action the automatic reviewer explicitly denied (design §6.2).
+   * Puts a trusted note in the caller's context and records a one-time
+   * fingerprint; it never runs the tool. Only an identical later call skips
+   * the model review, once.
+   */
+  correctDeniedCall(input: { rootSessionId: SessionId; callId: string }): Promise<DeniedCallCorrectionOutcome>;
   waitForAgents(): Promise<void>;
   close(): Promise<void>;
 }
+
+export type DeniedCallCorrectionOutcome =
+  | RuntimeDeniedCallCorrectionResult
+  | { status: "not_found" | "used" | "unavailable"; callId: string; message: string };
 
 export type { HostPermissionProfileControl } from "./session-permissions.js";
 
@@ -853,6 +864,22 @@ export async function createChiliHost(options: ChiliHostOptions): Promise<ChiliH
       ...(runtimeModelSelection ? { defaultModelSelection: runtimeModelSelection } : {}),
       ...(options.reasoningLevel !== undefined ? { defaultReasoningLevel: options.reasoningLevel } : {}),
       ...(options.serviceTier !== undefined ? { defaultServiceTier: options.serviceTier } : {}),
+      async correctDeniedCall({ rootSessionId, callId }) {
+        const begun = permissionCoordinator.beginCorrection(rootSessionId, callId);
+        if ("message" in begun) return { status: begun.status, callId, message: begun.message };
+        if (begun.status === "replayed") return { status: "replayed", callId, actorSessionId: begun.actorSessionId };
+        try {
+          const session = await eventStore.session(begun.actorSessionId);
+          if (hostClosing || session?.status !== "active") throw new Error("The conversation that made this call is no longer active.");
+          // The note is the actor's next input, from the user; the click itself runs nothing.
+          (session.agent ? childService : service).submitPromptAsync({ sessionId: begun.actorSessionId, text: begun.note, mode: "queue",
+            submissionId: `approval-correction:${callId}`, inputSource: "approval:correction" });
+        } catch (error) {
+          begun.rollback();
+          return { status: "unavailable", callId, message: error instanceof Error ? error.message : String(error) };
+        }
+        return { status: "corrected", callId, actorSessionId: begun.actorSessionId };
+      },
       waitForAgents: () => childService.waitForIdle(),
       close,
     };

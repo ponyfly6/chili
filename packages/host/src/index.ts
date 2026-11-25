@@ -4,6 +4,7 @@ export {
   buildHostChildPromptFragments,
   type ChiliHost,
   type ChiliHostOptions,
+  type DeniedCallCorrectionOutcome,
   type HostPermissionProfileControl,
 } from "./host.js";
 export {

@@ -35,6 +35,15 @@ export const AUTO_REVIEW_DENIAL_WINDOW = 50;
 
 const LOOPBACK_GRANT_TTL_MS = 6 * 60 * 60_000;
 const MAX_DELEGATED_TURNS = 4_096;
+const MAX_CORRECTABLE_DENIALS = 1_024;
+
+interface CorrectableDenial {
+  actorSessionId: SessionId;
+  toolName: string;
+  summary: string;
+  fingerprint: string;
+  state: "denied" | "pending" | "used";
+}
 /** Recent root turns kept per root session; interleaved decisions of older turns still count correctly. */
 const TURNS_PER_ROOT = 16;
 /** A root turn without any call for this long, and nothing in flight, has ended. */
@@ -95,6 +104,9 @@ export class PermissionCoordinator {
   private readonly memory = new Map<SessionId, Map<string, RememberedAction>>();
   private readonly pendingInterruptions = new Map<string, Error>();
   private readonly delegatedTurns = new Map<string, TurnId>();
+  /** Model denials by `root\0callId`; corrections by `root\0fingerprint` (in memory: a Host restart forgets both). */
+  private readonly modelDenials = new Map<string, CorrectableDenial>();
+  private readonly corrections = new Map<string, { denial: CorrectableDenial }>();
   private readonly launches = new Set<{ rootSessionId: SessionId; profile: RuntimePermissionProfileId; controller: AbortController; settled: Promise<void> }>();
   private readonly loopbackGrants = new Map<number, number>();
   private readonly hardDeny: HardDenyContext;
@@ -259,9 +271,64 @@ export class PermissionCoordinator {
     ]);
   }
 
+  /** A call the complete review model explicitly denied: the only kind the user may correct (design §6.2). */
+  recordModelDenial(plan: ExecutionPlan, increments: PermissionTargets): void {
+    const { rootSessionId, actorSessionId, callId } = plan.identity;
+    const summary = plan.action.shell ? `${plan.action.shell.command}\n(cwd: ${plan.action.cwd})`
+      : JSON.stringify(redactToolInputEnv(plan.action.input)) ?? plan.action.toolName;
+    this.modelDenials.set(`${rootSessionId}\0${callId}`, { actorSessionId, toolName: plan.action.toolName, summary,
+      fingerprint: this.actionKeys.correctionKeyFor(plan, increments), state: "denied" });
+    if (this.modelDenials.size > MAX_CORRECTABLE_DENIALS) this.modelDenials.delete(this.modelDenials.keys().next().value!);
+  }
+
+  /**
+   * The user approves one model-denied action once (design §6.2). Records the
+   * one-time fingerprint, linked to the denial, and returns the note to put in
+   * the actor's context; it never runs the tool. `rollback` undoes the record
+   * when the note cannot be delivered, so the two happen together or not at all.
+   */
+  beginCorrection(rootSessionId: SessionId, callId: string):
+    | { status: "ready"; actorSessionId: SessionId; note: string; rollback(): void }
+    | { status: "replayed"; actorSessionId: SessionId }
+    | { status: "not_found" | "used"; message: string } {
+    const denial = this.modelDenials.get(`${rootSessionId}\0${callId}`);
+    if (!denial) {
+      return { status: "not_found", message: "Only a call the automatic reviewer explicitly denied in this conversation can be approved once." };
+    }
+    if (denial.state === "pending") return { status: "replayed", actorSessionId: denial.actorSessionId };
+    if (denial.state === "used") return { status: "used", message: "This denial was already corrected and the approved action has run once." };
+    const key = `${rootSessionId}\0${denial.fingerprint}`;
+    const previous = this.corrections.get(key);
+    // Two denials of the same action share one outstanding approval.
+    if (previous) return { status: "replayed", actorSessionId: denial.actorSessionId };
+    this.corrections.set(key, { denial });
+    denial.state = "pending";
+    const note = `The user reviewed the automatic reviewer's denial of your ${denial.toolName} call ${callId} and approved that exact action once:\n`
+      + `${denial.summary.slice(0, 2_000)}\n`
+      + "Only a call identical in every argument, environment, working directory, justification and requested permission is approved, "
+      + "and only once; any other call is reviewed as usual. Repeat it only if it is still needed.";
+    return { status: "ready", actorSessionId: denial.actorSessionId, note, rollback: () => {
+      if (this.corrections.get(key)?.denial === denial) this.corrections.delete(key);
+      if (denial.state === "pending") denial.state = "denied";
+    } };
+  }
+
+  /** Atomically consumes the one-time correction for this exact action and actor, if any. */
+  consumeCorrection(plan: ExecutionPlan, increments: PermissionTargets): boolean {
+    const key = `${plan.identity.rootSessionId}\0${this.actionKeys.correctionKeyFor(plan, increments)}`;
+    const correction = this.corrections.get(key);
+    if (!correction || correction.denial.actorSessionId !== plan.identity.actorSessionId) return false;
+    this.corrections.delete(key);
+    correction.denial.state = "used";
+    return true;
+  }
+
   /** Session end, archive or deletion clears its approvals and unused permits. */
   forgetSession(rootSessionId: SessionId): void {
     this.memory.delete(rootSessionId);
+    for (const map of [this.modelDenials, this.corrections]) {
+      for (const key of map.keys()) if (key.startsWith(`${rootSessionId}\0`)) map.delete(key);
+    }
     this.permits.revokeRoot(rootSessionId, "the session ended");
   }
 

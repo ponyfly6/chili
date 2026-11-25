@@ -37,6 +37,7 @@ import type { AgentControlService, RuntimeBackgroundErrorHandler, SubmitPromptIn
 import { SessionInputConflictError } from "@chili/store";
 import { eventStream, type EventStreamOptions } from "./event-stream.js";
 import { approvalPresenceResponse, resolveApprovalOverHttp, type RuntimeApprovalController } from "./approvals-http.js";
+import { correctDeniedCallOverHttp, type RuntimeCorrectionController } from "./corrections-http.js";
 import { startNodeHttpTransport } from "./node-http-transport.js";
 import type { EventPublisher, EventStore, SessionRow } from "@chili/store";
 import {
@@ -108,6 +109,8 @@ export interface RuntimeHttpHandlerOptions {
   approvals?: RuntimeApprovalController;
   /** Presence stream keepalive interval; defaults to 15 s. */
   approvalPresenceHeartbeatMs?: number;
+  /** Approve once an automatic-review denial (design §6.2); the correct route needs it. */
+  corrections?: RuntimeCorrectionController;
   permissions?: PermissionProfileControl;
   commands?: PromptCommandControl;
   mcp?: RuntimeMcpControlService;
@@ -765,6 +768,16 @@ export function createRuntimeHttpHandler(options: RuntimeHttpHandlerOptions): (r
         return json(result.body, result.status);
       }
 
+      if (route.name === "correctDeniedCall") {
+        if (!options.corrections) return jsonError(501, "No correction controller is configured");
+        // Only a client that may write to this root conversation can approve for it.
+        await options.service.assertSessionTurnAllowed(route.sessionId);
+        const callId = parseRuntimeIdentifier(route.callId, "callId");
+        await readJson<unknown>(request, []);
+        const result = await correctDeniedCallOverHttp({ controller: options.corrections, rootSessionId: route.sessionId, callId });
+        return json(result.body, result.status);
+      }
+
       if (route.name === "attachApprovals") {
         if (!options.approvals) return jsonError(501, "No approval controller is configured");
         rejectUnknownQueryParameters(url, ["kind"]);
@@ -1068,6 +1081,7 @@ type Route =
   | { name: "listPendingApprovals" }
   | { name: "resolveApproval"; sessionId: SessionId; approvalId: string }
   | { name: "attachApprovals"; sessionId: SessionId }
+  | { name: "correctDeniedCall"; sessionId: SessionId; callId: string }
   | { name: "resolveUserInput"; inputId: string }
   | { name: "notFound" };
 
@@ -1288,6 +1302,15 @@ function routeRequest(method: string, pathname: string): Route {
       name: "resolveApproval",
       sessionId: requestSessionId(decodeURIComponent(resolveApprovalRoute[1] ?? "")),
       approvalId: decodeURIComponent(resolveApprovalRoute[2] ?? ""),
+    };
+  }
+  const correctRoute = /^\/sessions\/([^/]+)\/tool-calls\/([^/]+)\/correct$/.exec(path);
+  if (correctRoute) {
+    if (method !== "POST") return { name: "notFound" };
+    return {
+      name: "correctDeniedCall",
+      sessionId: requestSessionId(decodeURIComponent(correctRoute[1] ?? "")),
+      callId: decodeURIComponent(correctRoute[2] ?? ""),
     };
   }
   const attachApprovalsRoute = /^\/sessions\/([^/]+)\/approvals\/attach$/.exec(path);

@@ -286,6 +286,7 @@ async function serve(input: {
     store: input.harness.events,
     agents: input.harness.agents,
     approvals: input.harness.approvals,
+    corrections: input.harness,
     permissions: input.harness.permissions,
     commands: input.harness.commands,
     ...(mcp ? { mcp } : {}),

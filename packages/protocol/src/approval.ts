@@ -208,6 +208,29 @@ export function parseRuntimeApprovalResolveResult(value: unknown, path = "respon
   return result;
 }
 
+/**
+ * Result of `POST /sessions/{rootId}/tool-calls/{id}/correct` (design §6.2): the
+ * user approved once an action the automatic reviewer denied. The tool is not
+ * run; only an identical call made afterwards skips the model review, once.
+ */
+export interface RuntimeDeniedCallCorrectionResult {
+  callId: string;
+  /** `replayed`: this denial was already corrected and the approval is still unused. */
+  status: "corrected" | "replayed";
+  /** The conversation that made the call and receives the note. */
+  actorSessionId: SessionId;
+}
+
+export function parseRuntimeDeniedCallCorrectionResult(value: unknown, path = "response"): RuntimeDeniedCallCorrectionResult {
+  const record = parseRuntimeRecord(value, path);
+  rejectRuntimeUnknownFields(record, ["callId", "status", "actorSessionId"], path);
+  return {
+    callId: parseRuntimeIdentifier(record.callId, `${path}.callId`),
+    status: parseRuntimeEnum(record.status, ["corrected", "replayed"] as const, `${path}.status`),
+    actorSessionId: parseRuntimeIdentifier(record.actorSessionId, `${path}.actorSessionId`) as SessionId,
+  };
+}
+
 /** Validates the approval-specific optional fields of `approval.requested`. */
 export function validateApprovalRequestedExtension(payload: Record<string, unknown>, path: string): void {
   if (payload.revision !== undefined) parseRuntimePositiveInteger(payload.revision, `${path}.revision`);

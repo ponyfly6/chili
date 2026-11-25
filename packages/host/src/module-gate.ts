@@ -145,12 +145,21 @@ export function createModuleExecutionGate(options: {
           : "Matches an action the user approved for this session.";
         // Extensions keep their append-only veto after the human decision.
         permit = await options.modules.review(request, reviewSignal, failures, { builtinResult: { decision: "allow", source, reason } });
+      } else if (settings.profile === "auto-review" && assessment.kind === "escalation" && request.plan
+        && coordinator.consumeCorrection(request.plan, assessment.requested)) {
+        // The user approved this exact model-denied action once (design §6.2): skip this model review only.
+        // Hard denials and backend limits were checked above; extensions keep their veto.
+        permit = await options.modules.review(request, reviewSignal, failures, { builtinResult: { decision: "allow", source: "user",
+          reason: "The user approved this exact action once after an automatic review denial." } });
       } else {
         try {
           permit = await options.modules.review(request, reviewSignal, failures);
         } finally {
           // A rejection circuit breaker trips only after this call's own decision is settled.
           coordinator.applyScheduledInterruption(request.plan);
+        }
+        if (permit.decision === "deny" && permit.source === "model" && request.plan && assessment.kind === "escalation") {
+          coordinator.recordModelDenial(request.plan, assessment.requested);
         }
       }
       if (permit.decision === "deny") return { ...permit };
