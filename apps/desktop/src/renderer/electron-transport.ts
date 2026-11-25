@@ -72,6 +72,7 @@ export function createElectronTransport(api: ChiliDesktopApi, projectId?: string
     setModel: (sessionId, modelSelection) => invoke({ type: "session.model.set", sessionId, modelSelection }),
     setReasoning: (sessionId, reasoningLevel) => invoke({ type: "session.reasoning.set", sessionId, reasoningLevel }),
     setServiceTier: (sessionId, serviceTier) => invoke({ type: "session.service-tier.set", sessionId, serviceTier }),
+    consumePermissionMigrationNotice: () => invoke({ type: "permissions.notice.consume" }),
     permissionConfig: () => invoke({ type: "permissions.get" }),
     setPermission: (profile, options) => invoke({ type: "permissions.set", profile, ...options }),
     setDelegation: (sessionId, policy) => invoke({ type: "session.delegation.set", sessionId, policy }),

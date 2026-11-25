@@ -3,6 +3,7 @@ import { restoreOpenAIModelSelection } from "@chili/providers";
 import { isRetiredModel, requireActiveModel } from "@chili/protocol";
 import type {
   RuntimeEvent,
+  RuntimePermissionProfileId,
   DelegationPolicy,
   EventEnvelope,
   ExecutionIdentity,
@@ -116,6 +117,7 @@ export type RuntimeModelCatalogProvider = () =>
   | readonly RuntimeModelDescriptor[];
 
 export interface RuntimeServiceOptions {
+  ensureSessionPermissions?: (sessionId: SessionId) => Promise<unknown>;
   providers?: RuntimeProviderControl;
   runtime: AgentRunner;
   store: EventStore;
@@ -166,6 +168,7 @@ export interface RuntimePromptTurnContext {
 }
 
 export interface CreateRuntimeSessionInput {
+  permissionProfile?: RuntimePermissionProfileId;
   sessionId?: SessionId;
   cwd?: string;
 }
@@ -505,7 +508,10 @@ export class RuntimeService {
         }
       }
 
-      const createInput = { sessionId, cwd, ...(identity ? { identity } : {}) };
+      const createInput = {
+        sessionId, cwd, ...(identity ? { identity } : {}),
+        ...(input.permissionProfile ? { permissionProfile: input.permissionProfile } : {}),
+      };
       try {
         const createdSessionId = await this.options.runtime.createSession(createInput);
         if (createdSessionId !== sessionId) {
@@ -604,6 +610,7 @@ export class RuntimeService {
       await this.assertSessionAccessAllowed(sessionId, true);
       const acquired = this.options.store.acquireSessionOwnership?.(sessionId);
       this.assertControlOwner(sessionId);
+      await this.options.ensureSessionPermissions?.(sessionId);
       if (acquired) {
         const recovery = this.options.store as Partial<StaleTurnRecoveryStore>;
         await recovery.reconcileStaleTurns?.({
@@ -2102,6 +2109,7 @@ export class RuntimeService {
       if (this.running.has(sessionId) || this.creatingSessions.has(sessionId)) throw busy();
       const defaults = await this.resolveGlobalModelState();
       try {
+        await this.options.ensureSessionPermissions?.(sessionId);
         const result = await store.forkSession({
           sessionId, newSessionId: this.id<SessionId>("session"),
           ...(title !== undefined ? { title: normalizeSessionTitle(title) } : {}),

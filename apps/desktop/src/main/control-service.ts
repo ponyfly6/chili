@@ -716,7 +716,7 @@ export class DesktopControlService {
       const sessionId = request.sessionId as SessionId;
       const [model, permission, delegation, mcp] = await Promise.all([
         lease.client.getModelConfig({ sessionId, signal: lease.signal }),
-        lease.client.getPermissionConfig({ signal: lease.signal }),
+        lease.client.getSessionPermissions({ sessionId, signal: lease.signal }),
         lease.client.getDelegationConfig({ sessionId, signal: lease.signal }),
         lease.client.mcpStatus({ sessionId, signal: lease.signal }),
       ]);
@@ -759,21 +759,32 @@ export class DesktopControlService {
         return config;
       });
     }
+    if (request.type === "permissions.notice.consume") {
+      const lease = this.captureClientLease();
+      return lease.client.consumePermissionMigrationNotice({ signal: lease.signal });
+    }
     if (request.type === "permissions.get") {
       const lease = this.captureClientLease();
-      const config = await lease.client.getPermissionConfig({ signal: lease.signal });
+      const config = await lease.client.getPermissionDefaults({ signal: lease.signal });
       this.assertClientLease(lease);
       return config;
     }
     if (request.type === "permissions.set") {
       return this.withWorkspaceActor(async () => {
         const lease = this.captureClientLease();
-        const config = await lease.client.setPermissionProfile({
-          profile: request.profile,
-          ...(request.reviewInstructions !== undefined ? { reviewInstructions: request.reviewInstructions } : {}),
-          ...(request.reviewerModel !== undefined ? { reviewerModel: request.reviewerModel } : {}),
-          signal: lease.signal,
-        });
+        if (request.expectedRevision === undefined) throw new Error("Upgrade the client to submit a versioned permission update.");
+        const mutation = {
+          profile: request.profile, expectedRevision: request.expectedRevision,
+          idempotencyKey: request.idempotencyKey ?? crypto.randomUUID(), signal: lease.signal,
+        };
+        const config = request.sessionId
+          ? await lease.client.setSessionPermissions({ ...mutation, sessionId: request.sessionId as SessionId })
+          : await lease.client.setPermissionDefaults({
+            ...mutation,
+            ...(request.classifier ? { classifier: request.classifier } : {}),
+            ...(request.reviewInstructions !== undefined ? { reviewInstructions: request.reviewInstructions } : {}),
+            ...(request.reviewerModel !== undefined ? { reviewerModel: request.reviewerModel } : {}),
+          });
         this.assertClientLease(lease);
         return config;
       });
@@ -898,25 +909,14 @@ export class DesktopControlService {
       : normalizeSessionTitle(request.title);
     const lease = this.captureClientLease();
     const cwd = this.requireWorkspace();
-    const created = await lease.client.createSession({ cwd, signal: lease.signal });
+    const created = await lease.client.createSession({ cwd, signal: lease.signal, ...(request.permissionProfile ? { permissionProfile: request.permissionProfile } : {}) });
     this.assertClientLease(lease);
     const sessionId = created.sessionId;
     let stage: DesktopCreateSessionStage = "rename";
-    let previousPermission: Awaited<ReturnType<RuntimeClient["getPermissionConfig"]>> | undefined;
-    let permissionMutationAttempted = false;
-
-    const partial = async (
+    const partial = (
       error: unknown,
       launchMayHaveCommitted = false,
-    ): Promise<DesktopCreateSessionResult> => {
-      const permissionRestored = launchMayHaveCommitted
-        ? undefined
-        : await this.restoreCreatePermission({
-            lease,
-            ...(previousPermission ? { previous: previousPermission } : {}),
-            ...(request.permissionProfile ? { requested: request.permissionProfile } : {}),
-            mutationAttempted: permissionMutationAttempted,
-          });
+    ): DesktopCreateSessionResult => {
       return {
         sessionId: String(sessionId),
         status: "partial",
@@ -925,7 +925,6 @@ export class DesktopControlService {
         failure: {
           stage,
           message: safeDesktopErrorMessage(error),
-          ...(permissionRestored !== undefined ? { permissionRestored } : {}),
           ...(launchMayHaveCommitted ? { launchMayHaveCommitted: true } : {}),
         },
       };
@@ -957,16 +956,6 @@ export class DesktopControlService {
         await lease.client.setDelegationPolicy({ sessionId, policy: request.delegationPolicy, signal: lease.signal });
         this.assertClientLease(lease);
       }
-      if (request.permissionProfile !== undefined) {
-        stage = "permission";
-        previousPermission = await lease.client.getPermissionConfig({ signal: lease.signal });
-        this.assertClientLease(lease);
-        if (previousPermission.profile !== request.permissionProfile) {
-          permissionMutationAttempted = true;
-          await lease.client.setPermissionProfile({ profile: request.permissionProfile, signal: lease.signal });
-          this.assertClientLease(lease);
-        }
-      }
     } catch (error) {
       return partial(error);
     }
@@ -984,29 +973,6 @@ export class DesktopControlService {
     }
 
     return { sessionId: String(sessionId), status: "created", startState: "not_started", started: false };
-  }
-
-  private async restoreCreatePermission(input: {
-    lease: ClientLease;
-    previous?: Awaited<ReturnType<RuntimeClient["getPermissionConfig"]>>;
-    requested?: Extract<DesktopRequest, { type: "permissions.set" }>["profile"];
-    mutationAttempted: boolean;
-  }): Promise<boolean | undefined> {
-    if (!input.mutationAttempted || !input.previous || !input.requested) return undefined;
-    try {
-      const current = await input.lease.client.getPermissionConfig({ signal: input.lease.signal });
-      this.assertClientLease(input.lease);
-      if (current.profile !== input.requested) return false;
-      await input.lease.client.setPermissionProfile({
-        profile: input.previous.profile,
-        signal: input.lease.signal,
-      });
-      this.assertClientLease(input.lease);
-      return true;
-    } catch (rollbackError) {
-      this.options.onError(new Error(`Failed to restore the runtime permission profile: ${safeDesktopErrorMessage(rollbackError)}`));
-      return false;
-    }
   }
 
   private async selectWorkspace(): Promise<DesktopState> {

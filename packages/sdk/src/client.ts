@@ -35,7 +35,10 @@ import type {
   RuntimeMcpStatusResponse,
   RuntimeMcpToolsResponse,
   RuntimePermissionConfig,
+  RuntimePermissionDefaults,
+  RuntimeSessionPermissions,
   RuntimePermissionProfileId,
+  PermissionWriteCondition,
   RuntimePermissionUpdateOptions,
   RuntimeCommandCatalog,
   RuntimeCommandInvocation,
@@ -81,6 +84,8 @@ import {
   parseRuntimeNonNegativeInteger,
   parseRuntimeObject,
   parseRuntimePermissionConfig,
+  parseRuntimePermissionDefaults,
+  parseRuntimeSessionPermissions,
   parseRuntimePromptAccepted,
   parseRuntimePromptResult,
   parseRuntimeRecord,
@@ -121,7 +126,13 @@ export interface RuntimeClient {
   setServiceTier(input: SetServiceTierRequest): Promise<RuntimeModelConfig>;
   getDelegationConfig(input: GetDelegationConfigRequest): Promise<RuntimeDelegationConfig>;
   setDelegationPolicy(input: SetDelegationPolicyRequest): Promise<RuntimeDelegationConfig>;
+  getPermissionDefaults(input?: GetPermissionConfigRequest): Promise<RuntimePermissionDefaults>;
+  setPermissionDefaults(input: SetPermissionDefaultsRequest): Promise<RuntimePermissionDefaults>;
+  getSessionPermissions(input: SessionPermissionsRequest): Promise<RuntimeSessionPermissions>;
+  setSessionPermissions(input: SetSessionPermissionsRequest): Promise<RuntimeSessionPermissions>;
+  consumePermissionMigrationNotice(input?: GetPermissionConfigRequest): Promise<boolean>;
   getPermissionConfig(input?: GetPermissionConfigRequest): Promise<RuntimePermissionConfig>;
+  /** @deprecated Use an explicitly scoped setter. Modern servers reject global writes. */
   setPermissionProfile(input: SetPermissionProfileRequest): Promise<RuntimePermissionConfig>;
   listCommands(input?: ListCommandsRequest): Promise<RuntimeCommandCatalog>;
   reloadCommands(input?: ReloadCommandsRequest): Promise<RuntimeCommandCatalog>;
@@ -174,6 +185,7 @@ export interface RuntimeClient {
 }
 
 export interface CreateSessionRequest {
+  permissionProfile?: RuntimePermissionProfileId;
   sessionId?: SessionId;
   cwd?: string;
   signal?: AbortSignal;
@@ -243,6 +255,13 @@ export interface SetPermissionProfileRequest extends RuntimePermissionUpdateOpti
   profile: RuntimePermissionProfileId;
   signal?: AbortSignal;
 }
+
+export interface SetPermissionDefaultsRequest extends RuntimePermissionUpdateOptions, PermissionWriteCondition {
+  profile?: RuntimePermissionProfileId;
+  signal?: AbortSignal;
+}
+export interface SessionPermissionsRequest { sessionId: SessionId; signal?: AbortSignal }
+export interface SetSessionPermissionsRequest extends SessionPermissionsRequest, PermissionWriteCondition { profile: RuntimePermissionProfileId }
 
 export interface ListCommandsRequest {
   sessionId?: SessionId;
@@ -616,6 +635,26 @@ export class HttpRuntimeClient implements RuntimeClient {
     }, input.signal, parseRuntimeDelegationConfig);
   }
 
+  getPermissionDefaults(input: GetPermissionConfigRequest = {}): Promise<RuntimePermissionDefaults> {
+    return this.get("permissions/default", input.signal, parseRuntimePermissionDefaults);
+  }
+
+  setPermissionDefaults({ signal, ...body }: SetPermissionDefaultsRequest): Promise<RuntimePermissionDefaults> {
+    return this.post("permissions/default", body, signal, parseRuntimePermissionDefaults, false, "PATCH");
+  }
+
+  getSessionPermissions({ sessionId, signal }: SessionPermissionsRequest): Promise<RuntimeSessionPermissions> {
+    return this.get(`sessions/${encodeURIComponent(commandCatalogSessionId(sessionId))}/permissions`, signal, (value, path) => parseRuntimeSessionPermissions(value, path, sessionId));
+  }
+
+  setSessionPermissions({ sessionId, signal, ...body }: SetSessionPermissionsRequest): Promise<RuntimeSessionPermissions> {
+    return this.post(`sessions/${encodeURIComponent(commandCatalogSessionId(sessionId))}/permissions`, body, signal, (value, path) => parseRuntimeSessionPermissions(value, path, sessionId), false, "PATCH");
+  }
+
+  consumePermissionMigrationNotice(input: GetPermissionConfigRequest = {}): Promise<boolean> {
+    return this.post("permissions/migration-notice/consume", {}, input.signal, parseRuntimeBoolean);
+  }
+
   getPermissionConfig(input: GetPermissionConfigRequest = {}): Promise<RuntimePermissionConfig> {
     return this.get("permissions", input.signal, parseRuntimePermissionConfig);
   }
@@ -947,9 +986,10 @@ export class HttpRuntimeClient implements RuntimeClient {
     signal?: AbortSignal,
     parser?: RuntimeParser<T>,
     allowNoContent = false,
+    method: "POST" | "PATCH" = "POST",
   ): Promise<T> {
     const init: RequestInit = {
-      method: "POST",
+      method,
       headers: { "content-type": "application/json" },
       body: JSON.stringify(body),
     };

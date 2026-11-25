@@ -128,7 +128,7 @@ export function ComposerPermissionChip({ profiles, value, disabled, onChange }: 
       items[next]?.focus();
     }}>
     <button ref={triggerRef} type="button" className="composer-chip" aria-label="Permission mode" aria-haspopup="menu" aria-expanded={expanded}
-      title={`${permissionProfileLabel(value)} · 适用于此目录的所有会话`} disabled={disabled} onClick={() => setOpen(!expanded)}>
+      title={`${permissionProfileLabel(value)} · 仅适用于当前会话`} disabled={disabled} onClick={() => setOpen(!expanded)}>
       <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3.5 5 6.2v5.4c0 4.3 2.9 7.7 7 8.9 4.1-1.2 7-4.6 7-8.9V6.2l-7-2.7Z" /></svg>
       <span>{permissionProfileLabel(value)}</span>
       <svg className="composer-chip-caret" viewBox="0 0 16 16" aria-hidden="true"><path d="m4 6 4 4 4-4" /></svg>
@@ -140,7 +140,7 @@ export function ComposerPermissionChip({ profiles, value, disabled, onChange }: 
         <span><strong>{permissionProfileLabel(profile.id)}</strong><small>{permissionProfileDescription(profile.id)}</small></span>
         {profile.id === value ? <span className="composer-chip-check" aria-hidden="true">✓</span> : null}
       </button>)}
-      <p>适用于此目录的所有会话</p>
+      <p>仅适用于当前会话</p>
     </div> : null}
   </div>;
 }

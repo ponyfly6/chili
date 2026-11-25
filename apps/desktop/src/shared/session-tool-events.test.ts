@@ -50,6 +50,8 @@ test("every declared session event used alongside skills has a desktop transport
     "session.identity_bound": { sessionId: "session_1", identity },
     "session.renamed": { sessionId: "session_1", title: "Skill result" },
     "session.status_changed": { sessionId: "session_1", status: "running", turnId: "turn_1" },
+    "session.permission_mode_changed": { sessionId: "session_1", sessionOnly: true, mode: "request-approval", expectedRevision: 0, revision: 1, source: "default",
+      snapshot: { profile: "request-approval", reviewInstructions: "policy", classifier: { enabled: false, fastPath: false, threshold: 0.99 } } },
     "session.model_changed": { sessionId: "session_1", modelSelection: { provider: "minimax", model: "MiniMax-M3.1-Flash-Preview" } },
     "session.reasoning_changed": { sessionId: "session_1", reasoningLevel: "high" },
     "session.service_tier_changed": { sessionId: "session_1", serviceTier: "standard" },

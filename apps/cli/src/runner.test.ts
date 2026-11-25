@@ -39,7 +39,7 @@ test("CLI and HTTP command submissions enforce the same tool scope and preserve 
     ].join("\n"));
     harness = await createCliHarness({
       cwd, chiliHome: join(root, "home"), model: "fake", modelRouter: model,
-      quiet: true, yes: true, mcpConnectMode: "manual", staleTurnRecoveryIntervalMs: false,
+      quiet: true, permissionProfile: "full-access", mcpConnectMode: "manual", staleTurnRecoveryIntervalMs: false,
     });
     const cli = await harness.service.createSession({ cwd: sessionCwd });
     const http = await harness.service.createSession({ cwd: sessionCwd });
@@ -126,7 +126,7 @@ test("CLI and HTTP commands retain explicitly empty capabilities in the real Hos
     }
     harness = await createCliHarness({
       cwd, chiliHome: join(root, "home"), model: "fake", modelRouter: model,
-      quiet: true, yes: true, mcpConnectMode: "manual", staleTurnRecoveryIntervalMs: false,
+      quiet: true, permissionProfile: "full-access", mcpConnectMode: "manual", staleTurnRecoveryIntervalMs: false,
       bashRunner: { async run() { bashCalls += 1; throw new Error("Empty execution scope reached the runner"); } },
     });
     const handler = createRuntimeHttpHandler({ service: harness.service, store: harness.events, commands: harness.commands });

@@ -10,6 +10,9 @@ test("release version flags do not start an agent session", () => {
 });
 
 test("--yes selects Full Access explicitly and help describes automated review", () => {
+  expect(parseArgs(["--permission-mode", "request-approval"]).permissionMode).toBe("request-approval");
+  expect(() => parseArgs(["--permission-mode", "unknown"])).toThrow();
+  expect(() => parseArgs(["--permission-mode", "auto-review", "--yes"])).toThrow();
   expect(parseArgs(["--yes", "hello"]).yes).toBe(true);
   expect(parseArgs(["-y", "hello"]).yes).toBe(true);
   expect(parseArgs(["hello"]).yes).toBe(false);

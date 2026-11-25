@@ -280,7 +280,7 @@ describe("desktop task controls", () => {
         reasoningLevel: "high",
         serviceTier: "fast",
       }),
-      getPermissionConfig: async () => permissionConfig("auto-review"),
+      getSessionPermissions: async ({ sessionId }: { sessionId: string }) => { expect(sessionId).toBe("session_archived"); return permissionConfig("auto-review"); },
       getDelegationConfig: async () => ({
         sessionId: "session_archived",
         policy: "proactive",
@@ -312,19 +312,19 @@ describe("desktop task controls", () => {
   test("forwards review preferences as one runtime permission update", async () => {
     const updates: unknown[] = [];
     const client = {
-      setPermissionProfile: async (update: unknown) => {
+      setPermissionDefaults: async (update: unknown) => {
         updates.push(update);
         return permissionConfig("auto-review");
       },
     } as unknown as RuntimeClient;
     const service = serviceFor(client);
     await service.invoke({
-      type: "permissions.set",
+      type: "permissions.set", expectedRevision: 0,
       profile: "auto-review",
       reviewInstructions: "Allow necessary project edits.",
       reviewerModel: { provider: "local", model: "reviewer" },
     });
-    await service.invoke({ type: "permissions.set", profile: "auto-review", reviewerModel: null });
+    await service.invoke({ type: "permissions.set", expectedRevision: 1, profile: "auto-review", reviewerModel: null });
     expect(updates).toMatchObject([
       {
         profile: "auto-review",
@@ -402,10 +402,10 @@ describe("desktop task controls", () => {
 
   test("configures a task in safe order before submitting its prompt", async () => {
     const order: string[] = [];
-    let permission: "auto-review" | "full-access" = "auto-review";
     let promptSubmissions = 0;
     const client = {
-      createSession: async () => {
+      createSession: async (input: { permissionProfile: string }) => {
+        expect(input.permissionProfile).toBe("full-access");
         order.push("create");
         return { sessionId: "session_created" };
       },
@@ -428,15 +428,6 @@ describe("desktop task controls", () => {
       setDelegationPolicy: async () => {
         order.push("delegation");
         return {};
-      },
-      getPermissionConfig: async () => {
-        order.push(`permission:get:${permission}`);
-        return permissionConfig(permission);
-      },
-      setPermissionProfile: async ({ profile }: { profile: "auto-review" | "full-access" }) => {
-        permission = profile;
-        order.push(`permission:set:${profile}`);
-        return permissionConfig(permission);
       },
       submitPromptAsync: async () => {
         promptSubmissions += 1;
@@ -464,85 +455,22 @@ describe("desktop task controls", () => {
       "reasoning",
       "service_tier",
       "delegation",
-      "permission:get:auto-review",
-      "permission:set:full-access",
       "prompt",
     ]);
     expect(promptSubmissions).toBe(1);
   });
 
-  test("serializes global permission rollback before a later desktop permission write", async () => {
-    const permissionGate = deferred<void>();
-    const order: string[] = [];
-    let permission: "auto-review" | "full-access" = "auto-review";
-    let archived = 0;
-    const client = {
-      createSession: async () => ({ sessionId: "session_partial" }),
-      getPermissionConfig: async () => {
-        order.push(`get:${permission}`);
-        return permissionConfig(permission);
-      },
-      setPermissionProfile: async ({ profile }: { profile: typeof permission }) => {
-        permission = profile;
-        order.push(`set:${profile}`);
-        if (profile === "full-access") {
-          await permissionGate.promise;
-          throw new Error("permission response failed");
-        }
-        return permissionConfig(permission);
-      },
-      submitPromptAsync: async () => {
-        order.push("prompt:start");
-        return { status: "accepted", sessionId: "session_partial" };
-      },
-      archiveSession: async () => {
-        archived += 1;
-      },
-    } as unknown as RuntimeClient;
-    const service = serviceFor(client);
-
-    const creating = service.invoke({
-      type: "sessions.create",
-      prompt: "ordinary task",
-      permissionProfile: "full-access",
-    });
-    await waitUntil(() => order.includes("set:full-access"));
-    const laterWrite = service.invoke({ type: "permissions.set", profile: "auto-review" });
-    permissionGate.resolve(undefined);
-
-    expect(await creating).toMatchObject({
-      sessionId: "session_partial",
-      status: "partial",
-      startState: "not_started",
-      started: false,
-      failure: { stage: "permission", permissionRestored: true },
-    });
-    expect((await laterWrite).profile).toBe("auto-review");
-    expect(order).toEqual([
-      "get:auto-review",
-      "set:full-access",
-      "get:full-access",
-      "set:auto-review",
-      "set:auto-review",
-    ]);
-    expect(String(permission)).toBe("auto-review");
-    expect(archived).toBe(0);
+  test("composer changes only the selected root at the revision shown", async () => {
+    const writes: unknown[] = [];
+    const client = { setSessionPermissions: async (input: unknown) => { writes.push(input); return permissionConfig("auto-review"); } } as unknown as RuntimeClient;
+    await serviceFor(client).invoke({ type: "permissions.set", profile: "request-approval", sessionId: "root_a", expectedRevision: 3, idempotencyKey: "switch" });
+    expect(writes).toMatchObject([{ sessionId: "root_a", profile: "request-approval", expectedRevision: 3, idempotencyKey: "switch" }]);
   });
 
   test("does not roll back global permission after an uncertain launch commit", async () => {
-    let permission: "auto-review" | "full-access" = "auto-review";
     const order: string[] = [];
     const client = {
       createSession: async () => ({ sessionId: "session_uncertain" }),
-      getPermissionConfig: async () => {
-        order.push(`get:${permission}`);
-        return permissionConfig(permission);
-      },
-      setPermissionProfile: async ({ profile }: { profile: typeof permission }) => {
-        permission = profile;
-        order.push(`set:${profile}`);
-        return permissionConfig(permission);
-      },
       submitPromptAsync: async () => {
         order.push("prompt:dispatch");
         throw new Error("launch acknowledgement lost");
@@ -560,8 +488,7 @@ describe("desktop task controls", () => {
       started: false,
       failure: { stage: "prompt", launchMayHaveCommitted: true },
     });
-    expect(order).toEqual(["get:auto-review", "set:full-access", "prompt:dispatch"]);
-    expect(String(permission)).toBe("full-access");
+    expect(order).toEqual(["prompt:dispatch"]);
   });
 
   test("archives an idle task", async () => {

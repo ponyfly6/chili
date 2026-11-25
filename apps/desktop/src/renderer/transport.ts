@@ -64,8 +64,9 @@ export interface ControlTransport {
   setModel(sessionId: string, modelSelection: ModelSelection): Promise<DesktopResponseMap["session.model.set"]>;
   setReasoning(sessionId: string, reasoningLevel: ReasoningLevel): Promise<DesktopResponseMap["session.reasoning.set"]>;
   setServiceTier(sessionId: string, serviceTier: ServiceTier): Promise<DesktopResponseMap["session.service-tier.set"]>;
+  consumePermissionMigrationNotice(): Promise<boolean>;
   permissionConfig(): Promise<DesktopResponseMap["permissions.get"]>;
-  setPermission(profile: RuntimePermissionProfileId, options?: RuntimePermissionUpdateOptions): Promise<DesktopResponseMap["permissions.set"]>;
+  setPermission(profile: RuntimePermissionProfileId, options?: RuntimePermissionUpdateOptions & { sessionId?: string; expectedRevision?: number; idempotencyKey?: string }): Promise<DesktopResponseMap["permissions.set"]>;
   setDelegation(sessionId: string, policy: DelegationPolicy): Promise<DesktopResponseMap["session.delegation.set"]>;
   reloadMcp(sessionId?: string): Promise<DesktopResponseMap["mcp.reload"]>;
   connectMcp?(server: string, sessionId?: string): Promise<DesktopResponseMap["mcp.connect"]>;
