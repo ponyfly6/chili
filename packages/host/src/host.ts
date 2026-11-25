@@ -24,6 +24,7 @@ import { compactRuntimeEvent, processNoticeSource } from "@chili/protocol";
 import { HostOwnerClaim, ObservableEventStore, SqliteEventStore } from "@chili/store";
 import {
   BuiltinToolCatalog,
+  createLinuxBwrapBackend,
   createMacOsSeatbeltBackend,
   DeferredApprovalQueue,
   DeferredUserInputQueue,
@@ -91,7 +92,7 @@ import {
 } from "./approval.js";
 import { buildToolReviewContext } from "./review-context.js";
 import { createPermissionProfileControl, type HostPermissionProfileControl } from "./session-permissions.js";
-import { createHostBashRunner, createSandboxedHelperLauncher } from "./bash-runner.js";
+import { createHostBashRunner, createSandboxedHelperLauncher, unavailableHelperLauncher } from "./bash-runner.js";
 import { PermissionCoordinator } from "./permission-coordinator.js";
 import { createPlanIdentityResolver } from "./plan-identity.js";
 import { compileMcpSandboxPolicy } from "./sandbox-policy.js";
@@ -387,7 +388,9 @@ export async function createChiliHost(options: ChiliHostOptions): Promise<ChiliH
     // Restricted modes launch Bash only through a probed OS sandbox (design §8);
     // other platforms stay unavailable until their backend passes acceptance.
     const sandboxBackend = options.sandboxBackend === null ? undefined
-      : options.sandboxBackend ?? (process.platform === "darwin" ? createMacOsSeatbeltBackend() : undefined);
+      : options.sandboxBackend ?? (process.platform === "darwin" ? createMacOsSeatbeltBackend()
+        // Probe-gated: an unavailable helper, kernel or AppArmor policy disables restricted Bash.
+        : process.platform === "linux" ? createLinuxBwrapBackend() : undefined);
     const permissionCoordinator = new PermissionCoordinator({
       // The real human broker: cards reach attached clients; without one the call is refused.
       broker: approvals,
@@ -403,8 +406,10 @@ export async function createChiliHost(options: ChiliHostOptions): Promise<ChiliH
     const resolvePlanIdentity = createPlanIdentityResolver(eventStore, {
       inheritedRootTurn: (sessionId, submissionId) => permissionCoordinator.inheritedRootTurn(sessionId, submissionId),
     });
-    const helperLauncher = sandboxBackend
-      ? (grant: ExecutionGrant) => createSandboxedHelperLauncher({ backend: sandboxBackend, grant }) : undefined;
+    // Restricted plans start fixed rg/Git helpers only through the backend; without one they are refused.
+    const helperLauncher = (grant: ExecutionGrant) => sandboxBackend
+      ? createSandboxedHelperLauncher({ backend: sandboxBackend, grant })
+      : unavailableHelperLauncher;
     const reviewModule = createExecutionReviewModule({
       coordinator: permissionCoordinator,
       settings: permissions.settings,
@@ -511,7 +516,7 @@ export async function createChiliHost(options: ChiliHostOptions): Promise<ChiliH
       gate: executionGate,
       permits: permissionCoordinator.permits,
       resolvePlanIdentity,
-      ...(helperLauncher ? { helperLauncher } : {}),
+      helperLauncher,
       lifecycle: hooks.toolLifecycle,
       policyResolver: combinedChildToolPolicyResolver,
       snapshotProvider,
@@ -593,7 +598,7 @@ export async function createChiliHost(options: ChiliHostOptions): Promise<ChiliH
       gate: executionGate,
       permits: permissionCoordinator.permits,
       resolvePlanIdentity,
-      ...(helperLauncher ? { helperLauncher } : {}),
+      helperLauncher,
       lifecycle: hooks.toolLifecycle,
       policyResolver: rootToolPolicyResolver,
       snapshotProvider,

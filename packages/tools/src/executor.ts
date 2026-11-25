@@ -32,6 +32,7 @@ import { authorizeToolByPolicy, filterToolsByPolicy, executionPolicyFor, toolPol
 import { createExecutionPlan, intersectToolAccessPolicies, shellEnvDigest, type ExecutionDelegation, type ExecutionPlan } from "./execution-plan/plan.js";
 import type { ExecutionPermit, ToolReviewSource } from "./execution-plan/permit.js";
 import { EMPTY_PERMISSION_TARGETS } from "./sandbox/contract.js";
+import type { HelperProcessLauncher } from "./helper-launcher.js";
 import {
   persistToolOutput,
   describePersistedOutput,
@@ -338,9 +339,11 @@ export class ToolExecutor {
           context.directWriteAuthority = grant.profile === "full-access"
             ? { unrestricted: true }
             : { approvedWrites: grant.approved.write.map((target) => ({ ...target })) };
-          // Restricted plans start their rg/Git helpers through the sandbox backend too.
-          const launcher = grant.profile === "full-access" ? undefined : this.options.helperLauncher?.(grant);
-          if (launcher) context.launchHelperProcess = launcher;
+          // Restricted plans start their rg/Git helpers through the sandbox backend too, and
+          // never on the host: without a backend launcher the helper is refused.
+          if (grant.profile !== "full-access") {
+            context.launchHelperProcess = this.options.helperLauncher?.(grant) ?? refuseHelperLaunch;
+          }
         }
         // No lifecycle event or policy preparation may await after this final check.
         lifecycle.phase = "authorizing";
@@ -1893,6 +1896,11 @@ function withRegisteredOutput(
     },
   };
 }
+
+/** Restricted modes without a sandbox backend: fixed helpers are unavailable, never run on the host. */
+const refuseHelperLaunch: HelperProcessLauncher = async (request) => {
+  throw new ToolResourceError(`backend_unavailable: the ${request.command} helper cannot start because no shell sandbox is available on this machine. The user can switch this session to Full Access.`);
+};
 
 function isReviewSource(value: unknown): value is ToolReviewSource {
   return value === "policy" || value === "model" || value === "extension" || value === "user" || value === "classifier";

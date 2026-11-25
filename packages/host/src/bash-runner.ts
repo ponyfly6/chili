@@ -9,6 +9,7 @@ import {
   isNarrowWriteDelegation,
   runProcess,
   SandboxLaunchRefusedError,
+  ToolResourceError,
   EMPTY_PERMISSION_TARGETS,
   type BashRunner,
   type BashRunRequest,
@@ -62,6 +63,11 @@ export function sandboxCommandEnv(overrides: Readonly<Record<string, string>> | 
   }
   return { ...env, ...overrides };
 }
+
+/** No backend on this machine: the restricted modes refuse fixed helpers instead of starting them on the host. */
+export const unavailableHelperLauncher: HelperProcessLauncher = async (helper) => {
+  throw new ToolResourceError(`backend_unavailable: the ${helper.command} helper cannot start because no shell sandbox is available on this machine. The user can switch this session to Full Access.`);
+};
 
 /**
  * Fixed `rg`/Git helpers of the direct tools in the restricted modes (design
