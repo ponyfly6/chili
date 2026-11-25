@@ -24,6 +24,7 @@ import { compactRuntimeEvent, processNoticeSource } from "@chili/protocol";
 import { HostOwnerClaim, ObservableEventStore, SqliteEventStore } from "@chili/store";
 import {
   BuiltinToolCatalog,
+  createMacOsSeatbeltBackend,
   DeferredApprovalQueue,
   DeferredUserInputQueue,
   DELEGATION_OFF_DENIED_TOOL_NAMES,
@@ -63,6 +64,8 @@ import {
   createToolSearchTool,
   createWriteFileTool,
   type BashRunner,
+  type ExecutionGrant,
+  type SandboxBackend,
   type ChiliToolDefinition,
   type DelegationToolController,
   type ToolAccessPolicyResolver,
@@ -88,7 +91,10 @@ import {
 } from "./approval.js";
 import { buildToolReviewContext } from "./review-context.js";
 import { createPermissionProfileControl, type HostPermissionProfileControl } from "./session-permissions.js";
-import { createHostBashRunner } from "./bash-runner.js";
+import { createHostBashRunner, createSandboxedHelperLauncher } from "./bash-runner.js";
+import { PermissionCoordinator } from "./permission-coordinator.js";
+import { createPlanIdentityResolver } from "./plan-identity.js";
+import { compileMcpSandboxPolicy } from "./sandbox-policy.js";
 import { loadHostConfig, type HostAgentConfig } from "./config.js";
 import { resolveAgentAncestry } from "./agent-expansion.js";
 import { createIdFactory } from "./id.js";
@@ -147,7 +153,15 @@ export interface ChiliHostOptions {
   mcpSandbox?: HostMcpRuntimeOptions["sandbox"];
   resolveMcpSession?: HostMcpRuntimeOptions["resolveSession"];
   mcpConnectMode?: "eager" | "background" | "manual";
+  /** Test seam: replaces the process launch after Host permits and policy compilation. */
   bashRunner?: BashRunner;
+  /** Restricted-mode shell backend. Defaults to the platform backend; `null` disables it. */
+  sandboxBackend?: SandboxBackend | null;
+  /**
+   * Loopback ports Chili itself listens on (runtime HTTP server, managed egress
+   * proxies); loopback increments to them are never authorizable.
+   */
+  hostOwnedPorts?: () => Iterable<number>;
   modelRouter?: ModelRouter;
   reviewerModelRouter?: ModelRouter;
   reviewTimeoutMs?: number;
@@ -366,7 +380,27 @@ export async function createChiliHost(options: ChiliHostOptions): Promise<ChiliH
     const model = withModelLifecycle(providerModel, modelHooks, modelScope);
     const reviewerModel = options.reviewerModelRouter
       ? withModelLifecycle(options.reviewerModelRouter, modelHooks, modelScope) : model;
+    // Restricted modes launch Bash only through a probed OS sandbox (design §8);
+    // other platforms stay unavailable until their backend passes acceptance.
+    const sandboxBackend = options.sandboxBackend === null ? undefined
+      : options.sandboxBackend ?? (process.platform === "darwin" ? createMacOsSeatbeltBackend() : undefined);
+    const permissionCoordinator = new PermissionCoordinator({
+      // The real human broker: cards reach attached clients; without one the call is refused.
+      broker: approvals,
+      mcp: () => mcpRuntime,
+      capabilities: async (probe) => sandboxBackend ? await sandboxBackend.probe(probe) : undefined,
+      ...(options.hostOwnedPorts ? { hostOwnedPorts: options.hostOwnedPorts } : {}),
+      createId,
+      onDenyWithFeedback: ({ rootSessionId, feedback }) => {
+        // Persisted as the root session's next input once the interrupted turn settles.
+        service.submitPromptAsync({ sessionId: rootSessionId, text: feedback, mode: "queue", inputSource: "approval:feedback" });
+      },
+    });
+    const resolvePlanIdentity = createPlanIdentityResolver(eventStore);
+    const helperLauncher = sandboxBackend
+      ? (grant: ExecutionGrant) => createSandboxedHelperLauncher({ backend: sandboxBackend, grant }) : undefined;
     const reviewModule = createExecutionReviewModule({
+      coordinator: permissionCoordinator,
       settings: permissions.settings,
       promptSettings: permissions.promptSettings,
       model: reviewerModel,
@@ -382,11 +416,10 @@ export async function createChiliHost(options: ChiliHostOptions): Promise<ChiliH
       ...(options.reviewTimeoutMs === undefined ? {} : { timeoutMs: options.reviewTimeoutMs }),
     });
     const bashRunner = createHostBashRunner({
-      permissionProfile: async (request) => {
-        if (!request.sessionId) throw new Error("Shell launch has no issuing session");
-        return permissions.settings(request.sessionId);
-      },
-      ...(options.bashRunner ? { sandboxedRunner: options.bashRunner, unsandboxedRunner: options.bashRunner } : {}),
+      permits: permissionCoordinator.permits,
+      ...(sandboxBackend ? { backend: sandboxBackend } : {}),
+      settings: (sessionId) => permissions.settings(sessionId),
+      ...(options.bashRunner ? { launcher: options.bashRunner } : {}),
     });
     processes = new ManagedProcessManager({
       onEvent: (event) => eventStore.publishProcessEvent(event),
@@ -453,7 +486,7 @@ export async function createChiliHost(options: ChiliHostOptions): Promise<ChiliH
       ],
       ...(options.onHookError ? { onError: options.onHookError } : {}),
     });
-    const executionGate = createModuleExecutionGate({ modules: hooks, settings: permissions.settings,
+    const executionGate = createModuleExecutionGate({ modules: hooks, settings: permissions.settings, coordinator: permissionCoordinator,
       assertRequestCurrent: async (request) => { await resolveAgentAncestry(eventStore, request.sessionId); } });
     const promptFragments: RuntimePromptFragmentsProvider = ({ signal, ...context }) =>
       hooks!.collectPrompt({ ...context, agentKind: "root" }, signal);
@@ -469,6 +502,9 @@ export async function createChiliHost(options: ChiliHostOptions): Promise<ChiliH
       executionContext: (operation) => withProcessOwner(owner.token, operation),
       events: { publish: (event: RuntimeEvent) => eventStore.append(event) },
       gate: executionGate,
+      permits: permissionCoordinator.permits,
+      resolvePlanIdentity,
+      ...(helperLauncher ? { helperLauncher } : {}),
       lifecycle: hooks.toolLifecycle,
       policyResolver: combinedChildToolPolicyResolver,
       snapshotProvider,
@@ -548,6 +584,9 @@ export async function createChiliHost(options: ChiliHostOptions): Promise<ChiliH
       executionContext: (operation) => withProcessOwner(owner.token, operation),
       events: { publish: (event: RuntimeEvent) => eventStore.append(event) },
       gate: executionGate,
+      permits: permissionCoordinator.permits,
+      resolvePlanIdentity,
+      ...(helperLauncher ? { helperLauncher } : {}),
       lifecycle: hooks.toolLifecycle,
       policyResolver: rootToolPolicyResolver,
       snapshotProvider,
@@ -603,7 +642,10 @@ export async function createChiliHost(options: ChiliHostOptions): Promise<ChiliH
       stopRuntimeResources: () => stopRuntimeProcesses(false),
       stopManagedProcess: (sessionId, processId) => processes.stopProcess(sessionId, processId),
       stopSessionResources: async (sessionId, reason) => {
-        const [stopped] = await Promise.all([processes.stopSession(sessionId, reason), mcpRuntime?.releaseSession(sessionId, reason === "session_archived" || reason === "session_deleted")]);
+        const ending = reason === "session_archived" || reason === "session_deleted";
+        // Session approvals and unused permits end with their root conversation (design §1 lifecycle).
+        if (ending) permissionCoordinator.forgetSession(sessionId);
+        const [stopped] = await Promise.all([processes.stopSession(sessionId, reason), mcpRuntime?.releaseSession(sessionId, ending)]);
         return stopped;
       },
       onSessionDeleteCleanupError,
@@ -653,7 +695,8 @@ export async function createChiliHost(options: ChiliHostOptions): Promise<ChiliH
       chiliHome,
       registries: [registry, childRegistry],
       ...(options.userInputQueue ? { userInputQueue: options.userInputQueue } : {}),
-      ...(options.mcpSandbox ? { sandbox: options.mcpSandbox } : {}),
+      ...(options.mcpSandbox ? { sandbox: options.mcpSandbox }
+        : sandboxBackend ? { sandbox: { backend: sandboxBackend, compilePolicy: compileMcpSandboxPolicy } } : {}),
       resolveSession: options.resolveMcpSession ?? (async (actor) => {
         const ancestry = await resolveAgentAncestry(eventStore, actor);
         const session = await eventStore.session(actor);

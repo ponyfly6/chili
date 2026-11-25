@@ -1,0 +1,103 @@
+import { expect, test } from "bun:test";
+import type { RuntimePermissionProfileId, SessionId, ToolCallId, TurnId } from "@chili/protocol";
+import type { PermissionTargets, SandboxCapabilities } from "../sandbox/contract.js";
+import { EMPTY_PERMISSION_TARGETS } from "../sandbox/contract.js";
+import type { ToolReviewRequest } from "../types.js";
+import { assessExecution, type ExecutionAssessmentContext } from "./assess.js";
+import { createExecutionPlan, shellEnvDigest, type ExecutionDelegation } from "./plan.js";
+
+const capabilities: SandboxCapabilities = {
+  backend: "macos-seatbelt", version: "test", available: true,
+  features: {
+    readAll: "supported", writeRoots: "supported", protectedObjects: "supported", hardlinkPrescan: "supported",
+    runtimeHardlinkBlock: "supported", offlineByDefault: "supported", loopbackConnect: "partial", loopbackListen: "unsupported",
+    unixSocketPath: "supported", lan: "unsupported", internetViaProxy: "supported", processTree: "supported",
+  },
+};
+
+function shell(command: string, options: { targets?: PermissionTargets; delegation?: ExecutionDelegation; cwd?: string } = {}): ToolReviewRequest {
+  const escalated = (options.targets?.network.length ?? 0) + (options.targets?.write.length ?? 0) > 0;
+  const plan = createExecutionPlan({
+    identity: { rootSessionId: "root" as SessionId, rootTurnId: "turn" as TurnId, actorSessionId: "root" as SessionId, delegationChain: ["root" as SessionId],
+      turnId: "turn" as TurnId, callId: "call" as ToolCallId, attemptId: "attempt" },
+    action: { toolName: "bash", builtin: true, invocation: "direct", input: { command }, cwd: options.cwd ?? "/repo", workspaceRoot: "/repo",
+      shell: { command, background: false, envDigest: shellEnvDigest(undefined), envKeys: [] } },
+    authority: { sandbox: escalated ? "require_escalated" : "use_default", ...(escalated ? { justification: "needed" } : {}),
+      requested: options.targets ?? EMPTY_PERMISSION_TARGETS, delegation: options.delegation ?? {} },
+  });
+  return { sessionId: "root" as SessionId, turnId: "turn" as TurnId, callId: "call" as ToolCallId, toolName: "bash", toolDescription: "bash",
+    risk: "execute", input: { command }, cwd: "/repo", builtin: { staticallyReadOnly: false, resourcePolicy: "process" }, plan };
+}
+
+const context = (profile: RuntimePermissionProfileId = "request-approval", extra: { [K in keyof ExecutionAssessmentContext]?: ExecutionAssessmentContext[K] | undefined } = {}): ExecutionAssessmentContext => {
+  const merged: Record<string, unknown> = { profile, capabilities, hardDeny: { homeDirectory: "/Users/me", username: "me" }, ...extra };
+  if (merged.capabilities === undefined) delete merged.capabilities;
+  return merged as unknown as ExecutionAssessmentContext;
+};
+const loopback = (port: number, extra: Record<string, unknown> = {}) => ({ network: [{ kind: "loopback", protocol: "tcp", port, operation: "connect", ...extra }], write: [] }) as PermissionTargets;
+
+test("restricted Bash: use_default is sandboxed, require_escalated is an escalation with exact grants", () => {
+  expect(assessExecution(shell("bun test"), context())).toMatchObject({ kind: "sandboxed" });
+  expect(assessExecution(shell("bun test", { targets: loopback(3000) }), context("auto-review"))).toMatchObject({
+    kind: "escalation", requested: loopback(3000), grants: [{ kind: "loopback", label: expect.stringContaining("localhost:3000/TCP") }],
+  });
+});
+
+test("refusals happen before any card: hard denials, missing backends, unsupported and Host-owned targets", () => {
+  expect(assessExecution(shell("rm -rf ~"), context())).toMatchObject({ kind: "refused", refusal: "hard_deny" });
+  expect(assessExecution(shell("ls"), context("auto-review", { capabilities: undefined }))).toMatchObject({ kind: "refused", refusal: "backend_unavailable", reason: expect.stringContaining("Full Access") });
+  expect(assessExecution(shell("ls"), context("request-approval", { capabilities: { ...capabilities, available: false, disabledReason: "probe failed" } })))
+    .toMatchObject({ kind: "refused", refusal: "backend_unavailable", reason: expect.stringContaining("probe failed") });
+  for (const targets of [
+    loopback(3000, { protocol: "udp" }), loopback(3000, { operation: "listen" }),
+    { network: [{ kind: "lan", address: "192.168.1.2", protocol: "tcp", port: 22, operation: "connect" }], write: [] },
+    { network: [{ kind: "internet", purpose: "npm" }], write: [] },
+  ] as PermissionTargets[]) {
+    expect(assessExecution(shell("x", { targets }), context())).toMatchObject({ kind: "refused", refusal: "unsupported_target" });
+  }
+  expect(assessExecution(shell("curl localhost:4100", { targets: loopback(4100) }), context("request-approval", { hostOwnedPorts: new Set([4100]) })))
+    .toMatchObject({ kind: "refused", refusal: "not_authorizable", reason: expect.stringContaining("belongs to Chili") });
+  expect(assessExecution(shell("x", { targets: { network: [], write: [{ path: "/repo/.chili/state", kind: "file" }] } }), context()))
+    .toMatchObject({ kind: "refused", refusal: "not_authorizable" });
+});
+
+test("delegation caps D make out-of-scope increments not authorizable instead of approvable", () => {
+  const narrow: ExecutionDelegation = { writeScope: ["src"], network: ["loopback:tcp:3000:connect"] };
+  expect(assessExecution(shell("x", { targets: loopback(3000), delegation: narrow }), context())).toMatchObject({ kind: "escalation" });
+  expect(assessExecution(shell("x", { targets: loopback(3001), delegation: narrow }), context())).toMatchObject({ kind: "refused", refusal: "not_authorizable" });
+  expect(assessExecution(shell("x", { targets: loopback(3000), delegation: { network: [] } }), context())).toMatchObject({ kind: "refused", refusal: "not_authorizable" });
+  expect(assessExecution(shell("x", { targets: loopback(3000), delegation: { network: ["loopback"] } }), context())).toMatchObject({ kind: "escalation" });
+  const write = (path: string, delegation: ExecutionDelegation) => assessExecution(shell("x", { targets: { network: [], write: [{ path, kind: "file" }] }, delegation }), context());
+  expect(write("/repo/src/a.ts", narrow)).toMatchObject({ kind: "escalation" });
+  expect(write("/repo/docs/a.md", narrow)).toMatchObject({ kind: "refused", refusal: "not_authorizable" });
+  expect(write("/tmp/out", narrow)).toMatchObject({ kind: "refused", refusal: "not_authorizable" });
+  expect(write("/tmp/out", { ...narrow, extraWrite: ["/tmp"] })).toMatchObject({ kind: "escalation" });
+  expect(write("/tmp/out", {})).toMatchObject({ kind: "escalation" });
+});
+
+test("Full Access skips hard denials and review, but refuses general Bash for narrowly delegated Agents", () => {
+  expect(assessExecution(shell("rm -rf ~"), context("full-access"))).toMatchObject({ kind: "sandboxed" });
+  expect(assessExecution(shell("ls"), context("full-access", { capabilities: undefined }))).toMatchObject({ kind: "sandboxed" });
+  expect(assessExecution(shell("ls", { delegation: { writeScope: ["src"] } }), context("full-access"))).toMatchObject({ kind: "refused", refusal: "not_authorizable" });
+  expect(assessExecution(shell("ls", { delegation: { writeScope: ["*"] } }), context("full-access"))).toMatchObject({ kind: "sandboxed" });
+});
+
+test("direct writes outside the workspace or into protected metadata become exact Δ.write escalations", () => {
+  const write = (patterns: string[]): ToolReviewRequest => ({ ...shell("unused"), toolName: "write", risk: "write",
+    builtin: { staticallyReadOnly: false, resourcePolicy: "filesystem" }, resources: { permission: "write", patterns, metadata: {} } });
+  expect(assessExecution(write(["src/a.ts"]), context())).toMatchObject({ kind: "sandboxed" });
+  expect(assessExecution(write(["/elsewhere/a.txt", ".agents/skill.md"]), context())).toMatchObject({
+    kind: "escalation", requested: { write: [{ path: "/elsewhere/a.txt", kind: "file" }, { path: "/repo/.agents/skill.md", kind: "file" }] },
+  });
+});
+
+test("MCP calls follow their adapter's approval route", () => {
+  const mcp = (approval: unknown, extra: Record<string, unknown> = {}): ToolReviewRequest => ({ ...shell("unused"), toolName: "docs__search", risk: "read",
+    resources: { permission: "mcp", patterns: ["docs/search"], metadata: { server: "docs", tool: "search", resourceIdentity: "id1", annotationSource: "tools/list", approval, ...extra } } });
+  const { builtin: _builtin, ...untrusted } = mcp({ route: "direct", reason: "User configured MCP approval." });
+  expect(assessExecution(untrusted, context())).toMatchObject({ kind: "sandboxed" });
+  expect(assessExecution(mcp({ route: "review", reason: "Needs review." }), context())).toMatchObject({ kind: "escalation", mcp: { server: "docs", tool: "search", identity: "id1", route: "review" } });
+  expect(assessExecution(mcp({ route: "always_review", reason: "Prompt mode." }), context())).toMatchObject({ kind: "escalation", mcp: { route: "always_review" } });
+  expect(assessExecution(mcp(undefined), context())).toMatchObject({ kind: "escalation", reason: expect.stringContaining("no verified approval route") });
+  expect(assessExecution(mcp({ route: "direct" }, { annotationSource: "model" }), context())).toMatchObject({ kind: "escalation" });
+});

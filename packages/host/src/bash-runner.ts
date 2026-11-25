@@ -1,114 +1,218 @@
-import type { RuntimePermissionProfileId } from "@chili/protocol";
+import { mkdtemp, realpath, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import type { RuntimePermissionProfileId, SessionId } from "@chili/protocol";
 import {
-  createMacOsSeatbeltBashRunner,
+  bashArguments,
   createUnsandboxedBashRunner,
+  diagnoseSandboxDenial,
+  isNarrowWriteDelegation,
+  runProcess,
+  SandboxLaunchRefusedError,
+  EMPTY_PERMISSION_TARGETS,
   type BashRunner,
   type BashRunRequest,
+  type ExecutionGrant,
+  type HelperProcessLauncher,
+  type BashRunResult,
+  type ExecutionPermitBinding,
+  type ExecutionPermitIssuer,
+  type SandboxBackend,
   type ToolResourceDenials,
 } from "@chili/tools";
+import { assertApprovedWriteTargetsCurrent, compileSandboxPolicy } from "./sandbox-policy.js";
 
-import { samePermissionRevision, type ReviewSettings } from "./approval.js";
-
-type ShellSettings = Pick<ReviewSettings, "profile" | "revision" | "globalRevision">;
+export interface ShellPermissionSettings {
+  profile: RuntimePermissionProfileId;
+  revision: number;
+  globalRevision?: number;
+}
 
 export interface HostBashRunnerOptions {
-  permissionProfile: (request: BashRunRequest) => RuntimePermissionProfileId | ShellSettings | Promise<ShellSettings>;
-  allowHostSandboxEscape?: boolean;
-  platform?: NodeJS.Platform;
-  sandboxedRunner?: BashRunner;
-  unsandboxedRunner?: BashRunner;
+  /** The Host permit authority shared with the execution gate. */
+  permits: ExecutionPermitIssuer;
+  /** Restricted-mode backend; undefined means no backend, so restricted Bash is unavailable. */
+  backend?: SandboxBackend | (() => SandboxBackend | undefined);
+  /** Current root-session settings, rechecked immediately before spawn. */
+  settings?: (sessionId: SessionId) => Promise<ShellPermissionSettings>;
+  /** Full Access host runner. Defaults to the unsandboxed runner. */
+  hostRunner?: BashRunner;
+  /**
+   * Test seam: replaces the process launch in both modes after every Host
+   * check and the permit consumption. It receives the compiled policy.
+   */
+  launcher?: BashRunner;
+  /** Parent directory for per-launch private temp directories. */
+  tempRoot?: string;
   resolveResourceDenials?: (request: BashRunRequest) => Promise<ToolResourceDenials | undefined> | ToolResourceDenials | undefined;
 }
 
-export function createHostBashRunner(options: HostBashRunnerOptions): BashRunner {
-  const platform = options.platform ?? process.platform;
-  const allowHostSandboxEscape = options.allowHostSandboxEscape ?? true;
-  const unsandboxed = options.unsandboxedRunner ?? createUnsandboxedBashRunner();
-  const prepare = async (request: BashRunRequest): Promise<BashRunRequest> => {
-    const settings = async () => {
-      const value = await options.permissionProfile(request);
-      return typeof value === "string" ? { profile: value, revision: 0 } : value;
-    };
-    const expected = await settings();
-    const latest = await options.resolveResourceDenials?.(request);
-    const readPaths = [...new Set([...(request.resourceDenials?.readPaths ?? []), ...(latest?.readPaths ?? [])])];
-    const writePaths = [...new Set([...(request.resourceDenials?.writePaths ?? []), ...(latest?.writePaths ?? [])])];
-    const hasDenials = readPaths.length > 0 || writePaths.length > 0;
-    if (hasDenials && request.sandboxPermissions === "require_escalated") {
-      throw new Error("Explicit file resource denies cannot be bypassed by elevated execution.");
-    }
-    const originalRead = [...(request.resourceDenials?.readPaths ?? [])];
-    const originalWrite = [...(request.resourceDenials?.writePaths ?? [])];
-    const expectedDenials = denialVersion({ readPaths, writePaths });
-    const assertCurrentAuthorization = async (): Promise<void> => {
-      await request.assertCurrentAuthorization?.();
-      const currentSettings = await settings();
-      if (currentSettings.profile !== expected.profile || !samePermissionRevision(currentSettings, expected)) {
-        throw new Error("Shell permission profile changed during preparation; prepare the command again before executing.");
-      }
-      const current = await options.resolveResourceDenials?.(request);
-      if (denialVersion({ readPaths: [...originalRead, ...(current?.readPaths ?? [])], writePaths: [...originalWrite, ...(current?.writePaths ?? [])] }) !== expectedDenials) {
-        throw new Error("File resource policy changed during shell preparation; prepare the command again before executing.");
-      }
-    };
-    return { ...request, ...(hasDenials ? { resourceDenials: { readPaths, writePaths } } : {}), assertCurrentAuthorization };
-  };
-  const rejectDisallowedEscalation = (request: Parameters<BashRunner["run"]>[0]) => {
-    if ((!allowHostSandboxEscape || request.executionPolicy) && request.sandboxPermissions === "require_escalated") {
-      throw new Error("Scoped workers cannot request execution outside the host sandbox.");
-    }
-  };
-  if (platform !== "darwin") {
-    if (!allowHostSandboxEscape) {
-      return {
-        async run() {
-          throw new Error("Scoped worker Bash is unavailable because this host has no configured shell sandbox.");
-        },
-      };
-    }
-    // Non-macOS platforms do not currently have a Chili shell sandbox. The
-    // tool review gate runs before this runner
-    // is called, while both execution modes use the same unsandboxed backend.
-    return {
-      async run(request) {
-        request = await prepare(request);
-        rejectDisallowedEscalation(request);
-        if (request.executionPolicy) throw new Error("Scoped execution requires a configured shell sandbox.");
-        if (hasResourceDenials(request)) throw new Error("File resource denies require a supported shell sandbox on this host.");
-        await request.assertCurrentAuthorization?.();
-        return await unsandboxed.run(request);
-      },
-    };
+/**
+ * The complete environment of a sandboxed command: the same small inherited
+ * set as host launches (`process.ts` normalizeEnv), then the call's overrides.
+ * Host credentials such as provider API keys are never inherited.
+ */
+export function sandboxCommandEnv(overrides: Readonly<Record<string, string>> | undefined): Record<string, string> {
+  const env: Record<string, string> = { GIT_TERMINAL_PROMPT: "0" };
+  for (const key of ["PATH", "HOME", "SHELL", "LANG", "LC_ALL", "TERM"] as const) {
+    const value = process.env[key];
+    if (value !== undefined) env[key] = value;
   }
+  return { ...env, ...overrides };
+}
 
-  const sandboxed = options.sandboxedRunner ?? createMacOsSeatbeltBashRunner();
+/**
+ * Fixed `rg`/Git helpers of the direct tools in the restricted modes (design
+ * §3.2): launched through the same backend, offline, under the call's scope.
+ * Search and filter checks are read-only; the Git helper may write the
+ * workspace and Git working data like an in-sandbox Bash command.
+ */
+export function createSandboxedHelperLauncher(options: {
+  backend: SandboxBackend; grant: ExecutionGrant; tempRoot?: string;
+}): HelperProcessLauncher {
+  return async (helper) => {
+    const capabilities = await options.backend.probe(helper.options.signal ? { signal: helper.options.signal } : {});
+    if (!capabilities.available) throw new Error(`The ${helper.command} helper is unavailable: no usable sandbox (${capabilities.disabledReason ?? "probe failed"}).`);
+    const workspaceRoot = await realpath(options.grant.plan.action.workspaceRoot);
+    const privateTmp = await realpath(await mkdtemp(join(options.tempRoot ?? tmpdir(), "chili-helper-")));
+    try {
+      const executionPolicy = options.grant.plan.authority.executionPolicy;
+      const policy = await compileSandboxPolicy({
+        approved: EMPTY_PERMISSION_TARGETS, workspaceRoot, privateTmp, readOnly: helper.purpose !== "git",
+        ...(executionPolicy ? { executionPolicy } : {}),
+      });
+      const prepared = await options.backend.prepareLaunch({
+        argv: [helper.command, ...helper.args], cwd: helper.options.cwd, workspaceRoot,
+        env: sandboxCommandEnv(helper.options.env as Record<string, string> | undefined), policy,
+        ...(helper.options.signal ? { signal: helper.options.signal } : {}),
+      });
+      try {
+        return await runProcess(prepared.executable, prepared.args, { ...helper.options, cwd: prepared.cwd, env: { ...prepared.env } });
+      } finally { await prepared.cleanup(); }
+    } finally {
+      await rm(privateTmp, { recursive: true, force: true });
+    }
+  };
+}
+
+/**
+ * Host shell runner (design §3.1, §8). Only an approved permit can start a
+ * command; the permit fixes the profile and increments. Full Access runs on the
+ * host; the restricted modes always launch through the sandbox backend and
+ * never fall back to an unsandboxed process.
+ */
+export function createHostBashRunner(options: HostBashRunnerOptions): BashRunner {
+  const hostRunner = options.hostRunner ?? createUnsandboxedBashRunner();
+  const backend = (): SandboxBackend | undefined => typeof options.backend === "function" ? options.backend() : options.backend;
   return {
-    supportsExecutionPolicy: sandboxed.supportsExecutionPolicy === true,
-    supportsResourceDenials: sandboxed.supportsResourceDenials === true,
-    async run(request) {
-      request = await prepare(request);
-      rejectDisallowedEscalation(request);
-      const resourceRestricted = hasResourceDenials(request);
-      if (resourceRestricted && !sandboxed.supportsResourceDenials) {
-        throw new Error("This shell backend cannot enforce explicit file resource denies.");
-      }
-      if (
-        (allowHostSandboxEscape && !request.executionPolicy && !resourceRestricted)
-        || request.sandboxPermissions === "require_escalated"
-      ) {
+    // The Host compiles delegated scopes and explicit denials into each launch.
+    supportsExecutionPolicy: true,
+    supportsResourceDenials: true,
+    async run(request): Promise<BashRunResult> {
+      const permit = request.permit;
+      if (!permit) throw new Error("Bash requires a Host execution permit; this call was not admitted by the Host execution gate.");
+      const binding: ExecutionPermitBinding = {
+        shell: { command: request.command, cwd: request.cwd, background: request.background === true, ...(request.env ? { env: request.env } : {}) },
+      };
+      const grant = options.permits.inspect(permit, binding);
+      const latest = await options.resolveResourceDenials?.(request);
+      const denials: ToolResourceDenials = {
+        readPaths: [...new Set([...(request.resourceDenials?.readPaths ?? []), ...(latest?.readPaths ?? [])])],
+        writePaths: [...new Set([...(request.resourceDenials?.writePaths ?? []), ...(latest?.writePaths ?? [])])],
+      };
+      const hasDenials = denials.readPaths.length + denials.writePaths.length > 0;
+      let consumed = false;
+      const authorize = async (): Promise<void> => {
         await request.assertCurrentAuthorization?.();
-        return await unsandboxed.run(request);
+        if (options.settings && request.sessionId) {
+          const current = await options.settings(request.sessionId);
+          if (current.profile !== grant.profile || current.revision !== grant.settingsRevision
+            || (grant.globalRevision !== undefined && current.globalRevision !== grant.globalRevision)) {
+            throw new Error("Shell permission settings changed after approval; prepare the command again before executing.");
+          }
+        }
+        if (grant.approved.write.length) await assertApprovedWriteTargetsCurrent(grant);
+        if (!consumed) {
+          // Atomic, exactly once, at the last boundary that can still prevent the effect.
+          options.permits.consume(permit, binding);
+          consumed = true;
+        }
+      };
+
+      if (grant.profile === "full-access") {
+        const executionPolicy = request.executionPolicy ?? grant.plan.authority.executionPolicy;
+        if (isNarrowWriteDelegation(grant.plan.authority.delegation) || isNarrowWriteDelegation(executionPolicy) || hasDenials) {
+          throw new Error("Full Access turns off Chili's sandbox, so general Bash cannot honor this Agent's delegated file scope or explicit file denies.");
+        }
+        if (options.launcher) {
+          await authorize();
+          return await options.launcher.run({ ...request, assertCurrentAuthorization: authorize });
+        }
+        return await hostRunner.run({ ...request, assertCurrentAuthorization: authorize });
       }
-      await request.assertCurrentAuthorization?.();
-      return await sandboxed.run(request);
+
+      const sandbox = backend();
+      const capabilities = sandbox ? await sandbox.probe({ signal: request.signal }) : undefined;
+      if (!sandbox || !capabilities?.available) {
+        throw new Error(`Bash is unavailable: no usable shell sandbox on this machine${capabilities?.disabledReason ? ` (${capabilities.disabledReason})` : ""}. Switch this session to Full Access to run shell commands directly.`);
+      }
+      const workspaceRoot = await realpath(resolve(request.workspaceRoot));
+      const privateTmp = await realpath(await mkdtemp(join(options.tempRoot ?? tmpdir(), "chili-sandbox-")));
+      try {
+        const executionPolicy = request.executionPolicy ?? grant.plan.authority.executionPolicy;
+        const policy = await compileSandboxPolicy({
+          approved: grant.approved, workspaceRoot, privateTmp, readOnly: request.readOnly === true,
+          ...(executionPolicy ? { executionPolicy } : {}),
+          ...(hasDenials ? { resourceDenials: denials } : {}),
+        });
+        let prepared: Awaited<ReturnType<SandboxBackend["prepareLaunch"]>>;
+        try {
+          prepared = await sandbox.prepareLaunch({
+            argv: ["/bin/bash", ...bashArguments(request.command)],
+            cwd: request.cwd, workspaceRoot, env: sandboxCommandEnv(request.env), policy, signal: request.signal,
+          });
+        } catch (error) {
+          if (error instanceof SandboxLaunchRefusedError) {
+            // Nothing ran. The backend cannot enforce this exact plan; never fall back to the host.
+            throw new Error(error.kind === "backend_unavailable"
+              ? `Bash is unavailable in the sandbox: ${error.message} Switch this session to Full Access to run it directly.`
+              : `The sandbox cannot grant this request (${error.kind}): ${error.message}`);
+          }
+          throw error;
+        }
+        let result: BashRunResult;
+        try {
+          if (options.launcher) {
+            await authorize();
+            result = await options.launcher.run({ ...request, sandboxPolicy: policy, assertCurrentAuthorization: authorize });
+          } else {
+            result = await runProcess(prepared.executable, prepared.args, {
+              beforeSpawn: authorize,
+              cwd: prepared.cwd,
+              env: { ...prepared.env },
+              signal: request.signal,
+              timeoutMs: request.timeoutMs,
+              maxOutputBytes: request.maxOutputBytes,
+              ...(request.onOutput ? { onOutput: request.onOutput } : {}),
+              ...(request.onRawOutput ? { onRawOutput: request.onRawOutput } : {}),
+            });
+          }
+        } finally {
+          await prepared.cleanup();
+        }
+        const denial = result.denial ?? diagnoseSandboxDenial({
+          exitCode: result.exitCode, stdout: result.stdout, stderr: result.stderr, granted: grant.approved, command: request.command,
+        });
+        return {
+          ...result,
+          sandbox: prepared.backend,
+          readOnly: request.readOnly === true,
+          ...(prepared.grants.length ? { grants: prepared.grants } : {}),
+          ...(denial ? { denial } : {}),
+        };
+      } finally {
+        await rm(privateTmp, { recursive: true, force: true });
+      }
     },
   };
-}
-
-function hasResourceDenials(request: BashRunRequest): boolean {
-  return (request.resourceDenials?.readPaths.length ?? 0) + (request.resourceDenials?.writePaths.length ?? 0) > 0;
-}
-
-function denialVersion(denials: ToolResourceDenials): string {
-  return JSON.stringify([[...new Set(denials.readPaths)].sort(), [...new Set(denials.writePaths)].sort()]);
 }

@@ -1207,8 +1207,10 @@ test("bash validates and normalizes working-directory aliases", async () => {
   expect(schema).toContain("absolute paths must remain inside it");
   expect(schema).toContain("working_directory");
   expect(schema).not.toContain("sandboxPermissions");
-  expect(schema).not.toContain("sandbox_permissions");
-  expect(schema).not.toContain("justification");
+  // The sandbox permission request is public again (design §3.1).
+  expect(schema).toContain("sandbox_permissions");
+  expect(schema).toContain("justification");
+  expect(schema).toContain("permission_targets");
 
   expect(await tool.validate?.({
     command: "pwd",

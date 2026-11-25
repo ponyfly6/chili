@@ -6,17 +6,22 @@ import type { ModelRouter, ModelStreamEvent, ModelStreamInput } from "@chili/cor
 import type { BashRunner } from "@chili/tools";
 import { createUnsandboxedBashRunner } from "@chili/tools";
 import { createChiliHost } from "./host.js";
+import { fakeSandboxBackend } from "./permission-testing.js";
 
 class ShellRouter implements ModelRouter {
   readonly requests: ModelStreamInput[] = [];
   private readonly prompts = new Set<string>();
-  constructor(private readonly command: string) {}
+  constructor(private readonly command: string, private readonly escalate = false) {}
   async *stream(input: ModelStreamInput): AsyncIterable<ModelStreamEvent> {
     this.requests.push(input);
     const promptId = input.messages.findLast((message) => message.role === "user")?.id ?? input.sessionId;
     if (!this.prompts.has(promptId)) {
       this.prompts.add(promptId);
-      yield { type: "tool_call", name: "bash", input: { command: this.command } };
+      // Only a call that crosses the sandbox boundary reaches the review model (design §2.2).
+      yield { type: "tool_call", name: "bash", input: this.escalate ? {
+        command: this.command, sandbox_permissions: "require_escalated", justification: "Resource contract test",
+        permission_targets: { network: [{ kind: "loopback", protocol: "tcp", port: 9, operation: "connect" }] },
+      } : { command: this.command } };
       yield { type: "finish", reason: "tool_use" };
       return;
     }
@@ -31,7 +36,7 @@ async function fixture() {
   await mkdir(join(cwd, ".chili"), { recursive: true });
   await writeFile(join(cwd, "blocked.txt"), "private-resource-marker\n");
   await writeFile(join(cwd, ".chili", "config.toml"), '[permissions]\ndeny = ["read(blocked.txt)", "write(blocked.txt)"]\n');
-  return { root, cwd, chiliHome: join(root, "profile") };
+  return { root, cwd, chiliHome: join(root, "profile"), sandboxBackend: fakeSandboxBackend() };
 }
 
 test("Full Access executes without legacy file-deny configuration affecting the backend", async () => {
@@ -50,7 +55,7 @@ test("automatic review rejects a command before an injected backend is called", 
   const { root, ...options } = await fixture();
   let executions = 0;
   const bashRunner: BashRunner = { async run() { executions++; throw new Error("Unexpected shell execution"); } };
-  const router = new ShellRouter("cat blocked.txt");
+  const router = new ShellRouter("cat blocked.txt", true);
   const reviewerModelRouter: ModelRouter = { async *stream() {
     yield { type: "text_delta", text: JSON.stringify({ decision: "deny", reason: "Not part of the requested task." }) };
     yield { type: "finish", reason: "stop" };
@@ -74,7 +79,7 @@ test("changing review instructions while a verdict is pending prevents execution
     yield { type: "text_delta", text: JSON.stringify({ decision: "allow", reason: "Outdated verdict." }) };
     yield { type: "finish", reason: "stop" };
   } };
-  const host = await createChiliHost({ ...options, modelRouter: new ShellRouter("printf approved"), reviewerModelRouter,
+  const host = await createChiliHost({ ...options, modelRouter: new ShellRouter("printf approved", true), reviewerModelRouter,
     permissionProfile: "auto-review", bashRunner: { async run() { executions++; throw new Error("Unexpected execution"); } },
     mcpConnectMode: "manual", staleTurnRecoveryIntervalMs: false });
   changeInstructions = async () => { await host.permissions.set("auto-review", { reviewInstructions: "A newly changed review policy." }); };
@@ -97,7 +102,7 @@ test("an approved action creates no session or persistent grant for subsequent c
     yield { type: "text_delta", text: JSON.stringify({ decision: reviews === 1 ? "allow" : "deny", reason: "Each call is reviewed independently." }) };
     yield { type: "finish", reason: "stop" };
   } };
-  const host = await createChiliHost({ ...options, modelRouter: new ShellRouter("printf approved"), reviewerModelRouter,
+  const host = await createChiliHost({ ...options, modelRouter: new ShellRouter("printf approved", true), reviewerModelRouter,
     permissionProfile: "auto-review", bashRunner: { async run(request) { executions++; return backend.run(request); } },
     mcpConnectMode: "manual", staleTurnRecoveryIntervalMs: false });
   try {

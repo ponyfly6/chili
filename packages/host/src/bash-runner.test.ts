@@ -1,66 +1,209 @@
-import { expect, test } from "bun:test";
-import { mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
+import { afterAll, expect, test } from "bun:test";
+import { execFileSync } from "node:child_process";
+import { mkdir, mkdtemp, readFile, realpath, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { observeProcessGuardianLifecycle, type BashRunRequest, type BashRunner, type ToolResourceDenials } from "@chili/tools";
-import { createHostBashRunner } from "./bash-runner.js";
+import {
+  createMacOsSeatbeltBackend, ExecutionPermitIssuer, observeProcessGuardianLifecycle,
+  type BashRunRequest, type BashRunResult, type BashRunner, type PermissionTargets, type SandboxBackend,
+} from "@chili/tools";
+import { createHostBashRunner, createSandboxedHelperLauncher } from "./bash-runner.js";
+import { fakeSandboxBackend, issueTestPermit, type TestPermitOptions } from "./permission-testing.js";
 
 const macOsTest = process.platform === "darwin" ? test : test.skip;
+// Launch preparation canonicalizes the workspace, so the fake-backend tests use a real directory.
+const repo = await realpath(await mkdtemp(join(tmpdir(), "chili-runner-repo-")));
+await mkdir(join(repo, "sub"));
+afterAll(() => rm(repo, { recursive: true, force: true }));
 
-macOsTest("file denies are refreshed at actual shell launch and dominate full-access and elevation", async () => {
-  const workspace = await realpath(await mkdtemp(join(tmpdir(), "chili-host-shell-deny-")));
-  try {
-    await mkdir(join(workspace, "private"));
-    await writeFile(join(workspace, "private", "secret"), "PRIVATE_RESOURCE_CONTENT");
-    await writeFile(join(workspace, "locked"), "original");
-    await symlink("private/secret", join(workspace, "read-alias"));
-    await symlink("locked", join(workspace, "write-alias"));
-    let denials: ToolResourceDenials | undefined;
-    let resolved = 0;
-    const runner = createHostBashRunner({
-      permissionProfile: () => "full-access",
-      resolveResourceDenials: (request) => {
-        expect(request.workspaceRoot).toBe(workspace);
-        resolved += 1;
-        return denials;
-      },
-    });
-    expect((await runner.run(request(workspace, "cat private/secret"))).stdout).toBe("PRIVATE_RESOURCE_CONTENT");
-    denials = { readPaths: [join(workspace, "private", "secret")], writePaths: [join(workspace, "locked")] };
-    for (const path of ["private/secret", "./private/secret", join(workspace, "private", "secret"), "read-alias"]) {
-      const result = await runner.run(request(workspace, `cat ${quote(path)}`));
-      expect(result.sandbox).toBe("macos-seatbelt");
-      expect(result.exitCode).not.toBe(0);
-      expect(result.stdout).not.toContain("PRIVATE_RESOURCE_CONTENT");
-    }
-    for (const path of ["locked", "./locked", join(workspace, "locked"), "write-alias"]) {
-      expect((await runner.run(request(workspace, `printf unsafe > ${quote(path)}`))).exitCode).not.toBe(0);
-    }
-    expect((await runner.run(request(workspace, "cat locked"))).stdout).toBe("original");
-    expect((await runner.run(request(workspace, "printf allowed > allowed"))).exitCode).toBe(0);
-    await expect(runner.run({ ...request(workspace, "cat private/secret"), sandboxPermissions: "require_escalated" }))
-      .rejects.toThrow("cannot be bypassed by elevated execution");
-    expect(await readFile(join(workspace, "locked"), "utf8")).toBe("original");
-    expect(resolved).toBeGreaterThanOrEqual(12);
-  } finally { await rm(workspace, { recursive: true, force: true }); }
+function fixture(options: { backend?: SandboxBackend | undefined; launcher?: BashRunner; settings?: Parameters<typeof createHostBashRunner>[0]["settings"] } = {}) {
+  const permits = new ExecutionPermitIssuer();
+  const runner = createHostBashRunner({
+    permits,
+    ...("backend" in options ? (options.backend ? { backend: options.backend } : {}) : { backend: createMacOsSeatbeltBackend() }),
+    ...(options.launcher ? { launcher: options.launcher } : {}),
+    ...(options.settings ? { settings: options.settings } : {}),
+  });
+  const run = (workspace: string, command: string, permit: Partial<TestPermitOptions> = {}, extra: Partial<BashRunRequest> = {}) => runner.run({
+    ...request(workspace, command),
+    permit: issueTestPermit(permits, { command, cwd: workspace, ...permit, ...(extra.env ? { env: extra.env } : {}) }),
+    ...extra,
+  });
+  return { permits, runner, run };
+}
+
+test("Bash runs only with a genuine Host permit for exactly this launch, consumed once", async () => {
+  let launches = 0;
+  const launcher: BashRunner = { async run(input) { launches++; await input.assertCurrentAuthorization?.(); return ok(input); } };
+  const { permits, runner } = fixture({ backend: fakeSandboxBackend(), launcher });
+  await expect(runner.run(request(repo, "printf ok"))).rejects.toThrow("requires a Host execution permit");
+  await expect(runner.run({ ...request(repo, "printf ok"), permit: { permitId: "permit_forged", summary: "forged" } }))
+    .rejects.toThrow("not issued by this Host");
+  const other = new ExecutionPermitIssuer();
+  await expect(runner.run({ ...request(repo, "printf ok"), permit: issueTestPermit(other, { command: "printf ok", cwd: repo }) }))
+    .rejects.toThrow("not issued by this Host");
+  const permit = issueTestPermit(permits, { command: "printf ok", cwd: repo });
+  for (const mismatch of [{ command: "printf ok " }, { cwd: join(repo, "sub") }, { background: true }, { env: { A: "1" } }]) {
+    await expect(runner.run({ ...request(repo, "printf ok"), ...mismatch, permit })).rejects.toThrow("does not match the approved");
+  }
+  expect((await runner.run({ ...request(repo, "printf ok"), permit })).exitCode).toBe(0);
+  await expect(runner.run({ ...request(repo, "printf ok"), permit })).rejects.toThrow("already been used");
+  expect(launches).toBe(1);
 });
 
-macOsTest("read denies prevent alias creation and parent renames from exposing the resource", async () => {
-  const workspace = await realpath(await mkdtemp(join(tmpdir(), "chili-host-shell-alias-deny-")));
+test("the restricted modes never fall back to an unsandboxed process", async () => {
+  let launches = 0;
+  const launcher: BashRunner = { async run(input) { launches++; return ok(input); } };
+  const unavailable = fakeSandboxBackend({ ...(await fakeSandboxBackend().probe()), available: false, disabledReason: "probe failed" });
+  for (const backend of [undefined, unavailable]) {
+    const { run } = fixture({ backend, launcher });
+    for (const profile of ["request-approval", "auto-review"] as const) {
+      await expect(run(repo, "printf ok", { profile })).rejects.toThrow(/Bash is unavailable.*Full Access/);
+    }
+  }
+  expect(launches).toBe(0);
+  // Full Access is the only host path, and it still requires the permit.
+  const { run } = fixture({ backend: undefined, launcher });
+  expect((await run(repo, "printf ok", { profile: "full-access" })).exitCode).toBe(0);
+  expect(launches).toBe(1);
+});
+
+test("Full Access refuses general Bash for narrowly delegated Agents and explicit file denies", async () => {
+  let launches = 0;
+  const launcher: BashRunner = { async run(input) { launches++; return ok(input); } };
+  const { run } = fixture({ backend: undefined, launcher });
+  await expect(run(repo, "true", { profile: "full-access", delegation: { writeScope: ["src"] } })).rejects.toThrow("delegated file scope");
+  await expect(run(repo, "true", { profile: "full-access" }, { executionPolicy: { writeScope: ["src"], executeScope: ["*"] } })).rejects.toThrow("delegated file scope");
+  await expect(run(repo, "true", { profile: "full-access" }, { resourceDenials: { readPaths: [join(repo, "secret")], writePaths: [] } })).rejects.toThrow("explicit file denies");
+  expect(launches).toBe(0);
+});
+
+test("settings changed after approval and replaced write targets invalidate the permit before spawn", async () => {
+  let revision = 0;
+  let launches = 0;
+  const launcher: BashRunner = { async run(input) { launches++; return ok(input); } };
+  const root = await realpath(await mkdtemp(join(tmpdir(), "chili-runner-recheck-")));
+  try {
+    const { run } = fixture({ backend: fakeSandboxBackend(), launcher, settings: async () => ({ profile: "request-approval", revision }) });
+    revision = 1;
+    await expect(run(root, "true", {}, { sessionId: "session_test" as never })).rejects.toThrow("settings changed after approval");
+    revision = 0;
+    await mkdir(join(root, "real"));
+    const approved: PermissionTargets = { network: [], write: [{ path: join(root, "target"), kind: "tree" }] };
+    const runner = fixture({ backend: fakeSandboxBackend(), launcher });
+    const permitted = runner.run(root, "true", { approved });
+    await symlink(join(root, "real"), join(root, "target"));
+    await expect(permitted).rejects.toThrow("changed after approval");
+    expect(launches).toBe(0);
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
+
+macOsTest("default sandbox: whole-disk reads, workspace and Git working-data writes, protected metadata, offline", async () => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "chili-runner-sandbox-")));
+  const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response("reached") });
+  try {
+    const workspace = join(root, "workspace");
+    await mkdir(join(workspace, ".chili"), { recursive: true });
+    await writeFile(join(root, "credentials"), "FAKE_CREDENTIAL");
+    git(workspace, ["init", "-q", "-b", "main"]);
+    git(workspace, ["config", "user.name", "Sandbox"]);
+    git(workspace, ["config", "user.email", "sandbox@example.invalid"]);
+    git(workspace, ["config", "commit.gpgSign", "false"]);
+    const { run } = fixture();
+    expect((await run(workspace, `cat '${join(root, "credentials")}'`)).stdout).toBe("FAKE_CREDENTIAL");
+    expect((await run(workspace, "printf work > file.txt && printf tmp > \"$TMPDIR/scratch\" && cat \"$TMPDIR/scratch\"")).stdout).toBe("tmp");
+    expect(await readFile(join(workspace, "file.txt"), "utf8")).toBe("work");
+    const commit = await run(workspace, "git add file.txt && git commit -q -m sandboxed && git stash list && git branch topic && git checkout -q topic");
+    expect(commit.exitCode).toBe(0);
+    expect(git(workspace, ["log", "--oneline", "-1"])).toContain("sandboxed");
+    for (const command of [
+      `printf x > '${join(root, "outside.txt")}'`,
+      "git config user.name Intruder",
+      "printf hook > .git/hooks/pre-commit",
+      "printf x > .git/config.lock",
+      "mv .git moved-git",
+      "printf x > .chili/state",
+      "mkdir -p .agents && printf x > .agents/skill",
+      "mkdir -p .codex && printf x > .codex/config",
+    ]) {
+      const result = await run(workspace, command);
+      expect({ command, exitCode: result.exitCode }).not.toEqual({ command, exitCode: 0 });
+    }
+    expect(git(workspace, ["config", "user.name"]).trim()).toBe("Sandbox");
+    await expect(stat(join(root, "outside.txt"))).rejects.toThrow();
+    await expect(stat(join(workspace, ".git", "hooks", "pre-commit"))).rejects.toThrow();
+    await expect(stat(join(workspace, ".agents", "skill"))).rejects.toThrow();
+    const offline = await run(workspace, `/usr/bin/curl -sS --max-time 3 http://127.0.0.1:${server.port}/`);
+    expect(offline.exitCode).not.toBe(0);
+    expect(offline.denial).toMatchObject({ kind: "suspected_sandbox" });
+    expect(offline.denial?.hint).toContain(`port:${server.port}`);
+    expect(offline.sandbox).toBe("macos-seatbelt");
+  } finally { server.stop(true); await rm(root, { recursive: true, force: true }); }
+});
+
+macOsTest("approved increments open exactly one loopback port, one Unix socket and one write path", async () => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "chili-runner-grants-")));
+  let hits = 0;
+  let siblingHits = 0;
+  const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => { hits++; return new Response("reached"); } });
+  const sibling = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => { siblingHits++; return new Response("sibling"); } });
+  const socket = join(root, "approved.sock");
+  const otherSocket = join(root, "other.sock");
+  let socketConnections = 0;
+  let otherConnections = 0;
+  const listeners = [
+    Bun.listen({ unix: socket, socket: { open(s) { socketConnections++; s.end(); }, data() {} } }),
+    Bun.listen({ unix: otherSocket, socket: { open(s) { otherConnections++; s.end(); }, data() {} } }),
+  ];
+  try {
+    const workspace = join(root, "workspace");
+    await mkdir(workspace);
+    await mkdir(join(root, "extra"));
+    const approved: PermissionTargets = {
+      network: [{ kind: "loopback", protocol: "tcp", port: server.port!, operation: "connect" }, { kind: "unix_socket", path: socket }],
+      write: [{ path: join(root, "extra", "allowed.txt"), kind: "file" }],
+    };
+    const { run } = fixture();
+    const curl = (port: number) => `/usr/bin/curl -sS --max-time 3 http://127.0.0.1:${port}/`;
+    const result = await run(workspace, [
+      `${curl(server.port!)} && ${curl(server.port!)}`,
+      `(${curl(sibling.port!)} || true)`,
+      `/usr/bin/nc -U '${socket}' </dev/null`,
+      `(/usr/bin/nc -U '${otherSocket}' </dev/null || true)`,
+      `printf ok > '${join(root, "extra", "allowed.txt")}'`,
+      `(printf no > '${join(root, "extra", "neighbour.txt")}' || true)`,
+    ].join("; "), { approved });
+    expect(result.exitCode).toBe(0);
+    expect(hits).toBe(2);
+    expect(siblingHits).toBe(0);
+    expect(socketConnections).toBe(1);
+    expect(otherConnections).toBe(0);
+    expect(await readFile(join(root, "extra", "allowed.txt"), "utf8")).toBe("ok");
+    await expect(stat(join(root, "extra", "neighbour.txt"))).rejects.toThrow();
+    expect(result.grants?.map((grant) => grant.label).join("\n")).toContain(`localhost:${server.port}/TCP`);
+  } finally {
+    server.stop(true); sibling.stop(true);
+    for (const listener of listeners) listener.stop(true);
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+macOsTest("explicit read denies dominate the sandbox, including aliases and parent renames", async () => {
+  const workspace = await realpath(await mkdtemp(join(tmpdir(), "chili-runner-deny-")));
   try {
     await mkdir(join(workspace, "private"));
     const secret = join(workspace, "private", "secret");
     await writeFile(secret, "PRIVATE_RESOURCE_CONTENT");
-    const runner = createHostBashRunner({
-      permissionProfile: () => "full-access",
-      resolveResourceDenials: () => ({ readPaths: [secret], writePaths: [] }),
-    });
+    await symlink("private/secret", join(workspace, "read-alias"));
+    const { run } = fixture();
+    const denials = { readPaths: [secret], writePaths: [] };
     for (const command of [
+      "cat private/secret", "cat read-alias",
       "mv private/secret exposed && cat exposed",
       "mv private exposed && cat exposed/secret",
       "ln private/secret exposed && cat exposed",
     ]) {
-      const result = await runner.run(request(workspace, command));
+      const result = await run(workspace, command, {}, { resourceDenials: denials });
       expect(result.exitCode).not.toBe(0);
       expect(result.stdout).not.toContain("PRIVATE_RESOURCE_CONTENT");
       expect(await readFile(secret, "utf8")).toBe("PRIVATE_RESOURCE_CONTENT");
@@ -68,74 +211,71 @@ macOsTest("read denies prevent alias creation and parent renames from exposing t
   } finally { await rm(workspace, { recursive: true, force: true }); }
 });
 
-test("file denies fail closed on unsupported platforms and opaque shell backends", async () => {
-  let calls = 0;
-  const opaque: BashRunner = { run: async () => { calls += 1; throw new Error("must not execute"); } };
-  for (const platform of ["linux", "darwin"] as const) {
-    const runner = createHostBashRunner({
-      platform,
-      permissionProfile: () => "full-access",
-      sandboxedRunner: opaque,
-      unsandboxedRunner: opaque,
-      resolveResourceDenials: () => ({ readPaths: ["/workspace/secret"], writePaths: [] }),
-    });
-    await expect(runner.run(request("/workspace", "cat secret"))).rejects.toThrow(/resource denies/);
-  }
-  expect(calls).toBe(0);
-});
-
-macOsTest("a file deny added after backend preparation blocks the guardian start handshake", async () => {
-  const workspace = await realpath(await mkdtemp(join(tmpdir(), "chili-host-shell-late-deny-")));
-  let denials: ToolResourceDenials | undefined;
-  const unsubscribe = observeProcessGuardianLifecycle((event) => {
-    if (event.type === "started" && event.cwd === workspace) {
-      denials = { readPaths: [join(workspace, "secret")], writePaths: [] };
-    }
-  });
-  try {
-    await writeFile(join(workspace, "secret"), "PRIVATE_RESOURCE_CONTENT");
-    const runner = createHostBashRunner({ permissionProfile: () => "full-access", resolveResourceDenials: () => denials });
-    await expect(runner.run(request(workspace, "cat secret > exposed")))
-      .rejects.toThrow("File resource policy changed during shell preparation");
-    await expect(readFile(join(workspace, "exposed"))).rejects.toThrow();
-  } finally { unsubscribe(); await rm(workspace, { recursive: true, force: true }); }
-});
-
-macOsTest("latest command authorization is checked after guardian registration and before side effects", async () => {
-  const workspace = await realpath(await mkdtemp(join(tmpdir(), "chili-host-shell-late-auth-")));
+macOsTest("revocation observed after guardian registration prevents the effect and leaves the permit unused", async () => {
+  const workspace = await realpath(await mkdtemp(join(tmpdir(), "chili-runner-late-auth-")));
   let denied = false;
   const unsubscribe = observeProcessGuardianLifecycle((event) => {
     if (event.type === "started" && event.cwd === workspace) denied = true;
   });
   try {
-    const runner = createHostBashRunner({ permissionProfile: () => "auto-review" });
-    await expect(runner.run({
-      ...request(workspace, "printf unsafe > effect"),
-      assertCurrentAuthorization: async () => { if (denied) throw new Error("command permission was revoked"); },
-    })).rejects.toThrow("command permission was revoked");
-    await expect(readFile(join(workspace, "effect"))).rejects.toThrow();
-  } finally { unsubscribe(); await rm(workspace, { recursive: true, force: true }); }
-});
-
-macOsTest("revoking full-access after backend selection cannot launch the selected unsandboxed command", async () => {
-  const workspace = await realpath(await mkdtemp(join(tmpdir(), "chili-host-shell-profile-revoked-")));
-  let profile: "auto-review" | "full-access" = "full-access";
-  const unsubscribe = observeProcessGuardianLifecycle((event) => {
-    if (event.type === "started" && event.cwd === workspace) profile = "auto-review";
-  });
-  try {
-    const runner = createHostBashRunner({ permissionProfile: () => profile });
-    await expect(runner.run(request(workspace, "printf unsafe > effect")))
-      .rejects.toThrow("Shell permission profile changed during preparation");
-    await expect(readFile(join(workspace, "effect"))).rejects.toThrow();
+    for (const profile of ["request-approval", "full-access"] as const) {
+      denied = false;
+      const { permits, runner } = fixture();
+      const permit = issueTestPermit(permits, { command: "printf unsafe > effect", cwd: workspace, profile });
+      await expect(runner.run({
+        ...request(workspace, "printf unsafe > effect"), permit,
+        assertCurrentAuthorization: async () => { if (denied) throw new Error("command permission was revoked"); },
+      })).rejects.toThrow("command permission was revoked");
+      expect(permits.isConsumed(permit)).toBe(false);
+      await expect(readFile(join(workspace, "effect"))).rejects.toThrow();
+    }
   } finally { unsubscribe(); await rm(workspace, { recursive: true, force: true }); }
 });
 
 function request(cwd: string, command: string): BashRunRequest {
   return {
-    command, cwd, workspaceRoot: cwd, timeoutMs: 5_000, maxOutputBytes: 4096,
+    command, cwd, workspaceRoot: cwd, timeoutMs: 10_000, maxOutputBytes: 16_384,
     sandboxPermissions: "use_default", signal: new AbortController().signal, onOutput: undefined,
   };
 }
 
-function quote(text: string): string { return `'${text.replaceAll("'", "'\\''")}'`; }
+function ok(request: BashRunRequest): BashRunResult {
+  return { exitCode: 0, signal: null, stdout: "ok", stderr: "", stdoutTruncated: false, stderrTruncated: false, stdoutBytes: 2,
+    stderrBytes: 0, outputLimitBytes: request.maxOutputBytes, durationMs: 1, timedOut: false, aborted: false };
+}
+
+function git(cwd: string, args: string[]): string {
+  return execFileSync("git", args, { cwd, encoding: "utf8", env: { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" } });
+}
+
+macOsTest("sandboxed commands get the small inherited environment and never Host credentials", async () => {
+  const workspace = await realpath(await mkdtemp(join(tmpdir(), "chili-runner-env-")));
+  const previous = process.env.OPENAI_API_KEY;
+  process.env.OPENAI_API_KEY = "sk-fake-test-value-0000";
+  try {
+    const { run } = fixture();
+    const result = await run(workspace, 'printf "%s|%s|%s" "$HOME" "${OPENAI_API_KEY:-unset}" "$EXTRA"', {}, { env: { EXTRA: "override" } });
+    expect(result.stdout).toBe(`${process.env.HOME}|unset|override`);
+  } finally {
+    if (previous === undefined) delete process.env.OPENAI_API_KEY; else process.env.OPENAI_API_KEY = previous;
+    await rm(workspace, { recursive: true, force: true });
+  }
+});
+
+macOsTest("fixed helpers run offline in the sandbox; search helpers cannot write", async () => {
+  const workspace = await realpath(await mkdtemp(join(tmpdir(), "chili-runner-helper-")));
+  try {
+    await writeFile(join(workspace, "a.txt"), "needle\n");
+    const permits = new ExecutionPermitIssuer();
+    const grant = permits.inspect(issueTestPermit(permits, { command: "unused", cwd: workspace }));
+    const launch = createSandboxedHelperLauncher({ backend: createMacOsSeatbeltBackend(), grant });
+    const options = { cwd: workspace, timeoutMs: 10_000, maxOutputBytes: 16_384 };
+    const search = await launch({ purpose: "rg-search", command: "git", args: ["grep", "--no-index", "-n", "needle", "a.txt"], options });
+    expect(search.stdout).toContain("needle");
+    const write = await launch({ purpose: "rg-files", command: "git", args: ["init", "-q", "scratch"], options });
+    expect(write.exitCode).not.toBe(0);
+    await expect(stat(join(workspace, "scratch"))).rejects.toThrow();
+    const git = await launch({ purpose: "git", command: "git", args: ["init", "-q", "repo"], options });
+    expect(git.exitCode).toBe(0);
+  } finally { await rm(workspace, { recursive: true, force: true }); }
+});

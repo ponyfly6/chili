@@ -19,6 +19,8 @@ import {
 } from "@chili/protocol";
 import { encodedPreview, previewText } from "./output-preview.js";
 import { randomUUID } from "node:crypto";
+import { realpath } from "node:fs/promises";
+import { resolve as resolvePath } from "node:path";
 import { ToolDeniedError, ToolResourceError, ToolValidationError, UnknownToolError, isAbortError, toError } from "./errors.js";
 import { validateToolSchema } from "./input-schema.js";
 import { canonicalToolResources } from "./resource-policy.js";
@@ -27,6 +29,9 @@ import { FileReadStateStore } from "./file-read-state.js";
 import type { InMemoryToolRegistry } from "./registry.js";
 import { ToolDispatchScope } from "./dispatch-scope.js";
 import { authorizeToolByPolicy, filterToolsByPolicy, executionPolicyFor, toolPolicyContext } from "./tool-policy.js";
+import { createExecutionPlan, intersectToolAccessPolicies, shellEnvDigest, type ExecutionDelegation, type ExecutionPlan } from "./execution-plan/plan.js";
+import type { ExecutionPermit, ToolReviewSource } from "./execution-plan/permit.js";
+import { EMPTY_PERMISSION_TARGETS } from "./sandbox/contract.js";
 import {
   persistToolOutput,
   describePersistedOutput,
@@ -52,6 +57,7 @@ import type {
   ToolRegistry,
   ToolRegistryContext,
   PreparedToolCall,
+  ToolPreauthorization,
 } from "./types.js";
 
 type ExecutableResourceSpec = ToolResourceSpecWithDefaults;
@@ -258,12 +264,44 @@ export class ToolExecutor {
         await this.assertPreparedCurrent(prepared, input);
         const workerAuthorization = await this.authorizeWorkerPolicy(tool, validated, input, spec);
         const { executionPolicy, callerToolPolicy } = workerAuthorization;
+        const plan = await this.plan(tool, validated, input, callId, spec, prepared, workerAuthorization.delegation, executionPolicy);
+        const request = this.reviewRequest(tool, validated, input, callId, spec, plan);
+
+        // A human approval wait gives up the dispatch slot (no file lock is held
+        // yet) and runs outside module review timeouts (design §2.2 step 2).
+        lifecycle.phase = "reviewing";
+        const preauthorization = await this.preauthorize(tool, request, input, {
+          release: () => { release?.(); release = undefined; },
+          reacquire: async () => {
+            if (!tool.isOrchestrator) release = await input.dispatchScope!.acquire(prepared.isConcurrencySafe, input.signal);
+          },
+        });
+        if (preauthorization.decision === "deny") {
+          reviewDenialReason = preauthorization.reason ? toolErrorSummary(toError(preauthorization.reason).message) : "";
+          await this.publishReview(input, callId, "deny", preauthorization.source, preauthorization.reason);
+          throw ToolDeniedError.fromReview(tool.name, preauthorization.reason);
+        }
+        if (preauthorization.waited) {
+          // Objects, delegation, versions and cancellation may have changed while the human decided.
+          lifecycle.phase = "authorizing";
+          throwIfAborted(input.signal);
+          await this.assertPreparedCurrent(prepared, input);
+          const current = await this.authorizeWorkerPolicy(tool, validated, input, spec);
+          if (JSON.stringify(current) !== JSON.stringify(workerAuthorization)) {
+            throw new ToolDeniedError(tool.name, "Execution resource scope or delegation changed while waiting for approval; prepare a new call.");
+          }
+        }
 
         lifecycle.phase = "reviewing";
-        const review = await this.review(tool, validated, input, callId, spec);
+        const review = await this.review(tool, request, input, callId, preauthorization.token);
         if (review.decision === "deny") {
           reviewDenialReason = review.reason ? toolErrorSummary(toError(review.reason).message) : "";
           throw ToolDeniedError.fromReview(tool.name, review.reason);
+        }
+        const permits = this.options.permits;
+        if (review.permit && permits) {
+          const grant = permits.inspect(review.permit);
+          if (grant.plan.digest !== plan.digest) throw new ToolDeniedError(tool.name, "Execution permit does not match the prepared plan.");
         }
         const assertCurrentAuthorization = () => this.assertExecutionAuthorized(
           prepared, input, review, workerAuthorization,
@@ -293,10 +331,24 @@ export class ToolExecutor {
           }
         };
         const context = this.context(tool, validated, input, callId, outputArtifactId, registerPersistedOutput,
-          executionPolicy, assertCurrentAuthorization, callerToolPolicy);
+          executionPolicy, assertCurrentAuthorization, callerToolPolicy, review.permit, review.source);
+        if (review.permit && permits) {
+          // Direct file tools enforce exactly the approved Δ.write, or none of the sandbox in Full Access.
+          const grant = permits.inspect(review.permit);
+          context.directWriteAuthority = grant.profile === "full-access"
+            ? { unrestricted: true }
+            : { approvedWrites: grant.approved.write.map((target) => ({ ...target })) };
+          // Restricted plans start their rg/Git helpers through the sandbox backend too.
+          const launcher = grant.profile === "full-access" ? undefined : this.options.helperLauncher?.(grant);
+          if (launcher) context.launchHelperProcess = launcher;
+        }
         // No lifecycle event or policy preparation may await after this final check.
         lifecycle.phase = "authorizing";
         await context.assertCurrentAuthorization?.();
+        if (review.permit && permits && !this.backendConsumesPermit(tool)) {
+          // The last boundary that can still prevent this tool's effect.
+          permits.consume(review.permit, { callId, attemptId: plan.identity.attemptId, planDigest: plan.digest });
+        }
         lifecycle.phase = "executing";
         lifecycle.handlerEntered = true;
         const rawResult = await tool.execute(validated, context);
@@ -471,8 +523,9 @@ export class ToolExecutor {
   private async authorizeWorkerPolicy<Input>(
     tool: ChiliToolDefinition<Input>, validatedInput: Input, input: ExecuteToolInput,
     spec: false | ExecutableResourceSpec,
-  ): Promise<{ executionPolicy?: ToolAccessPolicy; callerToolPolicy?: ToolAccessPolicy }> {
+  ): Promise<{ executionPolicy?: ToolAccessPolicy; callerToolPolicy?: ToolAccessPolicy; delegation: ExecutionDelegation }> {
     const policies = await this.policies(input);
+    const delegation = intersectToolAccessPolicies(policies);
     for (const policy of policies) {
       await authorizeToolByPolicy({
         tool, executeInput: input, validatedInput,
@@ -482,8 +535,11 @@ export class ToolExecutor {
     }
     // Backend scopes and delegated authority must describe the same observation.
     const executionPolicy = await executionPolicyFor(input.cwd, policies);
-    if (policies.length === 0) return {};
+    if (policies.length === 0) return { delegation };
     const callerToolPolicy: ToolAccessPolicy = { ...executionPolicy };
+    for (const key of ["network", "extraWrite"] as const) {
+      if (delegation[key] !== undefined) callerToolPolicy[key] = [...delegation[key]!];
+    }
     if (policies.some((policy) => policy.allowedTools !== undefined)) {
       const registered = this.options.registry.listForContext
         ? await this.options.registry.listForContext(toolRegistryContext(input))
@@ -497,15 +553,18 @@ export class ToolExecutor {
     const deniedTools = [...new Set(policies.flatMap((policy) => policy.deniedTools ?? [])
       .map((name) => name.trim().toLowerCase()))].sort();
     if (deniedTools.length > 0) callerToolPolicy.deniedTools = deniedTools;
-    return { ...(executionPolicy ? { executionPolicy } : {}), callerToolPolicy };
+    return { ...(executionPolicy ? { executionPolicy } : {}), callerToolPolicy, delegation };
   }
 
   private async assertExecutionAuthorized(
     prepared: PreparedToolCall, input: ExecuteToolInput,
     review: ToolReviewResult,
-    workerAuthorization: { executionPolicy?: ToolAccessPolicy; callerToolPolicy?: ToolAccessPolicy },
+    workerAuthorization: { executionPolicy?: ToolAccessPolicy; callerToolPolicy?: ToolAccessPolicy; delegation: ExecutionDelegation },
   ): Promise<void> {
     throwIfAborted(input.signal);
+    if (review.permit && this.options.permits && !this.options.permits.isConsumed(review.permit)) {
+      this.options.permits.assertUsable(review.permit);
+    }
     await this.assertPreparedCurrent(prepared, input);
     const { tool, spec } = this.preparedCalls.get(prepared)!;
     const current = await this.authorizeWorkerPolicy(tool, prepared.validatedInput, input, spec);
@@ -516,11 +575,11 @@ export class ToolExecutor {
     throwIfAborted(input.signal);
   }
 
-  private async review<Input>(
+  private reviewRequest<Input>(
     tool: ChiliToolDefinition<Input>, validatedInput: Input, input: ExecuteToolInput,
-    callId: ToolCallId, spec: false | ExecutableResourceSpec,
-  ): Promise<ToolReviewResult> {
-    const request: ToolReviewRequest = Object.freeze({
+    callId: ToolCallId, spec: false | ExecutableResourceSpec, plan: ExecutionPlan,
+  ): ToolReviewRequest {
+    return Object.freeze({
       ...(input.dispatchScope?.modelSelection !== undefined ? { modelSelection: input.dispatchScope.modelSelection } : {}),
       sessionId: input.sessionId,
       turnId: input.turnId,
@@ -536,8 +595,47 @@ export class ToolExecutor {
       input: validatedInput,
       cwd: input.cwd,
       ...(spec === false ? {} : { resources: freezePreparedValue(spec) as ToolResourceSpecWithDefaults }),
+      plan,
     });
-    const result = await withAbort(this.options.gate.review(request, input.signal, input.dispatchScope?.reviewFailures), input.signal);
+  }
+
+  private async preauthorize(
+    tool: ChiliToolDefinition, request: ToolReviewRequest, input: ExecuteToolInput,
+    slot: { release(): void; reacquire(): Promise<void> },
+  ): Promise<{ decision: "deny"; source?: ToolReviewSource; reason?: string } | { decision: "continue"; token?: unknown; waited: boolean }> {
+    const gate = this.options.gate;
+    if (!gate.preauthorize) return { decision: "continue", waited: false };
+    let waited = false;
+    const approvalWait = async (): Promise<() => Promise<void>> => {
+      waited = true;
+      await this.publish("tool.call_updated", input, { callId: request.callId, status: "waiting_for_approval" });
+      const resumeBudget = input.onApprovalWait?.();
+      slot.release();
+      let resumed = false;
+      return async () => {
+        if (resumed) return;
+        resumed = true;
+        resumeBudget?.();
+        await slot.reacquire();
+        await this.update(input, request.callId, "validating");
+      };
+    };
+    const result: ToolPreauthorization | undefined = await withAbort(
+      gate.preauthorize(request, input.signal, { approvalWait }, input.dispatchScope?.reviewFailures), input.signal);
+    throwIfAborted(input.signal);
+    if (result?.decision === "deny") {
+      const reason = typeof result.reason === "string" ? result.reason : undefined;
+      return { decision: "deny", ...(isReviewSource(result.source) ? { source: result.source } : {}), ...(reason !== undefined ? { reason } : {}) };
+    }
+    if (result?.decision !== "continue") throw new ToolDeniedError(tool.name, "Execution pre-authorization returned an invalid decision.");
+    return { decision: "continue", ...(result.token === undefined ? {} : { token: result.token }), waited };
+  }
+
+  private async review(
+    tool: ChiliToolDefinition, request: ToolReviewRequest, input: ExecuteToolInput,
+    callId: ToolCallId, preauthorization?: unknown,
+  ): Promise<ToolReviewResult> {
+    const result = await withAbort(this.options.gate.review(request, input.signal, input.dispatchScope?.reviewFailures, preauthorization), input.signal);
     throwIfAborted(input.signal);
     const decision = result?.decision;
     const assertCurrent = result?.assertCurrent;
@@ -548,13 +646,83 @@ export class ToolExecutor {
     if (assertCurrent !== undefined && typeof assertCurrent !== "function") {
       throw new ToolDeniedError(tool.name, "Execution review returned an invalid authorization check.");
     }
-    await this.publish("tool.call_updated", input, {
-      callId, status: "validating",
-      metadata: boundToolEventMetadata({ review: { decision, ...(result.source ? { source: result.source } : {}), ...(reason ? { reason } : {}) } }),
-    });
+    const source = isReviewSource(result.source) ? result.source : undefined;
+    const permit = result.permit;
+    if (permit !== undefined && (typeof permit !== "object" || permit === null)) {
+      throw new ToolDeniedError(tool.name, "Execution review returned an invalid permit.");
+    }
+    await this.publishReview(input, callId, decision, source, reason, permit);
     // Copy the permit so a mutable gate result cannot replace its check later.
     return Object.freeze({ decision, ...(reason !== undefined ? { reason } : {}),
-      ...(assertCurrent ? { assertCurrent } : {}) });
+      ...(source ? { source } : {}),
+      ...(assertCurrent ? { assertCurrent } : {}),
+      ...(permit ? { permit } : {}) });
+  }
+
+  private async publishReview(
+    input: ExecuteToolInput, callId: ToolCallId, decision: "allow" | "deny",
+    source: ToolReviewSource | undefined, reason: string | undefined, permit?: ExecutionPermit,
+  ): Promise<void> {
+    await this.publish("tool.call_updated", input, {
+      callId, status: "validating",
+      metadata: boundToolEventMetadata({ review: { decision, ...(source ? { source } : {}), ...(reason ? { reason } : {}),
+        ...(permit && typeof permit.summary === "string" ? { permit: permit.summary } : {}) } }),
+    });
+  }
+
+  private backendConsumesPermit(tool: ChiliToolDefinition): boolean {
+    return tool.consumesPermit === true && this.options.builtinTools?.has(this.options.registry, tool) === true;
+  }
+
+  private async plan(
+    tool: ChiliToolDefinition, validatedInput: unknown, input: ExecuteToolInput, callId: ToolCallId,
+    spec: false | ExecutableResourceSpec, prepared: PreparedToolCall,
+    delegation: ExecutionDelegation, executionPolicy: ToolAccessPolicy | undefined,
+  ): Promise<ExecutionPlan> {
+    const facts = await this.options.resolvePlanIdentity?.({
+      sessionId: input.sessionId, turnId: input.turnId, callId,
+      ...(input.parentCallId ? { parentCallId: input.parentCallId } : {}),
+    });
+    throwIfAborted(input.signal);
+    const builtin = this.options.builtinTools?.has(this.options.registry, tool) === true;
+    const context = toolRegistryContext(input);
+    const shell = builtin && tool.describeShell ? await tool.describeShell(validatedInput, context) : undefined;
+    const workspaceRoot = await canonicalDirectory(input.cwd);
+    return createExecutionPlan({
+      identity: {
+        rootSessionId: facts?.rootSessionId ?? input.sessionId,
+        rootTurnId: facts?.rootTurnId ?? input.turnId,
+        actorSessionId: input.sessionId,
+        delegationChain: facts?.delegationChain ?? [input.sessionId],
+        ...(facts?.actorLabel ? { actorLabel: facts.actorLabel } : {}),
+        turnId: input.turnId,
+        callId,
+        ...(input.parentCallId ? { parentCallId: input.parentCallId } : {}),
+        attemptId: this.id("attempt"),
+      },
+      action: {
+        toolName: tool.name,
+        builtin,
+        ...(tool.revision ? { toolRevision: tool.revision } : {}),
+        invocation: input.parentCallId ? "code" : "direct",
+        input: validatedInput,
+        cwd: shell?.cwd ?? workspaceRoot,
+        workspaceRoot,
+        ...(shell ? { shell: {
+          command: shell.command, background: shell.background,
+          envDigest: shellEnvDigest(shell.env), envKeys: Object.keys(shell.env ?? {}).sort(),
+        } } : {}),
+        ...(spec === false ? {} : { resources: freezePreparedValue(spec) as ToolResourceSpecWithDefaults }),
+      },
+      authority: {
+        sandbox: shell?.sandbox ?? "not_applicable",
+        ...(shell?.justification !== undefined ? { justification: shell.justification } : {}),
+        requested: shell?.targets ?? EMPTY_PERMISSION_TARGETS,
+        delegation,
+        ...(executionPolicy ? { executionPolicy } : {}),
+      },
+      ...(prepared.registryRevision === undefined ? {} : { registryRevision: prepared.registryRevision }),
+    });
   }
 
   private resourceSpec<Input>(tool: ChiliToolDefinition<Input>, input: Input): false | ExecutableResourceSpec {
@@ -811,6 +979,8 @@ export class ToolExecutor {
     executionPolicy?: ToolAccessPolicy,
     assertCurrentAuthorization?: () => Promise<void>,
     callerToolPolicy?: ToolAccessPolicy,
+    permit?: ExecutionPermit,
+    reviewSource?: ToolReviewSource,
   ): ChiliToolExecutionContext {
     let outputSequence = 0;
     let streamedOutputBytes = 0;
@@ -833,6 +1003,8 @@ export class ToolExecutor {
       ...(executionPolicy ? { executionPolicy } : {}),
       ...(callerToolPolicy ? { callerToolPolicy: structuredClone(callerToolPolicy) } : {}),
       ...(assertCurrentAuthorization ? { assertCurrentAuthorization } : {}),
+      ...(permit ? { permit } : {}),
+      ...(reviewSource ? { reviewSource } : {}),
       visibleTools: tool.isOrchestrator ? async () => (await loadCatalog()).tools : () => this.visibleTools(input),
       invocationMode: input.parentCallId ? "code" : "direct",
       loadTools: async (names) => {
@@ -847,7 +1019,7 @@ export class ToolExecutor {
         return loaded;
       },
       ...(tool.isOrchestrator ? {
-        invokeTool: async (name: string, childInput: unknown, childSignal?: AbortSignal): Promise<ToolResult> => {
+        invokeTool: async (name: string, childInput: unknown, childSignal?: AbortSignal, onApprovalWait?: () => () => void): Promise<ToolResult> => {
           input.dispatchScope?.throwIfFailed();
           const snapshot = await loadCatalog();
           const child = snapshot.tools.find((candidate) => candidate.name === name);
@@ -863,6 +1035,7 @@ export class ToolExecutor {
             ...(input.policy ? { policy: input.policy } : {}),
             ...(input.dispatchScope ? { dispatchScope: input.dispatchScope } : {}),
             ...(snapshot.revision === undefined ? {} : { catalogRevision: snapshot.revision }),
+            ...(onApprovalWait ? { onApprovalWait } : {}),
             catalogTool: child, signal,
           });
           if (result.status !== "completed") throw Object.assign(result.error, { callId: result.callId });
@@ -1717,6 +1890,14 @@ function withRegisteredOutput(
       outputPersistedTruncated: registeredOutput.truncated,
     },
   };
+}
+
+function isReviewSource(value: unknown): value is ToolReviewSource {
+  return value === "policy" || value === "model" || value === "extension" || value === "user" || value === "classifier";
+}
+
+async function canonicalDirectory(path: string): Promise<string> {
+  try { return await realpath(resolvePath(path)); } catch { return resolvePath(path); }
 }
 
 function preparationContext(input: ExecuteToolInput): string {

@@ -6,6 +6,8 @@ import { resolveChiliMemoryDirectories, type ModelRouter, type ModelStreamEvent,
 import type { SessionId } from "@chili/protocol";
 import { createChiliHost } from "./host.js";
 
+const sandboxedProfile = process.platform === "darwin" ? "auto-review" : "full-access";
+
 class MemoryFileReader implements ModelRouter {
   readonly captured: ModelStreamInput[] = [];
   private readonly steps = new Map<string, number>();
@@ -37,7 +39,8 @@ test("Host exposes only active profile Memory paths and reads ordinary Markdown 
     for (const [profile, expected] of [[profileA, true], [profileA, true], [profileB, false]] as const) {
       const router = new MemoryFileReader();
       const reviews: ModelStreamInput[] = [];
-      const host = await createChiliHost({ cwd, chiliHome: profile, model: "fake", permissionProfile: "auto-review", modelRouter: router,
+      // Restricted Bash needs a real OS sandbox; elsewhere Full Access keeps this Memory test portable.
+      const host = await createChiliHost({ cwd, chiliHome: profile, model: "fake", permissionProfile: sandboxedProfile, modelRouter: router,
         reviewerModelRouter: approvingReviewer(reviews), mcpConnectMode: "manual", staleTurnRecoveryIntervalMs: false });
       try {
         const directories = await resolveChiliMemoryDirectories({ cwd, chiliHome: host.identity.profilePath, projectRoot: host.identity.projectRoot, projectId: host.identity.projectId });
@@ -64,7 +67,8 @@ test("Host exposes only active profile Memory paths and reads ordinary Markdown 
         expect(results.at(-1)!.output.includes(fact)).toBe(expected);
         expect(JSON.stringify(final.contextualUser ?? []).includes("Quartz profile skill")).toBe(expected);
         expect(JSON.stringify(final.contextualUser ?? [])).not.toContain(fact);
-        expect(reviews.some((request) => reviewAction(request).toolName === "bash")).toBe(true);
+        // Reading Memory outside the workspace is an in-sandbox action: no review (decision §2).
+        expect(reviews.some((request) => reviewAction(request).toolName === "bash")).toBe(false);
         if (!expected) await expect(access(directories.root)).rejects.toThrow();
       } finally { await host.close(); }
     }
@@ -128,8 +132,9 @@ test("Memory paths do not expand ordinary file access or a child Agent's write s
       yield { type: "finish", reason: step === 1 ? "tool_use" : "stop" };
     }
   } };
+  const reviews: ModelStreamInput[] = [];
   const host = await createChiliHost({ cwd, chiliHome: join(root, "profile"), model: "fake", permissionProfile: "auto-review", modelRouter: model,
-    reviewerModelRouter: approvingReviewer([]), mcpConnectMode: "manual", staleTurnRecoveryIntervalMs: false });
+    reviewerModelRouter: approvingReviewer(reviews), mcpConnectMode: "manual", staleTurnRecoveryIntervalMs: false });
   try {
     const directories = await resolveChiliMemoryDirectories({ cwd, chiliHome: host.identity.profilePath, projectRoot: host.identity.projectRoot, projectId: host.identity.projectId });
     await mkdir(directories.personal, { recursive: true });
@@ -144,8 +149,17 @@ test("Memory paths do not expand ordinary file access or a child Agent's write s
         .filter((part) => part.type === "tool_result");
       expect(results).toHaveLength(1);
       // Reads may cover the whole disk (design §3.2); writes outside the workspace still need an approved increment.
-      if (operation === "read") expect(results[0]!.output).toBe("original preference");
-      else expect(results[0]!.error).toContain("inside the workspace");
+      if (operation === "read") {
+        expect(results[0]!.output).toBe("original preference");
+        expect(reviews).toHaveLength(0);
+      } else {
+        // The Memory path grants nothing: the write is an explicit Δ.write escalation that must be reviewed,
+        // and even when approved the tool still requires a fresh read before modifying.
+        expect(reviews).toHaveLength(1);
+        expect(JSON.parse(reviews[0]!.messages.at(-1)!.parts.flatMap((part) => part.type === "text" ? [part.text] : []).join("")).permissionRequest)
+          .toMatchObject({ requestedIncrements: { write: [{ path: await realpath(personalFile), kind: "file" }] } });
+        expect(results[0]!.error).toContain("before modifying");
+      }
       expect(await readFile(personalFile, "utf8")).toBe("original preference");
     }
     directFileAttempt = undefined;

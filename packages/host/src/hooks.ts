@@ -159,12 +159,24 @@ export class HostModuleRegistry {
     return fragments;
   }
 
-  async review(request: ToolReviewRequest, signal?: AbortSignal, failures?: ToolReviewFailureGuard): Promise<ToolReviewResult> {
+  /**
+   * `builtinResult` replaces the built-in execution-review module's verdict when
+   * the Host already decided outside module timeouts (a human approval).
+   * Extension modules still run and can only add a denial.
+   */
+  async review(request: ToolReviewRequest, signal?: AbortSignal, failures?: ToolReviewFailureGuard,
+    override?: { builtinResult?: Pick<ToolReviewResult, "decision" | "source" | "reason"> }): Promise<ToolReviewResult> {
     this.lifecycle.signal.throwIfAborted();
     const captured = copyData(request, true);
     const permits: Array<{ module: HostModule; permit: ToolReviewResult }> = [];
     for (const module of this.modules) {
       if (!module.tools?.review) continue;
+      if (module.id === EXECUTION_REVIEW_MODULE_ID && override?.builtinResult) {
+        const permit = Object.freeze({ ...override.builtinResult });
+        if (permit.decision === "deny") return permit;
+        permits.push({ module, permit });
+        continue;
+      }
       const permit = await this.runAwaited(module, "tools.review", async (hookSignal) => {
         const value = await module.tools!.review!(captured, hookSignal);
         if (!value || (value.decision !== "allow" && value.decision !== "deny")

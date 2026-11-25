@@ -1,6 +1,14 @@
 import type { ModelRouter, ModelStreamEvent, ModelStreamInput } from "@chili/core";
 import { REVIEWER_SYSTEM_INSTRUCTIONS } from "./approval.js";
 
+/** Harmless Bash call that requests one loopback increment (design §3.1). */
+export const REVIEW_FIXTURE_BASH_INPUT = Object.freeze({
+  command: "/usr/bin/true",
+  sandbox_permissions: "require_escalated",
+  justification: "Review fixture: exercise approval of one harmless command",
+  permission_targets: { network: [{ kind: "loopback", protocol: "tcp", port: 9, operation: "connect" }] },
+});
+
 export class FakeModelRouter implements ModelRouter {
   async *stream(input: ModelStreamInput): AsyncIterable<ModelStreamEvent> {
     if (input.system.includes(REVIEWER_SYSTEM_INSTRUCTIONS)) {
@@ -62,12 +70,12 @@ export class FakeModelRouter implements ModelRouter {
     }
 
     if (text.includes("desktop review fixture") || text.includes("desktop approval fixture")) {
+      // A harmless call that still crosses the sandbox boundary, so it reaches the
+      // review model (Auto-review) or the approval card (Request Approval).
       yield {
         type: "tool_call",
         name: "bash",
-        input: {
-          command: "/usr/bin/true",
-        },
+        input: REVIEW_FIXTURE_BASH_INPUT,
       };
       yield { type: "finish", reason: "tool_use" };
       return;

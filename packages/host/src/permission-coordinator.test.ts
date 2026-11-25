@@ -1,0 +1,158 @@
+import { expect, test } from "bun:test";
+import type { SessionId, ToolCallId, TurnId } from "@chili/protocol";
+import {
+  createExecutionPlan, EMPTY_PERMISSION_TARGETS, HumanApprovalClosedError, shellEnvDigest, ToolReviewFailureGuard,
+  type ExecutionAssessment, type HumanApprovalBroker, type HumanApprovalOutcome, type HumanApprovalRequest, type ToolReviewRequest,
+} from "@chili/tools";
+import { PermissionCoordinator, ReviewDenialBreaker } from "./permission-coordinator.js";
+
+const root = "session_root" as SessionId;
+const turn = "turn_root" as TurnId;
+
+test("the denial breaker trips on 3 consecutive or 10 of the last 50 model denials, once per root turn", () => {
+  const consecutive = new ReviewDenialBreaker();
+  expect([1, 2, 3, 4].map((n) => consecutive.record(root, turn, `d${n}`, true).trip)).toEqual([false, false, true, false]);
+  // Duplicate decision ids do not count twice; a new human turn starts fresh.
+  const fresh = new ReviewDenialBreaker();
+  fresh.record(root, turn, "same", true); fresh.record(root, turn, "same", true);
+  expect(fresh.record(root, turn, "other", true).trip).toBe(false);
+  expect(fresh.record(root, "turn_next" as TurnId, "n1", true)).toMatchObject({ trip: false, consecutive: 1 });
+
+  const windowed = new ReviewDenialBreaker();
+  const trips: number[] = [];
+  for (let index = 1; index <= 30; index++) {
+    // deny, deny, allow … never three in a row; the 10th denial trips the window.
+    const denied = index % 3 !== 0;
+    if (windowed.record(root, turn, `w${index}`, denied).trip) trips.push(index);
+  }
+  expect(trips).toEqual([14]);
+
+  // A denial leaving the 50-decision window no longer counts.
+  const sliding = new ReviewDenialBreaker();
+  for (let index = 0; index < 9; index++) sliding.record(root, turn, `early${index}`, true) && sliding.record(root, turn, `allow${index}`, false);
+  for (let index = 0; index < 9; index++) sliding.record(root, turn, `allow${index}`, false);
+  for (let index = 0; index < 50; index++) sliding.record(root, turn, `filler${index}`, false);
+  expect(sliding.record(root, turn, "late", true)).toMatchObject({ trip: false, recentDenials: 1 });
+});
+
+function request(command: string, options: { actor?: SessionId; label?: string } = {}): ToolReviewRequest {
+  const actor = options.actor ?? root;
+  const plan = createExecutionPlan({
+    identity: { rootSessionId: root, rootTurnId: turn, actorSessionId: actor, delegationChain: actor === root ? [root] : [root, actor],
+      ...(options.label ? { actorLabel: options.label } : {}), turnId: "turn_actor" as TurnId, callId: `call_${crypto.randomUUID()}` as ToolCallId, attemptId: crypto.randomUUID() },
+    action: { toolName: "bash", builtin: true, invocation: "direct", input: { command }, cwd: "/repo", workspaceRoot: "/repo",
+      shell: { command, background: false, envDigest: shellEnvDigest(undefined), envKeys: [] } },
+    authority: { sandbox: "require_escalated", justification: "tests", requested: EMPTY_PERMISSION_TARGETS, delegation: {} },
+  });
+  return { sessionId: actor, turnId: "turn_actor" as TurnId, callId: plan.identity.callId, toolName: "bash", toolDescription: "bash",
+    risk: "execute", input: { command }, cwd: "/repo", plan };
+}
+
+const escalation: Extract<ExecutionAssessment, { kind: "escalation" }> = { kind: "escalation", reason: "tests", requested: EMPTY_PERMISSION_TARGETS, grants: [] };
+const settings = { revision: 1, globalRevision: 1 };
+
+function broker(outcomes: Array<HumanApprovalOutcome | Error>) {
+  const cards: HumanApprovalRequest[] = [];
+  const value: HumanApprovalBroker = { async request(card) {
+    cards.push(card);
+    const next = outcomes.shift();
+    if (next instanceof Error) throw next;
+    return next ?? { status: "unavailable", reason: "none" };
+  } };
+  return { value, cards };
+}
+
+test("human decisions: once, exact session memory bound to actor and settings, deny and unavailable", async () => {
+  const fake = broker([
+    { status: "decided", decision: { action: "allow_once" } },
+    { status: "decided", decision: { action: "allow_session" } },
+    { status: "decided", decision: { action: "deny" } },
+    { status: "decided", decision: { action: "allow_always" } },
+  ]);
+  let waits = 0;
+  const coordinator = new PermissionCoordinator({ broker: fake.value });
+  const hooks = { approvalWait: async () => { waits++; return async () => undefined; } };
+  expect(await coordinator.requestHuman(request("a"), escalation, settings, undefined, hooks)).toMatchObject({ kind: "approved", scope: "once" });
+  expect(await coordinator.requestHuman(request("a"), escalation, settings, undefined, hooks)).toMatchObject({ kind: "approved", scope: "session" });
+  expect(await coordinator.requestHuman(request("a"), escalation, settings, undefined, hooks)).toMatchObject({ kind: "approved", scope: "memory" });
+  expect(fake.cards).toHaveLength(2);
+  // Memory never matches another command, another actor or another settings revision.
+  expect(await coordinator.requestHuman(request("a "), escalation, settings, undefined, hooks)).toMatchObject({ kind: "denied", reason: "The user denied this action." });
+  expect(await coordinator.requestHuman(request("a", { actor: "session_child" as SessionId }), escalation, settings, undefined, hooks))
+    .toMatchObject({ kind: "denied", reason: expect.stringContaining("did not offer") });
+  expect(await coordinator.requestHuman(request("a"), escalation, { ...settings, revision: 2 }, undefined, hooks)).toMatchObject({ kind: "denied" });
+  expect(fake.cards).toHaveLength(5);
+  expect(waits).toBe(5);
+  expect(fake.cards[0]).toMatchObject({ rootSessionId: root, rootTurnId: turn, toolName: "bash", action: "a", cwd: "/repo",
+    justification: "tests", options: ["allow_once", "allow_session", "deny", "deny_with_feedback"] });
+  expect(await new PermissionCoordinator().requestHuman(request("a"), escalation, settings, undefined)).toMatchObject({
+    kind: "denied", reason: expect.stringContaining("no interactive client") });
+  coordinator.forgetSession(root);
+  const after = broker([{ status: "decided", decision: { action: "deny" } }]);
+  expect(await new PermissionCoordinator({ broker: after.value }).requestHuman(request("a"), escalation, settings, undefined)).toMatchObject({ kind: "denied" });
+});
+
+test("deny_with_feedback interrupts every guard of the root turn, revokes unused permits and delivers the feedback", async () => {
+  const feedback: string[] = [];
+  const fake = broker([{ status: "decided", decision: { action: "deny_with_feedback", feedback: "Use the mock server" } }]);
+  const coordinator = new PermissionCoordinator({ broker: fake.value, onDenyWithFeedback: (input) => { feedback.push(input.feedback); } });
+  const rootGuard = new ToolReviewFailureGuard();
+  const childGuard = new ToolReviewFailureGuard();
+  coordinator.track(request("root call"), rootGuard);
+  coordinator.track(request("child call", { actor: "session_child" as SessionId }), childGuard);
+  const pending = coordinator.issuePermit({ plan: request("other").plan!, profile: "request-approval", source: "user", approved: EMPTY_PERMISSION_TARGETS });
+  expect(await coordinator.requestHuman(request("blocked"), escalation, settings, undefined)).toMatchObject({
+    kind: "denied", reason: expect.stringContaining("Use the mock server") });
+  expect(rootGuard.signal.aborted && childGuard.signal.aborted).toBe(true);
+  expect(() => coordinator.permits.inspect(pending)).toThrow("revoked");
+  expect(feedback).toEqual(["Use the mock server"]);
+  // A guard joining the interrupted turn later is stopped immediately.
+  const late = new ToolReviewFailureGuard();
+  expect(coordinator.track(request("late"), late)?.message).toContain("Use the mock server");
+  expect(late.signal.aborted).toBe(true);
+});
+
+test("closed approvals and oversized actions never run; cancellation propagates", async () => {
+  const closed = broker([new HumanApprovalClosedError("session_closed")]);
+  expect(await new PermissionCoordinator({ broker: closed.value }).requestHuman(request("a"), escalation, settings, undefined))
+    .toMatchObject({ kind: "denied", reason: expect.stringContaining("conversation was closed") });
+  const big = broker([]);
+  expect(await new PermissionCoordinator({ broker: big.value }).requestHuman(request("x".repeat(100_001)), escalation, settings, undefined))
+    .toMatchObject({ kind: "denied", reason: expect.stringContaining("too large") });
+  expect(big.cards).toHaveLength(0);
+  const controller = new AbortController();
+  controller.abort(new Error("turn cancelled"));
+  await expect(new PermissionCoordinator({ broker: broker([]).value }).requestHuman(request("a"), escalation, settings, controller.signal))
+    .rejects.toThrow("turn cancelled");
+});
+
+test("MCP escalations use the MCP runtime's scoped approval path and its session grants", async () => {
+  const fake = broker([]);
+  const remembered = new Set<string>();
+  const calls: Array<{ options: readonly string[]; target: unknown }> = [];
+  const mcp = {
+    sessionApprovals: { has: (target: { identity: string; tool: string }) => remembered.has(`${target.identity}/${target.tool}`) },
+    async requestToolApproval(_broker: HumanApprovalBroker, card: HumanApprovalRequest, target: { server: string; tool: string; identity: string }) {
+      calls.push({ options: card.options, target });
+      remembered.add(`${target.identity}/${target.tool}`);
+      return { status: "decided", decision: { action: "allow_session" } } as const;
+    },
+  };
+  const coordinator = new PermissionCoordinator({ broker: fake.value, mcp: () => mcp });
+  const target = { server: "docs", tool: "search", identity: "id1", route: "review" as const };
+  expect(await coordinator.requestHuman(request("docs/search"), { ...escalation, mcp: target }, settings, undefined)).toMatchObject({ kind: "approved", scope: "session" });
+  expect(calls).toHaveLength(1);
+  expect(fake.cards).toHaveLength(0);
+  const mcpRequest: ToolReviewRequest = { ...request("docs/search"), toolName: "docs__search", risk: "read",
+    resources: { permission: "mcp", patterns: ["docs/search"], metadata: { server: "docs", tool: "search", resourceIdentity: "id1", annotationSource: "tools/list", approval: { route: "review", reason: "r" } } } };
+  expect(await coordinator.assess(mcpRequest, "request-approval")).toMatchObject({ kind: "sandboxed", reason: expect.stringContaining("for this session") });
+  expect(await new PermissionCoordinator({ broker: fake.value }).requestHuman(request("docs/search"), { ...escalation, mcp: target }, settings, undefined))
+    .toMatchObject({ kind: "denied", reason: expect.stringContaining("MCP runtime is not available") });
+});
+
+test("recent loopback grants are exposed so egress never allocates a proxy on them", () => {
+  const coordinator = new PermissionCoordinator();
+  coordinator.issuePermit({ plan: request("curl").plan!, profile: "request-approval", source: "user",
+    approved: { network: [{ kind: "loopback", protocol: "tcp", port: 4000, operation: "connect" }], write: [] } });
+  expect(coordinator.activeLoopbackPorts()).toEqual([4000]);
+});

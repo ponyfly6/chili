@@ -32,6 +32,7 @@ export { scanWriteRootHardlinks, HardlinkScanError, DEFAULT_HARDLINK_SCAN_LIMITS
 export { createMemoryProbeCache, type SandboxProbeCache } from "./sandbox/probe-cache.js";
 export * from "./sandbox/linux/index.js";
 export * from "./approval-broker.js";
+export * from "./execution-plan/index.js";
 export * from "./deferred-approval.js";
 export * from "./managed-process.js";
 export * from "./process.js";
@@ -44,3 +45,5 @@ export * from "./user-input.js";
 export * from "./windows-shell.js";
 
 export { validateExternalInputSchema } from "./input-schema.js";
+export { bashArguments } from "./bash-invocation.js";
+export { helperLauncher, launchHelperOnHost, type HelperProcessLauncher, type HelperProcessPurpose, type HelperProcessRequest } from "./helper-launcher.js";

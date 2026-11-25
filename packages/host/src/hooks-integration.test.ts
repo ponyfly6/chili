@@ -8,6 +8,8 @@ import type { BashRunner } from "@chili/tools";
 import { createChiliHost, type ChiliHost, type ChiliHostOptions } from "./host.js";
 import { createHostMcpRuntime } from "./mcp-control.js";
 import { readUserModelSelection } from "./user-model-state.js";
+import { REVIEW_FIXTURE_BASH_INPUT } from "./fake-model.js";
+import { fakeSandboxBackend } from "./permission-testing.js";
 
 test("public Host hooks retain mandatory execution review in both permission modes", async () => {
   for (const outcome of ["full-access", "allow", "deny", "error"] as const) {
@@ -53,7 +55,7 @@ test("Hook observers see separately reviewed code-mode children without authoriz
     const host = await createChiliHost({
       ...options,
       permissionProfile: "auto-review",
-      modelRouter: singleToolModel("code_mode", { code: 'await tools.bash({command:"/usr/bin/true"});' }),
+      modelRouter: singleToolModel("code_mode", { code: `await tools.bash(${JSON.stringify(REVIEW_FIXTURE_BASH_INPUT)});` }),
       bashRunner: fakeRunner(() => { executions++; }),
       reviewerModelRouter: reviewer((input) => {
         const action = reviewAction(input);
@@ -65,11 +67,13 @@ test("Hook observers see separately reviewed code-mode children without authoriz
     try {
       const sessionId = (await host.service.createSession()).sessionId;
       await host.service.submitPrompt({ sessionId, text: "Run the composed fixture." });
-      expect(actions.map((action) => action.toolName)).toEqual(["code_mode", "bash"]);
-      expect(actions[1]?.input).toEqual({ command: "/usr/bin/true" });
-      expect(actions[1]?.parentCallId).toBe(actions[0]?.callId);
+      // The orchestrator stays inside the sandbox; only the escalated child is model-reviewed.
+      expect(actions.map((action) => action.toolName)).toEqual(["bash"]);
+      expect(actions[0]?.input).toMatchObject(REVIEW_FIXTURE_BASH_INPUT);
       expect(executions).toBe(0);
       expect(starts).toHaveLength(2);
+      const parent = starts.find((event) => event.type === "tool.call_started" && event.payload.toolName === "code_mode");
+      expect(actions[0]?.parentCallId).toBe((parent as Extract<RuntimeEvent, { type: "tool.call_started" }>).payload.callId);
       expect(starts.every((event) => event.type === "tool.call_started")).toBe(true);
       const finished = (await host.store.events({ sessionId, type: "tool.call_finished" }))
         .filter((event): event is Extract<RuntimeEvent, { type: "tool.call_finished" }> => event.type === "tool.call_finished");
@@ -104,15 +108,15 @@ test("nested workspace reads use policy and extensions can still deny each child
     try {
       const sessionId = (await host.service.createSession()).sessionId;
       await host.service.submitPrompt({ sessionId, text: "Read the fixture and list matching names." });
-      expect(modelReviews).toEqual(["code_mode"]);
+      expect(modelReviews).toEqual([]);
       expect(moduleReviews).toEqual(["code_mode", "read", "glob"]);
       const events = await host.store.events({ sessionId, type: "tool.call_updated" });
       const reviews = events
         .filter((event): event is Extract<RuntimeEvent, { type: "tool.call_updated" }> => event.type === "tool.call_updated")
         .flatMap((event) => event.payload.metadata?.review ? [event.payload.metadata.review] : []);
       expect(reviews).toMatchObject([
-        { decision: "allow", source: "model" },
-        { decision: "allow", source: "policy", reason: expect.stringContaining("read-only") },
+        { decision: "allow", source: "policy", reason: expect.stringContaining("Orchestration only") },
+        { decision: "allow", source: "policy", reason: expect.stringContaining("inside the sandbox boundary") },
         { decision: "deny", source: "extension", reason: "Inventory denied" },
       ]);
       const finished = await host.store.events({ sessionId, type: "tool.call_finished" });
@@ -344,6 +348,7 @@ async function withWorkspace(run: (options: ChiliHostOptions & { chiliHome: stri
   try {
     const cwd = join(root, "workspace");
     await mkdir(cwd, { recursive: true });
-    await run({ cwd, chiliHome: join(root, "home"), model: "fake", permissionProfile: "full-access", mcpConnectMode: "manual", staleTurnRecoveryIntervalMs: false });
+    await run({ cwd, chiliHome: join(root, "home"), model: "fake", permissionProfile: "full-access", mcpConnectMode: "manual", staleTurnRecoveryIntervalMs: false,
+      sandboxBackend: fakeSandboxBackend() });
   } finally { await rm(root, { recursive: true, force: true }); }
 }

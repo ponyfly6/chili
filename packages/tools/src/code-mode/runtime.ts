@@ -27,10 +27,18 @@ export interface CodeModeResult {
   error?: CodeModeError;
 }
 
+export interface CodeModeCallControl {
+  /**
+   * Pause the script's wall-clock deadline while this call waits for a human
+   * decision (design §2.2). Returns the function that resumes it.
+   */
+  pauseDeadline(): () => void;
+}
+
 export interface CodeModeOptions {
   code: string;
   tools: readonly CodeModeToolInfo[];
-  invokeTool(name: string, input: unknown, signal: AbortSignal): Promise<unknown>;
+  invokeTool(name: string, input: unknown, signal: AbortSignal, control: CodeModeCallControl): Promise<unknown>;
   timeoutMs?: number;
   signal?: AbortSignal;
 }
@@ -118,12 +126,34 @@ export async function executeCodeMode(options: CodeModeOptions): Promise<CodeMod
     let finished = false;
     let active = 0;
     const abort = (): void => finish({ kind: "aborted", message: "Script aborted" });
-    const timer = setTimeout(() => finish({ kind: "timeout", message: `Script exceeded ${timeoutMs} ms` }), timeoutMs);
+    // A pausable deadline: human approval waits do not consume the script budget.
+    let remainingMs = timeoutMs;
+    let deadlineStartedAt = Date.now();
+    let pauses = 0;
+    const expire = (): void => finish({ kind: "timeout", message: `Script exceeded ${timeoutMs} ms` });
+    let timer: ReturnType<typeof setTimeout> | undefined = setTimeout(expire, remainingMs);
+    const pauseDeadline = (): (() => void) => {
+      if (finished) return () => undefined;
+      if (pauses++ === 0 && timer !== undefined) {
+        clearTimeout(timer);
+        timer = undefined;
+        remainingMs = Math.max(0, remainingMs - (Date.now() - deadlineStartedAt));
+      }
+      let resumed = false;
+      return () => {
+        if (resumed) return;
+        resumed = true;
+        if (--pauses === 0 && !finished) {
+          deadlineStartedAt = Date.now();
+          timer = setTimeout(expire, remainingMs);
+        }
+      };
+    };
 
     function finish(error?: CodeModeError): void {
       if (finished) return;
       finished = true;
-      clearTimeout(timer);
+      if (timer !== undefined) clearTimeout(timer);
       options.signal?.removeEventListener("abort", abort);
       Atomics.store(interrupt, 0, 1);
       for (const call of pending.values()) {
@@ -178,7 +208,7 @@ export async function executeCodeMode(options: CodeModeOptions): Promise<CodeMod
       try {
         // Recheck at the last boundary before invoking any host capability.
         if (finished || call.controller.signal.aborted) return;
-        const value = await invokeTool(call.record.name, call.args, call.controller.signal);
+        const value = await invokeTool(call.record.name, call.args, call.controller.signal, { pauseDeadline });
         call.record.status = "ok";
         pending.delete(id);
         if (finished) return;

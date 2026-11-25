@@ -1,5 +1,13 @@
 import { type SessionId, normalizePersistedError } from "@chili/protocol";
-import type { ChiliToolDefinition, ChiliToolExecutionContext, ToolAccessPolicy, ToolResourceDenials, ValidationResult } from "../types.js";
+import type { ChiliToolDefinition, ChiliToolExecutionContext, ToolAccessPolicy, ToolResourceDenials, ToolShellDescription, ValidationResult } from "../types.js";
+import type { BashDenial, PermissionTargets, SandboxGrantSummary, SandboxPolicy } from "../sandbox/contract.js";
+import { EMPTY_PERMISSION_TARGETS } from "../sandbox/contract.js";
+import type { ExecutionPermit } from "../execution-plan/permit.js";
+import { normalizePermissionTargets, parseBashPermissionRequest } from "../execution-plan/targets.js";
+import { canonicalAbsoluteResourcePath } from "../resource-policy.js";
+import { ToolResourceError } from "../errors.js";
+import { requireGitBash } from "../windows-shell.js";
+import { realpath } from "node:fs/promises";
 import { stat } from "node:fs/promises";
 import { resolve } from "node:path";
 import { formatOmission, utf8Head } from "../output-preview.js";
@@ -20,6 +28,12 @@ export interface BashInput {
   maxOutputBytes?: number;
   cwd?: string;
   env?: Record<string, string>;
+  /** Omitted means `use_default`: run inside the sandbox with no increments. */
+  sandbox_permissions?: BashSandboxPermissions;
+  /** Explains intent only; never grants anything. */
+  justification?: string;
+  /** Requested increments; only meaningful with `require_escalated`. */
+  permission_targets?: PermissionTargets;
 }
 
 export type BashSandboxPermissions = "use_default" | "require_escalated";
@@ -38,15 +52,26 @@ export interface BashRunRequest {
   timeoutMs: number;
   maxOutputBytes: number;
   sandboxPermissions: BashSandboxPermissions;
+  /** Requested increments; the runner grants only what the Host permit approved. */
+  permissionTargets?: PermissionTargets;
+  background?: boolean;
+  /** Host-issued one-time permit. A runner may consume it, never widen or reuse it. */
+  permit?: ExecutionPermit;
+  /** Compiled authority handed to an injected launcher after Host checks (test seam). */
+  sandboxPolicy?: SandboxPolicy;
   signal: AbortSignal;
   onOutput: RunProcessOptions["onOutput"];
   onRawOutput?: RunProcessOptions["onRawOutput"];
 }
 
 export interface BashRunResult extends RunProcessResult {
-  sandbox?: "macos-seatbelt" | "none";
+  sandbox?: "macos-seatbelt" | "linux-bwrap" | "windows-helper" | "none";
   /** True only when this invocation's backend enforced no workspace writes. */
   readOnly?: boolean;
+  /** Suspected or confirmed sandbox interception (design §6.1); never an authorization. */
+  denial?: BashDenial;
+  /** What the backend actually opened for this launch. */
+  grants?: readonly SandboxGrantSummary[];
 }
 
 export interface BashRunner {
@@ -76,7 +101,8 @@ const DEFAULT_BASH_RUNNER: BashRunner = {
     if (request.env) processOptions.env = request.env;
     if (request.onOutput) processOptions.onOutput = request.onOutput;
     if (request.onRawOutput) processOptions.onRawOutput = request.onRawOutput;
-    const executable = process.platform === "win32" ? "bash" : "/bin/bash";
+    // Windows: only the trusted Git Bash, never a workspace bash.exe or WSL launcher.
+    const executable = process.platform === "win32" ? (await requireGitBash({ workspaceRoots: [request.workspaceRoot] })).path : "/bin/bash";
     const result = await runProcess(executable, bashArguments(request.command), processOptions);
     return { ...result, sandbox: "none" };
   },
@@ -104,6 +130,11 @@ export function createBashTool(options: BashToolOptions = {}): ChiliToolDefiniti
             timedOut: { type: "boolean" }, stdoutTruncated: { type: "boolean" }, stderrTruncated: { type: "boolean" },
             stdoutBytes: { type: "integer" }, stderrBytes: { type: "integer" }, durationMs: { type: "number" },
             outputPath: { type: "string", description: "Workspace-relative path to persisted output when available." },
+            denial: {
+              type: "object",
+              description: "Present when the failure looks like a sandbox interception. A hint only: re-request explicitly, never retry blindly.",
+              properties: { kind: { type: "string" }, hint: { type: "string" } },
+            },
           },
         },
         {
@@ -119,11 +150,14 @@ export function createBashTool(options: BashToolOptions = {}): ChiliToolDefiniti
       ],
     },
     resourcePolicy: "process",
+    consumesPermit: true,
     aliases: ["run_shell_command"],
     searchHint: options.processes
       ? "Run shell and Git commands or start managed background servers; inspect and stop them with process."
       : "Run shell and Git commands; read-only commands can be scheduled concurrently.",
     description: "Run a non-interactive Bash command without login or interactive profiles in the authoritative workspace. Relative cwd values resolve from that workspace root, and absolute cwd values must remain inside it."
+      + " Except in Full Access, the command runs in Chili's OS sandbox: it can read files, write the workspace and a private temp dir, and has no network (including localhost and Unix sockets). Ordinary edits, tests and local git add/commit need no approval."
+      + " If it needs more, set sandbox_permissions=\"require_escalated\" with a justification and permission_targets listing exactly the increments (network targets, extra write paths); the call then waits for approval. Never retry a sandbox failure automatically."
       + " Use Bash for ordinary Git operations. Use git --no-optional-locks status for inspection and disable external diff/textconv when reading diffs. Preserve repository hooks and signing settings; commit only when requested and do not add attribution automatically."
       + (options.processes
         ? " Set background=true for a dev server or long-running command. Run the program in the foreground, without nohup or a trailing &: Chili keeps it running and returns a processId for the process tool. A running handle does not imply the program is ready or successful. Background commands have no default timeout and survive replies and user interrupts. Process stop, agent stop, archive, deletion or host shutdown ends them. Completion arrives automatically as a notice. When only waiting remains, end the turn instead of polling or sleeping. Existing sandbox restrictions still apply."
@@ -160,6 +194,24 @@ export function createBashTool(options: BashToolOptions = {}): ChiliToolDefiniti
           additionalProperties: { type: "string" },
           description: "Environment overrides. Non-empty overrides require execution scope for scoped workers and disable read-only concurrent scheduling.",
         },
+        sandbox_permissions: {
+          type: "string",
+          enum: ["use_default", "require_escalated"],
+          description: "Omit (use_default) to run inside the sandbox. require_escalated asks for the permission_targets increments and needs a justification.",
+        },
+        justification: {
+          type: "string",
+          description: "Why the increments are needed, shown to the approver. Required with require_escalated; it never grants anything by itself.",
+        },
+        permission_targets: {
+          type: "object",
+          description: "Exact increments for require_escalated. network: {kind:\"loopback\",protocol:\"tcp\",port,operation:\"connect\"|\"listen\"}, {kind:\"unix_socket\",path}, {kind:\"lan\",address,protocol,port,operation}, {kind:\"internet\",purpose,domains}. write: {path (absolute),kind:\"file\"|\"tree\"}.",
+          properties: {
+            network: { type: "array", items: { type: "object" } },
+            write: { type: "array", items: { type: "object" } },
+          },
+          additionalProperties: false,
+        },
       },
     },
     validate(input): ValidationResult<BashInput> {
@@ -192,6 +244,8 @@ export function createBashTool(options: BashToolOptions = {}): ChiliToolDefiniti
       }
       if (!cwd.ok) return cwd;
       if (!env.ok) return env;
+      const permissions = parseBashPermissionRequest(input);
+      if (!permissions.ok) return permissions;
       const value: BashInput = { command };
       if (background !== undefined) value.background = background;
       if (description !== undefined) value.description = description;
@@ -199,10 +253,39 @@ export function createBashTool(options: BashToolOptions = {}): ChiliToolDefiniti
       if (maxOutputBytes !== undefined) value.maxOutputBytes = maxOutputBytes;
       if (cwd.value !== undefined) value.cwd = cwd.value;
       if (env.value !== undefined) value.env = env.value;
+      if (permissions.value.sandbox === "require_escalated") {
+        value.sandbox_permissions = "require_escalated";
+        value.justification = permissions.value.justification!;
+        value.permission_targets = permissions.value.targets;
+      }
       return { ok: true, value };
     },
+    async prepareInput(input) {
+      // Canonical target identities: every later consumer reads this frozen value.
+      if (!input.permission_targets) return input;
+      const write = await Promise.all(input.permission_targets.write.map(async (target) => ({
+        ...target, path: await canonicalAbsoluteResourcePath("/", target.path),
+      })));
+      const network = await Promise.all(input.permission_targets.network.map(async (target) => target.kind === "unix_socket"
+        ? { ...target, path: await realpath(target.path).catch(() => target.path) }
+        : target));
+      const normalized = normalizePermissionTargets({ network, write });
+      if (!normalized.ok) throw new ToolResourceError(normalized.message);
+      return { ...input, permission_targets: structuredClone(normalized.value) as PermissionTargets };
+    },
+    async describeShell(input, context): Promise<ToolShellDescription> {
+      return {
+        command: input.command,
+        cwd: await bashWorkingDirectory(context.cwd, input.cwd),
+        background: input.background === true,
+        ...(input.env ? { env: input.env } : {}),
+        sandbox: input.sandbox_permissions ?? "use_default",
+        ...(input.justification !== undefined ? { justification: input.justification } : {}),
+        targets: input.permission_targets ?? EMPTY_PERMISSION_TARGETS,
+      };
+    },
     resources(input) {
-      const sandboxPermissions = "use_default" as const;
+      const sandboxPermissions = input.sandbox_permissions ?? "use_default";
       return {
         permission: "bash",
         patterns: [input.command],
@@ -213,6 +296,7 @@ export function createBashTool(options: BashToolOptions = {}): ChiliToolDefiniti
           cwd: input.cwd,
           envKeys: input.env ? Object.keys(input.env).sort() : [],
           sandboxPermissions,
+          ...(input.permission_targets ? { permissionTargets: input.permission_targets } : {}),
         },
       };
     },
@@ -220,8 +304,12 @@ export function createBashTool(options: BashToolOptions = {}): ChiliToolDefiniti
       if (context.executionPolicy && !runner.supportsExecutionPolicy) {
         throw new Error("This shell backend cannot enforce the current execution policy.");
       }
-      const cwd = input.cwd ? (await resolveWorkspaceDirectory(context.cwd, input.cwd)).absolutePath : resolve(context.cwd);
-      const sandboxPermissions = "use_default" as const;
+      const cwd = await bashWorkingDirectory(context.cwd, input.cwd);
+      const sandboxPermissions = input.sandbox_permissions ?? "use_default";
+      const permissionRequest = {
+        ...(input.permission_targets ? { permissionTargets: input.permission_targets } : {}),
+        ...(context.permit ? { permit: context.permit } : {}),
+      };
       await context.metadata({
         metadata: {
           command: input.command,
@@ -253,6 +341,8 @@ export function createBashTool(options: BashToolOptions = {}): ChiliToolDefiniti
             timeoutMs: input.timeoutMs ?? 0,
             maxOutputBytes: Math.min(input.maxOutputBytes ?? 64 * 1024, 64 * 1024),
             sandboxPermissions,
+            background: true,
+            ...permissionRequest,
             ...(input.env ? { env: input.env } : {}),
           },
           capture: new ProcessOutputAccumulator({
@@ -311,6 +401,8 @@ export function createBashTool(options: BashToolOptions = {}): ChiliToolDefiniti
         timeoutMs,
         maxOutputBytes,
         sandboxPermissions,
+        background: false,
+        ...permissionRequest,
         onOutput: (chunk) => context.streamOutput(chunk),
         onRawOutput: (chunk) => outputAccumulator.append(chunk),
       };
@@ -338,6 +430,7 @@ export function createBashTool(options: BashToolOptions = {}): ChiliToolDefiniti
       const sandbox = result.sandbox ?? "none";
       const executionMode = sandbox === "none" ? "unsandboxed" : "sandboxed";
       const readOnly = runRequest.readOnly === true && sandbox !== "none" && result.readOnly === true;
+      const denial = result.denial && typeof result.denial.hint === "string" ? { kind: result.denial.kind, hint: result.denial.hint } : undefined;
       await context.metadata({ metadata: { sandbox, sandboxPermissions, executionMode, readOnly } });
 
       if (outputSnapshot.truncated) {
@@ -345,9 +438,10 @@ export function createBashTool(options: BashToolOptions = {}): ChiliToolDefiniti
           : outputSnapshot.persistenceError ? `output could not be persisted: ${outputSnapshot.persistenceError}` : "";
         Object.assign(outputSnapshot, outputAccumulator.previewWithNotice(detail, maxOutputBytes));
       }
-      const output = outputSnapshot.truncated
+      const commandOutput = outputSnapshot.truncated
         ? formatTruncatedCommandOutput(outputSnapshot, result, timeoutMs)
         : formatCommandOutput(result, timeoutMs);
+      const output = denial ? `${commandOutput}${commandOutput ? "\n\n" : ""}[sandbox] ${denial.hint}` : commandOutput;
 
       return {
         title: result.timedOut ? `timed out after ${timeoutMs}ms` : `exit ${result.exitCode ?? "signal"}`,
@@ -365,6 +459,7 @@ export function createBashTool(options: BashToolOptions = {}): ChiliToolDefiniti
           stderrBytes: result.stderrBytes,
           durationMs: result.durationMs,
           ...(outputSnapshot.outputPath ? { outputPath: outputSnapshot.outputPath } : {}),
+          ...(denial ? { denial } : {}),
         },
         metadata: {
           command: input.command,
@@ -374,6 +469,8 @@ export function createBashTool(options: BashToolOptions = {}): ChiliToolDefiniti
           sandboxPermissions,
           executionMode,
           sandbox,
+          ...(denial ? { denial } : {}),
+          ...(result.grants?.length ? { grants: result.grants.map((grant) => grant.label) } : {}),
           exitCode: result.exitCode,
           signal: result.signal,
           durationMs: result.durationMs,
@@ -446,8 +543,13 @@ function resourceDenialVersion(denials?: ToolResourceDenials): string {
 function isReadOnlyBashInput(input: BashInput): boolean {
   // The same command can invoke different executables or startup code under
   // custom BASH_ENV, PATH, HOME, or other tool-specific environment settings.
-  return !input.background
+  return !input.background && input.sandbox_permissions !== "require_escalated"
     && Object.keys(input.env ?? {}).length === 0 && isReadOnlyShellCommand(input.command);
+}
+
+/** The one cwd computation shared by the plan, the permit binding and the launch. */
+async function bashWorkingDirectory(workspace: string, cwd: string | undefined): Promise<string> {
+  return cwd ? (await resolveWorkspaceDirectory(workspace, cwd)).absolutePath : resolve(workspace);
 }
 
 function formatTruncatedCommandOutput(

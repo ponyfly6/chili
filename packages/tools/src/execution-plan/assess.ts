@@ -1,0 +1,252 @@
+import { posix, win32 } from "node:path";
+import type { RuntimePermissionProfileId } from "@chili/protocol";
+import type { PermissionTargets, PlanRefusalKind, SandboxCapabilities, SandboxGrantSummary, SandboxNetworkTarget } from "../sandbox/contract.js";
+import { EMPTY_PERMISSION_TARGETS } from "../sandbox/contract.js";
+import type { ToolReviewRequest } from "../types.js";
+import { AGENT_METADATA_DIRECTORIES } from "../git-topology/topology.js";
+import { detectHardDeny, type HardDenyContext } from "./hard-deny.js";
+import type { ExecutionDelegation, ExecutionPlan } from "./plan.js";
+import { networkTargetKey, permissionGrantSummaries } from "./targets.js";
+
+/**
+ * How the first two permission modes treat one prepared call (design §2.1,
+ * §2.2 step 1). "sandboxed" actions run directly with zero approvals;
+ * "escalation" actions go to the human (request-approval) or the full review
+ * model (auto-review); "refused" actions never reach a card or a model.
+ */
+export type ExecutionAssessment =
+  | { kind: "sandboxed"; reason: string }
+  | { kind: "escalation"; reason: string; requested: PermissionTargets; grants: readonly SandboxGrantSummary[]; mcp?: McpApprovalTarget }
+  | { kind: "refused"; refusal: PlanRefusalKind; reason: string };
+
+/** An MCP call routed by its adapter's `approval_mode` metadata (design §7.1). */
+export interface McpApprovalTarget {
+  server: string;
+  tool: string;
+  identity: string;
+  route: "review" | "always_review";
+}
+
+export interface ExecutionAssessmentContext {
+  profile: RuntimePermissionProfileId;
+  /** Capabilities of the restricted shell backend; undefined means none is available. */
+  capabilities?: SandboxCapabilities;
+  hardDeny: HardDenyContext;
+  /**
+   * Loopback ports the Host itself listens on (managed egress proxies, runtime
+   * HTTP/control). A loopback grant to one would borrow the Host's authority.
+   */
+  hostOwnedPorts?: ReadonlySet<number>;
+  /** A managed egress grant can be opened for `internet` targets (design §5.1). */
+  egressAvailable?: boolean;
+}
+
+const PROTECTED_WRITE_SEGMENTS = new Set([".git", ...AGENT_METADATA_DIRECTORIES]);
+
+/** Built-ins whose effects stay inside the sandbox boundary; listed explicitly (brief §2). */
+export const SANDBOXED_BUILTIN_TOOLS = {
+  /** Whole-disk reads are inside the boundary; the tool still enforces its own path rules. */
+  fileReads: ["read", "read_image", "glob", "grep"],
+  /** Host-internal, read-only and without OS effects. */
+  internalReads: ["tool_search", "agent_list", "agent_wait", "delegation_status", "request_user_input", "mcp_status"],
+  /** Orchestration only: every nested call passes the gate separately. */
+  orchestrators: ["code_mode"],
+  /** Manages this session's own managed processes. */
+  processControl: ["process"],
+  /** Workspace writes outside protected metadata. */
+  fileWrites: ["write", "edit", "apply_patch", "git_apply_patch"],
+} as const;
+
+export function assessExecution(request: ToolReviewRequest, context: ExecutionAssessmentContext): ExecutionAssessment {
+  const plan = request.plan;
+  const shell = request.toolName === "bash" && request.builtin?.resourcePolicy === "process";
+  if (context.profile === "full-access") {
+    if (shell && isNarrowWriteDelegation(plan?.authority.delegation)) {
+      return { kind: "refused", refusal: "not_authorizable", reason: "Full Access turns off Chili's sandbox, so an Agent delegated to specific files cannot run general Bash. Use file tools, or ask the parent to widen the delegation." };
+    }
+    return { kind: "sandboxed", reason: "Full Access runs tools with the user's operating-system permissions." };
+  }
+  if (shell) return assessShell(request, plan, context);
+  if (request.resources?.permission === "mcp") return assessMcp(request);
+  if (!request.builtin) return escalation("Tool is not a host-registered built-in; it needs approval.");
+  const name = request.toolName;
+  const policy = request.builtin.resourcePolicy;
+  if ((SANDBOXED_BUILTIN_TOOLS.fileReads as readonly string[]).includes(name)) {
+    const permission = name === "read_image" ? "read" : name;
+    return policy === "filesystem" && request.builtin.staticallyReadOnly && request.risk === "read"
+      && request.resources?.permission === permission && request.resources.patterns.length > 0
+      ? { kind: "sandboxed", reason: "Read-only file access is inside the sandbox boundary." }
+      : escalation("Tool metadata does not match the read-only built-in.");
+  }
+  if ((SANDBOXED_BUILTIN_TOOLS.internalReads as readonly string[]).includes(name)) {
+    const expected = name === "mcp_status" ? undefined : "internal";
+    return policy === expected && request.builtin.staticallyReadOnly && request.risk === "read"
+      ? { kind: "sandboxed", reason: "Host-internal read-only tool." }
+      : escalation("Tool metadata does not match the internal read-only built-in.");
+  }
+  if ((SANDBOXED_BUILTIN_TOOLS.orchestrators as readonly string[]).includes(name)) {
+    return policy === "internal"
+      ? { kind: "sandboxed", reason: "Orchestration only; each nested call is gated separately." }
+      : escalation("Tool metadata does not match the orchestration built-in.");
+  }
+  if ((SANDBOXED_BUILTIN_TOOLS.processControl as readonly string[]).includes(name)) {
+    return policy === "process"
+      ? { kind: "sandboxed", reason: "Controls this session's own managed processes." }
+      : escalation("Tool metadata does not match the process built-in.");
+  }
+  if ((SANDBOXED_BUILTIN_TOOLS.fileWrites as readonly string[]).includes(name)) {
+    if (policy !== "filesystem") return escalation("Tool metadata does not match the file-writing built-in.");
+    const patterns = request.resources?.patterns ?? [];
+    if (!patterns.length) return escalation("File write has no resolved target.");
+    const crossing = patterns.filter((path) => !isWorkspaceRelative(path) || protectedSegment(path) !== undefined);
+    if (!crossing.length) return { kind: "sandboxed", reason: "Workspace write outside protected metadata." };
+    // The Host computes the exact Δ.write; the approval grants these files only (design §3.2).
+    const workspace = plan?.action.workspaceRoot ?? request.cwd;
+    const write = crossing.flatMap((path) => {
+      const absolute = posix.isAbsolute(path) ? path : posix.join(workspace, path);
+      return absolute.split("/").includes("..") ? [] : [{ path: absolute, kind: "file" as const }];
+    });
+    if (write.length !== crossing.length) return escalation(`Write target ${crossing[0]} is outside the workspace or in protected metadata.`);
+    const requested = { network: [], write };
+    return { kind: "escalation", reason: `Write targets outside the workspace or in protected metadata: ${write.map((target) => target.path).join(", ")}`,
+      requested, grants: permissionGrantSummaries(requested) };
+  }
+  return escalation("This tool needs approval in the restricted modes.");
+}
+
+function assessMcp(request: ToolReviewRequest): ExecutionAssessment {
+  const metadata = request.resources?.metadata ?? {};
+  const approval = isRecord(metadata.approval) ? metadata.approval : undefined;
+  const route = approval?.route;
+  const reason = typeof approval?.reason === "string" ? approval.reason : "MCP tool call needs approval.";
+  if (metadata.annotationSource !== "tools/list" || typeof metadata.server !== "string" || typeof metadata.tool !== "string"
+    || typeof metadata.resourceIdentity !== "string" || (route !== "direct" && route !== "review" && route !== "always_review")) {
+    return escalation("MCP call has no verified approval route; it needs approval.");
+  }
+  if (route === "direct") return { kind: "sandboxed", reason: `MCP approval mode: ${reason}` };
+  return { kind: "escalation", reason, requested: EMPTY_PERMISSION_TARGETS, grants: [],
+    mcp: { server: metadata.server, tool: metadata.tool, identity: metadata.resourceIdentity, route } };
+}
+
+function assessShell(request: ToolReviewRequest, plan: ExecutionPlan | undefined, context: ExecutionAssessmentContext): ExecutionAssessment {
+  const shell = plan?.action.shell;
+  const command = shell?.command ?? (isRecord(request.input) && typeof request.input.command === "string" ? request.input.command : undefined);
+  if (command === undefined) return { kind: "refused", refusal: "not_authorizable", reason: "Bash call has no resolved command." };
+  const hard = detectHardDeny(command, { ...context.hardDeny, cwd: plan?.action.cwd ?? request.cwd });
+  if (hard) return { kind: "refused", refusal: "hard_deny", reason: `${hard.reason} This is never allowed in the sandboxed modes.` };
+  const capabilities = context.capabilities;
+  if (!capabilities?.available) {
+    return { kind: "refused", refusal: "backend_unavailable", reason: `Bash is disabled: no usable shell sandbox on this machine${capabilities?.disabledReason ? ` (${capabilities.disabledReason})` : ""}. The user can switch this session to Full Access to run shell commands directly.` };
+  }
+  const sandbox = plan?.authority.sandbox ?? "use_default";
+  if (sandbox !== "require_escalated") return { kind: "sandboxed", reason: "Bash runs inside the OS sandbox." };
+  const requested = plan?.authority.requested ?? EMPTY_PERMISSION_TARGETS;
+  const delegated = delegationRefusal(requested, plan);
+  if (delegated) return { kind: "refused", refusal: "not_authorizable", reason: delegated };
+  const hostPort = requested.network.find((target) => target.kind === "loopback" && context.hostOwnedPorts?.has(target.port));
+  if (hostPort && hostPort.kind === "loopback") {
+    return { kind: "refused", refusal: "not_authorizable", reason: `localhost:${hostPort.port} belongs to Chili itself (for example a managed egress proxy); commands cannot be granted access to it.` };
+  }
+  const unsupported = unsupportedTarget(requested, capabilities, context.egressAvailable === true);
+  if (unsupported) return { kind: "refused", refusal: "unsupported_target", reason: unsupported };
+  for (const target of requested.write) {
+    const segment = metadataSegment(target.path, plan?.action.workspaceRoot ?? request.cwd);
+    if (segment) {
+      return { kind: "refused", refusal: "not_authorizable", reason: `Write increments cannot open protected agent metadata (${segment}).` };
+    }
+  }
+  return {
+    kind: "escalation",
+    reason: plan?.authority.justification ?? "Bash requested permissions beyond the sandbox.",
+    requested,
+    grants: permissionGrantSummaries(requested),
+  };
+}
+
+/** A sub-agent limited to particular files or directories (design §2.1 last bullet). */
+export function isNarrowWriteDelegation(delegation: ExecutionDelegation | undefined): boolean {
+  return delegation?.writeScope !== undefined && !delegation.writeScope.includes("*");
+}
+
+function delegationRefusal(requested: PermissionTargets, plan: ExecutionPlan | undefined): string | undefined {
+  const delegation = plan?.authority.delegation;
+  if (!delegation) return undefined;
+  if (delegation.network && !delegation.network.includes("*")) {
+    for (const target of requested.network) {
+      if (!delegation.network.includes(target.kind) && !delegation.network.includes(networkTargetKey(target))) {
+        return `Network target ${networkTargetKey(target)} exceeds this Agent's delegated permissions; it cannot be approved.`;
+      }
+    }
+  }
+  const workspace = plan?.action.workspaceRoot;
+  for (const target of requested.write) {
+    const local = workspace ? posix.relative(workspace, target.path) : undefined;
+    const inside = local !== undefined && (local === "" || (!local.startsWith("..") && !posix.isAbsolute(local)));
+    if (inside) {
+      if (delegation.writeScope && !delegation.writeScope.includes("*")
+        && !delegation.writeScope.some((scope) => scope === "." || local === scope || local!.startsWith(`${scope}/`))) {
+        return `Write target ${target.path} exceeds this Agent's delegated write scope; it cannot be approved.`;
+      }
+      continue;
+    }
+    if (delegation.extraWrite) {
+      if (!delegation.extraWrite.includes("*") && !delegation.extraWrite.some((root) => target.path === root || target.path.startsWith(`${root}/`))) {
+        return `Write target ${target.path} exceeds this Agent's delegated extra write roots; it cannot be approved.`;
+      }
+    } else if (isNarrowWriteDelegation(delegation)) {
+      return `Write target ${target.path} is outside this Agent's delegated write scope; it cannot be approved.`;
+    }
+  }
+  return undefined;
+}
+
+function unsupportedTarget(requested: PermissionTargets, capabilities: SandboxCapabilities, egressAvailable: boolean): string | undefined {
+  const feature = (target: SandboxNetworkTarget): keyof SandboxCapabilities["features"] => {
+    switch (target.kind) {
+      case "loopback": return target.operation === "listen" ? "loopbackListen" : "loopbackConnect";
+      case "unix_socket": return "unixSocketPath";
+      case "lan": return "lan";
+      case "internet": return "internetViaProxy";
+    }
+  };
+  for (const target of requested.network) {
+    const status = capabilities.features[feature(target)];
+    // `partial` loopback connect means TCP only (for example Seatbelt cannot confine UDP to localhost).
+    const ok = status === "supported"
+      || (status === "partial" && target.kind === "loopback" && target.operation === "connect" && target.protocol === "tcp");
+    if (target.kind === "internet" && (!ok || !egressAvailable)) {
+      return "Public internet access needs Chili's managed egress proxy, which is not connected to Bash yet. The user can switch this session to Full Access if the command must reach the internet.";
+    }
+    if (!ok) {
+      const note = capabilities.featureNotes?.[feature(target)];
+      return `The ${capabilities.backend} sandbox cannot grant ${networkTargetKey(target)} (${status}${note ? `: ${note}` : ""}).`;
+    }
+  }
+  if (requested.write.length && capabilities.features.writeRoots !== "supported") {
+    return `The ${capabilities.backend} sandbox cannot grant extra write roots (${capabilities.features.writeRoots}).`;
+  }
+  return undefined;
+}
+
+function escalation(reason: string): ExecutionAssessment {
+  return { kind: "escalation", reason, requested: EMPTY_PERMISSION_TARGETS, grants: [] };
+}
+
+function isWorkspaceRelative(path: string): boolean {
+  return path.length > 0 && !posix.isAbsolute(path) && !win32.isAbsolute(path) && !path.split(/[\\/]/).includes("..");
+}
+
+function protectedSegment(path: string): string | undefined {
+  return path.split(/[\\/]/).find((segment) => PROTECTED_WRITE_SEGMENTS.has(segment));
+}
+
+function metadataSegment(path: string, workspace: string): string | undefined {
+  const local = posix.relative(workspace, path);
+  if (local.startsWith("..") || posix.isAbsolute(local)) return undefined;
+  const first = local.split("/")[0];
+  return first && (AGENT_METADATA_DIRECTORIES as readonly string[]).includes(first) ? first : undefined;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null;
+}

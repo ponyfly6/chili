@@ -9,6 +9,8 @@ import type {
 import type { SessionId } from "@chili/protocol";
 import type { BashRunner, ToolLifecycleOutcome } from "@chili/tools";
 import { createChiliHost, type ChiliHostOptions } from "./host.js";
+import { REVIEW_FIXTURE_BASH_INPUT } from "./fake-model.js";
+import { fakeSandboxBackend } from "./permission-testing.js";
 
 test("concurrent root and child inputs retain separate task, review, tool, and Agent lifecycles", async () => {
   await withWorkspace(async (options) => {
@@ -35,7 +37,8 @@ test("concurrent root and child inputs retain separate task, review, tool, and A
         if (count === 0) {
           if (requests.size === 2) openBarrier();
           await barrier;
-          yield { type: "tool_call", name: "bash", input: { command: "/usr/bin/true" } };
+          // An escalation, so each session's call reaches the review model.
+          yield { type: "tool_call", name: "bash", input: REVIEW_FIXTURE_BASH_INPUT };
           yield { type: "finish", reason: "tool_use" };
           return;
         }
@@ -279,6 +282,7 @@ async function withWorkspace(run: (options: ChiliHostOptions & { chiliHome: stri
   try {
     const cwd = join(root, "workspace");
     await mkdir(cwd, { recursive: true });
-    await run({ cwd, chiliHome: join(root, "home"), model: "fake", permissionProfile: "full-access", mcpConnectMode: "manual", staleTurnRecoveryIntervalMs: false });
+    await run({ cwd, chiliHome: join(root, "home"), model: "fake", permissionProfile: "full-access", mcpConnectMode: "manual", staleTurnRecoveryIntervalMs: false,
+      sandboxBackend: fakeSandboxBackend() });
   } finally { await rm(root, { recursive: true, force: true }); }
 }

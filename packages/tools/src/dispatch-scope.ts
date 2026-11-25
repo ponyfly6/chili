@@ -15,6 +15,15 @@ export class ToolReviewFailureGuard {
       this.controller.abort(new Error("Automatic reviewer unavailable after 3 consecutive failures. Check the reviewer model and credentials, or switch to Full Access, then retry."));
     }
   }
+
+  /**
+   * End the prompt this guard belongs to (rejection circuit breaker, deny with
+   * feedback). Pending reviews and human waits observe the same signal, so
+   * nested calls that have not started yet are cancelled. Counts stay separate.
+   */
+  interrupt(error: Error): void {
+    if (!this.controller.signal.aborted) this.controller.abort(error);
+  }
 }
 
 export interface ToolDispatchRequest {

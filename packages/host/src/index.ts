@@ -54,7 +54,17 @@ export {
 export {
   createHostBashRunner,
   type HostBashRunnerOptions,
+  type ShellPermissionSettings,
 } from "./bash-runner.js";
+export {
+  PermissionCoordinator,
+  ReviewDenialBreaker,
+  hostHardDenyContext,
+  type HumanResolution,
+  type PermissionCoordinatorOptions,
+} from "./permission-coordinator.js";
+export { compileSandboxPolicy } from "./sandbox-policy.js";
+export { createPlanIdentityResolver } from "./plan-identity.js";
 export {
   createIdFactory,
 } from "./id.js";
@@ -65,3 +75,4 @@ export {
   userModelStatePath,
   type UserModelStateOptions,
 } from "./user-model-state.js";
+export { compileMcpSandboxPolicy } from "./sandbox-policy.js";

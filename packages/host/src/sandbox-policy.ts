@@ -1,0 +1,141 @@
+import { realpath } from "node:fs/promises";
+import { isAbsolute, relative, sep } from "node:path";
+import {
+  canonicalAbsoluteResourcePath,
+  parsePermissionTargets,
+  resolveGitTopology,
+  SandboxLaunchRefusedError,
+  type ExecutionGrant,
+  type PermissionTargets,
+  type SandboxPolicy,
+  type SandboxProtectedObject,
+  type SandboxWriteTarget,
+  type ToolAccessPolicy,
+  type ToolResourceDenials,
+} from "@chili/tools";
+
+export interface CompileSandboxPolicyInput {
+  /** Approved increments Δ (from the permit, or a user-confirmed MCP server declaration). */
+  approved: PermissionTargets;
+  /** Canonical workspace root of the session. */
+  workspaceRoot: string;
+  /** Host-created private temp directory owned by this process tree; the backend creates one when omitted. */
+  privateTmp?: string;
+  executionPolicy?: ToolAccessPolicy;
+  resourceDenials?: ToolResourceDenials;
+  /** Scheduling promised a read-only command: only the private temp directory is writable. */
+  readOnly?: boolean;
+}
+
+/**
+ * Compiles the effective filesystem and network authority of one approved
+ * plan (design §2.1): writes = (workspace ∪ private tmp ∪ verified Git working
+ * data ∪ Δ.write) ∩ D.write − X.write − protected objects; network = Δ.network.
+ * Git working data, control objects (config, hooks, pointers) and agent
+ * metadata come from the shared Git topology resolver (design §4.1).
+ */
+export async function compileSandboxPolicy(input: CompileSandboxPolicyInput): Promise<SandboxPolicy> {
+  const workspace = input.workspaceRoot;
+  const approved = input.approved;
+  const topology = await resolveGitTopology({ workspace });
+  if (!topology.ok) {
+    const fatal = topology.diagnostics.find((diagnostic) => diagnostic.severity === "fatal");
+    throw new SandboxLaunchRefusedError("backend_unavailable", `Cannot verify this workspace's Git boundary, so restricted Bash cannot start: ${fatal?.message ?? "unknown topology error"}`);
+  }
+  const scoped = input.executionPolicy?.writeScope !== undefined && !input.executionPolicy.writeScope.includes("*");
+  const writeRoots: SandboxWriteTarget[] = [];
+  if (input.readOnly) {
+    // No workspace or Git writes; approved increments still apply below.
+  } else if (scoped) {
+    for (const scope of input.executionPolicy!.writeScope!) {
+      if (scope === "." || scope === "/") { writeRoots.push({ path: workspace, kind: "tree", origin: "workspace" }); continue; }
+      if (/[?*[\]{}]/u.test(scope)) throw new Error(`Shell write scope must name a concrete path: ${scope}`);
+      const path = await canonicalAbsoluteResourcePath(workspace, scope);
+      if (!inside(workspace, path)) throw new Error(`Shell write scope must stay inside its workspace: ${scope}`);
+      writeRoots.push({ path, kind: "tree", origin: "workspace" });
+    }
+  } else {
+    writeRoots.push({ path: workspace, kind: "tree", origin: "workspace" });
+    // Verified Git working data (index, objects, refs, logs, stash), also for linked worktrees.
+    if (!input.resourceDenials?.readPaths.length) {
+      for (const root of topology.writeRoots) writeRoots.push({ ...root, origin: "git" });
+    }
+  }
+  const protectedObjects: SandboxProtectedObject[] = [...topology.protectedObjects];
+  for (const path of [...(input.resourceDenials?.writePaths ?? []), ...(input.resourceDenials?.readPaths ?? [])]) {
+    protectedObjects.push({ path, kind: "tree", reason: "explicit-deny" });
+  }
+  // Per-command increments outside the shared roots; the backend isolates their inodes.
+  for (const target of approved.write) writeRoots.push({ path: target.path, kind: target.kind, origin: "grant" });
+  return {
+    filesystem: {
+      readAll: true,
+      denyRead: [...new Set(input.resourceDenials?.readPaths ?? [])],
+      writeRoots: dedupeRoots(writeRoots),
+      ...(input.privateTmp ? { privateTmp: input.privateTmp } : {}),
+      protectedObjects: dedupeObjects(protectedObjects),
+      protectedAncestors: [...new Set([workspace, ...topology.protectedAncestors])].sort(),
+    },
+    network: {
+      loopback: approved.network.flatMap((target) => target.kind === "loopback"
+        ? [{ protocol: target.protocol, port: target.port, operation: target.operation }] : []),
+      unixSockets: approved.network.flatMap((target) => target.kind === "unix_socket" ? [target.path] : []),
+      lan: approved.network.flatMap((target) => target.kind === "lan"
+        ? [{ address: target.address, protocol: target.protocol, port: target.port, operation: target.operation }] : []),
+    },
+  };
+}
+
+/**
+ * Local MCP stdio servers in the restricted modes (design §7.2): the workspace
+ * baseline plus only the targets the user confirmed in the server's
+ * `permissions` declaration. A narrowly delegated actor gets no increments.
+ */
+export async function compileMcpSandboxPolicy(
+  session: { restrictedDelegation?: boolean }, targets: PermissionTargets, workspace: string, signal: AbortSignal,
+): Promise<SandboxPolicy> {
+  signal.throwIfAborted();
+  const parsed = parsePermissionTargets(targets);
+  if (!parsed.ok) throw new Error(`MCP server permissions are invalid: ${parsed.message}`);
+  if (session.restrictedDelegation && parsed.value.network.length + parsed.value.write.length > 0) {
+    throw new Error("A delegated Agent cannot start an MCP server that declares extra permissions.");
+  }
+  if (parsed.value.network.some((target) => target.kind === "internet" || target.kind === "lan")) {
+    throw new Error("MCP servers cannot be granted internet or LAN access by this sandbox yet.");
+  }
+  const write = await Promise.all(parsed.value.write.map(async (target) => ({ ...target, path: await canonicalAbsoluteResourcePath("/", target.path) })));
+  return compileSandboxPolicy({ approved: { network: parsed.value.network, write }, workspaceRoot: await realpath(workspace) });
+}
+
+/** Re-resolves approved write targets right before launch; a replaced target invalidates the approval. */
+export async function assertApprovedWriteTargetsCurrent(grant: ExecutionGrant): Promise<void> {
+  for (const target of grant.approved.write) {
+    const current = await canonicalAbsoluteResourcePath("/", target.path);
+    if (current !== target.path) {
+      throw new Error(`Approved write target changed after approval (${target.path} now resolves to ${current}); request the call again.`);
+    }
+  }
+}
+
+function dedupeRoots(roots: readonly SandboxWriteTarget[]): SandboxWriteTarget[] {
+  const map = new Map<string, SandboxWriteTarget>();
+  for (const root of roots) {
+    const existing = map.get(root.path);
+    if (!existing || root.kind === "tree") map.set(root.path, root);
+  }
+  return [...map.values()];
+}
+
+function dedupeObjects(objects: readonly SandboxProtectedObject[]): SandboxProtectedObject[] {
+  const map = new Map<string, SandboxProtectedObject>();
+  for (const object of objects) {
+    const existing = map.get(object.path);
+    if (!existing || object.kind === "tree") map.set(object.path, object);
+  }
+  return [...map.values()];
+}
+
+function inside(root: string, path: string): boolean {
+  const local = relative(root, path);
+  return local === "" || (!isAbsolute(local) && local !== ".." && !local.startsWith(`..${sep}`));
+}
