@@ -612,6 +612,16 @@ describe("diagnostics", () => {
     expect(grant.recentConnections()).toHaveLength(3);
   });
 
+  test("hostile SOCKS5 domain bytes never reach the record verbatim", async () => {
+    const grant = await fixture.manager.openGrant({ leaseId: "lease-log-injection" });
+    const socks = await socks5Connect(grant.port, { domain: "evil\r\nFAKE LOG LINE\u0000.test" }, 80);
+    expect(socks.reply).toBe(0x04);
+    socks.socket.destroy();
+    await waitFor(() => fixture.records.length === 1, 3_000, "record");
+    expect(fixture.records[0]).toMatchObject({ protocol: "socks5", decision: "denied", reason: "invalid_target" });
+    expect(fixture.records[0]!.target?.host).toBe("evil??FAKE?LOG?LINE?.test");
+  });
+
   test("the grant reports its env, SSH route and summary", async () => {
     const grant = await fixture.manager.openGrant({ leaseId: "lease-env", noProxy: ["localhost:3000"] });
     expect(grant.host).toBe("127.0.0.1");

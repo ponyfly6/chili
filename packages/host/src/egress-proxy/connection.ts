@@ -313,7 +313,7 @@ export class ProxyConnection {
             const reason = request.reply === Socks5Reply.addressTypeNotSupported ? "unsupported_address_type" : "bad_request";
             return this.#refuseRaw(reason, socks5Reply(request.reply));
           }
-          this.#record.target = request.target;
+          this.#record.target = { host: displayHost(request.target.host), port: request.target.port };
           if (request.command !== Socks5Command.connect) {
             return this.#refuseRaw("unsupported_command", socks5Reply(Socks5Reply.commandNotSupported));
           }
@@ -373,6 +373,7 @@ export class ProxyConnection {
       signal: this.#controller.signal,
     });
     if (this.#phase !== "dialing") return;
+    if (admission.allowed || admission.reason !== "invalid_target") this.#record.target = admission.target;
     if (admission.rejected.length) this.#record.rejectedAddresses = admission.rejected.slice(0, 16);
     if (!admission.allowed) {
       return admission.reason === "dns_failed" || admission.reason === "dns_timeout"
@@ -511,6 +512,11 @@ export class ProxyConnection {
     this.#idleTimer = undefined;
     this.#flushTimer = undefined;
   }
+}
+
+/** Client-supplied names go into diagnostics; keep them printable and bounded. */
+function displayHost(host: string): string {
+  return host.replace(/[^\x21-\x7e]/g, "?").slice(0, 255);
 }
 
 function unref<T extends ReturnType<typeof setTimeout>>(timer: T): T {
