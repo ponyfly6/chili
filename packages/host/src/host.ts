@@ -23,6 +23,7 @@ import { compactRuntimeEvent, processNoticeSource } from "@chili/protocol";
 import { HostOwnerClaim, ObservableEventStore, SqliteEventStore } from "@chili/store";
 import {
   BuiltinToolCatalog,
+  DeferredApprovalQueue,
   DeferredUserInputQueue,
   DELEGATION_OFF_DENIED_TOOL_NAMES,
   CODING_TOOL_GROUPS,
@@ -140,6 +141,8 @@ export interface ChiliHostOptions {
   modules?: readonly HostModule[];
   onHookError?: (diagnostic: HostHookDiagnostic) => void;
   userInputQueue?: DeferredUserInputQueue;
+  /** Human approval broker for the request-approval mode; created when omitted. */
+  approvalQueue?: DeferredApprovalQueue;
   chiliHome?: string;
   projectRoot?: string;
   deferMcpConnect?: boolean;
@@ -164,6 +167,8 @@ export interface ChiliHost {
   identity: ExecutionIdentity;
   store: SqliteEventStore;
   events: ObservableEventStore;
+  /** Pending human approvals; clients attach to decide for a root conversation (design §6.1). */
+  approvals: DeferredApprovalQueue;
   runtime: SingleAgentRuntime;
   service: RuntimeService;
   agents: AgentControlService;
@@ -226,8 +231,14 @@ export async function createChiliHost(options: ChiliHostOptions): Promise<ChiliH
   }
   let processes: ManagedProcessManager;
   const eventStore = new ObservableEventStore(sqliteStore, { sessionProcesses: (sessionId) => processes.sessionProcesses(sessionId) });
+  const approvals = options.approvalQueue ?? new DeferredApprovalQueue({
+    events: { publish: (event: RuntimeEvent) => eventStore.append(event) },
+    createId,
+  });
   const unsubscribeObserver = eventStore.subscribe((event) => {
     if (hooks?.observesRuntime) hooks.observeRuntime(compactRuntimeEvent(event));
+    // An archived conversation or agent can no longer decide or run its calls.
+    if (event.type === "session.archived") void approvals.closeSession(event.payload.sessionId, "session_closed");
   });
   const initializationDrains: Array<() => unknown> = [];
   const pendingModelSelectionWrites = new Set<Promise<void>>();
@@ -254,6 +265,7 @@ export async function createChiliHost(options: ChiliHostOptions): Promise<ChiliH
       return staleTurnRecoveryRun?.catch(() => undefined);
     });
     initializationDrains.push(() => options.userInputQueue?.denyAll("Host initialization failed."));
+    initializationDrains.push(() => approvals.closeAll("host_closed"));
     const reconcileStaleRuntimeState = async (includePending = false): Promise<void> => {
       const now = Date.now();
       await eventStore.reconcileStaleTurns({
@@ -680,6 +692,7 @@ export async function createChiliHost(options: ChiliHostOptions): Promise<ChiliH
       startDrain(() => childService.shutdown("runtime_closed"));
       startDrain(() => processes.close("runtime_closed"));
       startDrain(() => options.userInputQueue?.denyAll("Runtime closed while waiting for user input."));
+      startDrain(() => approvals.closeAll("host_closed"));
       startDrain(() => staleTurnRecoveryRun?.catch(() => undefined));
 
       const cleanupActor = (async (): Promise<void> => {
@@ -723,6 +736,7 @@ export async function createChiliHost(options: ChiliHostOptions): Promise<ChiliH
       identity,
       store: sqliteStore,
       events: eventStore,
+      approvals,
       runtime,
       service,
       agents,

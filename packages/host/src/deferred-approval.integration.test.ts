@@ -183,11 +183,11 @@ test("cancellation closes the pending card, notifies clients and rejects with th
   const { queue, store, published } = await fixture();
   const client = attach(queue);
   const controller = new AbortController();
-  const outcome = queue.request(request(), controller.signal);
+  const outcome = settle(queue.request(request(), controller.signal));
   const card = await nextRequest(client.seen);
   const reason = new Error("turn interrupted");
   controller.abort(reason);
-  await expect(outcome).rejects.toBe(reason);
+  expect(await outcome).toBe(reason);
   expect(published.at(-1)).toMatchObject({ type: "approval.resolved", payload: { approvalId: "approval_1", decision: "deny", closure: "cancelled", revision: 1 } });
   expect(await store.approval("approval_1")).toMatchObject({ status: "resolved", closure: "cancelled" });
   expect(client.closed).toEqual(["approval_1:cancelled"]);
@@ -211,11 +211,11 @@ test("a decision that races cancellation is persisted but never consumed", async
   const { queue } = await fixture({ slowPublishMs: 10 });
   const client = attach(queue);
   const controller = new AbortController();
-  const outcome = queue.request(request(), controller.signal);
+  const outcome = settle(queue.request(request(), controller.signal));
   const card = await nextRequest(client.seen);
   const resolving = queue.resolve({ rootSessionId: root, approvalId: card.approvalId, revision: 1, action: "allow_once" });
   controller.abort(new Error("stopped"));
-  await expect(outcome).rejects.toThrow("stopped");
+  expect(await outcome).toMatchObject({ message: "stopped" });
   expect(await resolving).toMatchObject({ status: "resolved" });
 });
 
@@ -242,16 +242,16 @@ test("closing a conversation or the host rejects waiters and refuses new request
   const { queue, published } = await fixture();
   attach(queue);
   attach(queue, "session_second" as SessionId);
-  const first = queue.request(request(), new AbortController().signal);
-  const second = queue.request(request({ approvalId: "approval_2", rootSessionId: "session_second" as SessionId, actorSessionId: "session_second" as SessionId }), new AbortController().signal);
+  const first = settle(queue.request(request(), new AbortController().signal));
+  const second = settle(queue.request(request({ approvalId: "approval_2", rootSessionId: "session_second" as SessionId, actorSessionId: "session_second" as SessionId }), new AbortController().signal));
   while (queue.list().length < 2) await Bun.sleep(1);
 
   await queue.closeSession(root);
-  await expect(first).rejects.toBeInstanceOf(HumanApprovalClosedError);
+  expect(await first).toBeInstanceOf(HumanApprovalClosedError);
   expect(queue.list().map((item) => item.approvalId)).toEqual(["approval_2"]);
 
   await queue.closeAll();
-  await expect(second).rejects.toMatchObject({ closure: "host_closed" });
+  expect(await second).toMatchObject({ closure: "host_closed" });
   expect(published.filter((event) => event.type === "approval.resolved").map((event) => (event.payload as { closure?: string }).closure))
     .toEqual(["session_closed", "host_closed"]);
   await expect(queue.request(request({ approvalId: "approval_3" }), new AbortController().signal)).rejects.toBeInstanceOf(HumanApprovalClosedError);
@@ -260,7 +260,7 @@ test("closing a conversation or the host rejects waiters and refuses new request
 test("a revision closed by another host on the same database is refused and the waiter never runs", async () => {
   const first = await fixture();
   const client = attach(first.queue);
-  const outcome = first.queue.request(request(), new AbortController().signal);
+  const outcome = settle(first.queue.request(request(), new AbortController().signal));
   const card = await nextRequest(client.seen);
   const other = new SqliteEventStore(first.path);
   stores.push(other);
@@ -270,7 +270,7 @@ test("a revision closed by another host on the same database is refused and the 
   });
   expect(await first.queue.resolve({ rootSessionId: root, approvalId: card.approvalId, revision: 1, action: "allow_once" }))
     .toMatchObject({ status: "conflict", reason: "closed" });
-  await expect(outcome).rejects.toBeInstanceOf(HumanApprovalClosedError);
+  expect(await outcome).toBeInstanceOf(HumanApprovalClosedError);
   expect((await first.store.events({ type: "approval.resolved" })).map((event) => event.id)).toEqual(["event_other_host"]);
 });
 
@@ -299,3 +299,8 @@ test("malformed gate requests fail before anything is shown", async () => {
   await expect(queue.request(request(), aborted.signal)).rejects.toThrow("already gone");
   expect(published).toEqual([]);
 });
+
+/** Observe a rejection immediately so a later assertion never races unhandled-rejection detection. */
+function settle<T>(promise: Promise<T>): Promise<T | unknown> {
+  return promise.then((value) => value, (error: unknown) => error);
+}

@@ -305,10 +305,10 @@ export class DeferredApprovalQueue implements HumanApprovalBroker {
     return promise;
   }
 
-  /** Close every pending approval of one root conversation (archive, delete, fork cleanup). */
-  async closeSession(rootSessionId: SessionId, closure: ApprovalClosureReason = "session_closed"): Promise<void> {
+  /** Close every pending approval raised in, or decided by, this session (archive, delete, stop). */
+  async closeSession(sessionId: SessionId, closure: ApprovalClosureReason = "session_closed"): Promise<void> {
     await Promise.all([...this.entries.values()]
-      .filter((entry) => entry.approval.rootSessionId === rootSessionId)
+      .filter((entry) => entry.approval.rootSessionId === sessionId || entry.approval.actorSessionId === sessionId)
       .map((entry) => this.requestClosure(entry, closure)));
   }
 
@@ -462,7 +462,9 @@ export class DeferredApprovalQueue implements HumanApprovalBroker {
     const timer = setTimeout(() => {
       this.graceTimers.delete(rootSessionId);
       if (this.hasInteractiveClient(rootSessionId)) return;
-      void this.closeSession(rootSessionId, "unavailable");
+      void Promise.all([...this.entries.values()]
+        .filter((entry) => entry.approval.rootSessionId === rootSessionId)
+        .map((entry) => this.requestClosure(entry, "unavailable")));
     }, this.detachGraceMs);
     (timer as { unref?: () => void }).unref?.();
     this.graceTimers.set(rootSessionId, timer);
