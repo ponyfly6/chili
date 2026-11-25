@@ -196,3 +196,14 @@ test("an admitted agent_spawn / agent_send lets the child inherit the caller's r
   const sent = delegatedAgentInput("send", root, "call_send", child.sessionId);
   expect(coordinator.inheritedRootTurn(sent.sessionId, sent.submissionId)).toBe(turn);
 });
+
+test("feedback is delivered even though the interruption aborts the call's own wait signal", async () => {
+  const feedback: string[] = [];
+  const fake = broker([{ status: "decided", decision: { action: "deny_with_feedback", feedback: "Try the fixture" } }]);
+  const coordinator = new PermissionCoordinator({ broker: fake.value, onDenyWithFeedback: (input) => { feedback.push(input.feedback); } });
+  const guard = new ToolReviewFailureGuard();
+  const call = request("blocked");
+  coordinator.track(call, guard);
+  expect(await coordinator.requestHuman(call, escalation, settings, guard.signal)).toMatchObject({ kind: "denied" });
+  expect(feedback).toEqual(["Try the fixture"]);
+});

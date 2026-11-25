@@ -314,17 +314,21 @@ export class PermissionCoordinator {
       throw error;
     }
     const resolution = this.resolveHuman(plan, assessment.requested, outcome, settings, approvalId, mcp !== undefined);
-    await finish(resolution.kind === "approved" && !signal?.aborted);
-    signal?.throwIfAborted();
-    const feedback = resolution.kind === "denied" && "feedback" in resolution ? resolution.feedback : undefined;
-    if (feedback !== undefined) {
-      try {
-        await this.options.onDenyWithFeedback?.({
-          rootSessionId: plan.identity.rootSessionId, rootTurnId: plan.identity.rootTurnId, callId: plan.identity.callId, feedback,
-        });
-      } catch { /* The turn is already interrupted; feedback delivery failure cannot authorize anything. */ }
+    if (resolution.kind === "denied") {
+      await finish(false);
+      // The interruption above aborts this call's own wait signal; the feedback is still delivered.
+      if ("feedback" in resolution) {
+        try {
+          await this.options.onDenyWithFeedback?.({
+            rootSessionId: plan.identity.rootSessionId, rootTurnId: plan.identity.rootTurnId, callId: plan.identity.callId, feedback: resolution.feedback,
+          });
+        } catch { /* The turn is already interrupted; feedback delivery failure cannot authorize anything. */ }
+      }
+      return { kind: "denied", reason: resolution.reason };
     }
-    return resolution.kind === "denied" ? { kind: "denied", reason: resolution.reason } : resolution;
+    await finish(!signal?.aborted);
+    signal?.throwIfAborted();
+    return resolution;
   }
 
   /** Synchronous: a deny-with-feedback ends the root turn before anything else is scheduled. */
