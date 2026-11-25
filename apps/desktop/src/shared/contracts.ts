@@ -83,7 +83,14 @@ export interface DesktopProject {
   attentionCount: number;
   tasksLoaded: boolean;
   recentTasks: Array<{ id: string; title: string; status: "active" | "archived"; updatedAt: number }>;
+  /** Conversations the person pinned to the top of the sidebar, most recent first. */
+  pinnedTasks: Array<{ id: string; title: string }>;
 }
+
+/** Apps a project folder can be opened in from the sidebar. */
+export const DESKTOP_PROJECT_OPENERS = ["vscode", "cursor", "terminal"] as const;
+export type DesktopProjectOpener = (typeof DESKTOP_PROJECT_OPENERS)[number];
+export const MAX_PINNED_TASKS = 50;
 
 export interface DesktopState {
   projectId?: string;
@@ -195,6 +202,11 @@ type DesktopOperation =
   | { type: "app.state" }
   | { type: "workspace.select" }
   | { type: "workspace.activate"; id: string }
+  | { type: "project.pin"; id: string; sessionId: string; title: string; pinned: boolean }
+  | { type: "project.remove"; id: string }
+  | { type: "project.reveal"; id: string }
+  | { type: "project.open"; id: string; app: DesktopProjectOpener }
+  | { type: "project.openers" }
   | { type: "sessions.list"; query?: string; status?: SessionListStatus }
   | ({ type: "sessions.create" } & DesktopCreateSessionOptions)
   | { type: "models.list"; provider?: string }
@@ -243,6 +255,11 @@ export interface DesktopResponseMap {
   "app.state": DesktopState;
   "workspace.select": DesktopState;
   "workspace.activate": DesktopState;
+  "project.pin": DesktopState;
+  "project.remove": DesktopState;
+  "project.reveal": { opened: boolean };
+  "project.open": { opened: boolean };
+  "project.openers": DesktopProjectOpener[];
   "sessions.list": RuntimeSessionSummary[];
   "sessions.create": DesktopCreateSessionResult;
   "models.list": RuntimeModelDescriptor[];
@@ -321,6 +338,13 @@ function parseDesktopOperation(value: unknown): DesktopOperation {
   assertOnlyKeys(record, requestKeys(type));
 
   if (type === "workspace.activate") return { type, id: requireProjectId(record.id, "id") };
+  if (type === "project.pin") {
+    return { type, id: requireProjectId(record.id, "id"), sessionId: requireIdentifier(record.sessionId, "sessionId"),
+      title: requireString(record.title, "title", 160), pinned: requireBoolean(record.pinned, "pinned") };
+  }
+  if (type === "project.remove" || type === "project.reveal") return { type, id: requireProjectId(record.id, "id") };
+  if (type === "project.open") return { type, id: requireProjectId(record.id, "id"), app: requireEnum(record.app, DESKTOP_PROJECT_OPENERS, "app") as DesktopProjectOpener };
+  if (type === "project.openers") return { type };
   if (type === "reading.get") return { type };
   if (type === "reading.set") return { type, expandWork: requireBoolean(record.expandWork, "expandWork"), autoOpenResults: requireBoolean(record.autoOpenResults, "autoOpenResults") };
   if (type === "result.read") {
@@ -660,8 +684,16 @@ export function parseDesktopResponse<Request extends DesktopRequest>(
       font: requireEnum(record.font, DESKTOP_FONTS, "font"),
       textSize: requireEnum(record.textSize, DESKTOP_TEXT_SIZES, "textSize"),
     };
-  } else if (request.type === "app.state" || request.type === "workspace.select" || request.type === "workspace.activate") {
+  } else if (request.type === "app.state" || request.type === "workspace.select" || request.type === "workspace.activate"
+    || request.type === "project.pin" || request.type === "project.remove") {
     response = parseDesktopState(value);
+  } else if (request.type === "project.reveal" || request.type === "project.open") {
+    const record = requireRecord(value, "project open response");
+    assertOnlyKeys(record, ["opened"]);
+    response = { opened: requireBoolean(record.opened, "opened") };
+  } else if (request.type === "project.openers") {
+    if (!Array.isArray(value) || value.length > DESKTOP_PROJECT_OPENERS.length) throw new TypeError("Invalid project openers");
+    response = [...new Set(value.map((item) => requireEnum(item, DESKTOP_PROJECT_OPENERS, "opener") as DesktopProjectOpener))];
   } else if (request.type === "sessions.list") {
     if (!Array.isArray(value) || value.length > 10_000) throw new TypeError("Invalid session list");
     response = value.map((item) => parseSessionSummary(item));
@@ -871,8 +903,9 @@ export function parseDesktopState(value: unknown): DesktopState {
     if (!Array.isArray(record.projects) || record.projects.length > 64) throw new TypeError("Invalid project list");
     state.projects = record.projects.map((value) => {
       const project = requireRecord(value, "project");
-      assertOnlyKeys(project, ["id", "path", "phase", "runningCount", "attentionCount", "tasksLoaded", "recentTasks"]);
+      assertOnlyKeys(project, ["id", "path", "phase", "runningCount", "attentionCount", "tasksLoaded", "recentTasks", "pinnedTasks"]);
       if (!Array.isArray(project.recentTasks) || project.recentTasks.length > 8) throw new TypeError("Invalid project tasks");
+      if (!Array.isArray(project.pinnedTasks) || project.pinnedTasks.length > MAX_PINNED_TASKS) throw new TypeError("Invalid pinned tasks");
       return {
         id: requireProjectId(project.id, "project.id"),
         path: requireString(project.path, "project.path", 16_384),
@@ -886,6 +919,11 @@ export function parseDesktopState(value: unknown): DesktopState {
           return { id: requireIdentifier(task.id, "task.id"), title: requireString(task.title, "task.title", 160),
             status: requireEnum(task.status, ["active", "archived"], "task.status") as "active" | "archived",
             updatedAt: requireNonNegativeInteger(task.updatedAt, "task.updatedAt") };
+        }),
+        pinnedTasks: project.pinnedTasks.map((value) => {
+          const task = requireRecord(value, "pinned task");
+          assertOnlyKeys(task, ["id", "title"]);
+          return { id: requireIdentifier(task.id, "pinned.id"), title: requireString(task.title, "pinned.title", 160) };
         }),
       };
     });
@@ -1205,7 +1243,10 @@ function parseUserInputQuestion(value: unknown): UserInputQuestion {
 }
 
 function requestKeys(type: string): readonly string[] {
-  if (type === "workspace.activate") return ["type", "id"];
+  if (type === "workspace.activate" || type === "project.remove" || type === "project.reveal") return ["type", "id"];
+  if (type === "project.pin") return ["type", "id", "sessionId", "title", "pinned"];
+  if (type === "project.open") return ["type", "id", "app"];
+  if (type === "project.openers") return ["type"];
   if (type === "reading.get") return ["type"];
   if (type === "reading.set") return ["type", "expandWork", "autoOpenResults"];
   if (type === "result.read") return ["type", "path"];

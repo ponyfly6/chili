@@ -84,7 +84,7 @@ describe("desktop IPC contracts", () => {
     expect(() => parseDesktopRequest({ ...request, projectId: "../outside" })).toThrow();
     expect(() => parseDesktopRequest({ type: "workspace.activate", id: "project-b", path: "/arbitrary" })).toThrow();
     const project = { id: "project-a", path: "/a", phase: "healthy" as const, runningCount: 1, attentionCount: 0,
-      tasksLoaded: true, recentTasks: [{ id: "session-1", title: "Task A", status: "active" as const, updatedAt: 1 }] };
+      tasksLoaded: true, recentTasks: [{ id: "session-1", title: "Task A", status: "active" as const, updatedAt: 1 }], pinnedTasks: [{ id: "session-1", title: "Task A" }] };
     const state = { projectId: "project-a", workspace: "/a", projects: [project], sidecar: { phase: "healthy" as const, attempt: 0 }, queuedBySession: {} };
     expect(parseDesktopState(state)).toEqual(state);
     expect(() => parseDesktopState({ ...state, workspace: "/b" })).toThrow("Active project");
@@ -92,6 +92,15 @@ describe("desktop IPC contracts", () => {
     expect(() => parseDesktopState({ ...state, projects: Array(65).fill(project) })).toThrow("project list");
     expect(() => parseDesktopState({ ...state, projects: [{ ...project, runningCount: -1 }] })).toThrow();
     expect(() => parseDesktopState({ ...state, projects: [{ ...project, recentTasks: Array(9).fill(project.recentTasks[0]) }] })).toThrow("project tasks");
+    expect(() => parseDesktopState({ ...state, projects: [{ ...project, pinnedTasks: Array(51).fill(project.pinnedTasks[0]) }] })).toThrow("pinned tasks");
+    expect(parseDesktopRequest({ type: "project.pin", id: "project-a", sessionId: "session-1", title: "Task A", pinned: true }))
+      .toEqual({ type: "project.pin", id: "project-a", sessionId: "session-1", title: "Task A", pinned: true });
+    expect(parseDesktopRequest({ type: "project.open", id: "project-a", app: "cursor" })).toEqual({ type: "project.open", id: "project-a", app: "cursor" });
+    // Only known apps; a renderer can never name an arbitrary executable or path.
+    expect(() => parseDesktopRequest({ type: "project.open", id: "project-a", app: "/bin/sh" })).toThrow();
+    expect(() => parseDesktopRequest({ type: "project.reveal", id: "project-a", path: "/etc" })).toThrow();
+    expect(parseDesktopResponse({ type: "project.openers" }, ["vscode", "terminal"])).toEqual(["vscode", "terminal"]);
+    expect(() => parseDesktopResponse({ type: "project.openers" }, ["finder"])).toThrow();
     expect(parseDesktopEvent({ type: "queue.changed", projectId: "project-b", sessionId: "session-1", count: 2 }))
       .toEqual({ type: "queue.changed", projectId: "project-b", sessionId: "session-1", count: 2 });
   });

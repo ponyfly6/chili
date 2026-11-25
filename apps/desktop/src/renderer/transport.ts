@@ -3,6 +3,7 @@ import type { RuntimeSessionSummary } from "@chili/sdk";
 import type {
   DesktopCreateSessionOptions,
   DesktopEventEnvelope,
+  DesktopProjectOpener,
   DesktopResponseMap,
   DesktopState,
   DiffScope,
@@ -32,6 +33,12 @@ export interface ControlTransport {
   historyTools?(input: Omit<Extract<import("../shared/contracts.js").DesktopRequest, { type: "conversation.tools" }>, "type">): Promise<DesktopResponseMap["conversation.tools"]>;
   forProject?(projectId: string): ControlTransport;
   activateProject?(projectId: string): Promise<DesktopState>;
+  pinSession?(projectId: string, sessionId: string, title: string, pinned: boolean): Promise<DesktopState>;
+  /** Forget the folder in the sidebar; switches to another folder first when it is active. */
+  removeProject?(projectId: string): Promise<DesktopState>;
+  revealProject?(projectId: string): Promise<DesktopResponseMap["project.reveal"]>;
+  openProject?(projectId: string, app: DesktopProjectOpener): Promise<DesktopResponseMap["project.open"]>;
+  projectOpeners?(): Promise<DesktopProjectOpener[]>;
   state(): Promise<DesktopState>;
   selectWorkspace(): Promise<DesktopState>;
   listSessions(options?: { query?: string; status?: SessionListStatus }): Promise<RuntimeSessionSummary[]>;

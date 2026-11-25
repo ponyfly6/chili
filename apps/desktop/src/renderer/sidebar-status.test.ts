@@ -57,7 +57,7 @@ test("active work uses a spinner with accessible details and no visible status t
 test("project activity uses a static dot and retains the running count for accessibility", () => {
   const html = renderToStaticMarkup(createElement(ProjectSidebar, {
     projects: [{ id: "project", path: "/work/project", phase: "healthy", runningCount: 2, attentionCount: 0,
-      tasksLoaded: true, recentTasks: [] }],
+      tasksLoaded: true, recentTasks: [], pinnedTasks: [] }],
     activeId: "project", selectedSessionId: undefined, revealKey: "", disabled: false,
     onActivate: () => {}, onNewSession: () => {}, children: () => null,
   }));

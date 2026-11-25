@@ -2,7 +2,9 @@ import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import { dirname, isAbsolute } from "node:path";
 
-export interface SavedDesktopProject { id: string; path: string }
+export interface SavedDesktopProject { id: string; path: string; pinned?: SavedPinnedTask[] }
+export interface SavedPinnedTask { id: string; title: string }
+const MAX_SAVED_PINS = 50;
 export interface SavedDesktopProjects { projects: SavedDesktopProject[]; activeProjectId?: string }
 
 export class DesktopProjectSettings {
@@ -18,7 +20,10 @@ export class DesktopProjectSettings {
         for (const item of saved.projects.slice(0, 64)) {
           if (!item || typeof item !== "object" || typeof item.id !== "string" || !/^[a-zA-Z0-9_-]{1,128}$/.test(item.id)
             || typeof item.path !== "string" || !isAbsolute(item.path) || item.path.length > 16_384) continue;
-          if (!projects.some((project) => project.id === item.id || project.path === item.path)) projects.push({ id: item.id, path: item.path });
+          const pinned = readPinned(item.pinned);
+          if (!projects.some((project) => project.id === item.id || project.path === item.path)) {
+            projects.push({ id: item.id, path: item.path, ...(pinned.length ? { pinned } : {}) });
+          }
         }
       } else if (typeof saved.workspace === "string" && isAbsolute(saved.workspace)) {
         projects.push({ id: randomUUID(), path: saved.workspace });
@@ -41,4 +46,17 @@ export class DesktopProjectSettings {
       await rm(temporary, { force: true });
     }
   }
+}
+
+/** Malformed pins are dropped individually; they never invalidate the project list. */
+function readPinned(value: unknown): SavedPinnedTask[] {
+  if (!Array.isArray(value)) return [];
+  const pinned: SavedPinnedTask[] = [];
+  for (const item of value.slice(0, MAX_SAVED_PINS)) {
+    if (!item || typeof item !== "object") continue;
+    const { id, title } = item as Record<string, unknown>;
+    if (typeof id !== "string" || !/^[a-zA-Z0-9_-]{1,128}$/.test(id) || typeof title !== "string") continue;
+    if (!pinned.some((pin) => pin.id === id)) pinned.push({ id, title: title.slice(0, 160) });
+  }
+  return pinned;
 }

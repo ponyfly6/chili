@@ -40,6 +40,16 @@ export function createElectronTransport(api: ChiliDesktopApi, projectId?: string
       void selection.finally(() => pendingWorkspaceSelections.delete(selection)).catch(() => undefined);
       return selection;
     },
+    pinSession: (id, sessionId, title, pinned) => invoke({ type: "project.pin", id, sessionId, title, pinned }),
+    removeProject: (id) => {
+      const selection = invoke({ type: "project.remove", id });
+      pendingWorkspaceSelections.add(selection);
+      void selection.finally(() => pendingWorkspaceSelections.delete(selection)).catch(() => undefined);
+      return selection;
+    },
+    revealProject: (id) => invoke({ type: "project.reveal", id }),
+    openProject: (id, app) => invoke({ type: "project.open", id, app }),
+    projectOpeners: () => invoke({ type: "project.openers" }),
     state: () => invoke({ type: "app.state" }),
     selectWorkspace,
     listSessions: (options = {}) => invokeAfterWorkspaceSelection({ type: "sessions.list", ...options }),

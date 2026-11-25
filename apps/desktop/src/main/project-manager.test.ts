@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, realpath, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { parseChiliEvent, type ChiliEvent } from "@chili/protocol";
@@ -27,6 +27,47 @@ test("keeps both project runtimes alive and routes captured requests to their ow
     expect(aRuntime.starts).toBe(1);
     expect(f.runtimes.get(b.projectId!)!.stops).toBe(0);
     await expect(f.manager.invoke({ type: "sessions.list", projectId: "unknown" })).rejects.toThrow("Open the project");
+  } finally { await f.close(); }
+});
+
+test("pins persist per project, follow renames, and disappear when archived or deleted", async () => {
+  const f = await fixture();
+  try {
+    const a = await f.manager.add(f.a);
+    const id = a.projectId!;
+    await f.manager.invoke({ type: "project.pin", id, sessionId: "first", title: "First", pinned: true });
+    const pinned = await f.manager.invoke({ type: "project.pin", id, sessionId: "second", title: "Second", pinned: true });
+    expect(pinned.projects?.find((project) => project.id === id)?.pinnedTasks).toEqual([{ id: "second", title: "Second" }, { id: "first", title: "First" }]);
+    await f.manager.invoke({ type: "session.rename", projectId: id, sessionId: "first", title: "Renamed" });
+    await f.manager.invoke({ type: "session.archive", projectId: id, sessionId: "second" });
+    const reopened = f.makeManager();
+    await reopened.initialize();
+    expect(reopened.state().projects?.find((project) => project.id === id)?.pinnedTasks).toEqual([{ id: "first", title: "Renamed" }]);
+    await f.manager.invoke({ type: "session.delete", projectId: id, sessionId: "first" });
+    expect(f.manager.state().projects?.find((project) => project.id === id)?.pinnedTasks).toEqual([]);
+  } finally { await f.close(); }
+});
+
+test("removing a folder keeps its files, switches away when active, and refuses the last folder or running work", async () => {
+  const f = await fixture();
+  try {
+    const a = await f.manager.add(f.a);
+    const b = await f.manager.add(f.b);
+    const bRuntime = f.runtimes.get(b.projectId!)!;
+    await expect(f.manager.invoke({ type: "project.reveal", id: b.projectId! })).resolves.toEqual({ opened: true });
+    await f.manager.invoke({ type: "project.open", id: b.projectId!, app: "cursor" });
+    expect(f.opened).toEqual([`finder:${f.b}`, `cursor:${f.b}`]);
+    expect(await f.manager.invoke({ type: "project.openers" })).toEqual(["terminal"]);
+    f.manager.observeEvent(b.projectId!, { id: "run", type: "session.status_changed", time: 1, sessionId: "busy", payload: { sessionId: "busy", status: "running" } } as ChiliEvent);
+    await expect(f.manager.invoke({ type: "project.remove", id: b.projectId! })).rejects.toThrow("正在处理");
+    f.manager.observeEvent(b.projectId!, { id: "idle", type: "session.status_changed", time: 2, sessionId: "busy", payload: { sessionId: "busy", status: "idle" } } as ChiliEvent);
+    const removed = await f.manager.invoke({ type: "project.remove", id: b.projectId! });
+    expect(removed.projectId).toBe(a.projectId);
+    expect(removed.projects?.map((project) => project.path)).toEqual([f.a]);
+    expect(bRuntime.stops).toBe(1);
+    expect((await f.settings.read()).projects.map((project) => project.path)).toEqual([f.a]);
+    await expect(f.manager.invoke({ type: "project.remove", id: a.projectId! })).rejects.toThrow("至少要保留一个目录");
+    expect(await stat(f.b).then((info) => info.isDirectory())).toBe(true);
   } finally { await f.close(); }
 });
 
@@ -303,9 +344,13 @@ async function fixture() {
   const events: DesktopEvent[] = [];
   const runtimes = new Map<string, FakeRuntime>();
   const config = { failPath: "", choose: async (): Promise<string | undefined> => undefined };
+  const opened: string[] = [];
   const makeManager = () => new DesktopProjectManager({
     settings, chooseDirectory: () => config.choose(), beforeActivate: async () => undefined,
     activated: () => undefined, publish: (event) => events.push(event), resync: () => undefined,
+    reveal: async (path) => { opened.push(`finder:${path}`); },
+    openIn: async (path, app) => { opened.push(`${app}:${path}`); },
+    openers: async () => ["terminal"],
     createRuntime: (project) => {
       const runtime = new FakeRuntime(project.path === config.failPath);
       runtimes.set(project.id, runtime);
@@ -315,7 +360,7 @@ async function fixture() {
   const manager = makeManager();
   await manager.initialize();
   return {
-    directory, a, b, manager, runtimes, settings, settingsPath, events, makeManager,
+    directory, a, b, manager, runtimes, settings, settingsPath, events, makeManager, opened,
     set failPath(value: string) { config.failPath = value; },
     set choose(value: () => Promise<string | undefined>) { config.choose = value; },
     close: async () => { await manager.stop(); await rm(directory, { recursive: true, force: true }); },

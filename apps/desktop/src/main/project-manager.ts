@@ -2,10 +2,11 @@ import { randomUUID } from "node:crypto";
 import { realpath, stat } from "node:fs/promises";
 import type { ChiliEvent } from "@chili/protocol";
 import type { RuntimeSessionSummary } from "@chili/sdk";
-import type { DesktopEvent, DesktopProject, DesktopRequest, DesktopResponse, DesktopState } from "../shared/contracts.js";
+import { MAX_PINNED_TASKS, type DesktopEvent, type DesktopProject, type DesktopProjectOpener, type DesktopRequest, type DesktopResponse,
+  type DesktopState } from "../shared/contracts.js";
 import type { DesktopControlService } from "./control-service.js";
 import type { SidecarManager } from "./sidecar-manager.js";
-import { DesktopProjectSettings, type SavedDesktopProject } from "./project-settings.js";
+import { DesktopProjectSettings, type SavedDesktopProject, type SavedPinnedTask } from "./project-settings.js";
 import { projectRendererRuntimeEvent } from "./renderer-event-projection.js";
 
 export interface DesktopProjectRuntime {
@@ -41,6 +42,10 @@ export class DesktopProjectManager {
     activated(runtime: DesktopProjectRuntime): void;
     publish(event: DesktopEvent): void;
     resync(): void;
+    /** Show the folder in Finder. */
+    reveal(path: string): Promise<void>;
+    openIn(path: string, app: DesktopProjectOpener): Promise<void>;
+    openers(): Promise<DesktopProjectOpener[]>;
   }) {}
 
   async initialize(): Promise<void> {
@@ -67,7 +72,7 @@ export class DesktopProjectManager {
       projects: [...this.entries.values()].map((entry) => ({
         id: entry.saved.id, path: entry.saved.path, phase: entry.runtime?.sidecar.state().sidecar.phase ?? "idle",
         runningCount: entry.running.size, attentionCount: new Set(entry.inputs.values()).size,
-        tasksLoaded: entry.tasksLoaded, recentTasks: entry.tasks,
+        tasksLoaded: entry.tasksLoaded, recentTasks: entry.tasks, pinnedTasks: entry.saved.pinned ?? [],
       })),
     };
   }
@@ -85,6 +90,23 @@ export class DesktopProjectManager {
       }) as Promise<DesktopResponse<Request>>;
     }
     if (request.type === "workspace.activate") return this.activate(request.id) as Promise<DesktopResponse<Request>>;
+    if (request.type === "project.openers") return this.options.openers() as Promise<DesktopResponse<Request>>;
+    if (request.type === "project.reveal" || request.type === "project.open") {
+      const entry = this.entries.get(request.id);
+      if (!entry) throw new Error("Project is no longer available");
+      if (request.type === "project.reveal") await this.options.reveal(entry.saved.path);
+      else await this.options.openIn(entry.saved.path, request.app);
+      return { opened: true } as DesktopResponse<Request>;
+    }
+    if (request.type === "project.pin") {
+      const { id, sessionId, title, pinned } = request;
+      return this.serializeSelection(() => this.updatePins(id, (pins) => {
+        const others = pins.filter((pin) => pin.id !== sessionId);
+        if (pinned && others.length >= MAX_PINNED_TASKS) throw new Error(`最多置顶 ${MAX_PINNED_TASKS} 个会话`);
+        return pinned ? [{ id: sessionId, title }, ...others] : others;
+      })) as Promise<DesktopResponse<Request>>;
+    }
+    if (request.type === "project.remove") return this.serializeSelection(() => this.removeInside(request.id)) as Promise<DesktopResponse<Request>>;
     const id = request.projectId ?? this.activeId;
     const owner = id ? this.entries.get(id) : undefined;
     const runtime = owner?.runtime;
@@ -95,8 +117,17 @@ export class DesktopProjectManager {
     if (request.type === "sessions.list" && owner!.tasksRevision === tasksRevision) {
       this.updateTasks(id!, result as RuntimeSessionSummary[]);
     }
+    if (request.type === "session.rename") {
+      const { sessionId, title } = request;
+      if (owner!.saved.pinned?.some((pin) => pin.id === sessionId)) {
+        await this.serializeSelection(() => this.updatePins(id!, (pins) => pins.map((pin) => pin.id === sessionId ? { id: sessionId, title: title.slice(0, 160) } : pin)));
+      }
+    }
     if (request.type === "session.archive" || request.type === "session.delete") {
       const entry = this.entries.get(id!);
+      if (entry?.saved.pinned?.some((pin) => pin.id === request.sessionId)) {
+        await this.serializeSelection(() => this.updatePins(id!, (pins) => pins.filter((pin) => pin.id !== request.sessionId)));
+      }
       if (entry) {
         entry.tasksRevision += 1;
         entry.tasks = entry.tasks.filter((task) => task.id !== request.sessionId);
@@ -223,6 +254,56 @@ export class DesktopProjectManager {
       }
     }
     return this.state();
+  }
+
+  private async updatePins(id: string, update: (pins: SavedPinnedTask[]) => SavedPinnedTask[]): Promise<DesktopState> {
+    this.assertOpen();
+    const entry = this.entries.get(id);
+    if (!entry) throw new Error("Project is no longer available");
+    const previous = entry.saved;
+    const { pinned: _pinned, ...rest } = previous;
+    const pinned = update(previous.pinned ?? []);
+    entry.saved = pinned.length ? { ...rest, pinned } : rest;
+    try {
+      await this.saveProjects();
+    } catch (error) {
+      entry.saved = previous;
+      throw error;
+    }
+    this.publishState();
+    return this.state();
+  }
+
+  /** Forget a folder in the sidebar; its files and conversations stay on disk. */
+  private async removeInside(id: string): Promise<DesktopState> {
+    this.assertOpen();
+    const entry = this.entries.get(id);
+    if (!entry) return this.state();
+    if (entry.running.size > 0) throw new Error("先停止这个目录里正在处理的会话，再从侧栏移除");
+    if (id === this.activeId) {
+      const next = [...this.entries.values()].find((other) => other.saved.id !== id);
+      if (!next) throw new Error("至少要保留一个目录");
+      await this.activateInside(next.saved.id);
+    }
+    this.entries.delete(id);
+    try {
+      await this.saveProjects();
+    } catch (error) {
+      this.entries.set(id, entry);
+      throw error;
+    }
+    if (entry.refresh) clearTimeout(entry.refresh);
+    this.publishState();
+    if (entry.runtime) {
+      entry.runtime.control.beginShutdown();
+      await Promise.allSettled([entry.runtime.sidecar.stop(), entry.runtime.control.containMainProcesses()]);
+    }
+    return this.state();
+  }
+
+  private saveProjects(): Promise<void> {
+    return this.options.settings.write({ projects: [...this.entries.values()].map((entry) => entry.saved),
+      ...(this.activeId ? { activeProjectId: this.activeId } : {}) });
   }
 
   private serializeSelection<T>(operation: () => Promise<T>): Promise<T> {

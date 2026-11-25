@@ -8,6 +8,7 @@ import {
   dialog,
   Notification,
   nativeTheme,
+  shell,
 } from "electron";
 import { safeDesktopErrorMessage as safeLogMessage } from "../shared/safe-error.js";
 import { getDesktopBuildInfo } from "../shared/build-info.js";
@@ -17,6 +18,7 @@ import { DesktopAppearanceSettings } from "./appearance-settings.js";
 import { DesktopControlService } from "./control-service.js";
 import { DesktopProjectManager } from "./project-manager.js";
 import { DesktopProjectSettings } from "./project-settings.js";
+import { installedProjectOpeners, openProjectIn } from "./project-openers.js";
 import { DesktopRemoteControlManager } from "./remote-control-manager.js";
 import { DesktopRemoteSettings } from "./remote-control-settings.js";
 import { DeferredElectronQuit } from "./deferred-electron-quit.js";
@@ -144,6 +146,12 @@ async function bootstrap(): Promise<void> {
     },
     publish: (event) => desktopIpc?.publish(event),
     resync: () => desktopIpc?.requestResync("source_cursor"),
+    reveal: async (path) => {
+      const error = await shell.openPath(path);
+      if (error) throw new Error(error);
+    },
+    openIn: openProjectIn,
+    openers: installedProjectOpeners,
     createRuntime: (project) => {
       const gate = new DesktopNotificationGate();
       let projectControl: DesktopControlService;
