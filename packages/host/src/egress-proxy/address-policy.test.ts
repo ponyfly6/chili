@@ -1,9 +1,9 @@
 import { describe, expect, test } from "bun:test";
-import { classifyAddress, formatIpAddress, isPublicAddress, parseIpLiteral } from "./address-policy.js";
+import { classifyAddress, formatIpAddress, isPublicAddress, parseIpLiteral, type AddressRange } from "./address-policy.js";
 import { admitEgressTarget, normalizeTargetHost, type EgressResolver } from "./admission.js";
 
 describe("isPublicAddress", () => {
-  const nonPublic: ReadonlyArray<readonly [string, string]> = [
+  const nonPublic: ReadonlyArray<readonly [string, AddressRange]> = [
     ["0.0.0.0", "unspecified"],
     ["0.1.2.3", "this-network"],
     ["10.0.0.1", "private"],
@@ -180,6 +180,19 @@ describe("admitEgressTarget", () => {
       isPublicAddress: () => true,
     });
     expect(admission.allowed && admission.addresses).toEqual([{ address: "198.51.100.7", family: 4 }]);
+  });
+
+  test("integer and hex IPv4 spellings are judged by what they resolve to", async () => {
+    // getaddrinfo turns these into 127.0.0.1 (inet_aton rules); the proxy must never treat them as names that are safe.
+    const seen: string[] = [];
+    const resolver: EgressResolver = async (host) => {
+      seen.push(host);
+      return ["127.0.0.1"];
+    };
+    for (const host of ["2130706433", "0x7f000001", "127.1", "0177.0.0.1"]) {
+      expect(await admitEgressTarget({ host, port: 80 }, baseDeps(resolver))).toMatchObject({ allowed: false, reason: "non_public_address" });
+    }
+    expect(seen).toEqual(["2130706433", "0x7f000001", "127.1", "0177.0.0.1"]);
   });
 
   test("normalizeTargetHost", () => {
