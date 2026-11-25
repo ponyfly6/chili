@@ -7,7 +7,7 @@ import {
   createMacOsSeatbeltBackend, ExecutionPermitIssuer, observeProcessGuardianLifecycle,
   type BashRunRequest, type BashRunResult, type BashRunner, type PermissionTargets, type SandboxBackend,
 } from "@chili/tools";
-import { createHostBashRunner } from "./bash-runner.js";
+import { createHostBashRunner, createSandboxedHelperLauncher } from "./bash-runner.js";
 import { fakeSandboxBackend, issueTestPermit, type TestPermitOptions } from "./permission-testing.js";
 
 const macOsTest = process.platform === "darwin" ? test : test.skip;
@@ -247,3 +247,35 @@ function ok(request: BashRunRequest): BashRunResult {
 function git(cwd: string, args: string[]): string {
   return execFileSync("git", args, { cwd, encoding: "utf8", env: { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" } });
 }
+
+macOsTest("sandboxed commands get the small inherited environment and never Host credentials", async () => {
+  const workspace = await realpath(await mkdtemp(join(tmpdir(), "chili-runner-env-")));
+  const previous = process.env.OPENAI_API_KEY;
+  process.env.OPENAI_API_KEY = "sk-fake-test-value-0000";
+  try {
+    const { run } = fixture();
+    const result = await run(workspace, 'printf "%s|%s|%s" "$HOME" "${OPENAI_API_KEY:-unset}" "$EXTRA"', {}, { env: { EXTRA: "override" } });
+    expect(result.stdout).toBe(`${process.env.HOME}|unset|override`);
+  } finally {
+    if (previous === undefined) delete process.env.OPENAI_API_KEY; else process.env.OPENAI_API_KEY = previous;
+    await rm(workspace, { recursive: true, force: true });
+  }
+});
+
+macOsTest("fixed helpers run offline in the sandbox; search helpers cannot write", async () => {
+  const workspace = await realpath(await mkdtemp(join(tmpdir(), "chili-runner-helper-")));
+  try {
+    await writeFile(join(workspace, "a.txt"), "needle\n");
+    const permits = new ExecutionPermitIssuer();
+    const grant = permits.inspect(issueTestPermit(permits, { command: "unused", cwd: workspace }));
+    const launch = createSandboxedHelperLauncher({ backend: createMacOsSeatbeltBackend(), grant });
+    const options = { cwd: workspace, timeoutMs: 10_000, maxOutputBytes: 16_384 };
+    const search = await launch({ purpose: "rg-search", command: "git", args: ["grep", "--no-index", "-n", "needle", "a.txt"], options });
+    expect(search.stdout).toContain("needle");
+    const write = await launch({ purpose: "rg-files", command: "git", args: ["init", "-q", "scratch"], options });
+    expect(write.exitCode).not.toBe(0);
+    await expect(stat(join(workspace, "scratch"))).rejects.toThrow();
+    const git = await launch({ purpose: "git", command: "git", args: ["init", "-q", "repo"], options });
+    expect(git.exitCode).toBe(0);
+  } finally { await rm(workspace, { recursive: true, force: true }); }
+});

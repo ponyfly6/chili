@@ -64,6 +64,7 @@ import {
   createToolSearchTool,
   createWriteFileTool,
   type BashRunner,
+  type ExecutionGrant,
   type SandboxBackend,
   type ChiliToolDefinition,
   type DelegationToolController,
@@ -90,7 +91,7 @@ import {
 } from "./approval.js";
 import { buildToolReviewContext } from "./review-context.js";
 import { createPermissionProfileControl, type HostPermissionProfileControl } from "./session-permissions.js";
-import { createHostBashRunner } from "./bash-runner.js";
+import { createHostBashRunner, createSandboxedHelperLauncher } from "./bash-runner.js";
 import { PermissionCoordinator } from "./permission-coordinator.js";
 import { createPlanIdentityResolver } from "./plan-identity.js";
 import { compileMcpSandboxPolicy } from "./sandbox-policy.js";
@@ -396,6 +397,8 @@ export async function createChiliHost(options: ChiliHostOptions): Promise<ChiliH
       },
     });
     const resolvePlanIdentity = createPlanIdentityResolver(eventStore);
+    const helperLauncher = sandboxBackend
+      ? (grant: ExecutionGrant) => createSandboxedHelperLauncher({ backend: sandboxBackend, grant }) : undefined;
     const reviewModule = createExecutionReviewModule({
       coordinator: permissionCoordinator,
       settings: permissions.settings,
@@ -501,6 +504,7 @@ export async function createChiliHost(options: ChiliHostOptions): Promise<ChiliH
       gate: executionGate,
       permits: permissionCoordinator.permits,
       resolvePlanIdentity,
+      ...(helperLauncher ? { helperLauncher } : {}),
       lifecycle: hooks.toolLifecycle,
       policyResolver: combinedChildToolPolicyResolver,
       snapshotProvider,
@@ -582,6 +586,7 @@ export async function createChiliHost(options: ChiliHostOptions): Promise<ChiliH
       gate: executionGate,
       permits: permissionCoordinator.permits,
       resolvePlanIdentity,
+      ...(helperLauncher ? { helperLauncher } : {}),
       lifecycle: hooks.toolLifecycle,
       policyResolver: rootToolPolicyResolver,
       snapshotProvider,

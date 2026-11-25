@@ -45,3 +45,4 @@ export * from "./windows-shell.js";
 
 export { validateExternalInputSchema } from "./input-schema.js";
 export { bashArguments } from "./bash-invocation.js";
+export { helperLauncher, launchHelperOnHost, type HelperProcessLauncher, type HelperProcessPurpose, type HelperProcessRequest } from "./helper-launcher.js";

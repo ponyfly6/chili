@@ -18,7 +18,7 @@ import type { HelperProcessLauncher } from "./helper-launcher.js";
 import type { ToolDispatchScope, ToolReviewFailureGuard } from "./dispatch-scope.js";
 import type { ExecutionPlan } from "./execution-plan/plan.js";
 import type { BashSandboxRequest, PermissionTargets } from "./sandbox/contract.js";
-import type { ExecutionPermit, ExecutionPermitIssuer, ToolReviewSource } from "./execution-plan/permit.js";
+import type { ExecutionGrant, ExecutionPermit, ExecutionPermitIssuer, ToolReviewSource } from "./execution-plan/permit.js";
 
 export type { ToolReviewSource } from "./execution-plan/permit.js";
 
@@ -333,6 +333,8 @@ export interface ToolExecutorOptions {
   resolvePlanIdentity?: (input: { sessionId: SessionId; turnId: TurnId; callId: ToolCallId; parentCallId?: ToolCallId }) => Promise<ExecutionPlanIdentityFacts>;
   /** Host permit authority shared with the gate and process backends. */
   permits?: ExecutionPermitIssuer;
+  /** Host launcher for a call's fixed `rg`/Git helpers, compiled from its permit (restricted modes). */
+  helperLauncher?: (grant: ExecutionGrant) => HelperProcessLauncher | undefined;
 }
 
 export interface ExecuteToolInput {

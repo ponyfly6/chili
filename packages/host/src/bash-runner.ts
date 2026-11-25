@@ -9,8 +9,11 @@ import {
   isNarrowWriteDelegation,
   runProcess,
   SandboxLaunchRefusedError,
+  EMPTY_PERMISSION_TARGETS,
   type BashRunner,
   type BashRunRequest,
+  type ExecutionGrant,
+  type HelperProcessLauncher,
   type BashRunResult,
   type ExecutionPermitBinding,
   type ExecutionPermitIssuer,
@@ -42,6 +45,54 @@ export interface HostBashRunnerOptions {
   /** Parent directory for per-launch private temp directories. */
   tempRoot?: string;
   resolveResourceDenials?: (request: BashRunRequest) => Promise<ToolResourceDenials | undefined> | ToolResourceDenials | undefined;
+}
+
+/**
+ * The complete environment of a sandboxed command: the same small inherited
+ * set as host launches (`process.ts` normalizeEnv), then the call's overrides.
+ * Host credentials such as provider API keys are never inherited.
+ */
+export function sandboxCommandEnv(overrides: Readonly<Record<string, string>> | undefined): Record<string, string> {
+  const env: Record<string, string> = { GIT_TERMINAL_PROMPT: "0" };
+  for (const key of ["PATH", "HOME", "SHELL", "LANG", "LC_ALL", "TERM"] as const) {
+    const value = process.env[key];
+    if (value !== undefined) env[key] = value;
+  }
+  return { ...env, ...overrides };
+}
+
+/**
+ * Fixed `rg`/Git helpers of the direct tools in the restricted modes (design
+ * §3.2): launched through the same backend, offline, under the call's scope.
+ * Search and filter checks are read-only; the Git helper may write the
+ * workspace and Git working data like an in-sandbox Bash command.
+ */
+export function createSandboxedHelperLauncher(options: {
+  backend: SandboxBackend; grant: ExecutionGrant; tempRoot?: string;
+}): HelperProcessLauncher {
+  return async (helper) => {
+    const capabilities = await options.backend.probe(helper.options.signal ? { signal: helper.options.signal } : {});
+    if (!capabilities.available) throw new Error(`The ${helper.command} helper is unavailable: no usable sandbox (${capabilities.disabledReason ?? "probe failed"}).`);
+    const workspaceRoot = await realpath(options.grant.plan.action.workspaceRoot);
+    const privateTmp = await realpath(await mkdtemp(join(options.tempRoot ?? tmpdir(), "chili-helper-")));
+    try {
+      const executionPolicy = options.grant.plan.authority.executionPolicy;
+      const policy = await compileSandboxPolicy({
+        approved: EMPTY_PERMISSION_TARGETS, workspaceRoot, privateTmp, readOnly: helper.purpose !== "git",
+        ...(executionPolicy ? { executionPolicy } : {}),
+      });
+      const prepared = await options.backend.prepareLaunch({
+        argv: [helper.command, ...helper.args], cwd: helper.options.cwd, workspaceRoot,
+        env: sandboxCommandEnv(helper.options.env as Record<string, string> | undefined), policy,
+        ...(helper.options.signal ? { signal: helper.options.signal } : {}),
+      });
+      try {
+        return await runProcess(prepared.executable, prepared.args, { ...helper.options, cwd: prepared.cwd, env: { ...prepared.env } });
+      } finally { await prepared.cleanup(); }
+    } finally {
+      await rm(privateTmp, { recursive: true, force: true });
+    }
+  };
 }
 
 /**
@@ -118,7 +169,7 @@ export function createHostBashRunner(options: HostBashRunnerOptions): BashRunner
         try {
           prepared = await sandbox.prepareLaunch({
             argv: ["/bin/bash", ...bashArguments(request.command)],
-            cwd: request.cwd, workspaceRoot, env: request.env ?? {}, policy, signal: request.signal,
+            cwd: request.cwd, workspaceRoot, env: sandboxCommandEnv(request.env), policy, signal: request.signal,
           });
         } catch (error) {
           if (error instanceof SandboxLaunchRefusedError) {

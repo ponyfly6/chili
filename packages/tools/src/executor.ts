@@ -338,6 +338,9 @@ export class ToolExecutor {
           context.directWriteAuthority = grant.profile === "full-access"
             ? { unrestricted: true }
             : { approvedWrites: grant.approved.write.map((target) => ({ ...target })) };
+          // Restricted plans start their rg/Git helpers through the sandbox backend too.
+          const launcher = grant.profile === "full-access" ? undefined : this.options.helperLauncher?.(grant);
+          if (launcher) context.launchHelperProcess = launcher;
         }
         // No lifecycle event or policy preparation may await after this final check.
         lifecycle.phase = "authorizing";
