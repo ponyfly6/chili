@@ -1,4 +1,4 @@
-import { realpath } from "node:fs/promises";
+import { realpath, stat } from "node:fs/promises";
 import { isAbsolute, relative, resolve, sep } from "node:path";
 import { canonicalAbsoluteResourcePath, canonicalResourcePattern } from "./resource-policy.js";
 import type { ChiliToolExecutionContext, ToolResourceDenials } from "./types.js";
@@ -14,8 +14,25 @@ export function isToolOutputPath(relativePath: string): boolean {
  * read bound (D.read) and the Host's resource check still apply.
  */
 async function canonicalReadPath(context: ChiliToolExecutionContext, path: string): Promise<{ identity: string; relativeOrAbsolute: string }> {
-  const relativeOrAbsolute = await canonicalResourcePattern(context.cwd, path, true, { allowOutsideWorkspace: true });
+  const relativeOrAbsolute = await canonicalResourcePattern(context.cwd, path, true, { allowOutsideWorkspace: true, allowMultiLink: true });
   return { identity: resolve(context.cwd, relativeOrAbsolute), relativeOrAbsolute };
+}
+
+/**
+ * A hard link is another name for the same file, so a path-based read limit
+ * cannot prove which name was authorized. Multi-link files (common in pnpm and
+ * Bun stores) stay readable under whole-disk reads and are refused only while a
+ * path-based read limit (X.read, D.read or a resource hook) applies to the call.
+ */
+function pathLimitedReads(context: ChiliToolExecutionContext, denials: ToolResourceDenials | undefined, bounds: readonly string[][]): boolean {
+  return (denials?.readPaths.length ?? 0) > 0 || bounds.length > 0 || context.assertFileResourceAccess !== undefined;
+}
+
+async function isMultiLinkFile(path: string): Promise<boolean> {
+  try {
+    const info = await stat(path);
+    return info.isFile() && info.nlink > 1;
+  } catch { return false; }
 }
 
 /** Discovery may see names internally; only authorized canonical names may escape. */
@@ -34,6 +51,7 @@ export async function readableFileResources(context: ChiliToolExecutionContext, 
     if (isToolOutputPath(relativeOrAbsolute)) continue;
     const physicalPath = isAbsolute(relativeOrAbsolute) ? relativeOrAbsolute : resolve(workspace, relativeOrAbsolute);
     if (isDeniedRead(physicalPath, denials) || !withinReadBounds(physicalPath, bounds)) continue;
+    if (pathLimitedReads(context, denials, bounds) && await isMultiLinkFile(physicalPath)) continue;
     permitted.push(identity);
   }
   await assertAllowedResources(context, permitted);
@@ -59,6 +77,9 @@ export async function assertReadableFileResources(context: ChiliToolExecutionCon
     }
     if (!withinReadBounds(physicalPath, bounds)) {
       throw new Error("This path is outside the delegated read scope; no results were returned.");
+    }
+    if (pathLimitedReads(context, denials, bounds) && await isMultiLinkFile(physicalPath)) {
+      throw new Error("Resource permissions refuse multi-link targets while a path-based read limit applies; no results were returned.");
     }
   }
   await assertAllowedResources(context, paths);

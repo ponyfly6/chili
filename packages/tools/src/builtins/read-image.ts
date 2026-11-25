@@ -60,7 +60,7 @@ export function createReadImageTool(): ChiliToolDefinition<ReadImageInput> {
       return { ok: true, value };
     },
     async prepareInput(input, context) {
-      return { ...input, filePath: await canonicalResourcePattern(context.cwd, input.filePath, true, { allowOutsideWorkspace: true }) };
+      return { ...input, filePath: await canonicalResourcePattern(context.cwd, input.filePath, true, { allowOutsideWorkspace: true, allowMultiLink: true }) };
     },
     resources(input) {
       return {

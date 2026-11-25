@@ -69,12 +69,14 @@ export async function canonicalToolResources<T extends ToolResourceSpecWithDefau
   if (!isFilePermission(spec.permission)) return spec;
   const permission = spec.permission.toLowerCase();
   const literal = permission !== "glob" && permission !== "grep";
-  const write = permission === "write" || permission === "edit";
   // Out-of-workspace and protected targets are classified here and decided by
   // the execution gate and the tool itself; they are not input errors (§3.2).
+  // Multi-link targets are allowed here: writes replace the directory entry with
+  // a fresh inode, and reads refuse aliases only while a path-based read limit
+  // applies (file-resource-access.ts), so whole-disk reads cover package stores.
   const patterns = await Promise.all(spec.patterns.map((pattern) => canonicalResourcePattern(cwd, pattern, literal, {
     allowOutsideWorkspace: true,
-    allowMultiLink: write,
+    allowMultiLink: true,
   })));
   const outsidePaths = patterns.filter(isOutsideWorkspaceResource);
   return {
