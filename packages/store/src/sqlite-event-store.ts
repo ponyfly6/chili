@@ -168,6 +168,15 @@ export class SessionRunClaimConflictError extends Error {
   }
 }
 
+/** A resolution named a revision that is no longer pending; nothing was written. */
+export class ApprovalStateConflictError extends Error {
+  override readonly name = "ApprovalStateConflictError";
+
+  constructor(readonly approvalId: string, readonly revision: number) {
+    super(`Approval ${approvalId} revision ${revision} is no longer pending`);
+  }
+}
+
 export class SessionStateConflictError extends Error {
   override readonly name = "SessionStateConflictError";
 
@@ -234,12 +243,21 @@ export class SqliteEventStore
         tool_calls: { input_content_version: "integer not null default 0", output_content_version: "integer not null default 0", display_subject: "text", display_error: "text" },
         session_dispatch: { notice_runs: "integer not null default 0" },
         session_inputs: { content_version: "integer not null default 0", read_at: "integer", parent_input_id: "text" },
+        approvals: {
+          root_session_id: "text",
+          actor_session_id: "text",
+          revision: "integer not null default 0",
+          card_json: "text",
+          closure: "text",
+          resolution_key: "text",
+        },
       })) {
         const existing = new Set(this.db.query<{ name: string }, []>(`pragma table_info(${table})`).all().map((column) => column.name));
         for (const [column, definition] of Object.entries(columns)) {
           if (!existing.has(column)) this.db.exec(`alter table ${table} add column ${column} ${definition}`);
         }
       }
+      this.db.exec("create index if not exists approvals_root_status_idx on approvals(root_session_id, status)");
       this.inputs = new SessionInputRepository(this.db, {
         content: this.content,
         commit: (events, fence) => { this.writeTransactionEvents(events, fence); },
@@ -1122,13 +1140,19 @@ export class SqliteEventStore
   async pendingApprovals(sessionId?: ApprovalRow["sessionId"], limit?: number): Promise<ApprovalRow[]> {
     const boundedLimit = limit === undefined ? undefined : Math.max(1, Math.min(10_000, Math.trunc(limit)));
     const limitSql = boundedLimit === undefined ? "" : " limit ?";
+    // A root conversation decides the approvals of every agent it delegated to.
     const sql = sessionId
-      ? `select * from approvals where status = 'pending' and session_id = ? order by created_at asc${limitSql}`
+      ? `select * from approvals where status = 'pending' and (session_id = ? or root_session_id = ?) order by created_at asc${limitSql}`
       : `select * from approvals where status = 'pending' order by created_at asc${limitSql}`;
-    const params = [sessionId, boundedLimit].filter((value) => value !== undefined);
+    const params = [sessionId, sessionId, boundedLimit].filter((value) => value !== undefined);
     const rows = this.db.query<Record<string, unknown>, any>(sql).all(...params);
 
     return rows.map((row) => approvalFromRow(row));
+  }
+
+  async approval(approvalId: string): Promise<ApprovalRow | undefined> {
+    const row = this.db.query<Record<string, unknown>, [string]>("select * from approvals where id = ?").get(approvalId);
+    return row ? approvalFromRow(row) : undefined;
   }
 
   private writeTransaction(
@@ -1457,6 +1481,7 @@ export class SqliteEventStore
             approvalId: approval.id as ApprovalId,
             decision: "deny",
             feedback: "Approval expired because its execution was interrupted. A new execution must be reviewed again.",
+            closure: "interrupted",
           },
         });
         if (sessionId && approval.call_id && !finishedCalls.has(approval.call_id)
@@ -1846,15 +1871,21 @@ export class SqliteEventStore
 
   private applyApprovalEvent(event: ApprovalEvent): void {
     if (event.type === "approval.requested") {
+      const card = event.payload.card;
       this.db
         .query(
           `insert into approvals
-             (id, session_id, call_id, permission, patterns_json, max_approval_scope, metadata_json, status, created_at)
-           values (?, ?, ?, ?, ?, ?, ?, 'pending', ?)
+             (id, session_id, call_id, permission, patterns_json, max_approval_scope, metadata_json, status, created_at,
+              root_session_id, actor_session_id, revision, card_json)
+           values (?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?)
            on conflict(id) do update set
              status = 'pending',
              max_approval_scope = excluded.max_approval_scope,
-             metadata_json = excluded.metadata_json`,
+             metadata_json = excluded.metadata_json,
+             root_session_id = excluded.root_session_id,
+             actor_session_id = excluded.actor_session_id,
+             revision = excluded.revision,
+             card_json = excluded.card_json`,
         )
         .run(
           event.payload.approvalId,
@@ -1865,18 +1896,39 @@ export class SqliteEventStore
           event.payload.maxApprovalScope ?? null,
           event.payload.metadata ? encodeJson(event.payload.metadata) : null,
           event.time,
+          card?.rootSessionId ?? null,
+          card?.actorSessionId ?? null,
+          event.payload.revision ?? 0,
+          card ? encodeJson(card) : null,
         );
       return;
     }
 
     if (event.type === "approval.resolved") {
-      this.db
+      // Compare-and-set inside the event transaction: a resolution that names a
+      // revision commits only while that exact revision is still pending, so
+      // double clicks, racing clients and replays cannot write two decisions.
+      const revision = event.payload.revision;
+      const changes = this.db
         .query(
           `update approvals
-           set status = 'resolved', decision = ?, feedback = ?, resolved_at = ?
-           where id = ?`,
+           set status = 'resolved', decision = ?, feedback = ?, resolved_at = ?,
+               closure = ?, resolution_key = ?, revision = revision + 1
+           where id = ? and status = 'pending' and (? is null or revision = ?)`,
         )
-        .run(event.payload.decision, event.payload.feedback ?? null, event.time, event.payload.approvalId);
+        .run(
+          event.payload.decision,
+          event.payload.feedback ?? null,
+          event.time,
+          event.payload.closure ?? null,
+          event.payload.requestKey ?? null,
+          event.payload.approvalId,
+          revision ?? null,
+          revision ?? null,
+        ).changes;
+      if (changes === 0 && revision !== undefined) {
+        throw new ApprovalStateConflictError(event.payload.approvalId, revision);
+      }
     }
   }
 
@@ -1942,6 +1994,15 @@ function approvalFromRow(row: Record<string, unknown>): ApprovalRow {
   if (row.decision) approval.decision = row.decision as NonNullable<ApprovalRow["decision"]>;
   if (row.feedback) approval.feedback = String(row.feedback);
   if (row.resolved_at) approval.resolvedAt = Number(row.resolved_at);
+  if (typeof row.revision === "number" && row.revision > 0) approval.revision = row.revision;
+  if (row.root_session_id) approval.rootSessionId = String(row.root_session_id) as SessionId;
+  if (row.actor_session_id) approval.actorSessionId = String(row.actor_session_id) as SessionId;
+  if (row.card_json) {
+    const card = decodeJson<ApprovalRow["card"] | undefined>(String(row.card_json), undefined);
+    if (card) approval.card = card;
+  }
+  if (row.closure) approval.closure = String(row.closure) as NonNullable<ApprovalRow["closure"]>;
+  if (row.resolution_key) approval.resolutionKey = String(row.resolution_key);
   return approval;
 }
 

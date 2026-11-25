@@ -9,6 +9,8 @@ const MAX_SESSIONS = 1_024;
 const MAX_REQUIRED_ROWS = 4_096;
 const HISTORY_MESSAGES = 40;
 const JSON_BYTES = 128_000;
+/** Pending human approval cards carry the exact action and must never be truncated. */
+const APPROVAL_CARD_JSON_BYTES = 1_000_000;
 const MAX_NATIVE_JSON_BYTES = 16_000_000;
 const OMITTED = "\n[Snapshot display truncated; full content remains in storage.]";
 type Row = Record<string, string | number | null>;
@@ -303,18 +305,24 @@ export function readRuntimeStateSnapshot(
           ('session.status_changed','turn.started','turn.completed','turn.model_metadata','message.part_added','message.part_committed','message.part_delta','tool.call_started')`).get(sessionId);
         if (retry.seq > (clearing?.seq ?? 0)) seedEvent(retry, sessionId);
       }
-      const approvals = queryRows<Row>(db, `select id, call_id, permission, max_approval_scope, created_at,
+      const approvals = queryRows<Row>(db, `select id, call_id, permission, max_approval_scope, created_at, revision,
         case when length(cast(patterns_json as blob)) <= ${JSON_BYTES} then patterns_json end as patterns_json,
-        case when length(cast(metadata_json as blob)) <= ${JSON_BYTES} then metadata_json end as metadata_json
+        case when length(cast(metadata_json as blob)) <= ${JSON_BYTES} then metadata_json end as metadata_json,
+        card_json is not null as has_card,
+        case when length(cast(card_json as blob)) <= ${APPROVAL_CARD_JSON_BYTES} then card_json end as card_json
         from approvals where session_id = ? and status = 'pending' order by created_at limit ${MAX_REQUIRED_ROWS + 1}`, sessionId);
       let approvalCount = 0;
       for (const approval of approvals) {
         if (++approvalCount > MAX_REQUIRED_ROWS) throw new RuntimeSnapshotLimitError();
         if (approval.patterns_json === null) throw new RuntimeSnapshotLimitError();
+        // A card is the only decidable form of a human approval; never truncate it.
+        if (approval.has_card && approval.card_json === null) throw new RuntimeSnapshotLimitError();
         add("approval.requested", { approvalId: approval.id, permission: approval.permission,
           patterns: boundedJson(approval.patterns_json), ...(approval.call_id ? { callId: approval.call_id } : {}),
           ...(approval.max_approval_scope ? { maxApprovalScope: approval.max_approval_scope } : {}),
           ...(approval.metadata_json ? { metadata: boundedJson(approval.metadata_json) } : {}),
+          ...(Number(approval.revision) > 0 ? { revision: Number(approval.revision) } : {}),
+          ...(approval.card_json ? { card: boundedJson(approval.card_json) } : {}),
         }, sessionId, Number(approval.created_at), (tip?.seq ?? 0) + 0.3);
       }
       // Archive/cancellation may update the queue projection without a separate queue event.

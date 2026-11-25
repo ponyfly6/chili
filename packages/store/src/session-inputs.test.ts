@@ -303,7 +303,7 @@ test("recovery closes abandoned turns, tools and legacy approvals without replay
   expect(finished?.payload).toMatchObject({ callId, status: "failed", synthetic: true });
   expect(finished && "error" in finished.payload && finished.payload.error).toContain("unknown");
   expect(recovered.events).toContainEqual(expect.objectContaining({ type: "approval.resolved", payload: {
-    approvalId, decision: "deny", feedback: expect.stringContaining("interrupted"),
+    approvalId, decision: "deny", feedback: expect.stringContaining("interrupted"), closure: "interrupted",
   } }));
   expect(await store.pendingApprovals(sessionId)).toEqual([]);
   expect(store.mutateSessionInputs({ kind: "recover", sessionId }).events).toHaveLength(0);

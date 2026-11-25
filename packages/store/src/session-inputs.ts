@@ -362,6 +362,7 @@ export class SessionInputRepository {
             for (const approval of approvals) events.push({ id: crypto.randomUUID(), type: "approval.resolved", sessionId, time: time as TimestampMs, payload: {
               approvalId: approval.id as ApprovalId, decision: "deny",
               feedback: "Approval expired because its execution was interrupted. A new execution must be reviewed again.",
+              closure: "interrupted",
             } });
           }
           const remote = this.db.query(`update session_inputs set state = 'settled', outcome = 'cancelled', error = 'Remote authorization must be renewed after runtime recovery', revision = revision + 1, updated_at = ? where session_id = ? and state = 'pending' and source like 'remote:%'`).run(time, sessionId);
