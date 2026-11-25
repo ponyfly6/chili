@@ -35,6 +35,9 @@ pub enum TreeExit {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct InnerSpec {
+    /// Sealed memfd with the command's environment as a JSON object.
+    #[serde(default)]
+    pub env_fd: Option<RawFd>,
     pub ctl_fd: RawFd,
     pub factory_fd: Option<RawFd>,
     pub connect_ports: Vec<u16>,
@@ -94,6 +97,10 @@ fn run_inner(spec: InnerSpec, argv: Vec<OsString>) -> Result<i32> {
         return Err(Error::setup("no command"));
     }
     let ctl = take_fd(spec.ctl_fd, "control channel")?;
+    let command_env = match spec.env_fd {
+        Some(fd) => read_command_env(take_fd(fd, "command environment")?)?,
+        None => Vec::new(),
+    };
     let factory = spec.factory_fd.map(|fd| take_fd(fd, "socket factory")).transpose()?;
     verify_no_capabilities()?;
     sys::set_dumpable(false).map_err(|err| Error::io("PR_SET_DUMPABLE", err))?;
@@ -102,6 +109,11 @@ fn run_inner(spec: InnerSpec, argv: Vec<OsString>) -> Result<i32> {
         bind_bridge(&ctl, *port)?;
     }
     sys::send_tagged(ctl.as_raw_fd(), b"R", None).map_err(|err| Error::io("signal readiness", err))?;
+    // Wait for the supervisor to verify the mounts before anything untrusted runs.
+    match sys::recv_tagged(ctl.as_raw_fd()) {
+        Ok(Some((tag, None))) if tag == b"G" => {}
+        _ => return Err(Error::setup("the supervisor did not release the sandbox")),
+    }
 
     // PID 1 only receives signals it has handlers for; install no-op handlers,
     // block them, and consume them through a signalfd.
@@ -134,14 +146,14 @@ fn run_inner(spec: InnerSpec, argv: Vec<OsString>) -> Result<i32> {
         return Err(Error::last_os("fork command"));
     }
     if child == 0 {
-        exec_command(mode, ctl.as_raw_fd(), &c_argv);
+        exec_command(mode, ctl.as_raw_fd(), &c_argv, &command_env);
     }
     drop(ctl);
     supervise(child, sigfd, factory, &spec)
 }
 
 /// Child side of the fork: never returns.
-fn exec_command(mode: NetworkMode, ctl: RawFd, argv: &[CString]) -> ! {
+fn exec_command(mode: NetworkMode, ctl: RawFd, argv: &[CString], env: &[(CString, CString)]) -> ! {
     sys::reset_signal_dispositions();
     sys::unblock_all_signals();
     let fail = |what: &str, err: io::Error| -> ! {
@@ -160,12 +172,39 @@ fn exec_command(mode: NetworkMode, ctl: RawFd, argv: &[CString]) -> ! {
     }
     // Nothing but stdio crosses into the command.
     sys::close_from(3);
+    // The command sees exactly the environment the caller supplied (plus the
+    // private TMPDIR); execvp then searches the command's own PATH.
+    unsafe {
+        libc::clearenv();
+        for (key, value) in env {
+            libc::setenv(key.as_ptr(), value.as_ptr(), 1);
+        }
+        libc::setenv(c"TMPDIR".as_ptr(), c"/tmp".as_ptr(), 1);
+    }
     let mut ptrs: Vec<*const libc::c_char> = argv.iter().map(|arg| arg.as_ptr()).collect();
     ptrs.push(std::ptr::null());
     unsafe { libc::execvp(ptrs[0], ptrs.as_ptr()) };
     let err = io::Error::last_os_error();
     eprintln!("chili-linux-sandbox: exec {}: {err}", argv[0].to_string_lossy());
     unsafe { libc::_exit(if err.raw_os_error() == Some(libc::ENOENT) { 127 } else { 126 }) };
+}
+
+fn read_command_env(fd: OwnedFd) -> Result<Vec<(CString, CString)>> {
+    use std::os::unix::fs::FileExt;
+    let file = std::fs::File::from(fd);
+    let mut bytes = Vec::new();
+    let mut chunk = vec![0u8; 64 * 1024];
+    loop {
+        let n = file.read_at(&mut chunk, bytes.len() as u64).map_err(|err| Error::io("read command environment", err))?;
+        if n == 0 {
+            break;
+        }
+        bytes.extend_from_slice(&chunk[..n]);
+    }
+    let map: std::collections::BTreeMap<String, String> = serde_json::from_slice(&bytes).map_err(|err| Error::setup(format!("command environment: {err}")))?;
+    map.into_iter()
+        .map(|(key, value)| Ok((CString::new(key).map_err(|_| Error::setup("env key contains NUL"))?, CString::new(value).map_err(|_| Error::setup("env value contains NUL"))?)))
+        .collect()
 }
 
 fn supervise(main: libc::pid_t, sigfd: OwnedFd, mut factory: Option<OwnedFd>, spec: &InnerSpec) -> Result<i32> {
