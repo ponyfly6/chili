@@ -4,17 +4,16 @@ import { join } from "node:path";
 import { expect, test } from "bun:test";
 import type { ChiliEvent, SessionId, TimestampMs, TurnId } from "@chili/protocol";
 import {
-  BuiltinToolCatalog, createBashTool, EMPTY_PERMISSION_TARGETS, ExecutionPermitIssuer, InMemoryToolRegistry, runProcess, ToolExecutor,
+  BuiltinToolCatalog, createBashTool, createMacOsSeatbeltBackend, EMPTY_PERMISSION_TARGETS, ExecutionPermitIssuer, InMemoryToolRegistry, runProcess, ToolExecutor,
   type ToolReviewRequest, type BashInput, type ExecuteToolResult,
 } from "@chili/tools";
 import { createHostBashRunner } from "./bash-runner.js";
-import { createInterimSeatbeltBackend } from "./sandbox-interim.js";
 
 /** Registers Bash as a Host built-in so its plan carries the exact launch the permit binds. */
 function shellExecutor(gate: ConstructorParameters<typeof ToolExecutor>[0]["gate"], events: ConstructorParameters<typeof ToolExecutor>[0]["events"], permits: ExecutionPermitIssuer) {
   const registry = new InMemoryToolRegistry();
   const builtinTools = new BuiltinToolCatalog();
-  builtinTools.register(registry, createBashTool({ runner: createHostBashRunner({ permits, backend: createInterimSeatbeltBackend() }) }));
+  builtinTools.register(registry, createBashTool({ runner: createHostBashRunner({ permits, backend: createMacOsSeatbeltBackend() }) }));
   return new ToolExecutor({ registry, builtinTools, permits, events, gate, now: () => Date.now() as TimestampMs });
 }
 

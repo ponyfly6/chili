@@ -8,6 +8,7 @@ import {
   diagnoseSandboxDenial,
   isNarrowWriteDelegation,
   runProcess,
+  SandboxLaunchRefusedError,
   type BashRunner,
   type BashRunRequest,
   type BashRunResult,
@@ -113,10 +114,21 @@ export function createHostBashRunner(options: HostBashRunnerOptions): BashRunner
           ...(executionPolicy ? { executionPolicy } : {}),
           ...(hasDenials ? { resourceDenials: denials } : {}),
         });
-        const prepared = await sandbox.prepareLaunch({
-          argv: ["/bin/bash", ...bashArguments(request.command)],
-          cwd: request.cwd, workspaceRoot, env: request.env ?? {}, policy, signal: request.signal,
-        });
+        let prepared: Awaited<ReturnType<SandboxBackend["prepareLaunch"]>>;
+        try {
+          prepared = await sandbox.prepareLaunch({
+            argv: ["/bin/bash", ...bashArguments(request.command)],
+            cwd: request.cwd, workspaceRoot, env: request.env ?? {}, policy, signal: request.signal,
+          });
+        } catch (error) {
+          if (error instanceof SandboxLaunchRefusedError) {
+            // Nothing ran. The backend cannot enforce this exact plan; never fall back to the host.
+            throw new Error(error.kind === "backend_unavailable"
+              ? `Bash is unavailable in the sandbox: ${error.message} Switch this session to Full Access to run it directly.`
+              : `The sandbox cannot grant this request (${error.kind}): ${error.message}`);
+          }
+          throw error;
+        }
         let result: BashRunResult;
         try {
           if (options.launcher) {

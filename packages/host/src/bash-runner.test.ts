@@ -4,12 +4,11 @@ import { mkdir, mkdtemp, readFile, realpath, rm, stat, symlink, writeFile } from
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
-  ExecutionPermitIssuer, observeProcessGuardianLifecycle,
+  createMacOsSeatbeltBackend, ExecutionPermitIssuer, observeProcessGuardianLifecycle,
   type BashRunRequest, type BashRunResult, type BashRunner, type PermissionTargets, type SandboxBackend,
 } from "@chili/tools";
 import { createHostBashRunner } from "./bash-runner.js";
 import { fakeSandboxBackend, issueTestPermit, type TestPermitOptions } from "./permission-testing.js";
-import { createInterimSeatbeltBackend } from "./sandbox-interim.js";
 
 const macOsTest = process.platform === "darwin" ? test : test.skip;
 // Launch preparation canonicalizes the workspace, so the fake-backend tests use a real directory.
@@ -21,7 +20,7 @@ function fixture(options: { backend?: SandboxBackend | undefined; launcher?: Bas
   const permits = new ExecutionPermitIssuer();
   const runner = createHostBashRunner({
     permits,
-    ...("backend" in options ? (options.backend ? { backend: options.backend } : {}) : { backend: createInterimSeatbeltBackend() }),
+    ...("backend" in options ? (options.backend ? { backend: options.backend } : {}) : { backend: createMacOsSeatbeltBackend() }),
     ...(options.launcher ? { launcher: options.launcher } : {}),
     ...(options.settings ? { settings: options.settings } : {}),
   });

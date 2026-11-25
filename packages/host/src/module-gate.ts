@@ -104,7 +104,7 @@ export function createModuleExecutionGate(options: {
       }
       if (permit.decision === "deny") return { ...permit };
 
-      const executionPermit = request.plan ? coordinator.permits.issue({
+      const executionPermit = request.plan ? coordinator.issuePermit({
         plan: request.plan,
         profile: settings.profile,
         source: permit.source ?? "policy",

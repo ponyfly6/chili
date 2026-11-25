@@ -15,6 +15,7 @@ import {
   type HumanApprovalBroker,
   type HumanApprovalRequest,
   type SandboxCapabilities,
+  type SandboxWriteTarget,
   type ToolPreauthorizationHooks,
   type ToolReviewFailureGuard,
   type ToolReviewRequest,
@@ -26,6 +27,7 @@ export const AUTO_REVIEW_MAX_CONSECUTIVE_DENIALS = 3;
 export const AUTO_REVIEW_MAX_RECENT_DENIALS = 10;
 export const AUTO_REVIEW_DENIAL_WINDOW = 50;
 
+const LOOPBACK_GRANT_TTL_MS = 6 * 60 * 60_000;
 const HUMAN_OPTIONS: readonly HumanApprovalAction[] = Object.freeze(["allow_once", "allow_session", "deny", "deny_with_feedback"]);
 
 /** The MCP runtime's approval surface (design §7.1, `packages/mcp/README.md`). */
@@ -38,8 +40,13 @@ export interface McpApprovalRuntime {
 export interface PermissionCoordinatorOptions {
   /** Human approval queue; absent means no interactive client can decide. */
   broker?: HumanApprovalBroker;
-  /** Capabilities of the restricted shell backend (cached by the caller). */
-  capabilities?: () => Promise<SandboxCapabilities | undefined>;
+  /**
+   * Capabilities of the restricted shell backend. With `writeRoots`, the backend
+   * also checks workspace-specific preconditions such as its hard-link scan limit.
+   */
+  capabilities?: (options?: { writeRoots?: readonly SandboxWriteTarget[] }) => Promise<SandboxCapabilities | undefined>;
+  /** Loopback ports the Host itself listens on (egress proxies, runtime HTTP). */
+  hostOwnedPorts?: () => Iterable<number>;
   hardDeny?: HardDenyContext;
   /** Lazily resolved MCP runtime: session approvals and the scoped human path for MCP tools. */
   mcp?: () => McpApprovalRuntime | undefined;
@@ -72,6 +79,7 @@ export class PermissionCoordinator {
   private readonly turns = new RootTurnGuards();
   private readonly memory = new Map<SessionId, Map<string, RememberedAction>>();
   private readonly pendingInterruptions = new Map<string, Error>();
+  private readonly loopbackGrants = new Map<number, number>();
   private readonly hardDeny: HardDenyContext;
 
   constructor(private readonly options: PermissionCoordinatorOptions = {}) {
@@ -82,9 +90,40 @@ export class PermissionCoordinator {
 
   get hasBroker(): boolean { return this.options.broker !== undefined; }
 
+  /** Issues the one-time permit and remembers approved loopback ports for egress port allocation. */
+  issuePermit(grant: Parameters<ExecutionPermitIssuer["issue"]>[0]): ReturnType<ExecutionPermitIssuer["issue"]> {
+    const now = Date.now();
+    for (const target of grant.approved.network) {
+      if (target.kind === "loopback") this.loopbackGrants.set(target.port, now);
+    }
+    return this.permits.issue(grant);
+  }
+
+  /**
+   * Loopback ports recently granted to commands. The egress manager must not
+   * allocate a proxy on one (`avoidPorts`), or that command could borrow it.
+   * Approximate lifetime: a background process may outlive it (see report).
+   */
+  activeLoopbackPorts(): number[] {
+    const cutoff = Date.now() - LOOPBACK_GRANT_TTL_MS;
+    for (const [port, at] of this.loopbackGrants) if (at < cutoff) this.loopbackGrants.delete(port);
+    return [...this.loopbackGrants.keys()].sort((left, right) => left - right);
+  }
+
   async assess(request: ToolReviewRequest, profile: RuntimePermissionProfileId): Promise<ExecutionAssessment> {
     const capabilities = profile === "full-access" || request.toolName !== "bash" ? undefined : await this.options.capabilities?.();
-    const assessment = assessExecution(request, { profile, hardDeny: this.hardDeny, ...(capabilities ? { capabilities } : {}) });
+    const hostOwnedPorts = new Set(this.options.hostOwnedPorts?.() ?? []);
+    let assessment = assessExecution(request, { profile, hardDeny: this.hardDeny, hostOwnedPorts, ...(capabilities ? { capabilities } : {}) });
+    if (assessment.kind === "escalation" && request.plan?.action.shell && capabilities) {
+      // Before any card: the backend must accept these exact write roots (for example its hard-link scan limit).
+      const scoped = await this.options.capabilities?.({ writeRoots: [
+        { path: request.plan.action.workspaceRoot, kind: "tree", origin: "workspace" },
+        ...assessment.requested.write.map((target) => ({ ...target, origin: "grant" as const })),
+      ] });
+      if (!scoped?.available) {
+        assessment = { kind: "refused", refusal: "backend_unavailable", reason: `Bash is unavailable for these write roots: ${scoped?.disabledReason ?? "the backend refused them"}. The user can switch this session to Full Access.` };
+      }
+    }
     // A human "allow for this session" on an MCP tool changes its policy for the root session.
     if (assessment.kind === "escalation" && assessment.mcp && request.plan && this.options.mcp?.()?.sessionApprovals.has({
       rootSessionId: request.plan.identity.rootSessionId, identity: assessment.mcp.identity, tool: assessment.mcp.tool,

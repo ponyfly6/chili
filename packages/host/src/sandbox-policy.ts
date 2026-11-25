@@ -1,9 +1,10 @@
-import { lstat, readFile, realpath } from "node:fs/promises";
-import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { realpath } from "node:fs/promises";
+import { isAbsolute, relative, sep } from "node:path";
 import {
-  AGENT_METADATA_DIRECTORIES,
   canonicalAbsoluteResourcePath,
   parsePermissionTargets,
+  resolveGitTopology,
+  SandboxLaunchRefusedError,
   type ExecutionGrant,
   type PermissionTargets,
   type SandboxPolicy,
@@ -28,61 +29,44 @@ export interface CompileSandboxPolicyInput {
 
 /**
  * Compiles the effective filesystem and network authority of one approved
- * plan (design §2.1): writes = (workspace ∪ private tmp ∪ Git working data ∪
- * Δ.write) ∩ D.write − X.write − protected objects; network = Δ.network only.
- *
- * Git topology here is the interim subset: an ordinary `.git` directory inside
- * the workspace. Linked worktrees, submodules and effective hooksPath belong
- * to the shared Git topology resolver (files workstream).
+ * plan (design §2.1): writes = (workspace ∪ private tmp ∪ verified Git working
+ * data ∪ Δ.write) ∩ D.write − X.write − protected objects; network = Δ.network.
+ * Git working data, control objects (config, hooks, pointers) and agent
+ * metadata come from the shared Git topology resolver (design §4.1).
  */
 export async function compileSandboxPolicy(input: CompileSandboxPolicyInput): Promise<SandboxPolicy> {
   const workspace = input.workspaceRoot;
   const approved = input.approved;
+  const topology = await resolveGitTopology({ workspace });
+  if (!topology.ok) {
+    const fatal = topology.diagnostics.find((diagnostic) => diagnostic.severity === "fatal");
+    throw new SandboxLaunchRefusedError("backend_unavailable", `Cannot verify this workspace's Git boundary, so restricted Bash cannot start: ${fatal?.message ?? "unknown topology error"}`);
+  }
   const scoped = input.executionPolicy?.writeScope !== undefined && !input.executionPolicy.writeScope.includes("*");
   const writeRoots: SandboxWriteTarget[] = [];
   if (input.readOnly) {
     // No workspace or Git writes; approved increments still apply below.
   } else if (scoped) {
     for (const scope of input.executionPolicy!.writeScope!) {
-      if (scope === "." || scope === "/") { writeRoots.push({ path: workspace, kind: "tree" }); continue; }
+      if (scope === "." || scope === "/") { writeRoots.push({ path: workspace, kind: "tree", origin: "workspace" }); continue; }
       if (/[?*[\]{}]/u.test(scope)) throw new Error(`Shell write scope must name a concrete path: ${scope}`);
       const path = await canonicalAbsoluteResourcePath(workspace, scope);
       if (!inside(workspace, path)) throw new Error(`Shell write scope must stay inside its workspace: ${scope}`);
-      writeRoots.push({ path, kind: "tree" });
+      writeRoots.push({ path, kind: "tree", origin: "workspace" });
     }
   } else {
-    writeRoots.push({ path: workspace, kind: "tree" });
-  }
-  const gitPath = join(workspace, ".git");
-  const gitInfo = await lstat(gitPath).catch(() => undefined);
-  const protectedObjects: SandboxProtectedObject[] = [];
-  const protectedAncestors = new Set<string>([workspace]);
-  if (gitInfo?.isDirectory() && !scoped && !input.readOnly && !(input.resourceDenials?.readPaths.length)) {
-    // Ordinary Git working data: index, objects, refs, logs, HEAD, stash.
-    writeRoots.push({ path: gitPath, kind: "tree" });
-    protectedAncestors.add(gitPath);
-    for (const name of ["config", "config.lock", "config.worktree", "config.worktree.lock"]) {
-      protectedObjects.push(await protectedObject(join(gitPath, name), "file", "git-control"));
+    writeRoots.push({ path: workspace, kind: "tree", origin: "workspace" });
+    // Verified Git working data (index, objects, refs, logs, stash), also for linked worktrees.
+    if (!input.resourceDenials?.readPaths.length) {
+      for (const root of topology.writeRoots) writeRoots.push({ ...root, origin: "git" });
     }
-    protectedObjects.push(await protectedObject(join(gitPath, "hooks"), "tree", "git-hooks"));
-    for (const hooks of await configuredHooksPaths(gitPath, workspace)) {
-      protectedObjects.push(await protectedObject(hooks, "tree", "git-hooks"));
-    }
-  } else if (gitInfo?.isFile()) {
-    protectedObjects.push(await protectedObject(gitPath, "file", "git-pointer"));
   }
-  for (const name of AGENT_METADATA_DIRECTORIES) {
-    protectedObjects.push(await protectedObject(join(workspace, name), "tree", "agent-metadata"));
-  }
+  const protectedObjects: SandboxProtectedObject[] = [...topology.protectedObjects];
   for (const path of [...(input.resourceDenials?.writePaths ?? []), ...(input.resourceDenials?.readPaths ?? [])]) {
-    protectedObjects.push(await protectedObject(path, "tree", "explicit-deny"));
+    protectedObjects.push({ path, kind: "tree", reason: "explicit-deny" });
   }
-  for (const target of approved.write) writeRoots.push({ path: target.path, kind: target.kind });
-  for (const object of protectedObjects) {
-    for (let ancestor = dirname(object.path); inside(workspace, ancestor) && ancestor !== workspace; ancestor = dirname(ancestor)) {
-      protectedAncestors.add(ancestor);
-    }
-  }
+  // Per-command increments outside the shared roots; the backend isolates their inodes.
+  for (const target of approved.write) writeRoots.push({ path: target.path, kind: target.kind, origin: "grant" });
   return {
     filesystem: {
       readAll: true,
@@ -90,7 +74,7 @@ export async function compileSandboxPolicy(input: CompileSandboxPolicyInput): Pr
       writeRoots: dedupeRoots(writeRoots),
       ...(input.privateTmp ? { privateTmp: input.privateTmp } : {}),
       protectedObjects: dedupeObjects(protectedObjects),
-      protectedAncestors: [...protectedAncestors].sort(),
+      protectedAncestors: [...new Set([workspace, ...topology.protectedAncestors])].sort(),
     },
     network: {
       loopback: approved.network.flatMap((target) => target.kind === "loopback"
@@ -131,31 +115,6 @@ export async function assertApprovedWriteTargetsCurrent(grant: ExecutionGrant): 
       throw new Error(`Approved write target changed after approval (${target.path} now resolves to ${current}); request the call again.`);
     }
   }
-}
-
-async function protectedObject(path: string, kind: "file" | "tree", reason: SandboxProtectedObject["reason"]): Promise<SandboxProtectedObject> {
-  const exists = await lstat(path).then(() => true, () => false);
-  return { path, kind, reason, ...(exists ? {} : { absent: true }) };
-}
-
-/** Local `core.hooksPath` values inside the workspace (for example `.husky/`). */
-async function configuredHooksPaths(gitPath: string, workspace: string): Promise<string[]> {
-  let text: string;
-  try { text = await readFile(join(gitPath, "config"), "utf8"); } catch { return []; }
-  const paths: string[] = [];
-  let section = "";
-  for (const line of text.split(/\r?\n/)) {
-    const header = /^\s*\[([^\]]+)\]/.exec(line);
-    if (header?.[1]) { section = header[1].trim().toLowerCase(); continue; }
-    const entry = /^\s*hookspath\s*=\s*(.+?)\s*$/i.exec(line);
-    if (section === "core" && entry?.[1]) {
-      const value = entry[1].replace(/^"(.*)"$/, "$1");
-      const absolute = resolve(workspace, value);
-      const canonical = await realpath(absolute).catch(() => absolute);
-      paths.push(canonical);
-    }
-  }
-  return paths;
 }
 
 function dedupeRoots(roots: readonly SandboxWriteTarget[]): SandboxWriteTarget[] {

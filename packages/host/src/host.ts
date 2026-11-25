@@ -24,6 +24,7 @@ import { compactRuntimeEvent, processNoticeSource } from "@chili/protocol";
 import { HostOwnerClaim, ObservableEventStore, SqliteEventStore } from "@chili/store";
 import {
   BuiltinToolCatalog,
+  createMacOsSeatbeltBackend,
   DeferredApprovalQueue,
   DeferredUserInputQueue,
   DELEGATION_OFF_DENIED_TOOL_NAMES,
@@ -92,7 +93,6 @@ import { createPermissionProfileControl, type HostPermissionProfileControl } fro
 import { createHostBashRunner } from "./bash-runner.js";
 import { PermissionCoordinator } from "./permission-coordinator.js";
 import { createPlanIdentityResolver } from "./plan-identity.js";
-import { createInterimSeatbeltBackend } from "./sandbox-interim.js";
 import { compileMcpSandboxPolicy } from "./sandbox-policy.js";
 import { loadHostConfig, type HostAgentConfig } from "./config.js";
 import { resolveAgentAncestry } from "./agent-expansion.js";
@@ -156,6 +156,11 @@ export interface ChiliHostOptions {
   bashRunner?: BashRunner;
   /** Restricted-mode shell backend. Defaults to the platform backend; `null` disables it. */
   sandboxBackend?: SandboxBackend | null;
+  /**
+   * Loopback ports Chili itself listens on (runtime HTTP server, managed egress
+   * proxies); loopback increments to them are never authorizable.
+   */
+  hostOwnedPorts?: () => Iterable<number>;
   modelRouter?: ModelRouter;
   reviewerModelRouter?: ModelRouter;
   reviewTimeoutMs?: number;
@@ -375,14 +380,15 @@ export async function createChiliHost(options: ChiliHostOptions): Promise<ChiliH
     const reviewerModel = options.reviewerModelRouter
       ? withModelLifecycle(options.reviewerModelRouter, modelHooks, modelScope) : model;
     // Restricted modes launch Bash only through a probed OS sandbox (design §8);
-    // the interim macOS adapter is replaced by the seatbelt workstream's backend.
+    // other platforms stay unavailable until their backend passes acceptance.
     const sandboxBackend = options.sandboxBackend === null ? undefined
-      : options.sandboxBackend ?? (process.platform === "darwin" ? createInterimSeatbeltBackend() : undefined);
+      : options.sandboxBackend ?? (process.platform === "darwin" ? createMacOsSeatbeltBackend() : undefined);
     const permissionCoordinator = new PermissionCoordinator({
       // The real human broker: cards reach attached clients; without one the call is refused.
       broker: approvals,
       mcp: () => mcpRuntime,
-      capabilities: async () => sandboxBackend ? await sandboxBackend.probe() : undefined,
+      capabilities: async (probe) => sandboxBackend ? await sandboxBackend.probe(probe) : undefined,
+      ...(options.hostOwnedPorts ? { hostOwnedPorts: options.hostOwnedPorts } : {}),
       createId,
       onDenyWithFeedback: ({ rootSessionId, feedback }) => {
         // Persisted as the root session's next input once the interrupted turn settles.

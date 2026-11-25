@@ -32,6 +32,13 @@ export interface ExecutionAssessmentContext {
   /** Capabilities of the restricted shell backend; undefined means none is available. */
   capabilities?: SandboxCapabilities;
   hardDeny: HardDenyContext;
+  /**
+   * Loopback ports the Host itself listens on (managed egress proxies, runtime
+   * HTTP/control). A loopback grant to one would borrow the Host's authority.
+   */
+  hostOwnedPorts?: ReadonlySet<number>;
+  /** A managed egress grant can be opened for `internet` targets (design §5.1). */
+  egressAvailable?: boolean;
 }
 
 const PROTECTED_WRITE_SEGMENTS = new Set([".git", ...AGENT_METADATA_DIRECTORIES]);
@@ -136,7 +143,11 @@ function assessShell(request: ToolReviewRequest, plan: ExecutionPlan | undefined
   const requested = plan?.authority.requested ?? EMPTY_PERMISSION_TARGETS;
   const delegated = delegationRefusal(requested, plan);
   if (delegated) return { kind: "refused", refusal: "not_authorizable", reason: delegated };
-  const unsupported = unsupportedTarget(requested, capabilities);
+  const hostPort = requested.network.find((target) => target.kind === "loopback" && context.hostOwnedPorts?.has(target.port));
+  if (hostPort && hostPort.kind === "loopback") {
+    return { kind: "refused", refusal: "not_authorizable", reason: `localhost:${hostPort.port} belongs to Chili itself (for example a managed egress proxy); commands cannot be granted access to it.` };
+  }
+  const unsupported = unsupportedTarget(requested, capabilities, context.egressAvailable === true);
   if (unsupported) return { kind: "refused", refusal: "unsupported_target", reason: unsupported };
   for (const target of requested.write) {
     const segment = metadataSegment(target.path, plan?.action.workspaceRoot ?? request.cwd);
@@ -189,7 +200,7 @@ function delegationRefusal(requested: PermissionTargets, plan: ExecutionPlan | u
   return undefined;
 }
 
-function unsupportedTarget(requested: PermissionTargets, capabilities: SandboxCapabilities): string | undefined {
+function unsupportedTarget(requested: PermissionTargets, capabilities: SandboxCapabilities, egressAvailable: boolean): string | undefined {
   const feature = (target: SandboxNetworkTarget): keyof SandboxCapabilities["features"] => {
     switch (target.kind) {
       case "loopback": return target.operation === "listen" ? "loopbackListen" : "loopbackConnect";
@@ -200,10 +211,15 @@ function unsupportedTarget(requested: PermissionTargets, capabilities: SandboxCa
   };
   for (const target of requested.network) {
     const status = capabilities.features[feature(target)];
-    if (status !== "supported") {
-      return target.kind === "internet"
-        ? "Public internet access needs Chili's managed egress proxy, which is not available yet. The user can switch this session to Full Access if the command must reach the internet."
-        : `The ${capabilities.backend} sandbox cannot grant ${networkTargetKey(target)} (${status}).`;
+    // `partial` loopback connect means TCP only (for example Seatbelt cannot confine UDP to localhost).
+    const ok = status === "supported"
+      || (status === "partial" && target.kind === "loopback" && target.operation === "connect" && target.protocol === "tcp");
+    if (target.kind === "internet" && (!ok || !egressAvailable)) {
+      return "Public internet access needs Chili's managed egress proxy, which is not connected to Bash yet. The user can switch this session to Full Access if the command must reach the internet.";
+    }
+    if (!ok) {
+      const note = capabilities.featureNotes?.[feature(target)];
+      return `The ${capabilities.backend} sandbox cannot grant ${networkTargetKey(target)} (${status}${note ? `: ${note}` : ""}).`;
     }
   }
   if (requested.write.length && capabilities.features.writeRoots !== "supported") {
