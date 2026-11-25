@@ -158,3 +158,37 @@ test("prompt assembly for a session that is not recorded yet uses the personal d
     } finally { await host.close(); }
   });
 });
+
+test("permission reads report why restricted Bash is off, as one bounded line", async () => {
+  await fixture(async (options) => {
+    let probes = 0;
+    const backend = {
+      id: "macos-seatbelt" as const,
+      probe: async () => {
+        probes += 1;
+        return { backend: "macos-seatbelt" as const, version: "test", available: false,
+          disabledReason: "Seatbelt probe failed:\n  launch\u0007 exited 1", features: {} as never };
+      },
+      prepareLaunch: async () => { throw new Error("Bash must not start in this test"); },
+    };
+    const host = await createChiliHost({ ...options, sandboxBackend: backend });
+    try {
+      const expected = { backend: "macos-seatbelt", available: false, disabledReason: "Seatbelt probe failed: launch exited 1" };
+      expect(await host.permissions.refreshBackendStatus()).toEqual(expected);
+      expect(host.permissions.get().backendCapabilities).toEqual(expected);
+      const session = await host.service.createSession();
+      expect((await host.permissions.getSession(session.sessionId)).backendCapabilities).toEqual(expected);
+      expect(probes).toBeGreaterThan(0);
+    } finally { await host.close(); }
+  });
+});
+
+test("a host without any sandbox backend reports restricted Bash as unavailable", async () => {
+  await fixture(async (options) => {
+    const host = await createChiliHost({ ...options, sandboxBackend: null });
+    try {
+      expect(await host.permissions.refreshBackendStatus()).toEqual({ backend: "none", available: false, disabledReason: "这台机器没有可用的沙箱后端" });
+      expect(host.permissions.get().backendCapabilities?.available).toBe(false);
+    } finally { await host.close(); }
+  });
+});

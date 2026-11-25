@@ -30,6 +30,7 @@ import {
   type RuntimeModelDescriptor,
   type RuntimeClassifierSettings,
   type RuntimePermissionConfig,
+  type RuntimeSandboxBackendStatus,
   type RuntimePermissionDefaults,
   type RuntimeSessionPermissions,
   type RuntimeVersionedPermissions,
@@ -354,6 +355,15 @@ export function parseRuntimeClassifierSettings(value: unknown, path = "classifie
     fastPath: parseRuntimeBoolean(record.fastPath, path + ".fastPath"), threshold: record.threshold };
 }
 
+export function parseRuntimeSandboxBackendStatus(value: unknown, path = "backendCapabilities"): RuntimeSandboxBackendStatus {
+  const record = parseRuntimeRecord(value, path);
+  return {
+    backend: parseRuntimeString(record.backend, path + ".backend", { maxChars: 200 }),
+    available: parseRuntimeBoolean(record.available, path + ".available"),
+    ...(record.disabledReason === undefined ? {} : { disabledReason: parseRuntimeString(record.disabledReason, path + ".disabledReason", { maxChars: 2_000 }) }),
+  };
+}
+
 export function parseRuntimePermissionConfig(value: unknown, path = "response"): RuntimePermissionConfig {
   const record = parseRuntimeRecord(value, path);
   return {
@@ -362,6 +372,7 @@ export function parseRuntimePermissionConfig(value: unknown, path = "response"):
     ...(record.globalRevision === undefined ? {} : { globalRevision: parseRuntimeNonNegativeInteger(record.globalRevision, path + ".globalRevision") }),
     ...(record.classifier === undefined ? {} : { classifier: parseRuntimeClassifierSettings(record.classifier, path + ".classifier") }),
     ...(record.migrationNoticePending === undefined ? {} : { migrationNoticePending: parseRuntimeBoolean(record.migrationNoticePending, path + ".migrationNoticePending") }),
+    ...(record.backendCapabilities === undefined ? {} : { backendCapabilities: parseRuntimeSandboxBackendStatus(record.backendCapabilities, path + ".backendCapabilities") }),
     profile: parseRuntimeEnum(record.profile, RUNTIME_PERMISSION_PROFILE_IDS, `${path}.profile`),
     reviewInstructions: parseRuntimeReviewInstructions(record.reviewInstructions, `${path}.reviewInstructions`),
     defaultReviewInstructions: parseRuntimeReviewInstructions(record.defaultReviewInstructions, `${path}.defaultReviewInstructions`),

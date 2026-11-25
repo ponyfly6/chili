@@ -1,4 +1,4 @@
-import type { PermissionWriteCondition, RuntimePermissionDefaults, RuntimeSessionPermissions, RuntimePermissionProfileId, RuntimePermissionUpdateOptions, SessionId } from "@chili/protocol";
+import type { PermissionWriteCondition, RuntimePermissionDefaults, RuntimeSandboxBackendStatus, RuntimeSessionPermissions, RuntimePermissionProfileId, RuntimePermissionUpdateOptions, SessionId } from "@chili/protocol";
 import { parsePermissionWriteCondition, timestampNow } from "@chili/protocol";
 import { SessionAccessError, SessionInputConflictError, type ObservableEventStore, type SqliteEventStore } from "@chili/store";
 import { assertSupportedPermissionProfile, runtimePermissionConfig, type ReviewSettings } from "./approval.js";
@@ -23,13 +23,38 @@ export interface HostPermissionProfileControl {
   getSession(rootSessionId: SessionId): Promise<RuntimeSessionPermissions>;
   setSession(rootSessionId: SessionId, profile: RuntimePermissionProfileId, condition: PermissionWriteCondition): Promise<RuntimeSessionPermissions>;
   consumeMigrationNotice(): Promise<boolean>;
+  /** Re-probe the restricted-mode Bash backend; later reads report the result (design §10). */
+  refreshBackendStatus(): Promise<RuntimeSandboxBackendStatus | undefined>;
+}
+
+const MAX_BACKEND_REASON_CHARS = 500;
+
+/** Probe text reaches every client; keep it one bounded, control-free line. */
+function displayBackendStatus(status: RuntimeSandboxBackendStatus): RuntimeSandboxBackendStatus {
+  const reason = status.disabledReason?.replace(/[\u0000-\u001f\u007f\s]+/gu, " ").trim().slice(0, MAX_BACKEND_REASON_CHARS);
+  return { backend: status.backend.slice(0, 200), available: status.available, ...(reason ? { disabledReason: reason } : {}) };
 }
 
 export async function createPermissionProfileControl(chiliHome: string, store: SqliteEventStore, events: ObservableEventStore, initialMode?: RuntimePermissionProfileId,
-  install: { priorInstall?: boolean; onChanged?: (change?: PermissionModeChange) => Promise<void> } = {}) {
+  install: {
+    priorInstall?: boolean;
+    onChanged?: (change?: PermissionModeChange) => Promise<void>;
+    /** Probes the restricted-mode Bash backend; omitted when the host has none to report. */
+    backendStatus?: () => Promise<RuntimeSandboxBackendStatus>;
+  } = {}) {
   await initializePermissionDefaults(chiliHome, { priorInstall: install.priorInstall === true });
   const defaults = () => currentDefaults(chiliHome);
-  const config = (file: ReturnType<typeof defaults>): RuntimePermissionDefaults => ({
+  // Cached so the synchronous defaults read can report the last probe.
+  let backend: RuntimeSandboxBackendStatus | undefined;
+  let probing: Promise<RuntimeSandboxBackendStatus | undefined> | undefined;
+  const refreshBackendStatus = (): Promise<RuntimeSandboxBackendStatus | undefined> => {
+    if (!install.backendStatus) return Promise.resolve(undefined);
+    probing ??= install.backendStatus().then((status) => (backend = displayBackendStatus(status)), () => backend)
+      .finally(() => { probing = undefined; });
+    return probing;
+  };
+  const withBackend = <T extends object>(value: T): T => backend ? { ...value, backendCapabilities: backend } : value;
+  const config = (file: ReturnType<typeof defaults>): RuntimePermissionDefaults => withBackend({
     ...runtimePermissionConfig(file), revision: file.revision, globalRevision: file.globalRevision,
     classifier: file.classifier, migrationNoticePending: !file.migrationNoticeShown,
   });
@@ -63,7 +88,7 @@ export async function createPermissionProfileControl(chiliHome: string, store: S
     return settings(sessionId);
   }
 
-  const sessionConfig = (event: Awaited<ReturnType<typeof ensure>>): RuntimeSessionPermissions => ({
+  const sessionConfig = (event: Awaited<ReturnType<typeof ensure>>): RuntimeSessionPermissions => withBackend({
     ...runtimePermissionConfig(event.snapshot), rootSessionId: event.sessionId, revision: event.revision,
     classifier: event.snapshot.classifier, globalRevision: defaults().globalRevision,
   });
@@ -87,13 +112,20 @@ export async function createPermissionProfileControl(chiliHome: string, store: S
       return snapshot;
     },
     consumeMigrationNotice: () => consumeMigrationNotice(chiliHome),
-    get: () => config(defaults()),
+    refreshBackendStatus,
+    get: () => {
+      void refreshBackendStatus();
+      return config(defaults());
+    },
     async set(profile: RuntimePermissionProfileId, options: RuntimePermissionUpdateOptions = {}, condition?: PermissionWriteCondition) {
       return setDefaults(profile, options, condition);
     },
     async getSession(rootSessionId: SessionId) {
       store.assertSessionOwnership(rootSessionId);
-      return sessionConfig(await ensure(rootSessionId));
+      const event = await ensure(rootSessionId);
+      // Never wait for a probe here: session creation and turns read this too.
+      void refreshBackendStatus();
+      return sessionConfig(event);
     },
     async setSession(rootSessionId: SessionId, profile: RuntimePermissionProfileId, input: PermissionWriteCondition) {
       const condition = parsePermissionWriteCondition(input);
