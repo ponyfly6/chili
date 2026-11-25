@@ -107,15 +107,22 @@ function contextualEvidence(message: Message, rootSessionId: SessionId, store: E
 
 function isHumanInput(store: EventStore & Partial<SessionInputStore>, message: Message): boolean {
   const input = store.sessionInputForMessage?.(message.sessionId, message.id);
-  return input !== undefined && !input.source.startsWith("agent:");
+  return input !== undefined && !input.source.startsWith("agent:") && !input.source.startsWith("notice:");
 }
 
 async function reviewEvidenceVersion(store: EventStore & Partial<SessionInputStore>, rootId: SessionId, lineage: SessionId[]): Promise<string> {
   const messages = await store.messages(rootId);
+  const users = messages
+    .filter((message) => message.role === "user" && !store.sessionInputForMessage?.(rootId, message.id)?.source.startsWith("notice:"))
+    .map((message) => message.id);
   const versions = [];
   for (const sessionId of lineage) {
     const answers = await store.events({ sessionId, type: "user_input.resolved", tail: true, limit: 1, maxBytes: 32_000 });
-    versions.push({ sessionId, lastAnswer: answers.at(-1)?.id, queue: store.sessionInputQueue?.(sessionId).revision });
+    const queue = store.sessionInputQueue?.(sessionId);
+    versions.push({ sessionId, lastAnswer: answers.at(-1)?.id, queue: queue && {
+      paused: queue.paused,
+      items: queue.items.filter((item) => !item.notice).map((item) => [item.inputId, item.revision]),
+    } });
   }
-  return JSON.stringify({ users: messages.filter((message) => message.role === "user").map((message) => message.id), versions });
+  return JSON.stringify({ users, versions });
 }

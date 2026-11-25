@@ -202,7 +202,8 @@ test("root and child Agents discover and read shared profile Memory while isolat
       expect((await agents.waitAgent({ ...spawned, timeoutMs: 5_000 })).input.outcome).toBe("completed");
     }
     await host.waitForAgents();
-    expect(requests).toHaveLength(12);
+    await host.service.waitForIdle();
+    expect(requests).toHaveLength(14);
     expect(reviews.filter((request) => reviewAction(request).toolName === "bash")).toHaveLength(4);
     const childrenA = await host.store.childSessions(rootA.sessionId);
     const childrenB = await host.store.childSessions(rootB.sessionId);
@@ -214,7 +215,8 @@ test("root and child Agents discover and read shared profile Memory while isolat
     ] as const) {
       for (const sessionId of [root, child]) {
         const sessionRequests = requests.filter((candidate) => candidate.sessionId === sessionId);
-        const request = sessionRequests.at(-1)!;
+        // The fourth root request acknowledges its child after the three memory steps.
+        const request = sessionRequests[2]!;
         expect(historyText(sessionRequests[0]!)).not.toContain(shared);
         expect(historyText(sessionRequests[0]!)).not.toContain(rule);
         expect(historyText(request)).toContain(shared);

@@ -125,7 +125,7 @@ export function createBashTool(options: BashToolOptions = {}): ChiliToolDefiniti
     description: "Run a non-interactive Bash command without login or interactive profiles in the authoritative workspace. Relative cwd values resolve from that workspace root, and absolute cwd values must remain inside it."
       + " Use Bash for ordinary Git operations. Use git --no-optional-locks status for inspection and disable external diff/textconv when reading diffs. Preserve repository hooks and signing settings; commit only when requested and do not add attribution automatically."
       + (options.processes
-        ? " Set background=true for a dev server or long-running command. Run the program in the foreground, without nohup or a trailing &: Chili keeps it running and returns a processId for the process tool. A running handle does not imply the program is ready or successful. Background commands have no default timeout and survive ordinary replies; explicit Stop, archive, or host shutdown stops them. Existing sandbox restrictions still apply."
+        ? " Set background=true for a dev server or long-running command. Run the program in the foreground, without nohup or a trailing &: Chili keeps it running and returns a processId for the process tool. A running handle does not imply the program is ready or successful. Background commands have no default timeout and survive replies and user interrupts. Process stop, agent stop, archive, deletion or host shutdown ends them. Completion arrives automatically as a notice. When only waiting remains, end the turn instead of polling or sleeping. Existing sandbox restrictions still apply."
         : ""),
     risk: "execute",
     isReadOnly: isReadOnlyBashInput,
@@ -240,6 +240,7 @@ export function createBashTool(options: BashToolOptions = {}): ChiliToolDefiniti
         const owner = { sessionId: context.sessionId, workspaceRoot: context.cwd };
         const processId = processes.start({
           owner,
+          ...(context.callerToolPolicy ? { noticeToolPolicy: context.callerToolPolicy } : {}),
           runner,
           request: {
             ...authority,
@@ -260,24 +261,28 @@ export function createBashTool(options: BashToolOptions = {}): ChiliToolDefiniti
             persistOutput: false,
           }),
         });
+        const snapshot = await processes.read(owner, processId, { waitMs: 250, signal: context.signal });
+        context.signal.throwIfAborted();
         try {
-          const snapshot = await processes.read(owner, processId, { waitMs: 250, signal: context.signal });
           await context.metadata({ metadata: { processId, background: true } });
-          context.signal.throwIfAborted();
-          return {
-            ...managedProcessToolResult(snapshot),
-            structuredData: {
-              background: true,
-              processId,
-              status: snapshot.status,
-              outputTail: snapshot.output.preview,
-              truncated: snapshot.output.truncated,
-            },
-          };
         } catch (error) {
+          // A failed audit write aborts the dispatch scope too. Roll back this
+          // launch while preserving handles across ordinary turn cancellation.
           await processes.stop(owner, processId);
           throw error;
         }
+        context.signal.throwIfAborted();
+        await processes.observed(owner, snapshot);
+        return {
+          ...managedProcessToolResult(snapshot),
+          structuredData: {
+            background: true,
+            processId,
+            status: snapshot.status,
+            outputTail: snapshot.output.preview,
+            truncated: snapshot.output.truncated,
+          },
+        };
       }
 
       const timeoutMs = input.timeoutMs ?? 30_000;

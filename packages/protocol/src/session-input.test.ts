@@ -54,3 +54,14 @@ test("only the runtime agent channel attributes an input to an agent", async () 
   expect(parseRuntimeSessionInput({ ...input, senderAgentPath: "/root/engineering-health" }).senderAgentPath).toBe("/root/engineering-health");
   expect(() => parseRuntimeSessionInput({ ...input, senderAgentPath: "root" })).toThrow("canonical absolute agent path");
 });
+
+test("runtime notices require trusted source identity and parse only the generated header", async () => {
+  const { runtimeInputNotice } = await import("./runtime-notice.js");
+  const text = "Background process p (echo ') failed') exited on signal SIGTERM after 7 ms.\nUnread output:\nfinished";
+  expect(runtimeInputNotice("notice:process:p", text)).toEqual({ kind: "process", processId: "p", status: "exited" });
+  expect(runtimeInputNotice("notice:process:q", text)).toBeUndefined();
+  expect(runtimeInputNotice("local", text)).toBeUndefined();
+  expect(runtimeInputNotice("remote:device", text)).toBeUndefined();
+  expect(runtimeInputNotice("notice:agent:a:i", "Agent /root/worker finished input i (failed).\nIt left no final response."))
+    .toEqual({ kind: "agent", agentId: "a", inputId: "i", outcome: "failed" });
+});

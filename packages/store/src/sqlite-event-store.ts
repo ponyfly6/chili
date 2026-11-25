@@ -232,6 +232,7 @@ export class SqliteEventStore
         events: { payload_bytes: "integer", compact_payload_bytes: "integer", content_version: "integer not null default 0" },
         message_parts: { content_version: "integer not null default 0" },
         tool_calls: { input_content_version: "integer not null default 0", output_content_version: "integer not null default 0", display_subject: "text", display_error: "text" },
+        session_dispatch: { notice_runs: "integer not null default 0" },
         session_inputs: { content_version: "integer not null default 0", read_at: "integer", parent_input_id: "text" },
       })) {
         const existing = new Set(this.db.query<{ name: string }, []>(`pragma table_info(${table})`).all().map((column) => column.name));

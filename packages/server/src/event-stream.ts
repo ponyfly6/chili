@@ -241,6 +241,10 @@ export async function eventStream(options: EventStreamOptions): Promise<Response
         ...(options.sessionId ? { sessionId: options.sessionId } : {}),
         maxBytes: RUNTIME_STATE_SNAPSHOT_MAX_BYTES,
       }) ?? [];
+      // Replace the client's live handle set on every connection, even when a
+      // durable cursor survives a host restart and the new set is empty.
+      const processes = options.store.processSnapshot?.(options.sessionId);
+      if (processes) snapshots.push(processes);
       let bytes = 0;
       for (const event of snapshots) {
         const frame = formatSse(event);

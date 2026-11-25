@@ -2404,3 +2404,12 @@ test("a history page restores a rejected call as terminal with its reason", () =
   expect(chat.items.find((item) => item.kind === "tool")).toMatchObject({ displayStatus: "rejected", error: "Outside scope." });
   expect(chat.activeTools).toEqual([]);
 });
+
+test("a replayed runtime notice remains attached to its transcript message after queue settlement", () => {
+  const sessionId = "notice_owner" as SessionId;
+  const messageId = "notice_message" as MessageId;
+  const notice = { kind: "process", processId: "process_1", status: "exited" } as const;
+  const view = reduceRuntimeEvents([{ id: "created", type: "message.created", sessionId, time: 1 as TimestampMs,
+    payload: { messageId, role: "user", notice } }]);
+  expect(chatSessionView(view, { sessionId }).items).toMatchObject([{ id: messageId, role: "user", notice }]);
+});

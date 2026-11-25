@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { realpath } from "node:fs/promises";
 import { dirname, basename, isAbsolute, relative, resolve } from "node:path";
+import { agentNoticeSource } from "@chili/protocol";
 import type { Message, PersistedToolPolicy, SessionId } from "@chili/protocol";
 import type { AgentSessionStore, EventStore, SessionInputStore, SessionRow, StoredSessionInput } from "@chili/store";
 import type {
@@ -51,6 +52,7 @@ export class AgentControlAuthorizationError extends Error {
 /** One Agent is one durable Session. This service owns no execution or task state. */
 export class AgentControlService implements AgentToolController {
   constructor(private readonly options: AgentControlServiceOptions) {
+    options.runtime.bindAgentRoot(options.rootRuntime);
     for (const [name, value] of [["maxChildren", options.maxChildren], ["maxDepth", options.maxDepth]] as const) {
       if (value !== undefined && (!Number.isSafeInteger(value) || value < 0)) {
         throw new TypeError(`${name} must be a non-negative safe integer`);
@@ -137,6 +139,7 @@ export class AgentControlService implements AgentToolController {
     const prompt: SubmitPromptInput = {
       sessionId: agentId, ...message, cwd, toolPolicy: policy,
       ...await this.modelDefaults(parent),
+      noticeToolPolicy: policy,
     };
     await this.authorize(caller, "agent_spawn");
     const created = await this.options.store.createChildSession({
@@ -161,9 +164,11 @@ export class AgentControlService implements AgentToolController {
     // Messages do not replace the recipient's authority with the sender's authority.
     const policy = await this.effectivePolicy(target);
     const model = await this.modelDefaults(target);
+    const noticeToolPolicy = caller.policy ?? this.activeInputPolicy(sender.id);
     await this.authorize(caller, "agent_send");
     const accepted = this.runtimeFor(target).submitPromptAsync({
       sessionId: target.id, ...attributedMessage(sender, input.text), cwd: target.cwd, toolPolicy: policy, ...model,
+      ...(noticeToolPolicy ? { noticeToolPolicy } : {}),
       submissionId: `send_${digest(`${caller.sessionId}\0${caller.callId}\0${target.id}`)}`,
       mode: input.mode ?? "queue", inputSource: `agent:${caller.sessionId}`,
     });
@@ -177,14 +182,13 @@ export class AgentControlService implements AgentToolController {
     if (!Number.isSafeInteger(timeout) || timeout < 0 || timeout > 60_000) throw new TypeError("timeoutMs must be between 0 and 60000");
     await this.authorize(caller);
     const target = await this.sameRootTarget(caller.sessionId, input.agentId);
-    const canReadAllInputs = target.id === caller.sessionId
-      || (await this.ancestry(target)).slice(1).some((row) => row.id === caller.sessionId);
+    const sender = (await this.ancestry(target)).find((row) => row.id === caller.sessionId);
     const deadline = Date.now() + timeout;
     while (true) {
       await this.authorize(caller);
       const record = this.options.store.sessionInputById(target.id, input.inputId);
       if (!record) throw new Error(`Agent input not found: ${input.inputId}`);
-      if (!canReadAllInputs && record.source !== `agent:${caller.sessionId}`) {
+      if (!sender && record.source !== `agent:${caller.sessionId}`) {
         throw new AgentControlAuthorizationError("Only the sender may wait for a peer or parent Agent input");
       }
       if (record.state === "settled") {
@@ -192,6 +196,10 @@ export class AgentControlService implements AgentToolController {
         if (record.resultMessageId) {
           result = (await this.options.store.messages(target.id)).find((message) => message.id === record.resultMessageId);
           if (!result || result.role !== "assistant") throw new Error("Agent input result is unavailable");
+        }
+        if (!caller.trustedRootRead && sender && sender.id !== target.id && record.source === `agent:${caller.sessionId}`) {
+          await this.authorize(caller);
+          this.runtimeFor(sender).withdrawPendingNotice(caller.sessionId, agentNoticeSource(target.id, input.inputId));
         }
         return { input: publicInput(record), ...(result ? { result } : {}), timedOut: false };
       }
@@ -204,7 +212,7 @@ export class AgentControlService implements AgentToolController {
     await this.authorize(caller);
     const target = await this.descendant(caller.sessionId, input.agentId);
     await this.authorize(caller);
-    await this.options.runtime.interrupt(target.id, "agent_stop");
+    await this.options.runtime.interrupt(target.id, "agent_stop", undefined, caller.sessionId);
     return { agentId: target.id };
   }
 
@@ -293,14 +301,17 @@ export class AgentControlService implements AgentToolController {
     };
   }
 
+  private activeInputPolicy(sessionId: SessionId): ToolAccessPolicy | undefined {
+    const active = this.options.store.sessionInputQueue(sessionId).items.find((input) => input.state === "claimed");
+    const stored = active && this.options.store.sessionInputById(sessionId, active.inputId);
+    return stored ? (JSON.parse(stored.payload) as SubmitPromptInput).toolPolicy : undefined;
+  }
+
   private async effectivePolicy(session: SessionRow, callerPolicy?: ToolAccessPolicy): Promise<PersistedToolPolicy> {
     const normalize = (policy: ToolAccessPolicy): ToolAccessPolicy => this.options.normalizePolicy?.(policy) ?? policy;
     const policies: Array<ToolAccessPolicy | undefined> = [callerPolicy ? normalize(callerPolicy) : undefined];
     for (const row of await this.ancestry(session)) {
-      const queue = this.options.store.sessionInputQueue(row.id);
-      const active = queue.items.find((input) => input.state === "claimed");
-      const stored = active ? this.options.store.sessionInputById(row.id, active.inputId) : undefined;
-      const inputPolicy = stored ? (JSON.parse(stored.payload) as SubmitPromptInput).toolPolicy : undefined;
+      const inputPolicy = this.activeInputPolicy(row.id);
       for (const candidate of [row.agent?.policy, inputPolicy, await this.options.resolvePolicy?.(row.id)]) {
         if (!candidate) continue;
         const policy = normalize(candidate);

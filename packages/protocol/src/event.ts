@@ -38,6 +38,7 @@ export type SessionScopedEventEnvelope<TType extends string, TPayload> =
 
 /** Events emitted by the current Session-based runtime. */
 export type RuntimeEvent =
+  | ProcessEvent
   | SessionEvent
   | TurnEvent
   | MessageEvent
@@ -47,10 +48,28 @@ export type RuntimeEvent =
   | RecoveryEvent
   | McpEvent;
 
+interface ProcessIdentity {
+  sessionId: SessionId;
+  processId: string;
+  command: string;
+  cwd: string;
+  startedAt: number;
+}
+
+export type RuntimeSessionProcess = ProcessIdentity & (
+  | { status: "running" }
+  | { status: "exited" | "failed" | "stopped"; finishedAt: number; exitCode?: number; signal?: string }
+);
+
+export type ProcessEvent =
+  | SessionScopedEventEnvelope<"process.started", Extract<RuntimeSessionProcess, { status: "running" }>>
+  | SessionScopedEventEnvelope<"process.settled", Exclude<RuntimeSessionProcess, { status: "running" }>>
+  | EventEnvelope<"process.snapshot", { processes: RuntimeSessionProcess[] }>;
+
 export type ChiliEvent = RuntimeEvent;
 
 export function isTransientEvent(event: Pick<EventEnvelope, "type">): boolean {
-  return event.type === "tool.output_delta"
+  return event.type.startsWith("process.") || event.type === "tool.output_delta"
     || event.type === "message.part_stream_delta"
     || event.type === "message.part_stream_snapshot";
 }
@@ -116,7 +135,7 @@ export type TurnEvent =
   | EventEnvelope<"turn.guard_triggered", { turnId: TurnId; reason: "repeated_tool_call" | "tool_call_limit"; toolName?: string; count: number }>;
 
 export type MessageEvent =
-  | EventEnvelope<"message.created", { messageId: MessageId; role: "system" | "user" | "assistant" | "tool"; turnId?: TurnId }>
+  | EventEnvelope<"message.created", { messageId: MessageId; role: "system" | "user" | "assistant" | "tool"; notice?: import("./runtime-notice.js").RuntimeInputNotice; turnId?: TurnId }>
   | EventEnvelope<"message.part_added", { messageId: MessageId; part: MessagePart }>
   | EventEnvelope<"message.part_committed", { messageId: MessageId; part: TextPart | ReasoningPart }>
   | EventEnvelope<"message.part_stream_snapshot", { messageId: MessageId; part: TextPart | ReasoningPart }>

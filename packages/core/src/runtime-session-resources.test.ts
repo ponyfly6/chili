@@ -10,26 +10,12 @@ afterEach(async () => {
   for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
 });
 
-test("idle Stop waits for owned resources without reporting an interrupted model turn", async () => {
-  const released = deferred();
-  const started = deferred();
-  const calls: Array<[SessionId, string]> = [];
-  const { service, sessionId, store } = await fixture(async (owner, reason) => {
-    calls.push([owner, reason]);
-    started.resolve();
-    await released.promise;
-    return true;
-  });
-  const stopping = service.interrupt(sessionId, "desktop_stop");
-  await started.promise;
-  let settled = false;
-  void stopping.then(() => { settled = true; });
-  await Promise.resolve();
-  expect(settled).toBe(false);
-  released.resolve();
-  expect(await stopping).toBe(false);
-  expect(calls).toEqual([[sessionId, "desktop_stop"]]);
-  expect((await store.events({ sessionId, type: "session.status_changed" })).length).toBe(0);
+test("idle user Stop pauses dispatch and preserves session resources", async () => {
+  const calls: string[] = [];
+  const { service, sessionId } = await fixture(async (_owner, reason) => { calls.push(reason); return true; });
+  expect(await service.interrupt(sessionId, "desktop_stop")).toBe(false);
+  expect(service.inputQueue(sessionId).paused).toBe(true);
+  expect(calls).toEqual([]);
 });
 
 test("normal replies and model failures preserve working session resources", async () => {
@@ -60,7 +46,7 @@ test("Desktop steering cancels the model while preserving its working services",
   expect(calls).toEqual([]);
 });
 
-test("active Stop aborts promptly and holds prompt settlement until resources are drained", async () => {
+test("Agent stop aborts promptly and holds prompt settlement until resources are drained", async () => {
   const released = deferred();
   const resourceStopStarted = deferred();
   const { service, sessionId, runner } = await fixture(async () => {
@@ -71,7 +57,7 @@ test("active Stop aborts promptly and holds prompt settlement until resources ar
   runner.waitForAbort = true;
   const prompt = service.submitPrompt({ sessionId, text: "work" });
   await runner.started.promise;
-  const stopping = service.interrupt(sessionId);
+  const stopping = service.interrupt(sessionId, "agent_stop");
   await Promise.all([runner.aborted.promise, resourceStopStarted.promise]);
   let promptSettled = false;
   void prompt.then(() => { promptSettled = true; });
@@ -91,7 +77,7 @@ test("a synchronous resource callback failure cannot skip model cancellation", a
   const prompt = service.submitPrompt({ sessionId, text: "work" });
   const promptOutcome = prompt.catch((error: unknown) => error);
   await runner.started.promise;
-  await expect(service.interrupt(sessionId)).rejects.toBe(failure);
+  await expect(service.interrupt(sessionId, "agent_stop")).rejects.toBe(failure);
   await runner.aborted.promise;
   expect(await promptOutcome).toBe(failure);
   expect(service.isRunning(sessionId)).toBe(false);
@@ -115,7 +101,7 @@ test("interrupt publication failure still waits for resource cleanup", async () 
   const prompt = service.submitPrompt({ sessionId, text: "work" });
   const promptOutcome = prompt.catch((error: unknown) => error);
   await runner.started.promise;
-  const stopping = service.interrupt(sessionId);
+  const stopping = service.interrupt(sessionId, "agent_stop");
   const stopOutcome = stopping.catch((error: unknown) => error);
   await Promise.all([runner.aborted.promise, resourceStopStarted.promise]);
   let stopSettled = false;
@@ -128,28 +114,17 @@ test("interrupt publication failure still waits for resource cleanup", async () 
   expect(service.isRunning(sessionId)).toBe(false);
 });
 
-test("external prompt abort drains resources once before releasing the session", async () => {
-  const released = deferred();
-  const resourceStopStarted = deferred();
+test("external prompt abort pauses dispatch and preserves session resources", async () => {
   const calls: string[] = [];
-  const { service, sessionId, runner } = await fixture(async (_owner, reason) => {
-    calls.push(reason);
-    resourceStopStarted.resolve();
-    await released.promise;
-    return true;
-  });
+  const { service, sessionId, runner } = await fixture(async (_owner, reason) => { calls.push(reason); return true; });
   runner.waitForAbort = true;
   const controller = new AbortController();
   const prompt = service.submitPrompt({ sessionId, text: "work", signal: controller.signal });
   await runner.started.promise;
   controller.abort();
-  await Promise.all([runner.aborted.promise, resourceStopStarted.promise]);
-  const stopping = service.interrupt(sessionId);
-  expect(service.isRunning(sessionId)).toBe(true);
-  released.resolve();
   expect((await prompt).status).toBe("cancelled");
-  expect(await stopping).toBe(true);
-  expect(calls).toEqual(["prompt_aborted"]);
+  expect(service.inputQueue(sessionId).paused).toBe(true);
+  expect(calls).toEqual([]);
 });
 
 test("aborting a completed prompt's old signal does not stop services used by later work", async () => {
@@ -170,7 +145,7 @@ test("aborting a completed prompt's old signal does not stop services used by la
   expect(service.isRunning(sessionId)).toBe(true);
   await service.interrupt(sessionId);
   await next;
-  expect(calls).toEqual(["user_interrupt"]);
+  expect(calls).toEqual([]);
 });
 
 test("archive commits its state then waits for session resource cleanup", async () => {

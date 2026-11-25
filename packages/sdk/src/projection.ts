@@ -14,6 +14,8 @@ import type {
   ModelUsage,
   PartId,
   RuntimeInputQueue,
+  RuntimeInputNotice,
+  RuntimeSessionProcess,
   RuntimeSessionStatus,
   SessionAgentMetadata,
   SessionId,
@@ -56,6 +58,7 @@ export interface RuntimeSessionView {
   /** A child Agent is this session, with its persisted identity and authority. */
   agent?: SessionAgentMetadata;
   inputQueue?: RuntimeInputQueue;
+  processes?: RuntimeSessionProcess[];
   cwd: string;
   title?: string;
   lifecycle: "active" | "archived";
@@ -97,6 +100,7 @@ export interface RuntimeMessageView {
   id: MessageId;
   sessionId: SessionId;
   role: MessageRole;
+  notice?: RuntimeInputNotice;
   parts: MessagePart[];
   createdAt: number;
   turnId?: TurnId;
@@ -198,6 +202,7 @@ export interface ChatMessageRow {
   id: MessageId;
   kind: "message";
   role: MessageRole;
+  notice?: RuntimeInputNotice;
   parts: ChatMessagePart[];
   createdAt: number;
   completedAt?: number;
@@ -357,6 +362,25 @@ export function applyRuntimeEvent(view: ChiliRuntimeView, inputEvent: EventEnvel
       if (sessionId) upsertSession(view, sessionId, event.time).sourceSessionId = event.payload.sourceSessionId;
       break;
     }
+    case "process.snapshot": {
+      for (const session of Object.values(view.sessions)) {
+        if (!event.sessionId || session.id === event.sessionId) delete session.processes;
+      }
+      for (const process of event.payload.processes) {
+        const session = upsertSession(view, process.sessionId, event.time);
+        (session.processes ??= []).push({ ...process });
+      }
+      break;
+    }
+    case "process.started":
+    case "process.settled": {
+      const session = upsertSession(view, event.sessionId, event.time);
+      const processes = session.processes ??= [];
+      const index = processes.findIndex((item) => item.processId === event.payload.processId);
+      if (index < 0) processes.push({ ...event.payload });
+      else if (event.type === "process.settled") processes[index] = { ...event.payload };
+      break;
+    }
     case "session.input_queue_changed": {
       const queue = event.payload;
       const sessionId = matchingEnvelopeSessionId(event.sessionId, queue?.sessionId);
@@ -487,6 +511,7 @@ export function applyRuntimeEvent(view: ChiliRuntimeView, inputEvent: EventEnvel
           updatedAt: event.time,
         };
         assignOptional(message, "turnId", event.payload.turnId);
+        assignOptional(message, "notice", event.payload.notice);
         view.messages[message.id] = message;
         assignTranscriptOrder(view, "message", message.id);
         session.messageIds.push(message.id);
@@ -496,6 +521,7 @@ export function applyRuntimeEvent(view: ChiliRuntimeView, inputEvent: EventEnvel
         message.role = event.payload.role;
         message.createdAt = event.time;
         assignOptional(message, "turnId", event.payload.turnId);
+        assignOptional(message, "notice", event.payload.notice);
       }
       session.updatedAt = Math.max(session.updatedAt, event.time);
       break;
@@ -819,6 +845,11 @@ function nullPrototypeIndex<T>(index: Record<string, T>): Record<string, T> {
   return Object.assign(nullPrototypeRecord<T>(), index);
 }
 
+/** Running and retained terminal handles for this host, replaced on every SSE reconnect. */
+export function runtimeSessionProcesses(view: ChiliRuntimeView, sessionId: SessionId): RuntimeSessionProcess[] {
+  return (view.sessions[sessionId]?.processes ?? []).map((process) => ({ ...process }));
+}
+
 /** With a parent ID, return its direct children; omit it to inspect all known Agents. */
 export function runtimeSessionAgents(view: ChiliRuntimeView, parentSessionId?: SessionId): RuntimeSessionAgentView[] {
   return view.sessionIds.flatMap((sessionId) => {
@@ -1094,6 +1125,7 @@ function chatMessageRow(message: RuntimeMessageView, toolCalls: ChiliRuntimeView
     createdAt: message.createdAt,
   };
   assignOptional(row, "completedAt", message.completedAt);
+  assignOptional(row, "notice", message.notice);
   return row;
 }
 

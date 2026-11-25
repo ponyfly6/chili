@@ -31,7 +31,7 @@ export function createProcessTool(processes: ManagedProcessManager): ChiliToolDe
     },
     resourcePolicy: "process",
     searchHint: "Read logs and status, list, or stop this task's managed background commands.",
-    description: "Inspect or stop background commands started by bash(background=true) in this task. read returns the bounded stdout/stderr preview and actual status; waitMs optionally waits for exit before taking the snapshot (maximum 30000 ms). Repeated reads can contain the same output. list finds this task's handles. stop terminates the owned command and its process group. Handles and logs are local to this host lifetime; no stdin or arbitrary PID control is available. Managed commands can outlive a code-mode script; JavaScript work itself is not kept alive between scripts.",
+    description: "Inspect or stop background commands started by bash(background=true) in this task. read returns the bounded stdout/stderr preview and actual status; waitMs optionally waits for exit before taking the snapshot (maximum 30000 ms). Completion arrives automatically as a notice. When only waiting remains, end the turn instead of polling or sleeping. Use read for explicit synchronization or logs. Repeated reads can contain the same output. list finds this task's handles. stop terminates the owned command and its process group. Handles and logs are local to this host lifetime; no stdin or arbitrary PID control is available. Managed commands can outlive a code-mode script; JavaScript work itself is not kept alive between scripts.",
     risk: "execute",
     isReadOnly: (input) => input.action !== "stop",
     isConcurrencySafe: (input) => input.action !== "stop",
@@ -96,6 +96,7 @@ export function createProcessTool(processes: ManagedProcessManager): ChiliToolDe
           ...(input.waitMs !== undefined ? { waitMs: input.waitMs } : {}),
           signal: context.signal,
         });
+      if (input.action === "read") await processes.observed(owner, snapshot);
       return managedProcessToolResult(snapshot);
     },
   };

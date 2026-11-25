@@ -68,7 +68,7 @@ test("cancelled Agent end waits for resource cleanup and is observed before reen
   });
   const prompt = f.service.submitPrompt({ sessionId: f.sessionId, text: "wait" });
   await entered.promise;
-  const interrupt = f.service.interrupt(f.sessionId);
+  const interrupt = f.service.interrupt(f.sessionId, "agent_stop");
   await resourceStarted.promise;
   const shutdown = f.service.shutdown().then(() => { order.push("shutdown"); });
   try {

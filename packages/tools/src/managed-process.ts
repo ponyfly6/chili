@@ -1,4 +1,4 @@
-import { normalizePersistedError, type SessionId } from "@chili/protocol";
+import { normalizePersistedError, type ProcessEvent, type RuntimeSessionProcess, type SessionId, type TimestampMs, type PersistedToolPolicy } from "@chili/protocol";
 import { randomUUID } from "node:crypto";
 import { realpathSync } from "node:fs";
 import { isAbsolute, relative, resolve, sep } from "node:path";
@@ -30,10 +30,15 @@ export interface ManagedProcessSnapshot extends ManagedProcessInfo {
 export interface ManagedProcessManagerOptions {
   maxRunning?: number;
   maxCompleted?: number;
+  onEvent?: (event: ProcessEvent) => void;
+  onNotice?: (owner: SessionId, processId: string, text: string, policy?: PersistedToolPolicy) => Promise<void>;
+  onObserved?: (owner: SessionId, processId: string) => Promise<void>;
+  onNoticeError?: (error: unknown) => void;
 }
 
 export interface ManagedProcessStartInput {
   owner: ManagedProcessOwner;
+  noticeToolPolicy?: PersistedToolPolicy;
   runner: BashRunner;
   request: Omit<BashRunRequest, "signal" | "onOutput" | "onRawOutput">;
   capture: ProcessOutputAccumulator;
@@ -51,6 +56,8 @@ interface ManagedProcessEntry {
   capture: ProcessOutputAccumulator;
   completion: Promise<void>;
   waiters: Set<() => void>;
+  observedChars: number;
+  noticeToolPolicy?: PersistedToolPolicy;
   output?: ProcessOutputSnapshot;
   result?: BashRunResult;
   error?: string;
@@ -64,7 +71,7 @@ export class ManagedProcessManager {
   private closed = false;
   private closePromise: Promise<void> | undefined;
 
-  constructor(options: ManagedProcessManagerOptions = {}) {
+  constructor(private readonly options: ManagedProcessManagerOptions = {}) {
     this.maxRunning = positiveInteger(options.maxRunning ?? 8, "maxRunning");
     this.maxCompleted = positiveInteger(options.maxCompleted ?? 32, "maxCompleted");
   }
@@ -89,7 +96,8 @@ export class ManagedProcessManager {
       controller: new AbortController(),
       capture: input.capture,
       completion: Promise.resolve(),
-      waiters: new Set(),
+      waiters: new Set(), observedChars: 0,
+      ...(input.noticeToolPolicy ? { noticeToolPolicy: input.noticeToolPolicy } : {}),
     };
     const request = {
       ...input.request,
@@ -102,6 +110,8 @@ export class ManagedProcessManager {
     // Register before invoking a runner, which may throw or finish synchronously.
     // Deferring also lets close/stop cancel a launch before it starts.
     entry.completion = Promise.resolve().then(() => this.run(entry, runner, request));
+    this.options.onEvent?.({ type: "process.started", id: randomUUID(), sessionId: owner.sessionId, time: entry.info.startedAt as TimestampMs,
+      payload: { ...processIdentity(entry), status: "running" } });
     return processId;
   }
 
@@ -119,8 +129,36 @@ export class ManagedProcessManager {
     }
     throwIfAborted(options.signal);
     const snapshot = await this.snapshot(entry);
+    if (snapshot.status !== "running") await entry.completion;
     throwIfAborted(options.signal);
     return snapshot;
+  }
+
+  /** Called by a tool only once it is returning this snapshot to the model. */
+  async observed(owner: ManagedProcessOwner, snapshot: ManagedProcessSnapshot): Promise<void> {
+    const entry = this.entries.get(snapshot.processId);
+    if (entry && !sameOwner(entry.owner, canonicalOwner(owner))) throw new Error("Process owner mismatch");
+    if (snapshot.status === "running") {
+      if (entry && !snapshot.output.truncated) entry.observedChars = Math.max(entry.observedChars, snapshot.output.preview.length);
+    } else if (snapshot.status !== "stopped") {
+      // Settlement enqueues before waking waiters. A concurrent terminal read
+      // also waits for that commit before withdrawing, within the same tool batch.
+      await this.options.onObserved?.(owner.sessionId, snapshot.processId);
+    }
+  }
+
+  sessionProcesses(sessionId?: SessionId): RuntimeSessionProcess[] {
+    return [...this.entries.values()].filter((entry) => !sessionId || entry.owner.sessionId === sessionId)
+      .map((entry) => entry.info.status === "running"
+        ? { ...processIdentity(entry), status: "running" } : settledProcess(entry, entry.info.status));
+  }
+
+  async stopProcess(sessionId: SessionId, processId: string): Promise<boolean> {
+    const entry = this.entries.get(processId);
+    if (entry?.owner.sessionId !== sessionId || entry.info.status !== "running") return false;
+    this.requestStop(entry, "Process stopped");
+    await entry.completion;
+    return true;
   }
 
   list(owner: ManagedProcessOwner): ManagedProcessInfo[] {
@@ -142,6 +180,10 @@ export class ManagedProcessManager {
       .filter((entry) => entry.owner.sessionId === sessionId && entry.info.status === "running");
     for (const entry of running) this.requestStop(entry, reason);
     await Promise.all(running.map((entry) => entry.completion));
+    if (reason === "session_deleted") {
+      for (const [id, entry] of this.entries) if (entry.owner.sessionId === sessionId) this.entries.delete(id);
+      this.publishSnapshot(sessionId);
+    }
     return running.length > 0;
   }
 
@@ -187,6 +229,14 @@ export class ManagedProcessManager {
     }
     entry.info.status = entry.controller.signal.aborted ? "stopped" : entry.error !== undefined ? "failed" : "exited";
     entry.info.finishedAt = Date.now();
+    const { sessionId } = entry.owner;
+    const { processId, status, finishedAt } = entry.info;
+    this.options.onEvent?.({ type: "process.settled", id: randomUUID(), sessionId, time: finishedAt as TimestampMs,
+      payload: settledProcess(entry, status) });
+    if (status !== "stopped" && this.options.onNotice) {
+      try { await this.options.onNotice(sessionId, processId, processNoticeText(entry), entry.noticeToolPolicy); }
+      catch (error) { this.options.onNoticeError?.(error); }
+    }
     this.pruneCompleted();
     for (const wake of entry.waiters) wake();
   }
@@ -219,10 +269,45 @@ export class ManagedProcessManager {
     const completed = [...this.entries.values()]
       .filter((entry) => entry.info.status !== "running")
       .sort((left, right) => left.info.finishedAt! - right.info.finishedAt!);
+    const pruned = new Set<SessionId>();
     for (const entry of completed.slice(0, Math.max(0, completed.length - this.maxCompleted))) {
       this.entries.delete(entry.info.processId);
+      pruned.add(entry.owner.sessionId);
     }
+    for (const sessionId of pruned) this.publishSnapshot(sessionId);
   }
+
+  private publishSnapshot(sessionId: SessionId): void {
+    this.options.onEvent?.({ type: "process.snapshot", id: randomUUID(), sessionId, time: Date.now() as TimestampMs,
+      payload: { processes: this.sessionProcesses(sessionId) } });
+  }
+}
+
+function settledProcess(entry: ManagedProcessEntry, status: Exclude<ManagedProcessStatus, "running">) {
+  return { ...processIdentity(entry), status, finishedAt: entry.info.finishedAt!,
+    ...(entry.result?.exitCode != null ? { exitCode: entry.result.exitCode } : {}),
+    ...(entry.result?.signal ? { signal: entry.result.signal } : {}) };
+}
+
+function processIdentity(entry: ManagedProcessEntry) {
+  const { processId, command, cwd, startedAt } = entry.info;
+  // Bound display data across the manager's retained handles so a reconnect
+  // snapshot always fits the event stream. The tool retains the full command.
+  const display = command.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/gu, "�");
+  return { sessionId: entry.owner.sessionId, processId, command: display.length > 4096 ? display.slice(0, 4095) + "…" : display, cwd, startedAt };
+}
+
+function processNoticeText(entry: ManagedProcessEntry): string {
+  const { processId, command, startedAt, finishedAt, status } = entry.info;
+  const firstLine = command.split(/[\r\n]/u, 1)[0]!.slice(0, 120);
+  const reason = entry.result?.signal ? ` on signal ${entry.result.signal}`
+    : entry.result?.exitCode != null ? ` with code ${entry.result.exitCode}` : "";
+  const header = `Background process ${processId} (${firstLine}) ${status}${reason} after ${Math.max(0, finishedAt! - startedAt)} ms.`;
+  const output = entry.output!;
+  const unread = output.preview.slice(entry.observedChars);
+  const detail = output.truncated || Buffer.byteLength(unread) > 2048 ? "Read its output with process read."
+    : unread ? `Unread output:\n${unread}` : entry.error?.slice(0, 512);
+  return (detail ? `${header}\n${detail}` : header).replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/gu, "");
 }
 
 function canonicalOwner(owner: ManagedProcessOwner): ManagedProcessOwner {

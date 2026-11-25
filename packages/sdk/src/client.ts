@@ -86,6 +86,9 @@ import {
 import type { RuntimeAgentRecord, RuntimeAgentSubmission, RuntimeAgentWaitResult, RuntimeAgentControlRequest } from "@chili/protocol";
 export type { RuntimeAgentRecord, RuntimeAgentSubmission, RuntimeAgentWaitResult } from "@chili/protocol";
 
+export interface SessionProcessRequest { sessionId: SessionId; signal?: AbortSignal }
+export interface StopProcessRequest extends SessionProcessRequest { processId: string }
+
 export interface RuntimeClient {
   sessionStats?(input: SessionStatsRequest): Promise<SessionUsageStats>;
   conversationPage?(input: ConversationPageRequest): Promise<ConversationPage>;
@@ -143,6 +146,8 @@ export interface RuntimeClient {
   spawnAgent(input: SpawnAgentRequest): Promise<RuntimeAgentSubmission>;
   sendAgent(input: SendAgentRequest): Promise<RuntimeAgentSubmission>;
   waitAgent(input: WaitAgentRequest): Promise<RuntimeAgentWaitResult>;
+  stopProcess(input: StopProcessRequest): Promise<{ stopped: boolean }>;
+  stopSessionProcesses(input: SessionProcessRequest): Promise<{ stopped: boolean }>;
   stopAgent(input: TargetAgentRequest): Promise<{ agentId: string }>;
   resumeAgent(input: TargetAgentRequest): Promise<{ agentId: string; inputId?: string }>;
   messages(sessionId: SessionId, signal?: AbortSignal): Promise<Message[]>;
@@ -759,6 +764,14 @@ export class HttpRuntimeClient implements RuntimeClient {
     return this.post(agentControlPath(sessionId, agentId, "wait"), body, signal, parseAgentWaitResult);
   }
 
+  stopProcess(input: StopProcessRequest): Promise<{ stopped: boolean }> {
+    return this.post(`sessions/${encodeURIComponent(input.sessionId)}/processes/${encodeURIComponent(input.processId)}/stop`, {}, input.signal, parseProcessStop);
+  }
+
+  stopSessionProcesses(input: SessionProcessRequest): Promise<{ stopped: boolean }> {
+    return this.post(`sessions/${encodeURIComponent(input.sessionId)}/processes/stop`, {}, input.signal, parseProcessStop);
+  }
+
   stopAgent(input: TargetAgentRequest): Promise<{ agentId: string }> {
     return this.post(agentControlPath(input.sessionId, input.agentId, "stop"), {}, input.signal, parseAgentTarget);
   }
@@ -1295,4 +1308,9 @@ function isLoopbackUrlHostname(hostname: string): boolean {
   if (!ipv4) return false;
   const octets = ipv4.slice(1).map(Number);
   return octets.every((octet) => octet >= 0 && octet <= 255) && octets[0] === 127;
+}
+
+function parseProcessStop(value: unknown, path = "response"): { stopped: boolean } {
+  const record = parseRuntimeRecord(value, path);
+  return { stopped: parseRuntimeBoolean(record.stopped, `${path}.stopped`) };
 }

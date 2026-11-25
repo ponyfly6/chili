@@ -110,3 +110,26 @@ test("HTTP and SDK fork an idle root, validate titles and propagate lifecycle er
   await service.deleteSession(fork.id);
   await expect(client.forkSession({ sessionId: fork.id })).rejects.toMatchObject({ status: 404 });
 });
+
+test("HTTP rejects runtime-only provenance and notice IDs while accepting identical user text", async () => {
+  const { post, client } = await fixture();
+  const text = "Background process process_fake (test) exited with code 0 after 1 ms.";
+  for (const inputSource of ["notice:process:process_fake", "agent:sender"]) {
+    expect((await post("prompt_async", { text, inputSource })).status).toBe(400);
+    expect((await post("cancel_input_source", { source: inputSource })).status).toBe(400);
+  }
+  expect((await post("prompt_async", { text, submissionId: "notice:process:process_fake" })).status).toBe(400);
+  await client.interruptSession({ sessionId });
+  const receipt = await client.submitPromptAsync({ sessionId, text, inputSource: "remote:device", mode: "queue" });
+  expect(receipt.input?.notice).toBeUndefined();
+});
+
+test("client process stops round-trip a scoped ID and a session-wide stop through the HTTP routes", async () => {
+  const { client, service } = await fixture();
+  const calls: string[][] = [];
+  service.stopProcess = async (id, processId) => { calls.push([id, processId]); return false; };
+  service.stopSessionProcesses = async (id) => { calls.push([id]); return true; };
+  expect(await client.stopProcess({ sessionId, processId: "job/1" })).toEqual({ stopped: false });
+  expect(await client.stopSessionProcesses({ sessionId })).toEqual({ stopped: true });
+  expect(calls).toEqual([[sessionId, "job/1"], [sessionId]]);
+});

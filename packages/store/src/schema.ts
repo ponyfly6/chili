@@ -127,6 +127,7 @@ export const SQLITE_SCHEMA = [
   `create table if not exists session_dispatch (
     session_id text primary key references sessions(id),
     paused integer not null default 0,
+    notice_runs integer not null default 0,
     revision integer not null default 0
   )`,
   `create table if not exists session_inputs (

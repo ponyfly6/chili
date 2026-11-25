@@ -94,7 +94,7 @@ export class SessionUsageReader {
 function readSessionUsage(db: Database, sessionId: string): SessionUsageStats {
   const anchors = db.query<{ seq: number; work_id: string | null }, [string]>(`
     select m.created_event_seq as seq,
-      case when coalesce(parent.source, i.source, '') not like 'agent:%'
+      case when coalesce(parent.source, i.source, '') not like 'agent:%' and coalesce(parent.source, i.source, '') not like 'notice:%'
         then coalesce(i.parent_input_id, i.input_id, m.id) end as work_id
     from messages m left join session_inputs i on i.session_id = m.session_id and i.message_id = m.id
     left join session_inputs parent on parent.session_id = i.session_id and parent.input_id = i.parent_input_id

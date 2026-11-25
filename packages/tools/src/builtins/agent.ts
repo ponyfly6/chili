@@ -15,7 +15,7 @@ const targetSchema = {
 export function createAgentSpawnTool(controller: AgentToolController): ChiliToolDefinition<AgentSpawnToolInput> {
   return {
     name: "agent_spawn",
-    description: "Create one agent and enqueue its first input. Returns agentId and inputId immediately; use agent_wait for that input's result. Use separate calls, optionally Promise.all in code_mode, to create several agents. Agents retain their identity and history after each input completes.",
+    description: "Create one agent and enqueue its first input. Returns agentId and inputId immediately; its result arrives automatically as a notice. When only waiting remains, end the turn instead of polling or sleeping. Use separate calls, optionally Promise.all in code_mode, to create several agents. Agents retain their identity and history after each input completes.",
     resourcePolicy: "internal", risk: "write", codeMode: true, isConcurrencySafe: true,
     inputSchema: {
       type: "object", required: ["name", "prompt"], additionalProperties: false,
@@ -36,7 +36,7 @@ export function createAgentSpawnTool(controller: AgentToolController): ChiliTool
 export function createAgentSendTool(controller: AgentToolController): ChiliToolDefinition<AgentSendToolInput> {
   return {
     name: "agent_send",
-    description: "Submit an input to an agent in the same root hierarchy, including a peer or parent, and return a stable inputId. The receiver sees trusted sender identity with the text. mode=queue (default) queues work; mode=steer redirects active work through the same input queue. An idle agent may run queued input; a paused agent stays paused until agent_resume.",
+    description: "Submit an input to an agent in the same root hierarchy, including a peer or parent, and return a stable inputId. The receiver sees trusted sender identity with the text. mode=queue (default) queues work; mode=steer redirects active work through the same input queue. An idle agent may run queued input; a paused agent stays paused until agent_resume. Descendant results arrive automatically as notices. End the turn when only waiting remains.",
     resourcePolicy: "internal", risk: "write", codeMode: true, isConcurrencySafe: true,
     inputSchema: {
       type: "object", required: ["agentId", "text"], additionalProperties: false,
@@ -57,7 +57,7 @@ export function createAgentSendTool(controller: AgentToolController): ChiliToolD
 export function createAgentWaitTool(controller: AgentToolController): ChiliToolDefinition<AgentWaitToolInput> {
   return {
     name: "agent_wait",
-    description: "Wait for the receipt of one specific input in the same root hierarchy, identified by agentId and inputId. Returns the input, its result when available, and timedOut. A timeout ends only this wait and never cancels the input or pauses its agent. Use the same IDs to wait again.",
+    description: "Wait for the receipt of one specific input in the same root hierarchy, identified by agentId and inputId. Returns the input, its result when available, and timedOut. A timeout ends only this wait and never cancels the input or pauses its agent. Use for explicit synchronization. Descendant results arrive automatically as notices. When only waiting remains, end the turn instead of polling or sleeping.",
     resourcePolicy: "internal", risk: "read", codeMode: true, isReadOnly: true, isConcurrencySafe: true,
     inputSchema: {
       type: "object", required: ["agentId", "inputId"], additionalProperties: false,

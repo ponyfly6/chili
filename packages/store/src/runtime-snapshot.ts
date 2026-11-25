@@ -1,6 +1,6 @@
 import type { Database } from "bun:sqlite";
 import {
-  RUNTIME_STATE_SNAPSHOT_MAX_BYTES, agentInputSender,
+  RUNTIME_STATE_SNAPSHOT_MAX_BYTES, runtimeInputNotice, agentInputSender,
   type ChiliEvent, type RuntimeStateSnapshot, type SessionId,
 } from "@chili/protocol";
 import type { StoredContentCodec } from "./content-store.js";
@@ -140,7 +140,11 @@ export function readRuntimeStateSnapshot(
             if (event) seedEvent(event, sessionId);
           }
         }
-        add("message.created", { messageId: id, role: row.role, ...(row.turn_id ? { turnId: row.turn_id } : {}) }, sessionId, Number(row.created_at), seq);
+        const receipt = row.role === "user" && db.query<{ source: string; text: string }, [string, string]>(
+          "select source, text from session_inputs where session_id = ? and message_id = ? and source glob 'notice:*'",
+        ).get(sessionId, id);
+        const notice = receipt && runtimeInputNotice(receipt.source, receipt.text);
+        add("message.created", { messageId: id, role: row.role, ...(notice ? { notice } : {}), ...(row.turn_id ? { turnId: row.turn_id } : {}) }, sessionId, Number(row.created_at), seq);
         const parts = queryRows<Row>(db, `select id, type, ordinal, delta_event_seq, created_at, content_version,
           length(cast(data_json as blob)) > ${MAX_NATIVE_JSON_BYTES} as native_too_large,
           case when length(cast(data_json as blob)) <= ${MAX_NATIVE_JSON_BYTES} then
@@ -320,7 +324,8 @@ export function readRuntimeStateSnapshot(
         substr(text, 1, ${FIELD_CHARS}) as text, length(text) as text_length, accepted_at, updated_at,
         execution_ref, message_id, result_message_id, turn_id, outcome, read_at, parent_input_id,
         substr(error, 1, ${FIELD_CHARS}) as error, length(error) as error_length,
-        case when source like 'agent:%' then 'agent:' else '' end as source_kind`;
+        case when source glob 'notice:*' then text end as notice_text,
+        case when source glob 'notice:*' then source when source glob 'agent:*' then 'agent:' else '' end as source_kind`;
       const activeInputs = queryRows<Row>(db, `select ${inputColumns} from session_inputs
         where session_id = ? and state != 'settled'
         order by resumed desc, case mode when 'steer' then 0 else 1 end, sequence limit ${MAX_REQUIRED_ROWS + 1}`, sessionId);
@@ -331,6 +336,7 @@ export function readRuntimeStateSnapshot(
       const items: Record<string, unknown>[] = [];
       let queueBytes = 0;
       const addInput = (row: Row): void => {
+        const notice = runtimeInputNotice(String(row.source_kind), String(row.notice_text));
         const senderAgentPath = agentInputSender(String(row.source_kind), String(row.text));
         const item = { inputId: row.input_id, submissionId: row.submission_id, sessionId: row.session_id,
           mode: row.mode, state: row.state, revision: row.revision, sequence: row.sequence,
@@ -342,6 +348,7 @@ export function readRuntimeStateSnapshot(
           ...(row.result_message_id ? { resultMessageId: row.result_message_id } : {}),
           ...(row.turn_id ? { turnId: row.turn_id } : {}), ...(row.outcome ? { outcome: row.outcome } : {}),
           ...(row.error ? { error: text(row.error, row.error_length) } : {}),
+          ...(notice ? { notice } : {}),
           ...(senderAgentPath ? { senderAgentPath } : {}),
         };
         queueBytes += Buffer.byteLength(JSON.stringify(item));

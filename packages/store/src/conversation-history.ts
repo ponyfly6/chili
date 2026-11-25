@@ -1,5 +1,5 @@
 import type { Database } from "bun:sqlite";
-import { agentInputSender, modernizeFailureCheckpointText } from "@chili/protocol";
+import { runtimeInputNotice, agentInputSender, modernizeFailureCheckpointText } from "@chili/protocol";
 import type { ConversationPage, HistoryMessage, HistoryContent, HistoryToolPage, HistoryPart, MessageRole } from "@chili/protocol";
 import type { StoredContentCodec } from "./content-store.js";
 import { INTERRUPTED_TOOL_ERROR } from "./session-inputs.js";
@@ -194,13 +194,15 @@ export class ConversationHistoryReader {
     const workId = anchor?.work_id ?? first?.id;
     const workStartedAt = anchor?.work_started_at ?? first?.created_at;
     const receipt = row.role === "user" ? this.db.query<{ input_id: string; submission_id: string; read_at: number | null; source: string; text: string }, [string, string]>(
-      "select input_id, submission_id, read_at, source, substr(text, 1, 256) as text from session_inputs where session_id = ? and message_id = ?").get(row.session_id, row.id) : undefined;
+      "select input_id, submission_id, read_at, source, text from session_inputs where session_id = ? and message_id = ?").get(row.session_id, row.id) : undefined;
+    const notice = receipt && runtimeInputNotice(receipt.source, receipt.text);
     const senderAgentPath = receipt ? agentInputSender(receipt.source, receipt.text) : undefined;
     const partCount = this.db.query<{ count: number }, [string]>("select count(*) as count from message_parts where message_id = ?").get(row.id)!.count;
     return { id: row.id, partCount, sessionId: row.session_id, role: row.role, createdAt: row.created_at,
       ...(workId ? { workId } : {}), ...(workStartedAt !== undefined ? { workStartedAt } : {}), ...(receipt ? { inputId: receipt.input_id, submissionId: receipt.submission_id } : {}),
       ...(anchor?.work_ended_at != null ? { workEndedAt: anchor.work_ended_at } : {}),
       ...(receipt?.read_at != null ? { readAt: receipt.read_at } : {}),
+      ...(notice ? { notice } : {}),
       ...(senderAgentPath ? { senderAgentPath } : {}),
       ...(row.turn_id ? { turnId: row.turn_id } : {}), parts,
       ...(rows.length > 32 ? { nextPartOffset: offset + 32 } : {}) };

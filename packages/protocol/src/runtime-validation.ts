@@ -405,6 +405,16 @@ export function parseRuntimePromptAccepted(value: unknown, path = "response"): R
   };
 }
 
+export function parseRuntimeInputNotice(value: unknown, path = "notice"): import("./runtime-notice.js").RuntimeInputNotice {
+  const row = parseRuntimeRecord(value, path);
+  const kind = parseRuntimeEnum(row.kind, ["process", "agent"] as const, `${path}.kind`);
+  if (kind === "process") return { kind, processId: parseRuntimeIdentifier(row.processId, `${path}.processId`),
+    status: parseRuntimeEnum(row.status, ["exited", "failed"] as const, `${path}.status`) };
+  return { kind, agentId: parseRuntimeIdentifier(row.agentId, `${path}.agentId`),
+    inputId: parseRuntimeIdentifier(row.inputId, `${path}.inputId`),
+    outcome: parseRuntimeEnum(row.outcome, ["completed", "failed", "cancelled", "interrupted"] as const, `${path}.outcome`) };
+}
+
 export function parseRuntimeSessionInput(value: unknown, path = "input"): RuntimeSessionInput {
   const row = parseRuntimeRecord(value, path);
   const input: RuntimeSessionInput = {
@@ -429,6 +439,7 @@ export function parseRuntimeSessionInput(value: unknown, path = "input"): Runtim
   assignOptionalString(input, "turnId", row.turnId, path);
   assignOptionalString(input, "error", row.error, path);
   if (row.outcome !== undefined) input.outcome = parseRuntimeEnum(row.outcome, ["completed", "failed", "cancelled", "interrupted"] as const, `${path}.outcome`);
+  if (row.notice !== undefined) input.notice = parseRuntimeInputNotice(row.notice, `${path}.notice`);
   if (row.senderAgentPath !== undefined) input.senderAgentPath = parseCanonicalAgentPath(row.senderAgentPath, `${path}.senderAgentPath`);
   return input;
 }
@@ -691,6 +702,9 @@ const RUNTIME_EVENT_TYPES = [
   "turn.compaction_failed",
   "turn.retry_scheduled",
   "turn.guard_triggered",
+  "process.started",
+  "process.settled",
+  "process.snapshot",
   "message.created",
   "message.part_added",
   "message.part_delta",
@@ -849,6 +863,20 @@ export function parseChiliEventArray(value: unknown, path = "response"): ChiliEv
   return parseRuntimeArray(value, parseChiliEvent, path);
 }
 
+function validateProcess(payload: Record<string, unknown>, path: string): void {
+  parseRuntimeIdentifier(payload.sessionId, `${path}.sessionId`);
+  parseRuntimeIdentifier(payload.processId, `${path}.processId`);
+  parseRuntimeString(payload.command, `${path}.command`);
+  parseRuntimeString(payload.cwd, `${path}.cwd`);
+  parseRuntimeNonNegativeInteger(payload.startedAt, `${path}.startedAt`);
+  const status = parseRuntimeEnum(payload.status, ["running", "exited", "failed", "stopped"] as const, `${path}.status`);
+  if (status !== "running") {
+    parseRuntimeNonNegativeInteger(payload.finishedAt, `${path}.finishedAt`);
+    if (payload.exitCode !== undefined) parseRuntimeFiniteNumber(payload.exitCode, `${path}.exitCode`);
+    optionalEventString(payload.signal, `${path}.signal`);
+  }
+}
+
 function validateRuntimeEventPayload(
   type: RuntimeEvent["type"],
   payload: Record<string, unknown>,
@@ -857,6 +885,23 @@ function validateRuntimeEventPayload(
   _eventId: string,
 ): void {
   switch (type) {
+    case "process.started":
+      parseRuntimeEnum(payload.status, ["running"] as const, `${path}.status`);
+      matchingEventSessionId(payload.sessionId, envelopeSessionId, `${path}.sessionId`);
+      validateProcess(payload, path);
+      return;
+    case "process.snapshot":
+      parseRuntimeArray(payload.processes, (value, itemPath) => {
+        const item = parseRuntimeRecord(value, itemPath);
+        validateProcess(item, itemPath);
+        if (envelopeSessionId) matchingEventSessionId(item.sessionId, envelopeSessionId, `${itemPath}.sessionId`);
+      }, `${path}.processes`);
+      return;
+    case "process.settled":
+      matchingEventSessionId(payload.sessionId, envelopeSessionId, `${path}.sessionId`);
+      parseRuntimeEnum(payload.status, ["exited", "failed", "stopped"] as const, `${path}.status`);
+      validateProcess(payload, path);
+      return;
     case "session.tool_order_changed":
       matchingEventSessionId(payload.sessionId, envelopeSessionId, `${path}.sessionId`);
       parseRuntimeStringArray(payload.names, `${path}.names`);
@@ -1022,6 +1067,10 @@ function validateRuntimeEventPayload(
       parseRuntimePositiveInteger(payload.count, `${path}.count`);
       return;
     case "message.created":
+      if (payload.notice !== undefined) {
+        if (payload.role !== "user") throw new RuntimeValidationError(`${path}.role`, "must be user for a notice");
+        parseRuntimeInputNotice(payload.notice, `${path}.notice`);
+      }
       parseRuntimeIdentifier(payload.messageId, `${path}.messageId`);
       parseRuntimeEnum(payload.role, ["system", "user", "assistant", "tool"] as const, `${path}.role`);
       optionalEventIdentifier(payload.turnId, `${path}.turnId`);

@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import type { AgentPath, Message, MessageId, PartId, RuntimeEvent, SessionId, TimestampMs, ToolCallId, TurnId, UserInputId } from "@chili/protocol";
+import type { AgentPath, Message, MessageId, PartId, RuntimeEvent, RuntimeInputQueue, RuntimeSessionInput, SessionId, TimestampMs, ToolCallId, TurnId, UserInputId } from "@chili/protocol";
 import type { EventStore, SessionRow, StoredSessionInput } from "@chili/store";
 import type { ToolReviewRequest } from "@chili/tools";
 import { buildToolReviewContext } from "./review-context.js";
@@ -13,25 +13,31 @@ function message(id: string, text: string, sessionId = rootId, displayText?: str
     parts: [{ id: `part_${id}` as PartId, messageId: id as MessageId, sessionId, type: "text", text, ...(displayText === undefined ? {} : { displayText }) }] };
 }
 
+function followup(inputId: string): RuntimeSessionInput {
+  return { inputId, submissionId: inputId, sessionId: rootId, mode: "followup", state: "pending", revision: 1, sequence: 1,
+    text: inputId, acceptedAt: 0, updatedAt: 0 };
+}
+
 function fixture() {
   const messages: Message[] = [];
   const sources = new Map<string, string>();
   const events: RuntimeEvent[] = [];
-  let revision = 0;
+  const emptyQueue = (sessionId: SessionId): RuntimeInputQueue => ({ sessionId, revision: 0, paused: false, pendingCount: 0, interruptedCount: 0, items: [] });
+  const rootQueue = emptyQueue(rootId);
   const sessions: SessionRow[] = [{ id: rootId, cwd: "/workspace", status: "active", createdAt: 0, updatedAt: 0 },
     { id: childId, cwd: "/workspace", status: "active", createdAt: 0, updatedAt: 0, agent: { parentSessionId: rootId, name: "child", path: "/root/child" as AgentPath, policy: {} } }];
   const store: EventStore = {
     append: async () => {}, appendMany: async () => {}, pendingApprovals: async () => [], sessions: async () => sessions,
     messages: async (sessionId) => messages.filter((entry) => entry.sessionId === sessionId),
     events: async (query) => events.filter((event) => (!query?.sessionId || event.sessionId === query.sessionId) && (!query?.type || event.type === query.type)),
-    sessionInputQueue: (sessionId) => ({ sessionId, revision, paused: false, pendingCount: 0, interruptedCount: 0, items: [] }),
+    sessionInputQueue: (sessionId) => sessionId === rootId ? rootQueue : emptyQueue(sessionId),
     sessionInputForMessage: (sessionId, messageId) => {
       const source = sources.get(messageId);
       if (!source || !messages.some((entry) => entry.id === messageId && entry.sessionId === sessionId)) return undefined;
       return { inputId: `input_${messageId}`, submissionId: `submission_${messageId}`, sessionId, mode: "start", state: "settled", revision: 1, sequence: 1, text: "", acceptedAt: 0, updatedAt: 0, payload: "{}", source, identity: source, resumed: false } satisfies StoredSessionInput;
     },
   };
-  return { store, messages, sources, events, steer() { revision++; } };
+  return { store, messages, sources, events, rootQueue };
 }
 
 test("root agent messages and unknown message provenance cannot impersonate human intent", async () => {
@@ -71,8 +77,69 @@ test("child clarification answers remain human evidence ordered against later ro
   expect(evidence.recentConversation).toMatchObject([{ source: "agent_instruction" }]);
   expect(evidence.trustedIntentTimeline.map((item) => [item.time, item.source])).toEqual([[20, "human_answer"], [30, "human_user"]]);
   await captured.assertCurrent?.();
-  f.steer();
-  await expect(captured.assertCurrent?.()).rejects.toThrow("Conversation changed");
+});
+
+test("accepting, changing or settling an ordinary root input invalidates a child review", async () => {
+  const f = fixture();
+  const review = () => buildToolReviewContext(f.store, { ...request, sessionId: childId });
+  const beforeAccept = await review();
+  const input = followup("new user input");
+  f.rootQueue.items.push(input);
+  f.rootQueue.pendingCount++;
+  f.rootQueue.revision++;
+  await expect(beforeAccept.assertCurrent!()).rejects.toThrow("Conversation changed");
+
+  const beforeClaim = await review();
+  input.state = "claimed";
+  f.rootQueue.pendingCount--;
+  input.revision++;
+  f.rootQueue.revision++;
+  await expect(beforeClaim.assertCurrent!()).rejects.toThrow("Conversation changed");
+
+  const beforeSettle = await review();
+  f.rootQueue.items.pop();
+  f.rootQueue.revision++;
+  await expect(beforeSettle.assertCurrent!()).rejects.toThrow("Conversation changed");
+});
+
+test("accepting and joining a process notice keeps the same review current", async () => {
+  const f = fixture();
+  const captured = await buildToolReviewContext(f.store, request);
+  const input = followup("notice");
+  input.text = "Background process proc (echo X) exited with code 0 after 3 ms.";
+  input.notice = { kind: "process", processId: "proc", status: "exited" };
+  f.rootQueue.items.push(input);
+  f.rootQueue.pendingCount++;
+  f.rootQueue.revision++;
+  await captured.assertCurrent!();
+
+  const joined = message("joined", input.text);
+  f.messages.push(joined);
+  f.sources.set(joined.id, "notice:process:proc");
+  input.messageId = joined.id;
+  input.state = "claimed";
+  f.rootQueue.pendingCount--;
+  input.revision++;
+  f.rootQueue.revision++;
+  await captured.assertCurrent!();
+});
+
+test("pausing or resuming the queue invalidates an in-flight review", async () => {
+  const f = fixture();
+  for (const paused of [true, false]) {
+    const captured = await buildToolReviewContext(f.store, request);
+    f.rootQueue.paused = paused;
+    f.rootQueue.revision++;
+    await expect(captured.assertCurrent!()).rejects.toThrow("Conversation changed");
+  }
+});
+
+test("a joined agent message invalidates an in-flight review", async () => {
+  const f = fixture();
+  const captured = await buildToolReviewContext(f.store, request);
+  f.messages.push(message("agent", "Use the updated plan."));
+  f.sources.set("agent", "agent:child");
+  await expect(captured.assertCurrent!()).rejects.toThrow("Conversation changed");
 });
 
 test("the latest complete human instruction is preserved or fails explicitly when too large", async () => {

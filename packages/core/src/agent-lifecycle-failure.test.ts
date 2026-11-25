@@ -9,7 +9,7 @@ test.each([false, true])("failed resource cleanup settles the durable input befo
   const sessionId = "agent_cleanup_failure" as SessionId;
   await store.append({ id: crypto.randomUUID(), type: "session.created", sessionId,
     time: Date.now() as TimestampMs, payload: { sessionId, cwd: "/repo" } });
-  const controller = new AbortController();
+
   let entered!: () => void;
   const started = new Promise<void>((resolve) => { entered = resolve; });
   const ended: AgentRunOutcome[] = [];
@@ -38,14 +38,16 @@ test.each([false, true])("failed resource cleanup settles the durable input befo
     } },
   });
   try {
-    const prompt = service.submitPrompt({ sessionId, text: "wait", signal: controller.signal }).then(
+    const prompt = service.submitPrompt({ sessionId, text: "wait" }).then(
       (result) => ({ status: "fulfilled" as const, result }),
       (reason: unknown) => ({ status: "rejected" as const, reason }),
     );
     await started;
-    controller.abort();
+    const stop = service.interrupt(sessionId, "agent_stop");
+    const stopFailure = stop.catch((error: unknown) => error);
     const shutdown = shutdownDuringCleanup ? service.shutdown() : undefined;
     expect(await prompt).toMatchObject({ status: "rejected", reason: { message: "resource cleanup failed" } });
+    expect(await stopFailure).toMatchObject({ message: "resource cleanup failed" });
     await shutdown;
     expect(ended).toHaveLength(1);
     expect(ended[0]).toMatchObject({ status: "failed", error: "resource cleanup failed", turnCount: 1 });

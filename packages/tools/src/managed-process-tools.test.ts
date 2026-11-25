@@ -221,7 +221,7 @@ test("failed background launch metadata delivery stops its undelivered process",
   }
 });
 
-test("cancelling the initial Bash call stops a process before its handle is delivered", async () => {
+test("cancelling the initial Bash call preserves its discoverable process", async () => {
   const fixture = await createFixture();
   try {
     const controller = new AbortController();
@@ -232,9 +232,9 @@ test("cancelling the initial Bash call stops a process before its handle is deli
     controller.abort();
     const result = await pending;
     expect(result.status).toBe("cancelled");
-    expect(fixture.runner.requests[0]!.signal.aborted).toBe(true);
+    expect(fixture.runner.requests[0]!.signal.aborted).toBe(false);
     expect(fixture.manager.list(fixture.owner)).toEqual([
-      expect.objectContaining({ status: "stopped" }),
+      expect.objectContaining({ status: "running" }),
     ]);
     expect(fixture.events.some((event) => event.type === "tool.call_finished"
       && event.payload.status === "completed")).toBe(false);

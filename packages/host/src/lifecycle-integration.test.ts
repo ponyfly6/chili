@@ -23,6 +23,9 @@ test("concurrent root and child inputs retain separate task, review, tool, and A
     let executions = 0;
     let openBarrier!: () => void;
     const barrier = new Promise<void>((resolve) => { openBarrier = resolve; });
+    let rootId: SessionId;
+    let finishChild!: () => void;
+    const rootFinished = new Promise<void>((done) => { finishChild = done; });
     const host = await createChiliHost({
       ...options,
       permissionProfile: "auto-review",
@@ -36,6 +39,7 @@ test("concurrent root and child inputs retain separate task, review, tool, and A
           yield { type: "finish", reason: "tool_use" };
           return;
         }
+        if (input.sessionId !== rootId) await rootFinished;
         followups.push(input);
         yield { type: "text_delta", text: "Complete." };
         yield { type: "finish", reason: "stop" };
@@ -60,29 +64,32 @@ test("concurrent root and child inputs retain separate task, review, tool, and A
       }],
     });
     try {
-      const rootId = (await host.service.createSession()).sessionId;
+      rootId = (await host.service.createSession()).sessionId;
       const agents = host.agents.forSession(rootId);
       const child = await agents.spawnAgent({ name: "concurrent-reader", prompt: "Run the child fixture." });
       const rootResult = host.service.submitPrompt({ sessionId: rootId, text: "Run the root fixture." });
       expect((await rootResult).status).toBe("completed");
+      finishChild();
       expect((await agents.waitAgent({ ...child, timeoutMs: 5_000 })).input.outcome).toBe("completed");
       await host.waitForAgents();
+      await host.service.waitForIdle();
       expect(executions).toBe(2);
-      expect(agentStarts).toHaveLength(2);
-      expect(agentEnds).toHaveLength(2);
+      expect(agentStarts).toHaveLength(3);
+      expect(agentEnds).toHaveLength(3);
       expect(toolEnds).toHaveLength(2);
-      expect(modelStarts).toHaveLength(6);
-      expect(modelEnds).toHaveLength(6);
-      expect(new Set(modelStarts.map((value) => value.requestId)).size).toBe(6);
+      expect(modelStarts).toHaveLength(7);
+      expect(modelEnds).toHaveLength(7);
+      expect(new Set(modelStarts.map((value) => value.requestId)).size).toBe(7);
       expect(modelEnds.map((value) => value.context.requestId).sort()).toEqual(modelStarts.map((value) => value.requestId).sort());
       expect(modelEnds.every((value) => value.status === "completed")).toBe(true);
       for (const [sessionId, role] of [[rootId, "root"], [child.agentId, "child"]] as const) {
         const starts = modelStarts.filter((value) => value.sessionId === sessionId);
-        expect(starts.filter((value) => value.purpose === "task").map((value) => value.agentRole)).toEqual([role, role]);
+        expect(starts.filter((value) => value.purpose === "task").map((value) => value.agentRole)).toEqual(role === "root" ? [role, role, role] : [role, role]);
         expect(starts.filter((value) => value.purpose === "review").map((value) => value.agentRole)).toEqual([role]);
         if (role === "child") expect(starts.every((value) => value.parentSessionId === rootId)).toBe(true);
-        expect(agentStarts.filter((value) => value.sessionId === sessionId)).toMatchObject([{ agentRole: role }]);
-        expect(agentEnds.filter((value) => value.sessionId === sessionId)).toMatchObject([{ agentRole: role, status: "completed", turnCount: 2 }]);
+        expect(agentStarts.filter((value) => value.sessionId === sessionId)).toMatchObject(role === "root" ? [{ agentRole: role }, { agentRole: role }] : [{ agentRole: role }]);
+        expect(agentEnds.filter((value) => value.sessionId === sessionId).map((value) => value.turnCount)).toEqual(role === "root" ? [2, 1] : [2]);
+        expect(agentEnds.every((value) => value.status === "completed")).toBe(true);
         expect(toolEnds.filter((value) => value.context.sessionId === sessionId)).toMatchObject([
           { status: "completed", handlerEntered: true, executionSucceeded: true, result: { output: `processed:${sessionId}` } },
         ]);
@@ -95,6 +102,7 @@ test("concurrent root and child inputs retain separate task, review, tool, and A
       }
     } finally {
       openBarrier();
+      finishChild();
       await host.close();
     }
   });

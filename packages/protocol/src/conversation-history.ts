@@ -1,3 +1,5 @@
+import { parseRuntimeInputNotice } from "./runtime-validation.js";
+import type { RuntimeInputNotice } from "./runtime-notice.js";
 import { normalizeAgentPath, type AgentPath } from "./agent-path.js";
 import type { MessageRole } from "./message.js";
 
@@ -34,6 +36,7 @@ export interface HistoryMessage {
   readAt?: number;
   /** A user-role message delivered by a collaborating agent rather than a person. */
   senderAgentPath?: AgentPath;
+  notice?: RuntimeInputNotice;
   parts: HistoryPart[];
   partCount?: number;
   nextPartOffset?: number;
@@ -91,6 +94,10 @@ export function parseHistoryMessage(value: unknown): HistoryMessage {
   if (message.readAt !== undefined) number(message.readAt);
   if (message.senderAgentPath !== undefined && (typeof message.senderAgentPath !== "string" || !isCanonicalAgentPath(message.senderAgentPath))) {
     throw new TypeError("Invalid history sender");
+  }
+  if (message.notice !== undefined) {
+    if (message.role !== "user") throw new TypeError("Invalid history notice role");
+    parseRuntimeInputNotice(message.notice);
   }
   if (message.partCount !== undefined) number(message.partCount);
   if (message.nextPartOffset !== undefined) number(message.nextPartOffset);

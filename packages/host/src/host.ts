@@ -19,7 +19,7 @@ import {
   type RuntimePromptTurnContext,
 } from "@chili/core";
 import type { ChiliEvent, ExecutionIdentity, ModelSelection, RuntimeEvent, RuntimePermissionConfig, RuntimePermissionProfileId, RuntimePermissionUpdateOptions, ServiceTier, SessionId } from "@chili/protocol";
-import { compactRuntimeEvent } from "@chili/protocol";
+import { compactRuntimeEvent, processNoticeSource } from "@chili/protocol";
 import { HostOwnerClaim, ObservableEventStore, SqliteEventStore } from "@chili/store";
 import {
   BuiltinToolCatalog,
@@ -224,7 +224,8 @@ export async function createChiliHost(options: ChiliHostOptions): Promise<ChiliH
     owner.release();
     throw error;
   }
-  const eventStore = new ObservableEventStore(sqliteStore);
+  let processes: ManagedProcessManager;
+  const eventStore = new ObservableEventStore(sqliteStore, { sessionProcesses: (sessionId) => processes.sessionProcesses(sessionId) });
   const unsubscribeObserver = eventStore.subscribe((event) => {
     if (hooks?.observesRuntime) hooks.observeRuntime(compactRuntimeEvent(event));
   });
@@ -368,7 +369,24 @@ export async function createChiliHost(options: ChiliHostOptions): Promise<ChiliH
       permissionProfile: () => permissions.get().profile,
       ...(options.bashRunner ? { sandboxedRunner: options.bashRunner, unsandboxedRunner: options.bashRunner } : {}),
     });
-    const processes = new ManagedProcessManager();
+    processes = new ManagedProcessManager({
+      onEvent: (event) => eventStore.publishProcessEvent(event),
+      onNotice: async (sessionId, processId, text, toolPolicy) => {
+        const session = await eventStore.session(sessionId);
+        if (hostClosing || session?.status !== "active") return;
+        const source = processNoticeSource(processId);
+        (session.agent ? childService : service).submitPromptAsync({ sessionId, text, mode: "followup",
+          submissionId: source, inputSource: source, ...(toolPolicy ? { toolPolicy } : {}) });
+      },
+      onObserved: async (sessionId, processId) => {
+        const session = await eventStore.session(sessionId);
+        if (hostClosing || session?.status !== "active") return;
+        const runtime = session.agent ? childService : service;
+        runtime.withdrawPendingNotice(sessionId, processNoticeSource(processId));
+      },
+      onNoticeError: (error) => hooks!.diagnose({ moduleId: "chili.session-resources", point: "process.notice",
+        error: error instanceof Error ? error : new Error(String(error)) }),
+    });
     initializationDrains.push(() => processes.close("runtime_closed"));
     const childRunLimiter = new LocalSubagentConcurrencyLimiter(config.agents.maxConcurrent);
     const builtinTools = new BuiltinToolCatalog();
@@ -468,6 +486,13 @@ export async function createChiliHost(options: ChiliHostOptions): Promise<ChiliH
         error: new Error(`Resource cleanup failed for deleted session ${sessionId}: ${error instanceof Error ? error.message : String(error)}`),
       });
     };
+    const stopRuntimeProcesses = async (child: boolean): Promise<void> => {
+      if (hostClosing) return; // Host close already drains the shared manager.
+      const running = new Set(processes.sessionProcesses().filter((item) => item.status === "running").map((item) => item.sessionId));
+      if (running.size === 0) return;
+      const sessions = (await eventStore.sessions()).filter((row) => running.has(row.id) && Boolean(row.agent) === child);
+      await Promise.all(sessions.map((row) => processes.stopSession(row.id, "runtime_closed")));
+    };
     const childService = new RuntimeService({
       runtime: childRuntime,
       executionContext: (operation) => withProcessOwner(owner.token, operation),
@@ -484,6 +509,8 @@ export async function createChiliHost(options: ChiliHostOptions): Promise<ChiliH
       onModelChanged: (input) => hooks!.modelChanged(input),
       agentLifecycle: hooks.agentLifecycle,
       sessionAccess: "child",
+      stopRuntimeResources: () => stopRuntimeProcesses(true),
+      stopManagedProcess: (sessionId, processId) => processes.stopProcess(sessionId, processId),
       stopSessionResources: (sessionId, reason) => processes.stopSession(sessionId, reason),
       onSessionDeleteCleanupError,
       runInput: async (sessionId, signal, run) => {
@@ -549,6 +576,8 @@ export async function createChiliHost(options: ChiliHostOptions): Promise<ChiliH
       ...(options.serviceTier !== undefined ? { defaultServiceTier: options.serviceTier } : {}),
       onModelChanged: (input) => hooks!.modelChanged(input),
       agentLifecycle: hooks.agentLifecycle,
+      stopRuntimeResources: () => stopRuntimeProcesses(false),
+      stopManagedProcess: (sessionId, processId) => processes.stopProcess(sessionId, processId),
       stopSessionResources: (sessionId, reason) => processes.stopSession(sessionId, reason),
       onSessionDeleteCleanupError,
       ...(options.sessionClaimLeaseMs !== undefined ? { sessionClaimLeaseMs: options.sessionClaimLeaseMs } : {}),
@@ -563,7 +592,6 @@ export async function createChiliHost(options: ChiliHostOptions): Promise<ChiliH
     const delegationController = createDelegationToolController(service);
     builtinTools.register(registry, createDelegationStatusTool(delegationController));
     builtinTools.register(registry, createDelegationSetTool(delegationController));
-    await reconcileStaleRuntimeState(true);
     const agents = new AgentControlService({
       normalizePolicy: (policy) => ({
         ...policy,
@@ -584,6 +612,7 @@ export async function createChiliHost(options: ChiliHostOptions): Promise<ChiliH
       maxDepth: config.agents.maxDepth,
       createId,
     });
+    await reconcileStaleRuntimeState(true);
     for (const agentRegistry of [registry, childRegistry]) {
       builtinTools.register(agentRegistry, createAgentSpawnTool(agents));
       builtinTools.register(agentRegistry, createAgentListTool(agents));

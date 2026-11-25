@@ -63,7 +63,7 @@ export function delegationPolicyPromptFragment(policy: DelegationPolicy): Prompt
         "When delegation is used:",
         "- Decide how to divide the work. Follow the user's requested division or Agent count when they provide one.",
         "- agent_spawn creates a persistent Agent and returns its agentId and the initial inputId. Use agent_send to give an existing Agent more work; every input has its own inputId.",
-        "- Use agent_wait with the agentId and inputId to get that input's result. A timeout only ends the wait. Independent calls can run together in code_mode.",
+        "- Descendant results arrive automatically as notices. End the turn when only waiting remains. Use agent_wait with the agentId and inputId for explicit synchronization. A timeout only ends the wait. Independent calls can run together in code_mode.",
         "- agent_stop pauses an Agent and preserves its history and queue. agent_resume explicitly continues it. Use agent_list to inspect the Agents available to you.",
         "- Review required results and integrate them before replying to the user. Creating an Agent does not complete the user's request.",
       ].join("\n");

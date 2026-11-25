@@ -1,5 +1,6 @@
 import {
   RUNTIME_STATE_SNAPSHOT_MAX_BYTES,
+  type ProcessEvent, type RuntimeSessionProcess, type TimestampMs,
   type ChiliEvent, type RuntimeEvent, type EventEnvelope, type Message, type SessionId,
   type MessagePart, type TextPart, type ReasoningPart, type PartId,
 } from "@chili/protocol";
@@ -24,6 +25,7 @@ export interface EventPublisher {
 }
 
 export interface ObservableEventStoreOptions {
+  sessionProcesses?: (sessionId?: SessionId) => RuntimeSessionProcess[];
   onListenerError?: (error: unknown, event: RuntimeEvent) => void;
 }
 
@@ -37,6 +39,7 @@ export class ObservableEventStore
   private readonly listeners = new Set<(event: RuntimeEvent) => void>();
   private readonly activeParts = new Map<string, Extract<ChiliEvent, { type: "message.part_stream_snapshot" }>>();
   readonly eventReplayBoundary?: NonNullable<EventStore["eventReplayBoundary"]>;
+  readonly processSnapshot?: NonNullable<EventStore["processSnapshot"]>;
   readonly runtimeSnapshot?: NonNullable<EventStore["runtimeSnapshot"]>;
   readonly acquireSessionOwnership?: NonNullable<EventStore["acquireSessionOwnership"]>;
   readonly assertSessionOwnership?: NonNullable<EventStore["assertSessionOwnership"]>;
@@ -111,12 +114,18 @@ export class ObservableEventStore
     // Preserve capability absence across wrapper chains so callers can fail
     // explicitly instead of fabricating an incomplete recovery snapshot.
     if (inner.eventReplayBoundary) this.eventReplayBoundary = (query) => inner.eventReplayBoundary!(query);
+    const sessionProcesses = options.sessionProcesses;
+    if (sessionProcesses) this.processSnapshot = (sessionId) => ({
+      id: crypto.randomUUID(), time: Date.now() as TimestampMs, type: "process.snapshot",
+      ...(sessionId ? { sessionId } : {}), payload: { processes: sessionProcesses(sessionId) },
+    });
+    else if (inner.processSnapshot) this.processSnapshot = (sessionId) => inner.processSnapshot!(sessionId);
     if (inner.runtimeSnapshot) this.runtimeSnapshot = async (query) => {
-      if (query?.controlsOnly) return inner.runtimeSnapshot!(query);
+      if (query?.controlsOnly && !sessionProcesses) return inner.runtimeSnapshot!(query);
       const maxBytes = Math.min(query?.maxBytes ?? RUNTIME_STATE_SNAPSHOT_MAX_BYTES, RUNTIME_STATE_SNAPSHOT_MAX_BYTES);
       // Capture before the asynchronous read: a commit during the await must
       // not erase text whose durable commit is beyond the returned watermark.
-      const live = this.activeMessageParts({ ...query, maxBytes });
+      const live = query?.controlsOnly ? [] : this.activeMessageParts({ ...query, maxBytes });
       const snapshot = await inner.runtimeSnapshot!(query);
       const completed = new Set<string>();
       const messages = new Set<string>();
@@ -132,6 +141,7 @@ export class ObservableEventStore
       }
       const events = [...snapshot.events, ...live.filter((event) => event.type === "message.part_stream_snapshot"
         && !represented.has(event.payload.part.id) && !completed.has(event.payload.part.id))];
+      if (sessionProcesses && this.processSnapshot) events.push(this.processSnapshot(query?.sessionId));
       const result = { ...snapshot, events };
       // Active text is never clipped: its full string length is the offset
       // baseline for subsequent live deltas. Fail instead of creating a gap.
@@ -139,6 +149,10 @@ export class ObservableEventStore
       return result;
     };
     if (inner.sessionInputForMessage) this.sessionInputForMessage = (sessionId, messageId) => inner.sessionInputForMessage!(sessionId, messageId);
+  }
+
+  publishProcessEvent(event: ProcessEvent): void {
+    this.emit(event);
   }
 
   async append(event: RuntimeEvent, options?: EventAppendOptions): Promise<void> {

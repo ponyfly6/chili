@@ -57,10 +57,12 @@ test("a root task runs, observes, repairs, and rechecks a service across ordinar
     expect(await responseBody(port)).toBe("fixed");
     expect((await fixture.ready()).pid).toBe(pid);
 
-    // Steering changes the model turn; an explicit idle Stop also owns services.
+    // Steering and a user Stop end only the model turn; services stop only when asked to.
     expect(await fixture.harness.service.interrupt(sessionId, "desktop_steer")).toBe(false);
     expect(await responseBody(port)).toBe("fixed");
     expect(await fixture.harness.service.interrupt(sessionId)).toBe(false);
+    expect(await responseBody(port)).toBe("fixed");
+    expect(await fixture.harness.service.stopSessionProcesses(sessionId)).toBe(true);
     expect(() => process.kill(pid, 0)).toThrow();
     const stopped = await fixture.call(sessionId, [{ name: "process", input: { action: "read", processId } }]);
     expect(stopped[0]?.output).toContain(`Process ${processId}: stopped`);

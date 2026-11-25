@@ -390,3 +390,23 @@ function fakeResult(): BashRunResult {
     aborted: false,
   };
 }
+
+test("failed launches, signals and oversized output produce bounded completion notices", async () => {
+  const notices: string[] = [];
+  const fixture = await createFixture({ onNotice: async (_owner, _id, text) => { notices.push(text); } });
+  try {
+    const longCommand = "x".repeat(150) + "\nignored second line";
+    const failed = fixture.start(longCommand, { runner: { run() { throw new Error("Launch failed"); } } });
+    await fixture.manager.read(fixture.owner, failed, { waitMs: 2000 });
+    expect(notices[0]).toStartWith(`Background process ${failed} (${"x".repeat(120)}) failed after `);
+    expect(notices[0]).toEndWith("\nLaunch failed");
+    const signalled = fixture.start("job", { runner: { async run(request) {
+      await request.onRawOutput?.({ stream: "stdout", chunk: Buffer.from("界".repeat(700)) });
+      return { ...fakeResult(), exitCode: null, signal: "SIGTERM" };
+    } } });
+    await fixture.manager.read(fixture.owner, signalled, { waitMs: 2000 });
+    expect(notices[1]).toContain("exited on signal SIGTERM");
+    expect(notices[1]).toEndWith("\nRead its output with process read.");
+    expect(notices).toHaveLength(2);
+  } finally { await fixture.cleanup(); }
+});

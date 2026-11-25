@@ -62,6 +62,7 @@ await withWorkspace("max_children = 1\nmax_depth = 1\nmax_concurrent = 1", async
   let hold = true;
   let began = false;
   const completed: string[] = [];
+  let rootId: SessionId;
   const model: ModelRouter = { async *stream(input) {
     let prompt = latestText(input);
     const recovery = input.contextualUser?.find((text) => text.includes("Original request:"));
@@ -82,13 +83,14 @@ await withWorkspace("max_children = 1\nmax_depth = 1\nmax_concurrent = 1", async
       });
       input.signal?.throwIfAborted();
     }
-    completed.push(prompt);
+    if (input.sessionId !== rootId) completed.push(prompt);
     yield { type: "text_delta", text: `answer:${prompt}` };
     yield { type: "finish", reason: "stop" };
   } };
   let runtime = await open(options, model);
   try {
     const sessionId = (await runtime.client.createSession()).sessionId;
+    rootId = sessionId;
     const first = await runtime.client.spawnAgent({ sessionId, name: "worker", prompt: "first" });
     const second = await runtime.client.sendAgent({ sessionId, agentId: first.agentId, text: "second" });
     assert.equal(second.agentId, first.agentId);
@@ -254,11 +256,17 @@ await withWorkspace("max_children = 2\nmax_depth = 1\nmax_concurrent = 1", async
 console.log("[smoke:agents] peer/parent messages, trusted sender and root isolation passed");
 
 await withWorkspace("max_children = 3\nmax_depth = 1\nmax_concurrent = 2", async (options) => {
+  let rootId: SessionId;
   let active = 0;
   let peak = 0;
   const release = new Map<string, () => void>();
   const model: ModelRouter = { async *stream(input) {
     const prompt = latestText(input);
+    if (input.sessionId === rootId) {
+      yield { type: "text_delta", text: "Acknowledged." };
+      yield { type: "finish", reason: "stop" };
+      return;
+    }
     active++;
     peak = Math.max(peak, active);
     try {
@@ -275,6 +283,7 @@ await withWorkspace("max_children = 3\nmax_depth = 1\nmax_concurrent = 2", async
   const runtime = await open(options, model);
   try {
     const sessionId = (await runtime.client.createSession()).sessionId;
+    rootId = sessionId;
     const receipts = await Promise.all(["one", "two", "three"].map((name) => runtime.client.spawnAgent({ sessionId, name, prompt: name })));
     assert.equal(new Set(receipts.map((receipt) => receipt.agentId)).size, 3);
     await until(() => release.size === 2, "two concurrent Agents");

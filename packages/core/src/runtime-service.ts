@@ -139,6 +139,8 @@ export interface RuntimeServiceOptions {
   onModelChanged?: (input: RuntimeModelChangedInput) => Promise<void> | void;
   /** Stop host resources owned by this session without changing its conversation. */
   stopSessionResources?: (sessionId: SessionId, reason: string) => Promise<boolean>;
+  stopRuntimeResources?: () => Promise<void>;
+  stopManagedProcess?: (sessionId: SessionId, processId: string) => Promise<boolean>;
   /** Diagnostics for resource cleanup failures after a deletion has committed. */
   onSessionDeleteCleanupError?: (error: unknown, sessionId: SessionId) => void;
   createId?: (prefix: string) => string;
@@ -187,6 +189,8 @@ export interface SubmitPromptInput {
   expectedExecutionRef?: string;
   /** Supplied by a trusted adapter, never by an untrusted remote payload. */
   inputSource?: string;
+  /** Authority of a delegating tool call, retained for a later automatic parent run. */
+  noticeToolPolicy?: ToolAccessPolicy;
   requestIdentity?: string;
   /** Internal recovery ancestry; the HTTP body cannot set this field. */
   recoverySubmissionId?: string;
@@ -260,6 +264,7 @@ interface RuntimeRunState {
   agentRunError?: unknown;
   steering?: boolean;
   controlInterrupted?: boolean;
+  stoppedBy?: SessionId;
 }
 
 interface RuntimeSessionOperationContext {
@@ -406,6 +411,8 @@ export class RuntimeServiceClosedError extends Error {
 }
 
 export class RuntimeService {
+  private rootRuntime?: RuntimeService;
+  private childRuntime?: RuntimeService;
   private readonly running = new Map<SessionId, RuntimeRunState>();
   private readonly sessionOperationStorage = new AsyncLocalStorage<RuntimeSessionOperationContext>();
   private readonly creatingSessions = new Set<SessionId>();
@@ -1014,9 +1021,27 @@ export class RuntimeService {
     return store.mutateSessionInputs && store.supportsSessionInputs?.() !== false ? store as SessionInputStore : undefined;
   }
 
+  /** Agent control pairs the two schedulers that share one session store. */
+  bindAgentRoot(root: RuntimeService): void {
+    this.rootRuntime = root;
+    root.childRuntime = this;
+  }
+
+  /** A terminal tool read and a boundary claim cannot interleave inside this synchronous mutation. */
+  withdrawPendingNotice(sessionId: SessionId, source: string): void {
+    this.assertOpen();
+    this.assertControlOwner(sessionId);
+    this.mutateSessionInputs({ kind: "withdraw-notice", sessionId, source });
+  }
+
   private mutateSessionInputs(input: SessionInputMutation) {
     const store = this.inputStore();
-    return store?.mutateSessionInputs(input, { sessionAccess: this.options.sessionAccess ?? "root" });
+    const result = store?.mutateSessionInputs(input, { sessionAccess: this.options.sessionAccess ?? "root" });
+    for (const recipient of result?.noticeRecipients ?? []) {
+      const runtime = recipient.child ? this : this.rootRuntime;
+      runtime?.dispatchNextInput(recipient.sessionId);
+    }
+    return result;
   }
 
   inputQueue(sessionId: SessionId): RuntimeInputQueue {
@@ -1068,7 +1093,7 @@ export class RuntimeService {
       this.mutateSessionInputs({ kind: "resume", sessionId, expectedRevision: before.revision,
         ...(interrupted ? { inputId: interrupted.inputId, expectedInputRevision: interrupted.revision } : {}),
       });
-      this.dispatchNextInput(sessionId);
+      this.dispatchNextInput(sessionId, undefined, true);
       return this.inputQueue(sessionId);
     });
   }
@@ -1113,11 +1138,11 @@ export class RuntimeService {
     if (this.running.get(sessionId)?.executionRef !== expected) throw new SessionInputConflictError("Execution changed; refresh the task before controlling it");
   }
 
-  private dispatchNextInput(sessionId: SessionId, signal?: AbortSignal): void {
+  private dispatchNextInput(sessionId: SessionId, signal?: AbortSignal, explicitResume = false): void {
     const store = this.inputStore();
     if (!store || this.lifecycle !== "open" || this.running.has(sessionId)) return;
     const result = this.mutateSessionInputs({
-      kind: "claim", sessionId, claimId: this.id("session_run_claim"), executionRef: this.id("execution"), leaseDurationMs: this.sessionClaimLeaseMs,
+      kind: "claim", sessionId, explicitResume, claimId: this.id("session_run_claim"), executionRef: this.id("execution"), leaseDurationMs: this.sessionClaimLeaseMs,
     });
     const record = result?.input;
     if (!record) return;
@@ -1910,7 +1935,28 @@ export class RuntimeService {
     }
   }
 
-  async interrupt(sessionId: SessionId, reason = "user_interrupt", expectedExecutionRef?: string): Promise<boolean> {
+  async stopProcess(sessionId: SessionId, processId: string): Promise<boolean> {
+    return this.stopProcesses(sessionId, processId);
+  }
+
+  async stopSessionProcesses(sessionId: SessionId): Promise<boolean> {
+    return this.stopProcesses(sessionId);
+  }
+
+  private async stopProcesses(sessionId: SessionId, processId?: string): Promise<boolean> {
+    return this.withMutationAdmission(async () => {
+      // The HTTP service is the root scheduler. Child handles use their owning
+      // scheduler's access checks and lease without admitting a child prompt.
+      if (this.childRuntime && (await this.options.store.sessions()).find((row) => row.id === sessionId)?.agent) {
+        return this.childRuntime.stopProcesses(sessionId, processId);
+      }
+      await this.assertSessionTurnAllowed(sessionId);
+      return processId === undefined ? this.stopSessionResources(sessionId, "process_stop")
+        : this.options.stopManagedProcess?.(sessionId, processId) ?? false;
+    });
+  }
+
+  async interrupt(sessionId: SessionId, reason = "user_interrupt", expectedExecutionRef?: string, stoppedBy?: SessionId): Promise<boolean> {
     return this.withMutationAdmission(async () => {
       this.assertControlOwner(sessionId);
       // A local run already passed access admission. Preserve synchronous
@@ -1920,11 +1966,10 @@ export class RuntimeService {
       const steering = reason === "desktop_steer" || reason === "steer";
       if (!steering) this.mutateSessionInputs({ kind: "pause", sessionId });
       const run = this.running.get(sessionId);
-      // Steering only replaces the current model turn. Its working services
-      // remain available to the replacement turn.
-      const resourceStop = steering
-        ? Promise.resolve(false)
-        : this.stopSessionResources(sessionId, reason, run);
+      if (run && stoppedBy && !run.controller.signal.aborted) run.stoppedBy = stoppedBy;
+      const resourceStop = reason === "agent_stop"
+        ? this.stopSessionResources(sessionId, reason, run)
+        : Promise.resolve(false);
       const interruption = run
         ? this.interruptRun(sessionId, run, reason)
         : Promise.resolve();
@@ -1946,9 +1991,6 @@ export class RuntimeService {
     if (run?.resourceStop) return run.resourceStop;
     const stopping = Promise.resolve().then(() => this.options.stopSessionResources?.(sessionId, reason) ?? false);
     if (run) run.resourceStop = stopping;
-    // External AbortSignal listeners cannot await cleanup. The run and any
-    // explicit interrupt still observe its original outcome before settling.
-    void stopping.catch(() => undefined);
     return stopping;
   }
 
@@ -1969,6 +2011,7 @@ export class RuntimeService {
           ...creations,
           ...mutations,
         ]);
+        await this.options.stopRuntimeResources?.();
       } finally {
         this.lifecycle = "closed";
       }
@@ -1988,7 +2031,9 @@ export class RuntimeService {
       await this.assertSessionTurnAllowed(sessionId);
       if (this.running.has(sessionId)) throw new RuntimeBusyError(sessionId);
       try {
-        await this.append({ sessionId }, "session.archived", { sessionId });
+        if (this.options.sessionAccess === "child" && this.inputStore()) {
+          this.mutateSessionInputs({ kind: "archive", sessionId, eventId: this.id("event"), time: this.now() });
+        } else await this.append({ sessionId }, "session.archived", { sessionId });
       } catch (error) {
         if (error instanceof SessionRunClaimConflictError || (
           error instanceof Error && error.name === "SessionRunClaimConflictError"
@@ -2163,8 +2208,11 @@ export class RuntimeService {
       const signal = input.signal;
       const abort = (): void => {
         if (this.running.get(input.sessionId) !== run) return;
-        void this.stopSessionResources(input.sessionId, "prompt_aborted", run);
         controller.abort();
+        if (run.purpose === "prompt" && !run.operationContext.lost) {
+          try { this.mutateSessionInputs({ kind: "pause", sessionId: input.sessionId }); }
+          catch (error) { this.inputBackgroundError?.(error); }
+        }
       };
       run.removeInputAbortListener = () => signal.removeEventListener("abort", abort);
       if (signal.aborted) abort();
@@ -2275,9 +2323,13 @@ export class RuntimeService {
               const finalMessage = finalTurn?.status === "completed" && !isToolUseFinishReason(finalTurn.finishReason)
                 ? await this.assistantMessage(sessionId, finalTurn.assistantMessageId) : undefined;
               const executionInputs = this.inputQueue(sessionId).items.filter((item) => item.state === "claimed" && item.executionRef === run.executionRef);
+              const finalResponse = finalMessage && (run.input.source.startsWith("agent:") || executionInputs.some((item) => item.senderAgentPath))
+                ? agentFinalResponse(finalMessage) : undefined;
               for (const receipt of executionInputs) this.mutateSessionInputs({ kind: "settle", sessionId,
                 inputId: receipt.inputId, claimId: run.input.claimId, outcome,
                 ...(finalMessage?.role === "assistant" ? { resultMessageId: finalMessage.id } : {}),
+                ...(finalResponse ? { finalResponse } : {}),
+                ...(run.stoppedBy && outcome !== "completed" ? { stoppedBy: run.stoppedBy } : {}),
                 ...(resourceFailure ? { error: normalizePersistedError(resourceFailure.error).message }
                   : result && "error" in result && result.error ? { error: result.error.message } : {}),
               });
@@ -2901,4 +2953,15 @@ function normalizeCompactContextResult(result: CompactContextResult): CompactCon
 
 function isToolUseFinishReason(reason: string | undefined): boolean {
   return reason === "tool_use" || reason === "tool_calls" || reason === "function_call";
+}
+
+function agentFinalResponse(message: Message): string {
+  const text = message.parts.flatMap((part) =>
+    part.type === "text" && part.phase !== "commentary" && !part.synthetic ? [part.text] : [],
+  ).join("\n").trim().replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/gu, "");
+  const bytes = Buffer.from(text);
+  if (bytes.length <= 4096) return text;
+  let end = 4096 - Buffer.byteLength("…");
+  while ((bytes[end]! & 0xc0) === 0x80) end--;
+  return bytes.subarray(0, end).toString("utf8") + "…";
 }

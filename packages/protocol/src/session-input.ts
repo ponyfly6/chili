@@ -1,3 +1,4 @@
+import type { RuntimeInputNotice } from "./runtime-notice.js";
 import { normalizeAgentPath, type AgentPath } from "./agent-path.js";
 import type { MessageId, SessionId, TurnId } from "./ids.js";
 
@@ -29,6 +30,7 @@ export interface RuntimeSessionInput {
   error?: string;
   /** The collaborating agent that sent this input; absent for people and remote clients. */
   senderAgentPath?: AgentPath;
+  notice?: RuntimeInputNotice;
 }
 
 export interface RuntimeInputQueue {

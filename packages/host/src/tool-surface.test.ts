@@ -112,6 +112,7 @@ test("a root with existing Agents keeps list, wait and stop visible when delegat
     expect(childTools).toEqual(expect.arrayContaining([...AGENT_CONTROL_TOOLS]));
     expect(childTools).not.toContain("delegation_set");
     expect(childTools).not.toContain("read_image");
+    await host.service.waitForIdle();
     const callsBeforeDirectPrompt = captured.length;
     await expect(host.service.submitPrompt({ sessionId: first.agentId as SessionId, text: "bypass Agent access" })).rejects.toThrow();
     expect(captured).toHaveLength(callsBeforeDirectPrompt);
@@ -224,6 +225,7 @@ test("root and nested Agents compose the same tools in Code Mode at one executio
 
 test("Agent pause survives Host restart; resume keeps its input and creation allowance", async () => {
   const options=await workspace("max_children = 1\nmax_depth = 1\nmax_concurrent = 1");
+  let root: SessionId;
   let blocked=true;
   const completed:string[]=[];
   let began!:()=>void;const started=new Promise<void>((resolve)=>began=resolve);
@@ -238,12 +240,12 @@ test("Agent pause survives Host restart; resume keeps its input and creation all
       text=agentText(JSON.parse(original![1]!));
       expect(text).toBe("first");
     }
-    completed.push(text);
+    if (input.sessionId !== root) completed.push(text);
     yield {type:"text_delta",text:`done:${text}`};yield {type:"finish",reason:"stop"};
   }};
   let host=await createChiliHost({...options,modelRouter:model});
   try{
-    const root=(await host.service.createSession()).sessionId;
+    root=(await host.service.createSession()).sessionId;
     const first=await host.agents.forSession(root).spawnAgent({name:"worker",prompt:"first"});
     await started;
     await host.agents.forSession(root).stopAgent({agentId:first.agentId});

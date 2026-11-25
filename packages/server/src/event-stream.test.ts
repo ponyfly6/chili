@@ -104,3 +104,33 @@ test("oversized active bootstrap requests resync instead of silently dropping cu
     } finally { await reader.cancel(); }
   } finally { base.close(); }
 });
+
+test("process reconnect replaces stale handles and live events leave the durable cursor intact", async () => {
+  const { applyRuntimeEvent, createRuntimeView, runtimeSessionProcesses } = await import("@chili/sdk");
+  const { parseChiliEvent } = await import("@chili/protocol");
+  const { base, options } = await fixture();
+  const process = { sessionId, processId: "p", command: "build", cwd: "/repo", startedAt: 10, status: "running" } as const;
+  const view = createRuntimeView();
+  const start = { type: "process.started", sessionId, id: "start", time: 10 as TimestampMs, payload: process } as const;
+  applyRuntimeEvent(view, start);
+  view.lastEventId = "created_message";
+  const store = new ObservableEventStore(base, { sessionProcesses: () => [] });
+  const reader = (await eventStream({ ...options, store })).body!.getReader();
+  try {
+    const apply = async () => {
+      const { event, text } = await readFrame(reader);
+      expect(text).not.toStartWith("id:");
+      applyRuntimeEvent(view, parseChiliEvent(event));
+      expect(view.lastEventId).toBe("created_message");
+    };
+    await apply();
+    expect(runtimeSessionProcesses(view, sessionId)).toEqual([]);
+    store.publishProcessEvent(start);
+    await apply();
+    expect(runtimeSessionProcesses(view, sessionId)).toEqual([process]);
+    store.publishProcessEvent({ type: "process.settled", sessionId, time: 11 as TimestampMs, id: "settled",
+      payload: { ...process, finishedAt: 11, status: "failed" } });
+    await apply();
+    expect(runtimeSessionProcesses(view, sessionId)).toEqual([{ ...process, finishedAt: 11, status: "failed" }]);
+  } finally { await reader.cancel(); base.close(); }
+});

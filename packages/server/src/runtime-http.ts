@@ -74,6 +74,8 @@ export interface RuntimeHttpService {
   resumeInputs?(sessionId: SessionId): Promise<import("@chili/protocol").RuntimeInputQueue>;
   cancelInput?(input: { sessionId: SessionId; inputId: string; expectedRevision: number }): import("@chili/protocol").RuntimeInputQueue;
   cancelInputsFromSource?(sessionId: SessionId, source: string): void;
+  stopProcess?(sessionId: SessionId, processId: string): Promise<boolean>;
+  stopSessionProcesses?(sessionId: SessionId): Promise<boolean>;
   interrupt(sessionId: SessionId, reason?: string, expectedExecutionRef?: string): Promise<boolean>;
   archiveSession(sessionId: SessionId): Promise<void>;
   deleteSession(sessionId: SessionId): Promise<void>;
@@ -274,6 +276,15 @@ export function createRuntimeHttpHandler(options: RuntimeHttpHandlerOptions): (r
         const mcp = requireMcpControl(options);
         if (!mcp.logout) return jsonError(501, "No MCP logout controller is configured");
         return json(await withMcpMutationScope(options, url, (scope) => mcp.logout!(route.server, scope)));
+      }
+
+      if (route.name === "stopProcess" || route.name === "stopSessionProcesses") {
+        await readJson(request, []);
+        if (!options.service.stopProcess || !options.service.stopSessionProcesses) return jsonError(501, "Process control is unavailable");
+        const stopped = route.name === "stopProcess"
+          ? await options.service.stopProcess(route.sessionId, route.processId)
+          : await options.service.stopSessionProcesses(route.sessionId);
+        return json({ stopped });
       }
 
       if (route.name === "agents" || route.name === "agentSpawn" || route.name === "agentSend" || route.name === "agentWait" || route.name === "agentStop" || route.name === "agentResume") {
@@ -561,6 +572,7 @@ export function createRuntimeHttpHandler(options: RuntimeHttpHandlerOptions): (r
         if (route.name === "cancelInputSource") {
           const body = await readJson<{ source?: unknown }>(request, ["source"]);
           const source = stringField(body.source, "source");
+          assertClientSource(source);
           options.service.cancelInputsFromSource?.(route.sessionId, source);
           return json(options.service.inputQueue(route.sessionId));
         }
@@ -646,6 +658,7 @@ export function createRuntimeHttpHandler(options: RuntimeHttpHandlerOptions): (r
       if (route.name === "interrupt") {
         const body = await readJson<InterruptBody & { expectedExecutionRef?: unknown }>(request, ["reason", "expectedExecutionRef"]);
         const reason = body.reason === undefined ? undefined : stringField(body.reason, "reason");
+        if (reason === "agent_stop") throw badRequest("Use Agent control to stop an agent");
         const result: RuntimeInterruptResult = {
           interrupted: await options.service.interrupt(route.sessionId, reason,
             body.expectedExecutionRef === undefined ? undefined : stringField(body.expectedExecutionRef, "expectedExecutionRef")),
@@ -907,6 +920,8 @@ type Route =
   | { name: "mcpLogout"; server: string }
   | { name: "createSession" }
   | { name: "openSession"; sessionId: SessionId }
+  | { name: "stopProcess"; sessionId: SessionId; processId: string }
+  | { name: "stopSessionProcesses"; sessionId: SessionId }
   | { name: "messages"; sessionId: SessionId }
   | { name: "sessionStats"; sessionId: SessionId }
   | { name: "conversationHistory"; sessionId: SessionId }
@@ -1055,6 +1070,12 @@ interface HttpError {
 
 function routeRequest(method: string, pathname: string): Route {
   const path = pathname.replace(/\/+$/, "") || "/";
+  const processRoute = /^\/sessions\/([^/]+)\/processes(?:\/([^/]+))?\/stop$/.exec(path);
+  if (method === "POST" && processRoute) {
+    const sessionId = requestSessionId(decodeURIComponent(processRoute[1]!));
+    return processRoute[2] ? { name: "stopProcess", sessionId, processId: parseRuntimeIdentifier(decodeURIComponent(processRoute[2]), "processId") }
+      : { name: "stopSessionProcesses", sessionId };
+  }
   const agentRoute = /^\/sessions\/([^/]+)\/agents(?:\/([^/]+)\/(send|wait|stop|resume))?$/.exec(path);
   if (agentRoute) {
     const sessionId = requestSessionId(decodeURIComponent(agentRoute[1]!));
@@ -1159,6 +1180,10 @@ function routeRequest(method: string, pathname: string): Route {
   return { name: "notFound" };
 }
 
+function assertClientSource(source: string): void {
+  if (source.startsWith("agent:") || source.startsWith("notice:")) throw badRequest("Reserved runtime input source");
+}
+
 function buildSubmitPromptInput(sessionId: SessionId, body: PromptBody, parsedImages?: readonly MessageImageContent[]): SubmitPromptInput {
   const input: SubmitPromptInput = {
     sessionId,
@@ -1172,6 +1197,8 @@ function buildSubmitPromptInput(sessionId: SessionId, body: PromptBody, parsedIm
   }
   if (body.expectedExecutionRef !== undefined) input.expectedExecutionRef = parseRuntimeIdentifier(body.expectedExecutionRef, "body.expectedExecutionRef");
   if (body.inputSource !== undefined) input.inputSource = parseRuntimeIdentifier(body.inputSource, "body.inputSource");
+  if (input.inputSource) assertClientSource(input.inputSource);
+  if (input.submissionId?.startsWith("notice:")) throw badRequest("Reserved submission ID");
   if (body.mode !== undefined) {
     if (body.mode !== "start" && body.mode !== "queue" && body.mode !== "steer" && body.mode !== "followup") throw badRequest("Invalid input mode");
     input.mode = body.mode;

@@ -194,6 +194,7 @@ export interface EventStore {
    * Subscribe before calling this method so subsequent deltas cannot fall into
    * an asynchronous gap. Returned snapshots never advance the durable cursor.
    */
+  processSnapshot?(sessionId?: SessionId): Extract<ChiliEvent, { type: "process.snapshot" }>;
   activeMessageParts?(query?: { sessionId?: SessionId; maxBytes?: number }): ChiliEvent[];
   sessions(): Promise<SessionRow[]>;
   /** Copy a settled root's history and provenance in one write transaction. */

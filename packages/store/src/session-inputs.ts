@@ -1,9 +1,9 @@
 import type { Database } from "bun:sqlite";
-import { agentInputSender } from "@chili/protocol";
+import { agentNoticeSource, runtimeInputNotice, agentInputSender } from "@chili/protocol";
 import type {
   ApprovalId, RuntimeEvent, MessageId, PartId, RuntimeInputMode, RuntimeInputOutcome,
   RuntimeInputQueue, RuntimeSessionInput, SessionId, TimestampMs, TurnId,
-  MessageImageContent,
+  MessageImageContent, PersistedToolPolicy,
 } from "@chili/protocol";
 import type { SessionRunClaimFence } from "./types.js";
 import type { ForkIdentities } from "./session-fork.js";
@@ -23,19 +23,24 @@ export interface SessionInputMutationOptions {
   sessionAccess?: "root" | "child";
 }
 
+/** Maximum number of consecutive automatic notice runs between ordinary inputs. */
+export const MAX_CONSECUTIVE_NOTICE_RUNS = 3;
+
 export type SessionInputAccept = { kind: "accept"; sessionId: SessionId; submissionId: string; inputId: string; mode: RuntimeInputMode; payload: string; text: string; source: string; identity?: string };
 
 export type SessionInputMutation =
   | SessionInputAccept
-  | { kind: "claim"; sessionId: SessionId; claimId: string; executionRef: string; leaseDurationMs: number }
+  | { kind: "claim"; sessionId: SessionId; claimId: string; executionRef: string; leaseDurationMs: number; explicitResume?: boolean }
   | { kind: "promote"; sessionId: SessionId; inputId: string; claimId: string; text: string; displayText?: string; images?: readonly MessageImageContent[] }
   | { kind: "join"; sessionId: SessionId; inputId: string; expectedRevision: number; claimId: string; executionRef: string; parentInputId: string; turnId: TurnId; text: string; displayText?: string; images?: readonly MessageImageContent[] }
   | { kind: "read"; sessionId: SessionId; claimId: string }
-  | { kind: "settle"; sessionId: SessionId; inputId: string; claimId: string; outcome: RuntimeInputOutcome; error?: string; resultMessageId?: MessageId }
+  | { kind: "settle"; sessionId: SessionId; inputId: string; claimId: string; outcome: RuntimeInputOutcome; error?: string; resultMessageId?: MessageId; finalResponse?: string; stoppedBy?: SessionId }
   | { kind: "pause"; sessionId: SessionId }
   | { kind: "resume"; sessionId: SessionId; expectedRevision?: number; inputId?: string; expectedInputRevision?: number }
+  | { kind: "archive"; sessionId: SessionId; eventId: string; time: TimestampMs }
   | { kind: "recover"; sessionId: SessionId }
   | { kind: "cancel"; sessionId: SessionId; inputId: string; expectedRevision: number }
+  | { kind: "withdraw-notice"; sessionId: SessionId; source: string }
   | { kind: "cancel-source"; sessionId: SessionId; source: string };
 
 export interface SessionInputMutationResult {
@@ -43,6 +48,7 @@ export interface SessionInputMutationResult {
   queue: RuntimeInputQueue;
   events: RuntimeEvent[];
   duplicate?: boolean;
+  noticeRecipients?: Array<{ sessionId: SessionId; child: boolean }>;
 }
 
 export interface SessionInputStore {
@@ -58,6 +64,8 @@ export interface SessionInputStore {
 export class SessionInputConflictError extends Error {
   override readonly name = "SessionInputConflictError";
 }
+
+interface SettledDelegation { input_id: string; source: string; outcome: RuntimeInputOutcome }
 
 interface InputRow {
   sequence: number; input_id: string; submission_id: string; session_id: string;
@@ -169,13 +177,16 @@ export class SessionInputRepository {
       let changed = false;
       let fence: SessionRunClaimFence | undefined;
       const events: RuntimeEvent[] = [];
+      const noticeRecipients: NonNullable<SessionInputMutationResult["noticeRecipients"]> = [];
+      const settledDelegations: SettledDelegation[] = [];
       if (command.kind === "accept") {
+        const notice = command.source.startsWith("notice:");
         const existing = this.db.query<InputRow, [string, string]>(
           "select * from session_inputs where session_id = ? and submission_id = ?",
         ).get(sessionId, command.submissionId);
         if (existing) {
           const identity = existing.content_version === 1 ? this.options.content?.readText(existing.identity) ?? existing.identity : existing.identity;
-          if (identity !== (command.identity ?? command.payload) || existing.mode !== command.mode || existing.source !== command.source) {
+          if ((!notice && identity !== (command.identity ?? command.payload)) || existing.mode !== command.mode || existing.source !== command.source) {
             throw new SessionInputConflictError("Submission ID already belongs to different input or delivery mode");
           }
           return { input: storedInput(existing, this.options.content), queue: this.queue(sessionId), events, duplicate: true };
@@ -186,18 +197,12 @@ export class SessionInputRepository {
         const activeClaim = this.db.query<{ found: number }, [string, number]>(
           "select 1 as found from session_run_claims where session_id = ? and lease_expires_at > ?",
         ).get(sessionId, time);
-        if (command.mode === "start" && (activeClaim || queue.pendingCount > 0 || queue.items.some((item) => item.state === "claimed"))) {
+        if (command.mode === "start" && (activeClaim || queue.items.some((item) => item.state === "pending" && !item.notice) || queue.items.some((item) => item.state === "claimed"))) {
           throw new SessionInputConflictError("Session is busy or paused; enqueue input or explicitly resume it");
         }
-        const pending = this.db.query<{ payload: string; content_version: number }, []>(
-          "select payload, content_version from session_inputs where state = 'pending'",
-        ).all();
-        const pendingBytes = pending.reduce((bytes, row) => bytes + (row.content_version === 1
-          ? this.options.content?.textBytes(row.payload) ?? Buffer.byteLength(row.payload)
-          : Buffer.byteLength(row.payload)), 0);
-        if (queue.pendingCount >= 128 || pending.length >= 4096 || pendingBytes + Buffer.byteLength(command.payload) > 64 * 1024 * 1024) {
-          throw new SessionInputConflictError("Pending input capacity exceeded");
-        }
+        // Already-authorized completions must still settle when user intake is
+        // full. Keep capacity for the user's next input to release capped notices.
+        if (!notice) this.assertPendingCapacity(command, queue);
         if (Buffer.byteLength(command.payload) > 16 * 1024 * 1024) throw new Error("Input exceeds 16 MiB");
         const payload = this.options.content?.storeText(command.payload, sessionId) ?? command.payload;
         const identity = command.identity === undefined || command.identity === command.payload
@@ -206,13 +211,13 @@ export class SessionInputRepository {
         this.db.query("insert or ignore into session_dispatch(session_id) values (?)").run(sessionId);
         // A newly sent conversational message deliberately continues paused work.
         // Duplicate delivery returned above must never undo a later Stop.
-        if (command.mode === "followup" && queue.paused) {
+        if (!notice) this.db.query("update session_dispatch set notice_runs = 0 where session_id = ?").run(sessionId);
+        if (!notice && command.mode === "followup" && queue.paused) {
           const interrupted = queue.items.find((item) => item.state === "settled" && !item.parentInputId);
           if (!activeClaim && interrupted) this.resumeInput(sessionId, interrupted.inputId, time);
           this.db.query("update session_dispatch set paused = 0 where session_id = ?").run(sessionId);
         }
-        // A deliberate fresh start can begin an idle session. It cannot resume
-        // older queued work implicitly: pending inputs were rejected above.
+        // A fresh start can pick up deferred notices at its first model boundary.
         if (command.mode === "start") this.db.query("update session_dispatch set paused = 0 where session_id = ?").run(sessionId);
         this.db.query(`insert into session_inputs(input_id, submission_id, session_id, mode, state, payload, identity, content_version, text, source, accepted_at, updated_at)
           values (?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?)`).run(
@@ -228,11 +233,13 @@ export class SessionInputRepository {
         if (orphan) return this.mutate({ kind: "recover", sessionId }, options);
         // Finish the explicitly resumed execution before later queue/steer
         // inputs. Once it settles, ordinary steer/FIFO ordering applies again.
-        const row = this.db.query<InputRow, [string]>(`select * from session_inputs where session_id = ? and state = 'pending'
-          order by resumed desc, case mode when 'steer' then 0 else 1 end, sequence limit 1`).get(sessionId);
+        const row = this.db.query<InputRow, [string, number, number]>(`select i.* from session_inputs i join session_dispatch d on d.session_id = i.session_id
+          where i.session_id = ? and state = 'pending' and (source not glob 'notice:*' or d.notice_runs < ? or ? = 1)
+          order by resumed desc, (source glob 'notice:*'), case mode when 'steer' then 0 else 1 end, sequence limit 1`).get(sessionId, MAX_CONSECUTIVE_NOTICE_RUNS, command.explicitResume ? 1 : 0);
         if (!row) return { queue: this.queue(sessionId), events };
         const result = this.options.claim({ sessionId, claimId: command.claimId, sessionAccess: options.sessionAccess ?? "root", time, leaseDurationMs: command.leaseDurationMs });
         if (result.status !== "claimed") return { queue: this.queue(sessionId), events };
+        if (!command.explicitResume && row.source.startsWith("notice:")) this.db.query("update session_dispatch set notice_runs = notice_runs + 1 where session_id = ?").run(sessionId);
         claimed = true;
         fence = { sessionId, claimId: command.claimId };
         this.db.query(`update session_inputs set state = 'claimed', revision = revision + 1, updated_at = ?, claim_id = ?, execution_ref = ?, message_id = ?, turn_id = ? where input_id = ?`).run(
@@ -264,7 +271,8 @@ export class SessionInputRepository {
             const messageId = row.message_id as MessageId;
             const turnId = row.turn_id as TurnId;
             const envelope = { time: time as TimestampMs, sessionId };
-            events.push({ ...envelope, id: crypto.randomUUID(), type: "message.created", payload: { messageId, turnId, role: "user" } });
+            const notice = runtimeInputNotice(row.source, row.text);
+            events.push({ ...envelope, id: crypto.randomUUID(), type: "message.created", payload: { messageId, turnId, role: "user", ...(notice ? { notice } : {}) } });
             if (command.text.length || !command.images?.length) {
               events.push({ ...envelope, id: crypto.randomUUID(), type: "message.part_added", payload: { messageId, part: {
                 id: `part_${row.input_id}_text` as PartId, messageId, sessionId, type: "text", text: command.text,
@@ -279,6 +287,9 @@ export class SessionInputRepository {
             changed = true;
           }
         } else {
+          if (row.source.startsWith("agent:") && (!command.stoppedBy || row.source !== `agent:${command.stoppedBy}`)) {
+            settledDelegations.push({ input_id: row.input_id, source: row.source, outcome: command.outcome });
+          }
           if (command.resultMessageId) {
             // The receipt points at this execution's response, never a later
             // Session response or an earlier run's last assistant message.
@@ -317,9 +328,19 @@ export class SessionInputRepository {
         const paused = command.kind === "pause" ? 1 : 0;
         this.db.query("insert or ignore into session_dispatch(session_id) values (?)").run(sessionId);
         changed = this.db.query("update session_dispatch set paused = ? where session_id = ? and (paused != ? or ? = 1)").run(paused, sessionId, paused, paused).changes > 0 || changed;
+      } else if (command.kind === "archive") {
+        // The archive projection cancels pending inputs. Capture their senders
+        // before applying it so cancellation and delivery commit together.
+        settledDelegations.push(...this.db.query<SettledDelegation, [string]>(
+          "select input_id, source, 'cancelled' as outcome from session_inputs where session_id = ? and state = 'pending' and source glob 'agent:*'",
+        ).all(sessionId));
+        events.push({ id: command.eventId, type: "session.archived", sessionId, time: command.time, payload: { sessionId } });
       } else if (command.kind === "recover") {
         const live = this.db.query<{ found: number }, [string, number]>("select 1 as found from session_run_claims where session_id = ? and lease_expires_at > ?").get(sessionId, time);
         if (!live && this.queue(sessionId).items.some((item) => item.state !== "settled")) {
+          settledDelegations.push(...this.db.query<{ input_id: string; source: string; outcome: "interrupted" }, [string]>(
+            "select input_id, source, 'interrupted' as outcome from session_inputs where session_id = ? and state = 'claimed' and source glob 'agent:*'",
+          ).all(sessionId));
           const recovered = this.db.query(`update session_inputs set state = 'settled', outcome = 'interrupted', error = 'Execution was interrupted. Check the workspace before continuing; tool effects may already exist.', revision = revision + 1, updated_at = ?, settled_revision = (select revision + 1 from session_dispatch where session_id = session_inputs.session_id) where session_id = ? and state = 'claimed'`).run(time, sessionId);
           const paused = this.db.query("update session_dispatch set paused = 1 where session_id = ? and paused = 0").run(sessionId);
           changed = recovered.changes > 0 || paused.changes > 0;
@@ -346,10 +367,21 @@ export class SessionInputRepository {
           const remote = this.db.query(`update session_inputs set state = 'settled', outcome = 'cancelled', error = 'Remote authorization must be renewed after runtime recovery', revision = revision + 1, updated_at = ? where session_id = ? and state = 'pending' and source like 'remote:%'`).run(time, sessionId);
           changed ||= remote.changes > 0;
         }
+      } else if (command.kind === "withdraw-notice") {
+        // Both observation and boundary claim use an immediate write transaction.
+        // Only an unread, pending notice can lose this race to the tool result.
+        changed = this.db.query(`update session_inputs set state = 'settled', outcome = 'cancelled', revision = revision + 1, updated_at = ?
+          where session_id = ? and submission_id = ? and source = submission_id and source glob 'notice:*' and state = 'pending' and read_at is null`)
+          .run(time, sessionId, command.source).changes > 0;
       } else {
         if (command.kind === "cancel-source") {
           this.db.query("insert or ignore into session_input_revocations(session_id, source) values (?, ?)").run(sessionId, command.source);
         }
+        const cancelled = this.db.query<{ input_id: string; source: string; outcome: "cancelled" }, [string, string]>(
+          `select input_id, source, 'cancelled' as outcome from session_inputs where session_id = ? and state = 'pending'
+           and source glob 'agent:*' and ${command.kind === "cancel" ? "input_id" : "source"} = ?`,
+        ).all(sessionId, command.kind === "cancel" ? command.inputId : command.source);
+        settledDelegations.push(...cancelled);
         const result = command.kind === "cancel"
           ? this.db.query("update session_inputs set state = 'settled', outcome = 'cancelled', revision = revision + 1, updated_at = ? where session_id = ? and input_id = ? and state = 'pending' and revision = ?").run(time, sessionId, command.inputId, command.expectedRevision)
           : this.db.query("update session_inputs set state = 'settled', outcome = 'cancelled', revision = revision + 1, updated_at = ? where session_id = ? and source = ? and state = 'pending'").run(time, sessionId, command.source);
@@ -361,7 +393,17 @@ export class SessionInputRepository {
         events.push({ id: crypto.randomUUID(), type: "session.input_queue_changed", sessionId, time: time as TimestampMs, payload: this.queue(sessionId) });
       }
       this.options.commit(events, fence);
-      return { ...(input ? { input } : {}), queue: this.queue(sessionId), events };
+      // Accept the parent's followup in the same SQLite transaction as settlement.
+      // A terminal agent_wait therefore always finds either a pending notice it can
+      // withdraw or one already claimed at a model boundary, including after replay.
+      for (const settled of settledDelegations) {
+        const notice = this.notifyAncestor(sessionId, settled, command.kind === "settle" ? command.finalResponse : undefined);
+        if (notice) {
+          events.push(...notice.events);
+          noticeRecipients.push(notice.recipient);
+        }
+      }
+      return { ...(input ? { input } : {}), queue: this.queue(sessionId), events, noticeRecipients };
     });
     return this.options.retry(() => {
       claimed = false;
@@ -370,6 +412,39 @@ export class SessionInputRepository {
         throw error;
       }
     });
+  }
+
+  private assertPendingCapacity(command: SessionInputAccept, queue: RuntimeInputQueue): void {
+    const pending = this.db.query<{ payload: string; content_version: number }, []>(
+      "select payload, content_version from session_inputs where state = 'pending' and source not glob 'notice:*'",
+    ).all();
+    const sessionCount = queue.items.filter((item) => item.state === "pending" && !item.notice).length;
+    const pendingBytes = pending.reduce((bytes, row) => bytes + (row.content_version === 1
+      ? this.options.content?.textBytes(row.payload) ?? Buffer.byteLength(row.payload)
+      : Buffer.byteLength(row.payload)), 0);
+    if (sessionCount >= 128 || pending.length >= 4096 || pendingBytes + Buffer.byteLength(command.payload) > 64 * 1024 * 1024) {
+      throw new SessionInputConflictError("Pending input capacity exceeded");
+    }
+  }
+
+  private notifyAncestor(sessionId: SessionId, settled: SettledDelegation, final?: string) {
+    const sender = settled.source.slice("agent:".length) as SessionId;
+    const ancestor = this.db.query<{ child: number; path: string }, [string, string]>(`with recursive ancestors(id, path) as (
+      select parent_session_id, agent_path from sessions where id = ? union
+      select s.parent_session_id, a.path from sessions s join ancestors a on s.id = a.id where s.status = 'active'
+    ) select parent_session_id is not null as child, a.path from sessions s join ancestors a on s.id = a.id
+      where s.id = ? and s.status = 'active'`).get(sessionId, sender);
+    if (!ancestor) return;
+    const source = agentNoticeSource(sessionId, settled.input_id);
+    const text = `Agent ${ancestor.path} finished input ${settled.input_id} (${settled.outcome}).\n`
+      + (final ? `Final response:\n${final}` : "It left no final response.");
+    const original = this.getById(sessionId, settled.input_id)!;
+    const { noticeToolPolicy: toolPolicy } = JSON.parse(original.payload) as { noticeToolPolicy?: PersistedToolPolicy };
+    const accepted = this.mutate({ kind: "accept", sessionId: sender, source, submissionId: source,
+      inputId: `input_${crypto.randomUUID()}`, mode: "followup", text, payload: JSON.stringify({ sessionId: sender, text, ...(toolPolicy ? { toolPolicy } : {}) }),
+    }, { sessionAccess: ancestor.child ? "child" : "root" });
+    if (accepted.duplicate) return;
+    return { events: accepted.events, recipient: { sessionId: sender, child: Boolean(ancestor.child) } };
   }
 
   private resumeInput(sessionId: SessionId, inputId: string, time: number): void {
@@ -388,6 +463,7 @@ export class SessionInputRepository {
 export const INTERRUPTED_TOOL_ERROR = "Execution interrupted; the external outcome is unknown. Inspect current state before retrying this operation.";
 
 function publicInput(row: InputRow): RuntimeSessionInput {
+  const notice = runtimeInputNotice(row.source, row.text);
   const senderAgentPath = agentInputSender(row.source, row.text);
   return {
     inputId: row.input_id, submissionId: row.submission_id, sessionId: row.session_id as SessionId,
@@ -400,6 +476,7 @@ function publicInput(row: InputRow): RuntimeSessionInput {
     ...(row.turn_id ? { turnId: row.turn_id as TurnId } : {}),
     ...(row.outcome ? { outcome: row.outcome } : {}), ...(row.error ? { error: row.error } : {}),
     ...(row.result_message_id ? { resultMessageId: row.result_message_id as MessageId } : {}),
+    ...(notice ? { notice } : {}),
     ...(senderAgentPath ? { senderAgentPath } : {}),
   };
 }
