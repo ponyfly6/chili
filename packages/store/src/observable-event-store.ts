@@ -42,6 +42,7 @@ export class ObservableEventStore
   readonly assertSessionOwnership?: NonNullable<EventStore["assertSessionOwnership"]>;
   readonly canRecoverSession?: NonNullable<EventStore["canRecoverSession"]>;
   readonly sessionInputForMessage?: NonNullable<EventStore["sessionInputForMessage"]>;
+  readonly forkSession?: NonNullable<EventStore["forkSession"]>;
   readonly deleteSession?: NonNullable<EventStore["deleteSession"]>;
   readonly sessionStats?: NonNullable<EventStore["sessionStats"]>;
   readonly conversationPage?: NonNullable<EventStore["conversationPage"]>;
@@ -94,6 +95,11 @@ export class ObservableEventStore
     if (inner.acquireSessionOwnership) this.acquireSessionOwnership = (sessionId) => inner.acquireSessionOwnership!(sessionId);
     if (inner.assertSessionOwnership) this.assertSessionOwnership = (sessionId) => inner.assertSessionOwnership!(sessionId);
     if (inner.canRecoverSession) this.canRecoverSession = (sessionId) => inner.canRecoverSession!(sessionId);
+    if (inner.forkSession) this.forkSession = async (input) => {
+      const result = await inner.forkSession!(input);
+      for (const event of result.events) this.emit(event);
+      return result;
+    };
     if (inner.deleteSession) this.deleteSession = async (sessionId, options) => {
       const deleted = await inner.deleteSession!(sessionId, options);
       const deletedIds = new Set(deleted);

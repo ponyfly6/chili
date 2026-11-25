@@ -672,6 +672,7 @@ const RUNTIME_EVENT_TYPES = [
   "session.input_queue_changed",
   "session.created",
   "session.identity_bound",
+  "session.forked",
   "session.renamed",
   "session.status_changed",
   "session.model_changed",
@@ -723,6 +724,7 @@ const SESSION_SCOPED_EVENT_TYPES = new Set<ChiliEvent["type"]>([
   "session.tools_loaded",
   "session.created",
   "session.identity_bound",
+  "session.forked",
   "session.renamed",
   "session.status_changed",
   "session.model_changed",
@@ -884,6 +886,12 @@ function validateRuntimeEventPayload(
       matchingEventSessionId(payload.sessionId, envelopeSessionId, `${path}.sessionId`);
       parseRuntimeExecutionIdentity(payload.identity, `${path}.identity`);
       return;
+    case "session.forked":
+      matchingEventSessionId(payload.sessionId, envelopeSessionId, `${path}.sessionId`);
+      if (parseRuntimeIdentifier(payload.sourceSessionId, `${path}.sourceSessionId`) === envelopeSessionId) {
+        throw new RuntimeValidationError(`${path}.sourceSessionId`, "must identify a different session");
+      }
+      return;
     case "session.renamed":
       matchingEventSessionId(payload.sessionId, envelopeSessionId, `${path}.sessionId`);
       parseRuntimeString(payload.title, `${path}.title`);
@@ -909,10 +917,12 @@ function validateRuntimeEventPayload(
     case "session.reasoning_changed":
       matchingEventSessionId(payload.sessionId, envelopeSessionId, `${path}.sessionId`);
       parseRuntimeEnum(payload.reasoningLevel, REASONING_LEVELS, `${path}.reasoningLevel`);
+      optionalEventBoolean(payload.sessionOnly, `${path}.sessionOnly`);
       return;
     case "session.service_tier_changed":
       matchingEventSessionId(payload.sessionId, envelopeSessionId, `${path}.sessionId`);
       parseRuntimeEnum(payload.serviceTier, SERVICE_TIERS, `${path}.serviceTier`);
+      optionalEventBoolean(payload.sessionOnly, `${path}.sessionOnly`);
       return;
     case "session.delegation_changed":
       matchingEventSessionId(payload.sessionId, envelopeSessionId, `${path}.sessionId`);

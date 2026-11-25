@@ -7,7 +7,7 @@ import { CodexApiResponsesModel, createMiniMaxM3Model, ProviderBackpressureCoord
 import { SqliteEventStore } from "@chili/store";
 import { createReadFileTool, InMemoryToolRegistry, ToolExecutor } from "@chili/tools";
 import type { DoomLoopGuardOptions } from "./doom-loop-guard.js";
-import type { ModelRouter, ModelStreamEvent } from "./runtime.js";
+import type { ModelRouter, ModelStreamEvent, ModelStreamInput } from "./runtime.js";
 import { RuntimeService } from "./runtime-service.js";
 import { SingleAgentRuntime } from "./single-agent-runtime.js";
 
@@ -762,4 +762,57 @@ test("text fragmentation does not increase durable record count or change stored
   expect(snapshots[1]).toEqual(snapshots[0]);
   expect(snapshots[0]?.events.filter((type) => type === "message.part_committed")).toHaveLength(1);
   expect(snapshots[0]?.parts).toEqual([{ type: "text", ordinal: 0, text: body, completion: "completed" }]);
+});
+
+test("a fork continues with independent history, provider reasoning and paired tool calls", async () => {
+  const modelOutput = { apiFamily: "openai-responses", outputIndex: 1, source: { provider: "test", connection: "account" },
+    item: { type: "reasoning", encrypted_content: "signed opaque content", id: "provider_item" } };
+  const requests: ModelStreamInput[] = [];
+  const { service, store } = harness({
+    async *stream(input): AsyncIterable<ModelStreamEvent> {
+      requests.push(input);
+      if (requests.length === 1) {
+        yield { type: "reasoning_item", output: modelOutput };
+        yield { type: "tool_call_start", toolCallId: "provider_inspect", name: "inspect" };
+        yield { type: "tool_call_end", toolCallId: "provider_inspect", name: "inspect", input: { path: "." } };
+        yield { type: "finish", reason: "tool_use" };
+      } else {
+        yield { type: "text_delta", text: "settled answer" };
+        yield { type: "finish", reason: "stop" };
+      }
+    },
+  });
+  const { sessionId } = await service.createSession();
+  await service.renameSession(sessionId, "Original");
+  const modelSelection = { provider: "test", model: "custom" };
+  await service.setModel({ sessionId, modelSelection, sessionOnly: true });
+  await service.setReasoning({ sessionId, reasoningLevel: "high" });
+  await service.setServiceTier({ sessionId, serviceTier: "fast" });
+  await service.setDelegationPolicy({ sessionId, policy: "off" });
+  expect((await service.submitPrompt({ sessionId, text: "original request", toolPolicy: { allowedTools: ["inspect"] } })).status).toBe("completed");
+  const original = await store.messages(sessionId);
+  const other = await service.createSession();
+  await service.setReasoning({ sessionId: other.sessionId, reasoningLevel: "low" });
+  await service.setServiceTier({ sessionId: other.sessionId, serviceTier: "standard" });
+  const { id, title } = await service.forkSession({ sessionId });
+  expect(title).toBe("Original · 分支");
+  const fresh = await service.createSession();
+  expect(await service.getModelConfig(fresh.sessionId)).toMatchObject({ reasoningLevel: "low", serviceTier: "standard" });
+  expect(await service.getDelegationConfig(id)).toMatchObject({ policy: "off" });
+  const copy = await store.messages(id);
+  const receipt = store.sessionInputForMessage(id, copy[0]!.id)!;
+  expect(receipt.inputId).not.toBe(store.sessionInputForMessage(sessionId, original[0]!.id)!.inputId);
+  expect(JSON.parse(receipt.payload)).toMatchObject({ sessionId: id, toolPolicy: { allowedTools: ["inspect"] } });
+  expect((await service.submitPrompt({ sessionId: id, text: "try a different direction" })).status).toBe("completed");
+  const request = requests.at(-1)!;
+  expect(request).toMatchObject({ sessionId: id, modelSelection, reasoningLevel: "high", serviceTier: "fast" });
+  const parts = request.messages.flatMap((message) => message.parts);
+  expect(parts.filter((part) => part.type === "text").map((part) => part.text)).toEqual(["original request", "settled answer", "try a different direction"]);
+  expect(parts.find((part) => part.type === "reasoning")).toMatchObject({ modelOutput });
+  const call = parts.find((part) => part.type === "tool_call")!;
+  const result = parts.find((part) => part.type === "tool_result")!;
+  expect(call).toMatchObject({ providerCallId: "provider_inspect", toolName: "inspect", input: { path: "." } });
+  expect(result).toMatchObject({ callId: call.callId, providerCallId: call.providerCallId, output: "unchanged" });
+  expect(call.callId).not.toBe(original.flatMap((m) => m.parts).find((part) => part.type === "tool_call")!.callId);
+  expect(await store.messages(sessionId)).toEqual(original);
 });

@@ -4,6 +4,7 @@ import type {
   DelegationPolicy,
   EventEnvelope,
   ExecutionIdentity,
+  ForkSessionInput,
   Message,
   MessageImageContent,
   MessageId,
@@ -44,6 +45,7 @@ import {
   SessionStateConflictError,
   type EventAppendOptions,
   type EventStore,
+  type SessionRow,
   type SessionCreationClaimFence,
   type SessionRunClaimFence,
   type SessionInputStore,
@@ -334,8 +336,8 @@ export interface SessionOperationCoordinator {
 }
 
 export class RuntimeBusyError extends Error {
-  constructor(readonly sessionId: SessionId) {
-    super(`Session is already running: ${sessionId}`);
+  constructor(readonly sessionId: SessionId, message = `Session is already running: ${sessionId}`) {
+    super(message);
     this.name = "RuntimeBusyError";
   }
 }
@@ -1830,7 +1832,7 @@ export class RuntimeService {
       limit: 10_000,
     });
     for (const event of reasoningEvents) {
-      if (event.type === "session.reasoning_changed" && isReasoningPayload(event.payload)) {
+      if (event.type === "session.reasoning_changed" && isReasoningPayload(event.payload) && !event.payload.sessionOnly) {
         state.reasoningLevel = event.payload.reasoningLevel;
       }
     }
@@ -1840,7 +1842,7 @@ export class RuntimeService {
       limit: 10_000,
     });
     for (const event of serviceTierEvents) {
-      if (event.type === "session.service_tier_changed" && isServiceTierPayload(event.payload)) {
+      if (event.type === "session.service_tier_changed" && isServiceTierPayload(event.payload) && !event.payload.sessionOnly) {
         state.serviceTier = event.payload.serviceTier;
       }
     }
@@ -2036,6 +2038,33 @@ export class RuntimeService {
         // this success into a retry that can only return "session not found".
         try { this.options.onSessionDeleteCleanupError?.(result.reason, deleted[index]!); }
         catch { /* Diagnostics cannot change a committed deletion. */ }
+      }
+    });
+  }
+
+  async forkSession({ sessionId, title }: ForkSessionInput): Promise<SessionRow> {
+    return this.withMutationAdmission(async () => {
+      if (this.options.sessionAccess === "child") throw new RuntimeSessionAccessError(sessionId, "Only root sessions can be forked");
+      const store = this.options.store;
+      if (!store.forkSession) throw new Error("Store does not support durable session forking");
+      const busy = () => new RuntimeBusyError(sessionId, "Stop the running task and clear queued inputs before forking it");
+      if (this.running.has(sessionId) || this.creatingSessions.has(sessionId)) throw busy();
+      const defaults = await this.resolveGlobalModelState();
+      try {
+        const result = await store.forkSession({
+          sessionId, newSessionId: this.id<SessionId>("session"),
+          ...(title !== undefined ? { title: normalizeSessionTitle(title) } : {}),
+          defaults: { ...defaults, delegationPolicy: this.options.defaultDelegationPolicy ?? "proactive" },
+        });
+        return result.session;
+      } catch (error) {
+        if (error instanceof SessionRunClaimConflictError) throw busy();
+        if (error instanceof SessionAccessError) throw new RuntimeSessionAccessError(sessionId, "Only root sessions can be forked");
+        if (error instanceof SessionStateConflictError) {
+          if (!error.status) throw new RuntimeSessionNotFoundError(sessionId);
+          throw new RuntimeSessionInactiveError(sessionId, error.status);
+        }
+        throw error;
       }
     });
   }
@@ -2732,11 +2761,11 @@ function isModelSelectionPayload(payload: unknown): payload is { modelSelection:
     && (payload.sessionOnly === undefined || typeof payload.sessionOnly === "boolean");
 }
 
-function isReasoningPayload(payload: unknown): payload is { reasoningLevel: ReasoningLevel } {
+function isReasoningPayload(payload: unknown): payload is { reasoningLevel: ReasoningLevel; sessionOnly?: boolean } {
   return isRecord(payload) && isReasoningLevel(payload.reasoningLevel);
 }
 
-function isServiceTierPayload(payload: unknown): payload is { serviceTier: ServiceTier } {
+function isServiceTierPayload(payload: unknown): payload is { serviceTier: ServiceTier; sessionOnly?: boolean } {
   return isRecord(payload) && isServiceTier(payload.serviceTier);
 }
 

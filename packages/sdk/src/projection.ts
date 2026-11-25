@@ -52,6 +52,7 @@ export type RuntimeTurnStatus = "running" | "completed" | "failed" | "cancelled"
 
 export interface RuntimeSessionView {
   id: SessionId;
+  sourceSessionId?: SessionId;
   /** A child Agent is this session, with its persisted identity and authority. */
   agent?: SessionAgentMetadata;
   inputQueue?: RuntimeInputQueue;
@@ -349,6 +350,11 @@ export function applyRuntimeEvent(view: ChiliRuntimeView, inputEvent: EventEnvel
       if (event.payload.agent) session.agent = structuredClone(event.payload.agent);
       session.lifecycle = "active";
       session.updatedAt = event.time;
+      break;
+    }
+    case "session.forked": {
+      const sessionId = matchingEnvelopeSessionId(event.sessionId, event.payload?.sessionId);
+      if (sessionId) upsertSession(view, sessionId, event.time).sourceSessionId = event.payload.sourceSessionId;
       break;
     }
     case "session.input_queue_changed": {

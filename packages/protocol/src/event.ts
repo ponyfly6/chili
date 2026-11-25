@@ -93,11 +93,12 @@ export type SessionEvent =
   | SessionScopedEventEnvelope<"session.input_queue_changed", RuntimeInputQueue>
   | SessionScopedEventEnvelope<"session.created", { sessionId: SessionId; cwd: string; identity?: ExecutionIdentity; agent?: SessionAgentMetadata }>
   | SessionScopedEventEnvelope<"session.identity_bound", { sessionId: SessionId; identity: ExecutionIdentity }>
+  | SessionScopedEventEnvelope<"session.forked", { sessionId: SessionId; sourceSessionId: SessionId }>
   | SessionScopedEventEnvelope<"session.renamed", { sessionId: SessionId; title: string }>
   | SessionScopedEventEnvelope<"session.status_changed", RuntimeStatusPayload>
   | SessionScopedEventEnvelope<"session.model_changed", { sessionId: SessionId; modelSelection: ModelSelection; sessionOnly?: boolean }>
-  | SessionScopedEventEnvelope<"session.reasoning_changed", { sessionId: SessionId; reasoningLevel: ReasoningLevel }>
-  | SessionScopedEventEnvelope<"session.service_tier_changed", { sessionId: SessionId; serviceTier: ServiceTier }>
+  | SessionScopedEventEnvelope<"session.reasoning_changed", { sessionId: SessionId; reasoningLevel: ReasoningLevel; sessionOnly?: boolean }>
+  | SessionScopedEventEnvelope<"session.service_tier_changed", { sessionId: SessionId; serviceTier: ServiceTier; sessionOnly?: boolean }>
   | SessionScopedEventEnvelope<"session.delegation_changed", { sessionId: SessionId; policy: DelegationPolicy }>
   | SessionScopedEventEnvelope<"session.archived", { sessionId: SessionId }>;
 

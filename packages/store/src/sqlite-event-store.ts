@@ -2,6 +2,7 @@ import { readAgentProgress } from "./agent-progress.js";
 import { Database } from "bun:sqlite";
 import { SessionUsageReader } from "./session-usage.js";
 import { ConversationHistoryReader, type ConversationQuery, type HistoryMessageQuery, type HistoryContentQuery, type HistoryToolsQuery } from "./conversation-history.js";
+import { ForkIdentities, FORK_HISTORY_TYPES, type ForkHistoryEvent } from "./session-fork.js";
 import { hostOwnerBlockingPid } from "./host-owner.js";
 import { StoredContentCodec } from "./content-store.js";
 import { SessionInputConflictError, SessionInputRepository, type SessionInputMutation, type SessionInputMutationOptions, type SessionInputMutationResult } from "./session-inputs.js";
@@ -23,6 +24,8 @@ import type {
 } from "@chili/protocol";
 import {
   isTransientEvent,
+  normalizeSessionTitle,
+  SESSION_TITLE_MAX_CHARS,
   parseSessionAgentMetadata,
   toolErrorSummary,
   ROOT_AGENT_PATH,
@@ -44,6 +47,7 @@ import type {
   EventReplayBoundary,
   EventReplayBoundaryQuery,
   EventStore,
+  StoreForkSessionInput,
   SessionRow,
   CreateChildSessionInput,
   CreateChildSessionResult,
@@ -449,6 +453,120 @@ export class SqliteEventStore
   async childSessions(parentSessionId: SessionId): Promise<SessionRow[]> {
     return this.db.query<{ id: string }, [string]>("select id from sessions where parent_session_id = ? order by created_at, id").all(parentSessionId)
       .map((row) => this.readSession(row.id as SessionId)!);
+  }
+
+  async forkSession(input: StoreForkSessionInput): Promise<{ session: SessionRow; events: RuntimeEvent[] }> {
+    const { sessionId: sourceId, newSessionId: sessionId } = input;
+    const fork = this.db.transaction(() => {
+      this.assertRegisteredHost();
+      const source = this.sessionSummaries(sourceId)[0];
+      if (!source || source.status !== "active") throw new SessionStateConflictError(sourceId, source?.status);
+      if (source.agent) throw new SessionAccessError(sourceId);
+      this.assertForkIdle(sourceId);
+      if (this.sessionWasDeleted(sessionId)) throw new SessionStateConflictError(sessionId);
+      const existing = this.readSession(sessionId);
+      if (existing) throw new SessionAlreadyExistsError(sessionId, existing.cwd, source.cwd);
+      if (this.sessionCreationClaimExists(sessionId)) throw new SessionCreationClaimConflictError(sessionId);
+
+      try {
+        return this.copyForkHistory(input, source);
+      } catch (error) {
+        // Blob files precede their SQLite references. Discard an aborted copy
+        // while this transaction still reserves its previously absent namespace.
+        try { this.content.deleteSessions([sessionId]); } catch { /* Preserve the copy error. */ }
+        throw error;
+      }
+    });
+    const { session, events, mirrorEvents } = this.runWithWriteRetry(() => fork.immediate());
+    if (mirrorEvents) await this.writeMirrors(mirrorEvents);
+    return { session, events };
+  }
+
+  private copyForkHistory(input: StoreForkSessionInput, source: SessionRow) {
+    const { sessionId: sourceId, newSessionId: sessionId } = input;
+    const time = Date.now() as TimestampMs;
+    const ids = new ForkIdentities(sessionId);
+    const events: RuntimeEvent[] = [];
+    const mirrorEvents: RuntimeEvent[] | undefined = this.options.mirror ? [] : undefined;
+    const write = (event: RuntimeEvent, historical = false): void => {
+      // The target is new and the writer lock covers admission, history and receipts.
+      // Ordinary append would acquire Host ownership of the fork before it is opened.
+      this.applyProjection(event, this.insertEvent(event));
+      // Historical tools/turns were executed in the source. Live observers see
+      // the fork lifecycle; SSE readers catch up from the committed SQLite log.
+      if (!historical) events.push(event);
+      mirrorEvents?.push(event);
+    };
+    const latest = <T extends SessionEvent["type"]>(type: T) => {
+      const row = this.db.query<StoredEventRow, [string, string]>(
+        "select * from events where session_id = ? and type = ? order by seq desc limit 1",
+      ).get(sourceId, type);
+      return row ? this.eventFromRow(row).payload as Extract<SessionEvent, { type: T }>["payload"] : undefined;
+    };
+    const envelope = () => ({ id: crypto.randomUUID(), sessionId, time });
+    const identity = latest("session.created")?.identity;
+    write({ ...envelope(), type: "session.created", payload: { sessionId, cwd: source.cwd, ...(identity ? { identity } : {}) } });
+
+    const history = this.db.prepare<StoredEventRow, string[]>(`select * from events where session_id = ?
+      and type in (${FORK_HISTORY_TYPES.map(() => "?").join(",")}) order by seq`);
+    try {
+      for (const row of history.iterate(sourceId, ...FORK_HISTORY_TYPES)) {
+        write(ids.historyEvent(this.eventFromRow(row) as ForkHistoryEvent), true);
+      }
+    } finally {
+      history.finalize();
+    }
+    // Older materialized messages can have parent links outside message.created.
+    const parents = this.db.query<{ id: string; parent_id: string }, [string]>(
+      "select id, parent_id from messages where session_id = ? and parent_id is not null",
+    ).all(sourceId);
+    for (const row of parents) {
+      this.db.query("update messages set parent_id = ? where session_id = ? and id = ?")
+        .run(ids.remap("msg", row.parent_id), sessionId, ids.remap("msg", row.id));
+    }
+    this.inputs.forkSettled(sourceId, ids);
+
+    const modelSelection = latest("session.model_changed")?.modelSelection ?? input.defaults?.modelSelection;
+    const reasoningLevel = latest("session.reasoning_changed")?.reasoningLevel ?? input.defaults?.reasoningLevel;
+    const serviceTier = latest("session.service_tier_changed")?.serviceTier ?? input.defaults?.serviceTier;
+    const policy = latest("session.delegation_changed")?.policy ?? input.defaults?.delegationPolicy;
+    if (modelSelection) write({ ...envelope(), type: "session.model_changed", payload: { sessionId, modelSelection, sessionOnly: true } });
+    if (reasoningLevel) write({ ...envelope(), type: "session.reasoning_changed", payload: { sessionId, reasoningLevel, sessionOnly: true } });
+    if (serviceTier) write({ ...envelope(), type: "session.service_tier_changed", payload: { sessionId, serviceTier, sessionOnly: true } });
+    if (policy) write({ ...envelope(), type: "session.delegation_changed", payload: { sessionId, policy } });
+
+    const suffix = " · 分支";
+    const base = (source.title?.trim() || source.preview?.trim() || "新会话").replace(/\s+/gu, " ");
+    const title = input.title === undefined
+      ? base.slice(0, SESSION_TITLE_MAX_CHARS - suffix.length).replace(/[\uD800-\uDBFF]$/u, "").trimEnd() + suffix
+      : normalizeSessionTitle(input.title);
+    write({ ...envelope(), type: "session.renamed", payload: { sessionId, title } });
+    write({ ...envelope(), type: "session.status_changed", payload: { sessionId, status: "idle", reason: "session_forked" } });
+    write({ ...envelope(), type: "session.forked", payload: { sessionId, sourceSessionId: sourceId } });
+    return { session: this.sessionSummaries(sessionId)[0]!, events, mirrorEvents };
+  }
+
+  private assertForkIdle(sessionId: SessionId): void {
+    const busy = this.db.query(`with latest_status as (
+        select seq, json_extract(payload_json, '$.status') as status from events
+        where session_id = $id and type = 'session.status_changed' order by seq desc limit 1
+      ), latest_turn as (
+        select seq, json_extract(payload_json, '$.turnId') as id from events
+        where session_id = $id and type = 'turn.started' order by seq desc limit 1
+      )
+      select 1 where
+        exists (select 1 from session_run_claims where session_id = $id and lease_expires_at > $now)
+        or exists (select 1 from session_creation_claims where session_id = $id and lease_expires_at > $now)
+        or exists (select 1 from session_inputs where session_id = $id and state in ('pending', 'claimed'))
+        or exists (select 1 from approvals where session_id = $id and status = 'pending')
+        or exists (select 1 from latest_status where status in ('running', 'waiting_for_approval', 'cancelling'))
+        or exists (
+          select 1 from latest_turn t where not exists (
+            select 1 from events e where e.session_id = $id and e.type = 'turn.completed'
+            and e.seq > t.seq and json_extract(e.payload_json, '$.turnId') = t.id
+          ) and not exists (select 1 from latest_status where seq > t.seq and status in ('idle', 'failed', 'cancelled'))
+        )`).get({ id: sessionId, now: Date.now() });
+    if (busy) throw new SessionRunClaimConflictError(sessionId);
   }
 
   async deleteSession(sessionId: SessionId, options: { sessionAccess?: "root" | "child" } = {}): Promise<SessionId[]> {
@@ -896,6 +1014,10 @@ export class SqliteEventStore
   }
 
   async sessions(): Promise<SessionRow[]> {
+    return this.sessionSummaries();
+  }
+
+  private sessionSummaries(sessionId?: SessionId): SessionRow[] {
     return this.db
       .query<{
         id: string;
@@ -909,7 +1031,7 @@ export class SqliteEventStore
         agent_name: string | null;
         agent_path: string | null;
         agent_policy_json: string | null;
-      }, []>(
+      }, string[]>(
         `select s.id, s.cwd, s.title, s.status, s.created_at, s.updated_at,
                 s.parent_session_id, s.agent_name, s.agent_path, s.agent_policy_json,
                 (select json_object('encoded', mp.content_version,
@@ -923,9 +1045,10 @@ export class SqliteEventStore
                  order by m.created_event_seq desc, m.created_at desc, m.id desc, mp.ordinal asc
                  limit 1) as preview
          from sessions s
+         ${sessionId === undefined ? "" : "where s.id = ?"}
          order by s.updated_at desc, s.id desc`,
       )
-      .all()
+      .all(...(sessionId === undefined ? [] : [sessionId]))
       .map((row) => ({
         id: row.id as SessionRow["id"],
         cwd: row.cwd,

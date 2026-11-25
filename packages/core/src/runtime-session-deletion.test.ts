@@ -126,3 +126,24 @@ function deferred() {
   const promise = new Promise<void>((done) => { resolve = done; });
   return { promise, resolve };
 }
+
+test("fork rejects running, archived, deleted and child sources and excludes the source's Agents", async () => {
+  const { service, childService, store, rootId: sessionId, addChild } = await fixture();
+  const childId = await addChild();
+  await expect(service.forkSession({ sessionId: childId })).rejects.toBeInstanceOf(RuntimeSessionAccessError);
+  await expect(childService.forkSession({ sessionId: childId })).rejects.toBeInstanceOf(RuntimeSessionAccessError);
+  await service.withSessionOperation(sessionId, async () => {
+    await expect(service.forkSession({ sessionId })).rejects.toThrow("before forking");
+  });
+  const event = { id: crypto.randomUUID(), sessionId, time: Date.now() as TimestampMs };
+  await store.append({ ...event, type: "session.status_changed", payload: { sessionId, status: "waiting_for_approval" } });
+  await expect(service.forkSession({ sessionId })).rejects.toBeInstanceOf(RuntimeBusyError);
+  await store.append({ ...event, id: crypto.randomUUID(), type: "session.status_changed", payload: { sessionId, status: "idle" } });
+  const { id } = await service.forkSession({ sessionId });
+  expect(await store.childSessions(id)).toEqual([]);
+  expect(await store.childSessions(sessionId)).toHaveLength(1);
+  await service.archiveSession(sessionId);
+  await expect(service.forkSession({ sessionId })).rejects.toThrow("archived");
+  await service.deleteSession(sessionId);
+  await expect(service.forkSession({ sessionId })).rejects.toThrow(/not found/i);
+});

@@ -324,3 +324,10 @@ test("session stats and model timing reject invalid counts, rates and unordered 
   const event = { type: "turn.model_metadata", id: "meta", sessionId: "root", time: 5 };
   expect(() => parseChiliEvent({ ...event, payload: { turnId: "t", timing: { requestStartedAt: 1, firstTokenAt: 0, streamEndedAt: 5 } } })).toThrow();
 });
+
+test("fork provenance requires a distinct source and matching session identity", () => {
+  const event = { id: "event", type: "session.forked", time: 10, sessionId: "fork" };
+  for (const payload of [{ sessionId: "fork" }, { sessionId: "fork", sourceSessionId: "fork" }, { sessionId: "source", sourceSessionId: "other" }]) {
+    expect(() => parseChiliEvent({ ...event, payload })).toThrow(RuntimeValidationError);
+  }
+});

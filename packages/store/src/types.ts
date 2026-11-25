@@ -1,5 +1,8 @@
 import type {
   RuntimeEvent,
+  ForkSessionInput,
+  RuntimeModelConfig,
+  DelegationPolicy,
   EventEnvelope,
   Message,
   MessageId,
@@ -75,6 +78,11 @@ export interface SessionRow {
   createdAt: number;
   updatedAt: number;
   agent?: SessionAgentMetadata;
+}
+
+export interface StoreForkSessionInput extends ForkSessionInput {
+  newSessionId: SessionId;
+  defaults?: Pick<RuntimeModelConfig, "modelSelection" | "reasoningLevel" | "serviceTier"> & { delegationPolicy?: DelegationPolicy };
 }
 
 export interface CreateChildSessionInput {
@@ -188,6 +196,8 @@ export interface EventStore {
    */
   activeMessageParts?(query?: { sessionId?: SessionId; maxBytes?: number }): ChiliEvent[];
   sessions(): Promise<SessionRow[]>;
+  /** Copy a settled root's history and provenance in one write transaction. */
+  forkSession?(input: StoreForkSessionInput): Promise<{ session: SessionRow; events: RuntimeEvent[] }>;
   /** Atomically remove a conversation and all descendants, rejecting live runtime claims. */
   deleteSession?(sessionId: SessionId, options?: { sessionAccess?: "root" | "child" }): Promise<SessionId[]>;
   messages(sessionId: SessionId): Promise<Message[]>;

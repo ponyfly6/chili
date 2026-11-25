@@ -831,3 +831,19 @@ test("sessionStats scopes and validates a cancellable read", async () => {
   response = { turns: 1 };
   await expect(client.sessionStats(request)).rejects.toThrow();
 });
+
+test("forkSession encodes the source ID, forwards cancellation, and validates the new session summary", async () => {
+  const controller = new AbortController();
+  const client = new HttpRuntimeClient({
+    baseUrl: "https://chili.test/api",
+    fetch: (async (url, init) => {
+      const request = new Request(url, init);
+      expect(request.method).toBe("POST");
+      expect(request.url).toBe("https://chili.test/api/sessions/source%2Fid/fork");
+      expect(init?.signal).toBe(controller.signal);
+      expect(await request.json()).toEqual({ title: "alternate" });
+      return Response.json({ sessionId: "missing-summary" });
+    }) as typeof fetch,
+  });
+  await expect(client.forkSession({ sessionId: "source/id" as SessionId, title: "alternate", signal: controller.signal })).rejects.toThrow("response.id");
+});

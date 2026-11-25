@@ -484,3 +484,30 @@ test("supplements received during reactive recovery get a later response and set
     expect(requests).toBe(2);
   } finally { release(); await service.shutdown(); }
 });
+
+test("a fork retains the compacted prefix for the model and the complete prefix for display", async () => {
+  const { store, runtime } = fixture({ async *stream(input) {
+    if (isCompaction(input)) {
+      yield { type: "text_delta", text: "<context_summary>COMPACTED_PREFIX</context_summary>" };
+    } else {
+      expect(requestText(input)).toContain("COMPACTED_PREFIX");
+      expect(requestText(input)).not.toContain("UNSUMMARIZED_PREFIX");
+      expect(requestText(input)).toContain("fork question");
+      yield { type: "text_delta", text: "Fork answer" };
+    }
+    yield { type: "finish", reason: "stop" };
+  } }, { contextBudget: { maxInputChars: 5000, preserveRecentMessages: 0 }, contextCompaction: { verifySummary: false } });
+  const service = new RuntimeService({ store, runtime, cwd: "/repo" });
+  try {
+    const { sessionId } = await service.createSession();
+    await service.appendUserMessage({ sessionId, text: "UNSUMMARIZED_PREFIX" });
+    const compacted = await service.compactSession({ sessionId });
+    expect(compacted.status).toBe("completed");
+    const fork = await service.forkSession({ sessionId });
+    const page = await store.conversationPage({ sessionId: fork.id });
+    expect(page.messages[0]!.parts[0]!.text).toBe("UNSUMMARIZED_PREFIX");
+    expect((await service.submitPrompt({ sessionId: fork.id, text: "fork question" })).status).toBe("completed");
+  } finally {
+    await service.shutdown();
+  }
+});

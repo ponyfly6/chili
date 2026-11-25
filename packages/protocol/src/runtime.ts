@@ -13,6 +13,11 @@ export function normalizeSessionTitle(title: string): string {
   return normalized;
 }
 
+export interface ForkSessionInput {
+  sessionId: SessionId;
+  title?: string;
+}
+
 export type RuntimeSessionStatus =
   | "idle"
   | "running"

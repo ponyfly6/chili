@@ -3,6 +3,7 @@ import { parseSessionUsageStats, type SessionUsageStats, parseConversationPage, 
   type ConversationPage, type HistoryMessage, type HistoryContent, type HistoryToolPage } from "@chili/protocol";
 import type {
   ChiliEvent,
+  ForkSessionInput,
   RuntimeInputMode,
   RuntimeInputQueue,
   RuntimeSessionInput,
@@ -136,6 +137,7 @@ export interface RuntimeClient {
   sessionEvents(input: SessionEventsRequest): Promise<ChiliEvent[]>;
   /** Dependency-complete bounded replay window with explicit truncation metadata. */
   sessionEventWindow?(input: SessionEventWindowRequest): Promise<RuntimeSessionEventWindow>;
+  forkSession(input: ForkSessionRequest): Promise<RuntimeSessionSummary>;
   renameSession(input: RenameSessionRequest): Promise<RuntimeSessionSummary>;
   listAgents(input: ListAgentsRequest): Promise<RuntimeAgentRecord[]>;
   spawnAgent(input: SpawnAgentRequest): Promise<RuntimeAgentSubmission>;
@@ -380,6 +382,10 @@ export interface RuntimeSessionEventWindow {
   warning?: string;
   /** Oldest retained tail cursor; dependency anchors are not paging cursors. */
   nextBeforeEventId?: string;
+}
+
+export interface ForkSessionRequest extends ForkSessionInput {
+  signal?: AbortSignal;
 }
 
 export interface RenameSessionRequest {
@@ -724,6 +730,10 @@ export class HttpRuntimeClient implements RuntimeClient {
       input.signal,
       parseSessionEventWindow,
     );
+  }
+
+  forkSession(input: ForkSessionRequest): Promise<RuntimeSessionSummary> {
+    return this.post(`sessions/${encodeURIComponent(input.sessionId)}/fork`, { title: input.title }, input.signal, parseRuntimeSessionSummary);
   }
 
   renameSession(input: RenameSessionRequest): Promise<RuntimeSessionSummary> {

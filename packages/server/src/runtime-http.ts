@@ -21,12 +21,12 @@ import { createHash, timingSafeEqual } from "node:crypto";
 import { realpath } from "node:fs/promises";
 import { basename, dirname, resolve } from "node:path";
 import { RuntimeSessionNotFoundError } from "@chili/core";
-import type { ChiliEvent, EventEnvelope, DelegationPolicy, RuntimeInterruptResult, RuntimeDelegationConfig, RuntimeModelConfig, RuntimeModelDescriptor, RuntimeMcpAddServerRequest, RuntimeMcpControlService, RuntimeMcpScopeInput, RuntimeMcpAuthRequest, RuntimeMcpListResponse, RuntimeMcpServerDescriptor, RuntimeMcpStatusResponse, RuntimeMcpTransport, MessageImageContent, RuntimePermissionConfig, RuntimePermissionProfileId, RuntimePermissionUpdateOptions, RuntimePromptAccepted, RuntimePromptResult, RuntimeSessionRef, RuntimeTurnResult, RuntimeSkillMention, ModelSelection, ReasoningLevel, ServiceTier, SessionId, PendingUserInputRequest, UserInputAnswers, UserInputId } from "@chili/protocol";
+import type { ForkSessionInput, ChiliEvent, EventEnvelope, DelegationPolicy, RuntimeInterruptResult, RuntimeDelegationConfig, RuntimeModelConfig, RuntimeModelDescriptor, RuntimeMcpAddServerRequest, RuntimeMcpControlService, RuntimeMcpScopeInput, RuntimeMcpAuthRequest, RuntimeMcpListResponse, RuntimeMcpServerDescriptor, RuntimeMcpStatusResponse, RuntimeMcpTransport, MessageImageContent, RuntimePermissionConfig, RuntimePermissionProfileId, RuntimePermissionUpdateOptions, RuntimePromptAccepted, RuntimePromptResult, RuntimeSessionRef, RuntimeTurnResult, RuntimeSkillMention, ModelSelection, ReasoningLevel, ServiceTier, SessionId, PendingUserInputRequest, UserInputAnswers, UserInputId } from "@chili/protocol";
 import type { AgentControlService, RuntimeBackgroundErrorHandler, SubmitPromptInput, SubmitPromptResult } from "@chili/core";
 import { SessionInputConflictError } from "@chili/store";
 import { eventStream, type EventStreamOptions } from "./event-stream.js";
 import { startNodeHttpTransport } from "./node-http-transport.js";
-import type { EventPublisher, EventStore } from "@chili/store";
+import type { EventPublisher, EventStore, SessionRow } from "@chili/store";
 import {
   jsonEventArrayUtf8Bytes,
   ReplayableRuntimeEventWindowAccumulator,
@@ -77,6 +77,7 @@ export interface RuntimeHttpService {
   interrupt(sessionId: SessionId, reason?: string, expectedExecutionRef?: string): Promise<boolean>;
   archiveSession(sessionId: SessionId): Promise<void>;
   deleteSession(sessionId: SessionId): Promise<void>;
+  forkSession?(input: ForkSessionInput): Promise<SessionRow>;
   renameSession?(sessionId: SessionId, title: string): Promise<void>;
 }
 
@@ -454,6 +455,14 @@ export function createRuntimeHttpHandler(options: RuntimeHttpHandlerOptions): (r
           "x-chili-event-window-truncated": String(window.truncated),
           "x-chili-event-window-bytes": String(window.bytes),
         });
+      }
+
+      if (route.name === "forkSession") {
+        if (!options.service.forkSession) return jsonError(501, "Session fork is not available from this runtime");
+        await options.service.assertSessionReadAllowed(route.sessionId);
+        const body = await readJson<RenameSessionBody>(request, ["title"]);
+        const title = body.title === undefined ? undefined : normalizeSessionTitle(parseRuntimeString(body.title, "body.title", { allowEmpty: true }));
+        return json(await options.service.forkSession({ sessionId: route.sessionId, ...(title !== undefined ? { title } : {}) }), 201);
       }
 
       if (route.name === "renameSession") {
@@ -903,6 +912,7 @@ type Route =
   | { name: "conversationHistory"; sessionId: SessionId }
   | { name: "sessionEvents"; sessionId: SessionId }
   | { name: "eventSnapshot" }
+  | { name: "forkSession"; sessionId: SessionId }
   | { name: "renameSession"; sessionId: SessionId }
   | { name: "modelConfig"; sessionId: SessionId }
   | { name: "setModel"; sessionId: SessionId }
@@ -1128,6 +1138,7 @@ function routeRequest(method: string, pathname: string): Route {
   if (method === "GET" && action === "stats") return { name: "sessionStats", sessionId };
   if (method === "GET" && action === "history") return { name: "conversationHistory", sessionId };
   if (method === "GET" && action === "events") return { name: "sessionEvents", sessionId };
+  if (method === "POST" && action === "fork") return { name: "forkSession", sessionId };
   if ((method === "POST" || method === "PATCH") && action === "rename") return { name: "renameSession", sessionId };
   if (method === "GET" && action === "model") return { name: "modelConfig", sessionId };
   if (method === "POST" && action === "model") return { name: "setModel", sessionId };

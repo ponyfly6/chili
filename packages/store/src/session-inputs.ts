@@ -6,6 +6,7 @@ import type {
   MessageImageContent,
 } from "@chili/protocol";
 import type { SessionRunClaimFence } from "./types.js";
+import type { ForkIdentities } from "./session-fork.js";
 import type { StoredContentCodec } from "./content-store.js";
 
 export interface StoredSessionInput extends RuntimeSessionInput {
@@ -101,6 +102,32 @@ export class SessionInputRepository {
       "select * from session_inputs where session_id = ? and message_id = ?",
     ).get(sessionId, messageId);
     return row ? storedInput(row, this.options.content) : undefined;
+  }
+
+  /** Copy historical attribution and task grouping without creating dispatchable work. */
+  forkSettled(source: SessionId, ids: ForkIdentities): void {
+    const rows = this.db.prepare<InputRow, [string]>(`select i.* from session_inputs i
+      join messages m on m.id = i.message_id and m.session_id = i.session_id
+      where i.session_id = ? and i.state = 'settled' order by i.sequence`);
+    const insert = this.db.query(`insert into session_inputs
+      (session_id, input_id, submission_id, mode, state, revision, payload, identity, text, source,
+       accepted_at, updated_at, message_id, turn_id, outcome, error, result_message_id, read_at, parent_input_id, content_version)
+      values (?, ?, ?, ?, 'settled', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
+    try {
+      for (const row of rows.iterate(source)) {
+        const original = storedInput(row, this.options.content);
+        const payload = forkInputPayload(original.payload, ids);
+        const identity = original.identity === original.payload ? payload : original.identity;
+        insert.run(ids.sessionId, ids.remap("input", row.input_id), ids.remap("submission", row.submission_id),
+          row.mode, row.revision, this.options.content?.storeText(payload, ids.sessionId) ?? payload,
+          this.options.content?.storeText(identity, ids.sessionId) ?? identity, row.text, row.source,
+          row.accepted_at, row.updated_at, ids.remap("msg", row.message_id!), row.turn_id && ids.remap("turn", row.turn_id),
+          row.outcome, row.error, row.result_message_id && ids.remap("msg", row.result_message_id),
+          row.read_at, row.parent_input_id && ids.remap("input", row.parent_input_id), this.options.content ? 1 : 0);
+      }
+    } finally {
+      rows.finalize();
+    }
   }
 
   queue(sessionId: SessionId): RuntimeInputQueue {
@@ -380,4 +407,15 @@ function publicInput(row: InputRow): RuntimeSessionInput {
 function storedInput(row: InputRow, content?: Pick<StoredContentCodec, "storeText" | "readText" | "textBytes">): StoredSessionInput {
   const storedContent = row.content_version === 1 ? content : undefined;
   return { ...publicInput(row), payload: storedContent?.readText(row.payload) ?? row.payload, identity: storedContent?.readText(row.identity) ?? row.identity, source: row.source, resumed: row.resumed === 1, ...(row.claim_id ? { claimId: row.claim_id } : {}) };
+}
+
+// Runtime submissions contain the destination session and optional recovery ancestry.
+// Other embedders may persist an opaque payload string.
+function forkInputPayload(raw: string, ids: ForkIdentities): string {
+  let payload: unknown;
+  try { payload = JSON.parse(raw); } catch { return raw; }
+  if (!payload || typeof payload !== "object" || !("sessionId" in payload)) return raw;
+  payload.sessionId = ids.sessionId;
+  if ("recoverySubmissionId" in payload && typeof payload.recoverySubmissionId === "string") payload.recoverySubmissionId = ids.remap("submission", payload.recoverySubmissionId);
+  return JSON.stringify(payload);
 }

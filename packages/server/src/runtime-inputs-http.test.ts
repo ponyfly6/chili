@@ -1,7 +1,7 @@
 import { afterEach, expect, test } from "bun:test";
 import { RuntimeService, type AgentRunner, type RunTurnInput, type RunTurnResult } from "@chili/core";
 import type { RuntimeCommandNode, SessionId, TimestampMs } from "@chili/protocol";
-import { HttpRuntimeClient } from "@chili/sdk";
+import { HttpRuntimeClient, reduceRuntimeEvents } from "@chili/sdk";
 import { ObservableEventStore, SqliteEventStore } from "@chili/store";
 import { createRuntimeHttpHandler, type RuntimeHttpHandlerOptions } from "./runtime-http.js";
 
@@ -87,4 +87,26 @@ test("HTTP resumes a paused durable input queue explicitly", async () => {
   await client.interruptSession({ sessionId });
   await until(() => !service.isRunning(sessionId));
   expect(service.inputQueue(sessionId).paused).toBe(true);
+});
+
+test("HTTP and SDK fork an idle root, validate titles and propagate lifecycle errors", async () => {
+  const { client, post, service } = await fixture();
+  const response = await post("fork", undefined);
+  expect(response.status).toBe(201);
+  expect(await response.json()).toMatchObject({ status: "active", title: `${process.cwd().split("/").at(-1)} · 分支` });
+  const fork = await client.forkSession({ sessionId, title: "  alternate   ending  " });
+  expect(fork).toMatchObject({ cwd: process.cwd(), title: "alternate ending", status: "active" });
+  expect(fork.id).not.toBe(sessionId);
+  const replay = reduceRuntimeEvents(await client.sessionEvents({ sessionId: fork.id }));
+  expect(replay.sessions[fork.id]?.sourceSessionId).toBe(sessionId);
+  for (const body of [{ title: null }, { title: "  " }, { title: "x".repeat(121) }, { cwd: "/elsewhere" }]) {
+    expect((await post("fork", body)).status).toBe(400);
+  }
+  await client.interruptSession({ sessionId });
+  await client.submitPromptAsync({ sessionId, text: "later", mode: "queue" });
+  await expect(client.forkSession({ sessionId })).rejects.toMatchObject({ status: 409, message: expect.stringContaining("before forking") });
+  await service.archiveSession(fork.id);
+  await expect(client.forkSession({ sessionId: fork.id })).rejects.toMatchObject({ status: 409 });
+  await service.deleteSession(fork.id);
+  await expect(client.forkSession({ sessionId: fork.id })).rejects.toMatchObject({ status: 404 });
 });
