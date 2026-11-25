@@ -10,6 +10,8 @@ import type {
   ToolCallId,
   ToolCallStatus,
   TurnId,
+  ApprovalCard,
+  ApprovalClosureReason,
   ApprovalDecisionAction,
   ApprovalScope,
   SessionAgentMetadata,
@@ -142,6 +144,14 @@ export interface ApprovalRow {
   feedback?: string;
   createdAt: number;
   resolvedAt?: number;
+  /** CAS token; absent for historical records that can never be resolved by a client. */
+  revision?: number;
+  rootSessionId?: SessionId;
+  actorSessionId?: SessionId;
+  card?: ApprovalCard;
+  closure?: ApprovalClosureReason;
+  /** Idempotency key of the winning resolution. */
+  resolutionKey?: string;
 }
 
 /**
@@ -207,6 +217,8 @@ export interface EventStore {
   /** Durable queue revision also covers accepted inputs not yet promoted to messages. */
   sessionInputQueue?(sessionId: SessionId): RuntimeInputQueue;
   pendingApprovals(sessionId?: SessionId, limit?: number): Promise<ApprovalRow[]>;
+  /** Read one approval record, pending or resolved, for idempotent replays. */
+  approval?(approvalId: string): Promise<ApprovalRow | undefined>;
 }
 
 /** Optional append receipts used by wrappers to suppress idempotent no-ops. */

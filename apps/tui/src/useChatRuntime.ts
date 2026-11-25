@@ -2,11 +2,14 @@ import { setTimeout as delay } from "node:timers/promises";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   chatSessionView,
+  RuntimeHttpError,
+  type ChatApprovalRow,
   type ChatSessionView,
   type HttpRuntimeClient,
   type RuntimeSessionSummary,
 } from "@chili/sdk";
 import type {
+  ApprovalDecisionAction,
   DelegationPolicy,
   MessageImageContent,
   RuntimeDelegationConfig,
@@ -88,6 +91,8 @@ export interface ChatRuntimeState extends RuntimeEventsState {
   resumeAgent: (agentId: string) => Promise<void>;
   /** Stop one background process, or every process of a session, owned by `sessionId`. */
   stopProcesses?: (sessionId: SessionId, processId?: string) => Promise<boolean>;
+  /** Decide a human approval card of this conversation (design §6.1). */
+  resolveApproval?: (approval: ChatApprovalRow, action: ApprovalDecisionAction, feedback?: string) => Promise<boolean>;
 }
 
 export interface ChatSubmitOptions {
@@ -1129,6 +1134,57 @@ export function useChatRuntime(input: UseChatRuntimeInput): ChatRuntimeState {
     await client.resumeAgent({ sessionId, agentId });
   }, [client]);
 
+  // While this TUI shows a root conversation it is that conversation's
+  // interactive approval client; the host closes cards nobody can answer.
+  const approvalRootSessionId = activeSessionId ?? chatView.sessionId;
+  useEffect(() => {
+    if (!approvalRootSessionId || typeof client.attachApprovalClient !== "function") return;
+    const controller = new AbortController();
+    void (async () => {
+      while (!controller.signal.aborted) {
+        try {
+          await client.attachApprovalClient({ rootSessionId: approvalRootSessionId, kind: "tui", signal: controller.signal });
+        } catch (error) {
+          // Not a writable root here, or a host without approvals: stop. Otherwise reconnect.
+          if (error instanceof RuntimeHttpError && [403, 404, 501].includes(error.status)) return;
+        }
+        if (controller.signal.aborted) return;
+        await delay(1_500, undefined, { signal: controller.signal }).catch(() => undefined);
+      }
+    })();
+    return () => controller.abort();
+  }, [approvalRootSessionId, client]);
+
+  const resolveApproval = useCallback(async (approval: ChatApprovalRow, action: ApprovalDecisionAction, feedback?: string): Promise<boolean> => {
+    const rootSessionId = approval.rootSessionId ?? activeSessionId ?? chatView.sessionId;
+    const revision = approval.revision;
+    if (!rootSessionId || revision === undefined || !approval.card) {
+      setChatFeedback({ status: "error", message: "This approval cannot be decided here." });
+      return false;
+    }
+    setChatFeedback({ status: "pending", message: "submitting approval decision" });
+    try {
+      await withAbort((signal) => client.resolveApproval({
+        rootSessionId,
+        approvalId: approval.id,
+        revision,
+        action,
+        ...(feedback === undefined ? {} : { feedback }),
+        // Repeated presses of the same button are one decision.
+        idempotencyKey: `tui_${approval.id}_${revision}_${action}`,
+        signal,
+      }));
+      setChatFeedback({ status: "success", message: approvalDecisionMessage(action) });
+      return true;
+    } catch (error) {
+      if (isAbortError(error)) return false;
+      setChatFeedback({ status: "error", message: error instanceof RuntimeHttpError && error.status === 409
+        ? "This approval was already decided or closed."
+        : runtimeErrorMessage(error, options.baseUrl) });
+      return false;
+    }
+  }, [activeSessionId, chatView.sessionId, client, options.baseUrl, withAbort]);
+
   const stopProcesses = useCallback(async (sessionId: SessionId, processId?: string): Promise<boolean> => {
     const result = processId
       ? await client.stopProcess({ sessionId, processId })
@@ -1141,6 +1197,7 @@ export function useChatRuntime(input: UseChatRuntimeInput): ChatRuntimeState {
     stopAgent,
     resumeAgent,
     stopProcesses,
+    resolveApproval,
     ...(activeSessionId ? { activeSessionId } : {}),
     chatView,
     ...(chatFeedback ? { chatFeedback } : {}),
@@ -1175,7 +1232,7 @@ export function useChatRuntime(input: UseChatRuntimeInput): ChatRuntimeState {
     resumeSession,
     renameSession,
     interruptActiveSession,
-  }), [activeSessionId, canSubmit, chatFeedback, chatView, interruptActiveSession, modelCandidates, modelConfig, delegationConfig, permissionConfig, commandList, mcpStatus, refreshModelConfig, refreshDelegationConfig, refreshPermissionConfig, reloadCommands, refreshMcpStatus, getMcpServer, reloadMcp, addMcpServer, removeMcpServer, listMcpTools, authMcpServer, logoutMcpServer, setRuntimeModel, setRuntimePermissionProfile, setRuntimeReasoning, setRuntimeServiceTier, setRuntimeDelegationPolicy, startNewSession, listSessions, resumeSession, renameSession, submitCommand, submitPrompt, eventRuntime, stopAgent, resumeAgent, stopProcesses]);
+  }), [activeSessionId, canSubmit, chatFeedback, chatView, interruptActiveSession, modelCandidates, modelConfig, delegationConfig, permissionConfig, commandList, mcpStatus, refreshModelConfig, refreshDelegationConfig, refreshPermissionConfig, reloadCommands, refreshMcpStatus, getMcpServer, reloadMcp, addMcpServer, removeMcpServer, listMcpTools, authMcpServer, logoutMcpServer, setRuntimeModel, setRuntimePermissionProfile, setRuntimeReasoning, setRuntimeServiceTier, setRuntimeDelegationPolicy, startNewSession, listSessions, resumeSession, renameSession, submitCommand, submitPrompt, eventRuntime, stopAgent, resumeAgent, stopProcesses, resolveApproval]);
 }
 
 function upsertMcpServer(current: RuntimeMcpStatusResponse | undefined, server: RuntimeMcpServerDescriptor): RuntimeMcpStatusResponse {
@@ -1196,6 +1253,14 @@ function statusFromMcpServers(servers: readonly RuntimeMcpServerDescriptor[]): R
       errored: servers.filter((server) => server.status === "error").length,
     },
   };
+}
+
+function approvalDecisionMessage(action: ApprovalDecisionAction): string {
+  if (action === "allow_once") return "approved once";
+  if (action === "allow_session") return "approved for this command in this session";
+  if (action === "allow_always") return "approved always";
+  if (action === "deny_with_feedback") return "denied with feedback; this turn will stop";
+  return "approval denied";
 }
 
 function isAbortError(error: unknown): boolean {

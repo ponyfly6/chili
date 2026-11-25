@@ -1229,7 +1229,7 @@ for (const outcome of ["waiting_for_approval", "idle", "archived"] as const) {
 
       const recovered = await store.reconcileStaleTurns({ staleBefore: 100, now: 101, createId: (prefix) => `${prefix}_legacy_${ids++}` });
       expect(recovered.filter((event) => event.type === "approval.resolved")).toEqual([
-        expect.objectContaining({ sessionId, payload: { approvalId, decision: "deny", feedback: expect.stringContaining("interrupted") } }),
+        expect.objectContaining({ sessionId, payload: { approvalId, decision: "deny", feedback: expect.stringContaining("interrupted"), closure: "interrupted" } }),
       ]);
       expect(recovered.filter((event) => event.type === "tool.call_finished")).toEqual([
         expect.objectContaining({ sessionId, payload: { callId, status: "failed", synthetic: true, error: expect.stringContaining("interrupted") } }),

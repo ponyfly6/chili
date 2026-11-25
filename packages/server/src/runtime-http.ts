@@ -13,6 +13,8 @@ import {
   compactRuntimeMessage,
   normalizePersistedError,
   normalizeSessionTitle,
+  parseApprovalCard,
+  parseRuntimeApprovalResolveRequest,
   parseRuntimeArray,
   parseRuntimeIdentifier,
   parseRuntimeModelSelection,
@@ -34,6 +36,7 @@ import type { ForkSessionInput, ChiliEvent, EventEnvelope, DelegationPolicy, Run
 import type { AgentControlService, RuntimeBackgroundErrorHandler, SubmitPromptInput, SubmitPromptResult } from "@chili/core";
 import { SessionInputConflictError } from "@chili/store";
 import { eventStream, type EventStreamOptions } from "./event-stream.js";
+import { approvalPresenceResponse, resolveApprovalOverHttp, type RuntimeApprovalController } from "./approvals-http.js";
 import { startNodeHttpTransport } from "./node-http-transport.js";
 import type { EventPublisher, EventStore, SessionRow } from "@chili/store";
 import {
@@ -101,6 +104,10 @@ export interface RuntimeHttpHandlerOptions {
   authToken?: string;
   agents?: Pick<AgentControlService, "forSession">;
   userInputs?: UserInputController;
+  /** Human approval queue (request-approval mode); resolve and presence routes need it. */
+  approvals?: RuntimeApprovalController;
+  /** Presence stream keepalive interval; defaults to 15 s. */
+  approvalPresenceHeartbeatMs?: number;
   permissions?: PermissionProfileControl;
   commands?: PromptCommandControl;
   mcp?: RuntimeMcpControlService;
@@ -741,6 +748,37 @@ export function createRuntimeHttpHandler(options: RuntimeHttpHandlerOptions): (r
         });
       }
 
+      if (route.name === "resolveApproval") {
+        if (!options.approvals) return jsonError(501, "No approval controller is configured");
+        // Only a client that may write to this root conversation can decide for it.
+        await options.service.assertSessionTurnAllowed(route.sessionId);
+        const approvalId = parseRuntimeIdentifier(route.approvalId, "approvalId");
+        const body = parseRuntimeApprovalResolveRequest(await readJson<unknown>(request), "body");
+        const store = options.store as Partial<Pick<EventStore, "approval">>;
+        const result = await resolveApprovalOverHttp({
+          controller: options.approvals,
+          ...(store.approval ? { readApproval: (id: string) => store.approval!(id) } : {}),
+          rootSessionId: route.sessionId,
+          approvalId,
+          request: body,
+        });
+        return json(result.body, result.status);
+      }
+
+      if (route.name === "attachApprovals") {
+        if (!options.approvals) return jsonError(501, "No approval controller is configured");
+        rejectUnknownQueryParameters(url, ["kind"]);
+        await options.service.assertSessionTurnAllowed(route.sessionId);
+        const kind = url.searchParams.get("kind");
+        return approvalPresenceResponse({
+          controller: options.approvals,
+          rootSessionId: route.sessionId,
+          request,
+          ...(kind ? { kind: parseRuntimeIdentifier(kind, "kind") } : {}),
+          ...(options.approvalPresenceHeartbeatMs ? { heartbeatMs: options.approvalPresenceHeartbeatMs } : {}),
+        });
+      }
+
       if (route.name === "resolveUserInput") {
         if (!options.userInputs) return jsonError(501, "No user input controller is configured");
         const inputId = requestUserInputId(route.inputId);
@@ -1020,6 +1058,8 @@ type Route =
   | { name: "deleteSession"; sessionId: SessionId }
   | { name: "listUserInputs" }
   | { name: "listPendingApprovals" }
+  | { name: "resolveApproval"; sessionId: SessionId; approvalId: string }
+  | { name: "attachApprovals"; sessionId: SessionId }
   | { name: "resolveUserInput"; inputId: string }
   | { name: "notFound" };
 
@@ -1233,6 +1273,21 @@ function routeRequest(method: string, pathname: string): Route {
     return { name: "notFound" };
   }
 
+  const resolveApprovalRoute = /^\/sessions\/([^/]+)\/approvals\/([^/]+)\/resolve$/.exec(path);
+  if (resolveApprovalRoute) {
+    if (method !== "POST") return { name: "notFound" };
+    return {
+      name: "resolveApproval",
+      sessionId: requestSessionId(decodeURIComponent(resolveApprovalRoute[1] ?? "")),
+      approvalId: decodeURIComponent(resolveApprovalRoute[2] ?? ""),
+    };
+  }
+  const attachApprovalsRoute = /^\/sessions\/([^/]+)\/approvals\/attach$/.exec(path);
+  if (attachApprovalsRoute) {
+    if (method !== "GET") return { name: "notFound" };
+    return { name: "attachApprovals", sessionId: requestSessionId(decodeURIComponent(attachApprovalsRoute[1] ?? "")) };
+  }
+
   const sessionRoute = /^\/sessions\/([^/]+)\/([^/]+)$/.exec(path);
   if (!sessionRoute) return { name: "notFound" };
 
@@ -1428,6 +1483,8 @@ const SESSION_EVENT_WINDOW_PIN_LIMIT = 256;
 const SESSION_EVENT_WINDOW_ROW_LIMIT = 2_000;
 const PENDING_APPROVAL_WINDOW_BYTES = 1_000_000;
 const PENDING_APPROVAL_ROW_BYTES = 64_000;
+/** A decidable card carries the exact action and is never shortened. */
+const PENDING_APPROVAL_CARD_ROW_BYTES = 900_000;
 
 class AsyncAdmissionGate {
   private active = 0;
@@ -1476,7 +1533,7 @@ async function boundedPendingApprovalWindow(
     truncated ||= safe.sanitized;
     const rowBytes = utf8Bytes(JSON.stringify(approval));
     const extra = rowBytes + (approvals.length > 0 ? 1 : 0);
-    if (rowBytes > PENDING_APPROVAL_ROW_BYTES || bytes + extra > maxBytes) {
+    if (rowBytes > (approval.card ? PENDING_APPROVAL_CARD_ROW_BYTES : PENDING_APPROVAL_ROW_BYTES) || bytes + extra > maxBytes) {
       truncated = true;
       break;
     }
@@ -1500,7 +1557,8 @@ function safePendingApproval(
   const permission = boundedPlainText(value.permission, 512);
   const sessionId = value.sessionId === undefined ? undefined : boundedIdentifierText(value.sessionId, 256);
   const callId = value.callId === undefined ? undefined : boundedIdentifierText(value.callId, 256);
-  if (!id || !permission || (requestedSessionId && sessionId !== requestedSessionId)) return undefined;
+  const rootSessionId = value.rootSessionId === undefined ? undefined : boundedIdentifierText(value.rootSessionId, 256);
+  if (!id || !permission || (requestedSessionId && sessionId !== requestedSessionId && rootSessionId !== requestedSessionId)) return undefined;
   let sanitized = (value.sessionId !== undefined && !sessionId) || (value.callId !== undefined && !callId);
   if (!Array.isArray(value.patterns) || value.patterns.length > 64) return undefined;
   const patterns = value.patterns.map((pattern) => boundedPlainText(pattern, 2_000));
@@ -1528,6 +1586,18 @@ function safePendingApproval(
     }
   } else if (value.metadata !== undefined) {
     sanitized = true;
+  }
+  if (value.card !== undefined) {
+    // A card that fails validation cannot be shown faithfully, so it is not offered.
+    try {
+      approval.card = parseApprovalCard(value.card, "approval.card");
+    } catch {
+      return undefined;
+    }
+    if (typeof value.revision !== "number" || !Number.isSafeInteger(value.revision) || value.revision < 1) return undefined;
+    approval.revision = value.revision;
+    approval.rootSessionId = approval.card.rootSessionId;
+    approval.actorSessionId = approval.card.actorSessionId;
   }
   return { approval, sanitized };
 }

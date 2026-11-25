@@ -295,6 +295,10 @@ export class ObservableEventStore
     return this.inner.pendingApprovals(sessionId, limit);
   }
 
+  approval(approvalId: string): Promise<ApprovalRow | undefined> {
+    return this.inner.approval ? this.inner.approval(approvalId) : Promise.resolve(undefined);
+  }
+
   subscribe(listener: (event: RuntimeEvent) => void): () => void {
     this.listeners.add(listener);
     return () => this.listeners.delete(listener);
