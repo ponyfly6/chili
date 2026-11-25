@@ -70,8 +70,8 @@ export function assessExecution(request: ToolReviewRequest, context: ExecutionAs
   const plan = request.plan;
   const shell = request.toolName === "bash" && request.builtin?.resourcePolicy === "process";
   if (context.profile === "full-access") {
-    if (shell && isNarrowWriteDelegation(plan?.authority.delegation)) {
-      return { kind: "refused", refusal: "not_authorizable", reason: "Full Access turns off Chili's sandbox, so an Agent delegated to specific files cannot run general Bash. Use file tools, or ask the parent to widen the delegation." };
+    if (shell && isRestrictedDelegation(plan?.authority.delegation)) {
+      return { kind: "refused", refusal: "not_authorizable", reason: "Full Access turns off Chili's sandbox, so an Agent with delegated read, write or network limits cannot run general Bash. Use file tools, or ask the parent to widen the delegation." };
     }
     return { kind: "sandboxed", reason: "Full Access runs tools with the user's operating-system permissions." };
   }
@@ -210,6 +210,15 @@ function broadWorkspace(workspace: string, hardDeny: { homeDirectory: string; ho
 /** A sub-agent limited to particular files or directories (design §2.1 last bullet). */
 export function isNarrowWriteDelegation(delegation: ExecutionDelegation | undefined): boolean {
   return delegation?.writeScope !== undefined && !delegation.writeScope.includes("*");
+}
+
+/**
+ * Any delegated filesystem or network cap narrower than unlimited. An unsandboxed
+ * shell can honor none of them, so Full Access refuses general Bash for such Agents.
+ */
+export function isRestrictedDelegation(delegation: ExecutionDelegation | undefined): boolean {
+  const narrow = (cap: readonly string[] | undefined) => cap !== undefined && !cap.includes("*");
+  return narrow(delegation?.writeScope) || narrow(delegation?.read) || narrow(delegation?.network) || narrow(delegation?.extraWrite);
 }
 
 /** A delegated read cap narrower than the whole disk (an explicit `[]` grants no reads). */

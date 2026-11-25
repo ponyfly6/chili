@@ -116,7 +116,9 @@ export async function compileMcpSandboxPolicy(
     throw new Error("A delegated Agent with a limited read scope cannot start a local MCP server: the sandbox cannot confine its reads.");
   }
   const workspaceRoot = await realpath(workspace);
-  const refusal = delegatedTargetsRefusal(parsed.value, delegation, workspaceRoot);
+  // Canonicalize first (symlinks resolved), then check the delegation against the real targets.
+  const canonicalWrites = await Promise.all(parsed.value.write.map(async (target) => ({ ...target, path: await canonicalAbsoluteResourcePath("/", target.path) })));
+  const refusal = delegatedTargetsRefusal({ network: parsed.value.network, write: canonicalWrites }, delegation, workspaceRoot);
   if (refusal) throw new Error(`This MCP server's declared permissions exceed the Agent's delegation: ${refusal}`);
   if (session.restrictedDelegation && !delegation && parsed.value.network.length + parsed.value.write.length > 0) {
     throw new Error("A delegated Agent cannot start an MCP server that declares extra permissions.");
@@ -124,7 +126,7 @@ export async function compileMcpSandboxPolicy(
   if (parsed.value.network.some((target) => target.kind === "internet" || target.kind === "lan")) {
     throw new Error("MCP servers cannot be granted internet or LAN access by this sandbox yet.");
   }
-  const write = await Promise.all(parsed.value.write.map(async (target) => ({ ...target, path: await canonicalAbsoluteResourcePath("/", target.path) })));
+  const write = canonicalWrites;
   return compileSandboxPolicy({ approved: { network: parsed.value.network, write }, workspaceRoot,
     ...(isNarrowWriteDelegation(delegation) ? { executionPolicy: { writeScope: [...delegation!.writeScope!], executeScope: ["*"] } } : {}) });
 }

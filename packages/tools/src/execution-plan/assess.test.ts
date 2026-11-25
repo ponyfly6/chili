@@ -140,3 +140,12 @@ test("internet and TCP LAN increments are approvable only through the managed eg
     expect(assessExecution(shell("x", { targets }), context())).toMatchObject({ kind: "refused", refusal: "unsupported_target" });
   }
 });
+
+test("Full Access refuses general Bash when any read, write, network or extra-write cap is narrowed", () => {
+  for (const delegation of [{ read: [] }, { read: ["/repo/src"] }, { network: [] }, { network: ["loopback"] }, { extraWrite: [] }, { writeScope: ["/repo/src"] }]) {
+    expect({ delegation, result: assessExecution(shell("ls", { delegation }), context("full-access")) })
+      .toMatchObject({ delegation, result: { kind: "refused", refusal: "not_authorizable" } });
+  }
+  expect(assessExecution(shell("ls", { delegation: { read: ["*"], network: ["*"], extraWrite: ["*"], writeScope: ["*"], executeScope: ["ls"] } }), context("full-access")))
+    .toMatchObject({ kind: "sandboxed" });
+});

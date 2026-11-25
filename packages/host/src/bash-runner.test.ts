@@ -72,8 +72,10 @@ test("Full Access refuses general Bash for narrowly delegated Agents and explici
   let launches = 0;
   const launcher: BashRunner = { async run(input) { launches++; return ok(input); } };
   const { run } = fixture({ backend: undefined, launcher });
-  await expect(run(repo, "true", { profile: "full-access", delegation: { writeScope: ["src"] } })).rejects.toThrow("delegated file scope");
-  await expect(run(repo, "true", { profile: "full-access" }, { executionPolicy: { writeScope: ["src"], executeScope: ["*"] } })).rejects.toThrow("delegated file scope");
+  for (const delegation of [{ writeScope: ["src"] }, { read: [] }, { network: ["loopback"] }, { extraWrite: [] }]) {
+    await expect(run(repo, "true", { profile: "full-access", delegation })).rejects.toThrow("delegated read, write or network limits");
+  }
+  await expect(run(repo, "true", { profile: "full-access" }, { executionPolicy: { writeScope: ["src"], executeScope: ["*"] } })).rejects.toThrow("delegated read, write or network limits");
   await expect(run(repo, "true", { profile: "full-access" }, { resourceDenials: { readPaths: [join(repo, "secret")], writePaths: [] } })).rejects.toThrow("explicit file denies");
   expect(launches).toBe(0);
 });

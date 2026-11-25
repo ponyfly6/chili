@@ -7,6 +7,7 @@ import {
   createUnsandboxedBashRunner,
   diagnoseSandboxDenial,
   isNarrowWriteDelegation,
+  isRestrictedDelegation,
   runProcess,
   SandboxLaunchRefusedError,
   ToolResourceError,
@@ -180,8 +181,8 @@ export function createHostBashRunner(options: HostBashRunnerOptions): BashRunner
 
       if (grant.profile === "full-access") {
         const executionPolicy = request.executionPolicy ?? grant.plan.authority.executionPolicy;
-        if (isNarrowWriteDelegation(grant.plan.authority.delegation) || isNarrowWriteDelegation(executionPolicy) || hasDenials) {
-          throw new Error("Full Access turns off Chili's sandbox, so general Bash cannot honor this Agent's delegated file scope or explicit file denies.");
+        if (isRestrictedDelegation(grant.plan.authority.delegation) || isNarrowWriteDelegation(executionPolicy) || hasDenials) {
+          throw new Error("Full Access turns off Chili's sandbox, so general Bash cannot honor this Agent's delegated read, write or network limits or explicit file denies.");
         }
         if (options.launcher) {
           await authorize();

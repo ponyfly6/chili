@@ -75,3 +75,17 @@ test("a sub-agent's MCP stdio server is bound by that sub-agent's delegation", a
     expect((await compileMcpSandboxPolicy({}, loopback, workspace, signal, { network: ["loopback"] })).network.loopback).toHaveLength(1);
   } finally { await rm(root, { recursive: true, force: true }); }
 });
+
+test("MCP write targets are canonicalized before the delegation check: a symlink cannot write outside the scope", async () => {
+  const { symlink } = await import("node:fs/promises");
+  const { root, workspace } = await repository();
+  try {
+    await mkdir(join(workspace, "src"));
+    await mkdir(join(root, "outside"));
+    // src/escape -> ../../outside: inside the delegated scope by name, outside it in reality.
+    await symlink(join(root, "outside"), join(workspace, "src", "escape"));
+    const declared = { network: [], write: [{ path: join(workspace, "src", "escape", "data.json"), kind: "file" as const }] };
+    await expect(compileMcpSandboxPolicy({}, declared, workspace, new AbortController().signal, { writeScope: [join(workspace, "src")], extraWrite: [] }))
+      .rejects.toThrow("exceed");
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
