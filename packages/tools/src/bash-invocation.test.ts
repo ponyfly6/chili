@@ -70,7 +70,16 @@ test("scoped read-only Bash rejects environment changes before invoking the runn
     }
     expect(requests).toHaveLength(2);
 
+    // An allowlisted command means its exact text under the inherited environment: any override
+    // (even an unrelated variable the command could expand) leaves the allowlist.
     executeScope = ["pwd"];
+    const overridden = await executor.execute(executeInput(workspace, {
+      command: "pwd",
+      env: { CHILI_TEST_ENV: "ok" },
+    }));
+    expect(overridden).toMatchObject({ status: "failed", error: { message: expect.stringContaining("outside this worker's execute scope") } });
+    expect(requests).toHaveLength(2);
+    executeScope = ["*"];
     const authorized = await executor.execute(executeInput(workspace, {
       command: "pwd",
       env: { CHILI_TEST_ENV: "ok" },
