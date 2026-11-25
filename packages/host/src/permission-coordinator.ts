@@ -30,6 +30,7 @@ import {
 import { APPROVAL_LIMITS, type RuntimePermissionProfileId } from "@chili/protocol";
 import { delegatedAgentInput, hostOwnedPorts as registeredHostOwnedPorts } from "@chili/core";
 import { workspaceBreadth } from "./workspace-breadth.js";
+import { GIT_CONFIG_GRANT_NOTE, gitConfigWriteTargets } from "./sandbox-policy.js";
 
 /** Codex guardian thresholds (`circuit_breaker.rs:3-7`). */
 export const AUTO_REVIEW_MAX_CONSECUTIVE_DENIALS = 3;
@@ -178,6 +179,15 @@ export class PermissionCoordinator {
       ] });
       if (!scoped?.available) {
         assessment = { kind: "refused", refusal: "backend_unavailable", reason: `Bash is unavailable for these write roots: ${scoped?.disabledReason ?? "the backend refused them"}. The user can switch this session to Full Access.` };
+      }
+    }
+    // A Git config write may move hooks or include files: cards and the reviewer say so (design §4.1).
+    if (assessment.kind === "escalation" && request.plan && assessment.requested.write.length) {
+      const configs = new Set(await gitConfigWriteTargets(request.plan.action.workspaceRoot, assessment.requested.write).catch(() => []));
+      if (configs.size) {
+        const marked = assessment.grants.map((grant) => grant.kind === "write" && [...configs].some((path) => grant.label.endsWith(path))
+          ? { ...grant, label: `${grant.label}（${GIT_CONFIG_GRANT_NOTE}）` } : grant);
+        assessment = { ...assessment, grants: marked };
       }
     }
     // A human "allow for this session" on an MCP tool changes its policy for the root session.

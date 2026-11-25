@@ -162,6 +162,13 @@ macOsTest("G3: push, push -u and tracked checkout -b against a local HTTP remote
     const [scoped] = await run({ input: escalated("git config chili.g3 yes; touch .git/hooks/pre-push; echo x > .git/HEAD.extra", { write: config }) });
     expect(output(scoped!)).toContain("Operation not permitted");
     expect(git(cwd, ["config", "chili.g3"]).trim()).toBe("yes");
+    // The card and the reviewer are told a config write can move hooks or include files.
+    expect(reviews.at(-1)).toContain("允许修改 Git 配置，这可能改变钩子或包含文件的位置");
+    // Moving the hooks is reported to the user and the model after the tree ends.
+    const [moved] = await run({ input: escalated("git config core.hooksPath hooks-elsewhere", { write: config }) });
+    expect(output(moved!)).toContain("[host] This command changed Git configuration");
+    expect(output(moved!)).toContain("core.hookspath");
+    expect(output(scoped!)).not.toContain("[host]");
     expect(await Bun.file(join(cwd, ".git", "hooks", "pre-push")).exists()).toBe(false);
   } finally {
     remote.stop();

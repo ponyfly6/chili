@@ -24,7 +24,7 @@ import {
   type SandboxGrantSummary,
   type ToolResourceDenials,
 } from "@chili/tools";
-import { assertApprovedWriteTargetsCurrent, compileSandboxPolicy } from "./sandbox-policy.js";
+import { assertApprovedWriteTargetsCurrent, compileSandboxPolicy, dangerousGitConfig, gitConfigChanges, gitConfigWriteTargets } from "./sandbox-policy.js";
 import { applyEgressProxyEnv, stripInheritedProxyEnv } from "./egress-proxy/env.js";
 import type { ProcessLeaseRecords } from "./process-leases.js";
 
@@ -255,6 +255,9 @@ export function createHostBashRunner(options: HostBashRunnerOptions): BashRunner
           throw error;
         }
         let result: BashRunResult;
+        // A Git config increment may move hooks or include files: compare the dangerous keys around the tree.
+        const configWrites = await gitConfigWriteTargets(workspaceRoot, grant.approved.write).catch(() => []);
+        const configBefore = configWrites.length ? await dangerousGitConfig(workspaceRoot).catch(() => undefined) : undefined;
         request.onLease?.(leaseSummary(grant, leaseId, prepared.backend));
         try {
           if (options.launcher) {
@@ -277,6 +280,14 @@ export function createHostBashRunner(options: HostBashRunnerOptions): BashRunner
           await closeForwarding();
           await prepared.cleanup();
         }
+        const notices: string[] = [];
+        if (configBefore) {
+          const changed = gitConfigChanges(configBefore, await dangerousGitConfig(workspaceRoot).catch(() => new Map<string, string>()));
+          if (changed.length) {
+            notices.push(`This command changed Git configuration that can move hooks, include other files or run programs: ${changed.join(", ")}. `
+              + "Check that these changes were intended; later commands are protected by the new Git layout.");
+          }
+        }
         const denial = result.denial ?? diagnoseSandboxDenial({
           exitCode: result.exitCode, stdout: result.stdout, stderr: result.stderr, granted: grant.approved, command: request.command, cwd: request.cwd,
         });
@@ -286,6 +297,7 @@ export function createHostBashRunner(options: HostBashRunnerOptions): BashRunner
           readOnly: request.readOnly === true,
           ...(prepared.grants.length || lease?.grants.length ? { grants: mergeGrants(prepared.grants, lease?.grants ?? []) } : {}),
           ...(denial ? { denial } : {}),
+          ...(notices.length ? { notices } : {}),
         };
       } finally {
         request.signal.removeEventListener("abort", freeze);

@@ -217,3 +217,43 @@ function inside(root: string, path: string): boolean {
   const local = relative(root, path);
   return local === "" || (!isAbsolute(local) && local !== ".." && !local.startsWith(`..${sep}`));
 }
+
+/** Shown on cards and to the reviewer next to a Git config write increment (design §4.1). */
+export const GIT_CONFIG_GRANT_NOTE = "允许修改 Git 配置，这可能改变钩子或包含文件的位置";
+
+/**
+ * Git config keys that move hooks, include other files or run programs. A
+ * process holding a config increment may change them; the next launches are
+ * protected by the new topology, and the change is reported (design §4.1).
+ */
+const DANGEROUS_GIT_KEY = /^(?:core\.(?:hookspath|fsmonitor|sshcommand|pager|editor|askpass|gitproxy|worktree|attributesfile|excludesfile)|include\.path|includeif\..+\.path|diff\.external|diff\..+\.(?:textconv|command)|merge\..+\.driver|filter\..+\.(?:clean|smudge|process)|credential\.(?:.+\.)?helper|gpg\.(?:.+\.)?program|sequence\.editor|interactive\.difffilter|uploadpack\.packobjectshook|alias\..+)$/i;
+
+/** Approved write targets that are Git configuration files of this workspace's repositories. */
+export async function gitConfigWriteTargets(workspace: string, writes: readonly SandboxWriteTarget[]): Promise<string[]> {
+  if (!writes.length) return [];
+  const topology = await resolveGitTopology({ workspace });
+  const configs = new Set(topology.protectedObjects
+    .filter((object) => object.reason === "git-control" && object.kind === "file" && !object.path.endsWith(".lock"))
+    .map((object) => object.path));
+  return writes.filter((target) => target.kind === "file" && configs.has(target.path)).map((target) => target.path);
+}
+
+/** Values of the dangerous keys Git would see now, per repository, in Git's order. */
+export async function dangerousGitConfig(workspace: string): Promise<Map<string, string>> {
+  const topology = await resolveGitTopology({ workspace });
+  const values = new Map<string, string[]>();
+  for (const repository of topology.repositories) {
+    for (const entry of repository.config.entries) {
+      if (!DANGEROUS_GIT_KEY.test(entry.key)) continue;
+      const list = values.get(entry.key) ?? [];
+      list.push(entry.value ?? "(true)");
+      values.set(entry.key, list);
+    }
+  }
+  return new Map([...values].map(([key, list]) => [key, JSON.stringify(list)]));
+}
+
+/** Keys whose effective values differ (added, removed or changed), sorted. */
+export function gitConfigChanges(before: ReadonlyMap<string, string>, after: ReadonlyMap<string, string>): string[] {
+  return [...new Set([...before.keys(), ...after.keys()])].filter((key) => before.get(key) !== after.get(key)).sort();
+}

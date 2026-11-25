@@ -3,7 +3,7 @@ import { execFileSync } from "node:child_process";
 import { mkdir, mkdtemp, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { chiliStatePaths, compileMcpSandboxPolicy, compileSandboxPolicy } from "./sandbox-policy.js";
+import { chiliStatePaths, compileMcpSandboxPolicy, compileSandboxPolicy, dangerousGitConfig, gitConfigChanges, gitConfigWriteTargets } from "./sandbox-policy.js";
 
 async function repository() {
   const root = await realpath(await mkdtemp(join(tmpdir(), "chili-policy-")));
@@ -74,6 +74,22 @@ test("Chili's own state stays protected inside a write root, even against an app
     expect(policy.filesystem.protectedObjects).toContainEqual({ path: join(chiliHome, "review-settings.json"), kind: "tree", reason: "agent-metadata" });
     const mcp = await compileMcpSandboxPolicy({}, { network: [], write: [] }, workspace, new AbortController().signal, undefined, { hostState: state });
     expect(mcp.filesystem.protectedObjects).toContainEqual({ path: join(chiliHome, "run"), kind: "tree", reason: "agent-metadata" });
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
+
+test("Git config writes are recognized and dangerous key changes are listed", async () => {
+  const { root, workspace } = await repository();
+  try {
+    const config = join(workspace, ".git", "config");
+    expect(await gitConfigWriteTargets(workspace, [{ path: config, kind: "file" }, { path: join(root, "other"), kind: "file" }])).toEqual([config]);
+    const before = await dangerousGitConfig(workspace);
+    const set = (key: string, value: string) => execFileSync("git", ["config", key, value], { cwd: workspace });
+    set("user.name", "harmless");
+    expect(gitConfigChanges(before, await dangerousGitConfig(workspace))).toEqual([]);
+    set("core.hooksPath", "elsewhere");
+    set("include.path", "../shared.gitconfig");
+    set("filter.lfs.smudge", "run-me");
+    expect(gitConfigChanges(before, await dangerousGitConfig(workspace))).toEqual(["core.hookspath", "filter.lfs.smudge", "include.path"]);
   } finally { await rm(root, { recursive: true, force: true }); }
 });
 
