@@ -1,7 +1,8 @@
 import { realpath } from "node:fs/promises";
 import { resolve } from "node:path";
 import { assertGitResourceAccess } from "../file-resource-access.js";
-import { runProcess, type RunProcessResult } from "../process.js";
+import { helperLauncher } from "../helper-launcher.js";
+import type { RunProcessResult } from "../process.js";
 import type { ChiliToolExecutionContext } from "../types.js";
 
 const GIT_ARGS = ["--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null"];
@@ -12,23 +13,33 @@ const GIT_ENV = {
   GIT_CONFIG: undefined, GIT_CONFIG_COUNT: undefined, GIT_CONFIG_PARAMETERS: undefined,
 };
 
-/** Fixed-command Git calls retain the same resource boundary as the other Git tools. */
+/**
+ * Fixed-command Git calls retain the same resource boundary as the other Git
+ * tools. Both the filter check and the command start through the call's helper
+ * launcher (design §3.2), keeping the fixed hooks/fsmonitor/filter guards.
+ */
 export async function runGit(
   context: ChiliToolExecutionContext,
   args: readonly string[],
   options: { mutates?: boolean; cwd?: string; maxOutputBytes?: number } = {},
 ): Promise<RunProcessResult> {
   const cwd = options.cwd ?? context.cwd;
-  return runProcess("git", [...GIT_ARGS, ...args], {
+  const launch = helperLauncher(context);
+  return launch({ purpose: "git", command: "git", args: [...GIT_ARGS, ...args], options: {
     cwd, env: GIT_ENV, signal: context.signal, timeoutMs: 30_000,
     maxOutputBytes: options.maxOutputBytes ?? 1_000_000,
     beforeSpawn: async () => {
       await assertGitResourceAccess(context, options.mutates ?? false);
       // Checkout and status can invoke configured filters even without an
       // explicit shell tool. These small tools do not grant that capability.
-      const filters = await runProcess("git", [...GIT_ARGS, "config", "--null", "--includes", "--get-regexp", "^filter\\..*\\.(clean|process|smudge)$"], {
-        cwd, env: GIT_ENV, signal: context.signal, timeoutMs: 10_000, maxOutputBytes: 64_000,
-        beforeSpawn: () => assertGitResourceAccess(context, options.mutates ?? false),
+      const filters = await launch({
+        purpose: "git-filter-check",
+        command: "git",
+        args: [...GIT_ARGS, "config", "--null", "--includes", "--get-regexp", "^filter\\..*\\.(clean|process|smudge)$"],
+        options: {
+          cwd, env: GIT_ENV, signal: context.signal, timeoutMs: 10_000, maxOutputBytes: 64_000,
+          beforeSpawn: () => assertGitResourceAccess(context, options.mutates ?? false),
+        },
       });
       if (filters.timedOut || filters.aborted || filters.stdoutTruncated || filters.stderrTruncated || (filters.exitCode !== 0 && filters.exitCode !== 1)) {
         throw new Error("Cannot verify Git filter configuration.");
@@ -36,7 +47,7 @@ export async function runGit(
       if (filters.exitCode === 0) throw new Error("This Git tool refuses configured repository filters; use an authorized shell for filter-dependent operations.");
       await assertGitResourceAccess(context, options.mutates ?? false);
     },
-  });
+  } });
 }
 
 export function assertGitSuccess(result: RunProcessResult, label: string): void {
