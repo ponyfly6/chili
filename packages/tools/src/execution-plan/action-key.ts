@@ -1,4 +1,5 @@
 import { createHmac, randomBytes } from "node:crypto";
+import type { PermissionTargets } from "../sandbox/contract.js";
 import type { ExecutionPlan } from "./plan.js";
 import { canonicalJson } from "./plan.js";
 
@@ -17,7 +18,8 @@ export class ActionKeyer {
     if (this.key.byteLength < 16) throw new Error("Action key secret must be at least 16 bytes");
   }
 
-  keyFor(plan: ExecutionPlan): string {
+  /** `increments` are the assessed Δ including object identities (direct writes carry none in the plan). */
+  keyFor(plan: ExecutionPlan, increments: PermissionTargets = plan.authority.requested): string {
     const { action, authority, identity } = plan;
     const material = canonicalJson({
       v: 1,
@@ -30,7 +32,7 @@ export class ActionKeyer {
       // The digest covers every env override key and value exactly.
       env: action.shell ? { digest: action.shell.envDigest, keys: action.shell.envKeys } : null,
       sandbox: authority.sandbox,
-      requested: authority.requested,
+      requested: increments,
       resources: action.resources ? { permission: action.resources.permission, patterns: action.resources.patterns } : null,
       actor: { session: identity.actorSessionId, chain: identity.delegationChain, delegation: plan.version.delegation },
     });

@@ -167,3 +167,32 @@ test("a plan prepared under one mode is never reviewed or launched under another
     expect(state.runs).toEqual([]);
   }
 });
+
+test("a direct-write target replaced while the human decides invalidates the approval", async () => {
+  const { createExecutionPlan, shellEnvDigest: _digest } = await import("@chili/tools");
+  const { mkdtemp: makeTemp, realpath: real, rename, rm: remove, writeFile: write } = await import("node:fs/promises");
+  const { tmpdir: temp } = await import("node:os");
+  const { join: joinPath } = await import("node:path");
+  const outside = await real(await makeTemp(joinPath(temp(), "chili-direct-identity-")));
+  try {
+    const target = joinPath(outside, "notes.txt");
+    await write(target, "original");
+    const state = fixture({ decisions: [{ action: "allow_once" }], onCard: async () => {
+      await write(joinPath(outside, "impostor"), "other");
+      await rename(joinPath(outside, "impostor"), target);
+    } });
+    const plan = createExecutionPlan({
+      identity: { rootSessionId: "session_root" as SessionId, rootTurnId: "turn_root" as TurnId, actorSessionId: "session_root" as SessionId,
+        delegationChain: ["session_root" as SessionId], turnId: "turn" as TurnId, callId: "call_write" as never, attemptId: "attempt_write" },
+      action: { toolName: "write", builtin: true, invocation: "direct", input: { filePath: target, content: "x" }, cwd: process.cwd(), workspaceRoot: process.cwd() },
+      authority: { sandbox: "not_applicable", delegation: {} },
+    });
+    const request = { sessionId: "session_root" as SessionId, turnId: "turn" as TurnId, callId: "call_write" as never, toolName: "write",
+      toolDescription: "write", risk: "write" as const, input: { filePath: target, content: "x" }, cwd: process.cwd(),
+      builtin: { staticallyReadOnly: false, resourcePolicy: "filesystem" as const }, resources: { permission: "write", patterns: [target], metadata: {} }, plan };
+    const pre = await state.gate.preauthorize!(request, undefined, { approvalWait: async () => async () => undefined });
+    expect(pre.decision).toBe("continue");
+    expect(state.cards).toHaveLength(1);
+    await expect(state.gate.review(request, undefined, undefined, pre.decision === "continue" ? pre.token : undefined)).rejects.toThrow("changed while this call waited");
+  } finally { await remove(outside, { recursive: true, force: true }); }
+});

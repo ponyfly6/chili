@@ -1,6 +1,8 @@
 import type { SessionId } from "@chili/protocol";
 import {
   EMPTY_PERMISSION_TARGETS,
+  sameObjectIdentity,
+  type PermissionTargets,
   type ExecutionAssessment,
   type ToolExecutionGate,
   type ToolPreauthorization,
@@ -24,6 +26,8 @@ interface PreauthorizationToken {
   readonly revision: number;
   readonly globalRevision?: number;
   readonly human?: "once" | "session" | "memory";
+  /** Increments (with object identities) as shown on the card or assessed before review. */
+  readonly increments?: PermissionTargets;
 }
 
 /**
@@ -55,12 +59,14 @@ export function createModuleExecutionGate(options: {
       assertSupportedPermissionProfile(settings.profile);
       const assessment = await coordinator.assess(request, settings.profile);
       if (assessment.kind === "refused") return { decision: "deny", source: "policy", reason: assessment.reason };
+      const increments = assessment.kind === "escalation" ? assessment.requested : undefined;
       const mint = (human?: PreauthorizationToken["human"]): ToolPreauthorization => {
         // The plan is bound to the mode and versions it was prepared under (design §2.2 step 5).
         const token: PreauthorizationToken = Object.freeze({
           planDigest: request.plan?.digest ?? "", profile: settings.profile, revision: settings.revision,
           ...(settings.globalRevision === undefined ? {} : { globalRevision: settings.globalRevision }),
           ...(human ? { human } : {}),
+          ...(increments ? { increments } : {}),
         });
         tokens.add(token);
         return { decision: "continue", token };
@@ -93,8 +99,15 @@ export function createModuleExecutionGate(options: {
           throw new ToolReviewError("Permission settings changed after this call was prepared; prepare and request it again.");
         }
       }
-      const assessment = await coordinator.assess(request, settings.profile);
+      let assessment = await coordinator.assess(request, settings.profile);
       if (assessment.kind === "refused") return refusal(assessment);
+      if (assessment.kind === "escalation" && prepared?.increments) {
+        // The approval binds the objects that existed when the call was assessed and shown.
+        if (!sameIncrements(prepared.increments, assessment.requested)) {
+          throw new ToolReviewError("A write target changed while this call waited for approval; prepare and request it again.");
+        }
+        assessment = { ...assessment, requested: prepared.increments };
+      }
 
       let permit: ToolReviewResult;
       if (settings.profile === "full-access") {
@@ -136,4 +149,14 @@ export function createModuleExecutionGate(options: {
       } };
     },
   };
+}
+
+function sameIncrements(before: PermissionTargets, after: PermissionTargets): boolean {
+  if (JSON.stringify(before.network) !== JSON.stringify(after.network) || before.write.length !== after.write.length) return false;
+  return before.write.every((target, index) => {
+    const current = after.write[index]!;
+    if (target.path !== current.path || target.kind !== current.kind) return false;
+    if (!target.identity || !current.identity) return target.identity === current.identity;
+    return sameObjectIdentity(target.identity, current.identity);
+  });
 }

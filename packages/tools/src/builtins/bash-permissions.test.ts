@@ -34,7 +34,9 @@ test("prepare canonicalizes write targets, and every consumer reads the same nor
     const validated = await tool.validate!(escalated({ permission_targets: { network: [], write: [{ path: join(root, "alias", "out.txt"), kind: "file" }] } }));
     if (!validated.ok) throw new Error(validated.message);
     const prepared = await tool.prepareInput!(validated.value, context(root));
-    expect(prepared.permission_targets!.write).toEqual([{ path: join(root, "real", "out.txt"), kind: "file" }]);
+    // The grant binds the pending object's real parent and name, not just the path.
+    expect(prepared.permission_targets!.write).toMatchObject([{ path: join(root, "real", "out.txt"), kind: "file",
+      identity: { state: "pending", parent: { path: join(root, "real") }, remaining: ["out.txt"] } }]);
     expect(tool.resources!(prepared)).toMatchObject({ metadata: { sandboxPermissions: "require_escalated", permissionTargets: prepared.permission_targets } });
     expect(await tool.describeShell!(prepared, context(root))).toMatchObject({ command: "bun test", cwd: root, background: false,
       sandbox: "require_escalated", justification: "integration tests need the local service", targets: prepared.permission_targets });

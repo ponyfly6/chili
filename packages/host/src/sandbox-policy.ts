@@ -3,6 +3,8 @@ import { isAbsolute, relative, sep } from "node:path";
 import {
   canonicalAbsoluteResourcePath,
   delegatedTargetsRefusal,
+  objectIdentity,
+  sameObjectIdentity,
   isNarrowReadDelegation,
   isNarrowWriteDelegation,
   parsePermissionTargets,
@@ -126,6 +128,10 @@ export async function assertApprovedWriteTargetsCurrent(grant: ExecutionGrant): 
     const current = await canonicalAbsoluteResourcePath("/", target.path);
     if (current !== target.path) {
       throw new Error(`Approved write target changed after approval (${target.path} now resolves to ${current}); request the call again.`);
+    }
+    // The approval follows the object, not the name: a replaced or recreated object is a new request.
+    if (target.identity && !sameObjectIdentity(target.identity, await objectIdentity(target.path))) {
+      throw new Error(`Approved write target ${target.path} was replaced after approval; request the call again.`);
     }
   }
 }

@@ -279,3 +279,27 @@ macOsTest("fixed helpers run offline in the sandbox; search helpers cannot write
     expect(git.exitCode).toBe(0);
   } finally { await rm(workspace, { recursive: true, force: true }); }
 });
+
+test("approved writes follow the object: a replaced file or recreated parent invalidates the permit before spawn", async () => {
+  const { objectIdentity } = await import("@chili/tools");
+  const { rename } = await import("node:fs/promises");
+  const root = await realpath(await mkdtemp(join(tmpdir(), "chili-runner-identity-")));
+  let launches = 0;
+  const launcher: BashRunner = { async run(input) { launches++; return ok(input); } };
+  try {
+    const file = join(root, "approved.txt");
+    await writeFile(file, "original");
+    await mkdir(join(root, "parent"));
+    const pending = join(root, "parent", "new.txt");
+    for (const [path, replace] of [
+      [file, async () => { await writeFile(join(root, "impostor"), "other"); await rename(join(root, "impostor"), file); }],
+      [pending, async () => { await rm(join(root, "parent"), { recursive: true }); await mkdir(join(root, "parent")); }],
+    ] as const) {
+      const approved: PermissionTargets = { network: [], write: [{ path, kind: "file", identity: await objectIdentity(path) }] };
+      const { run } = fixture({ backend: fakeSandboxBackend(), launcher });
+      await replace();
+      await expect(run(root, "true", { approved })).rejects.toThrow("replaced after approval");
+    }
+    expect(launches).toBe(0);
+  } finally { await rm(root, { recursive: true, force: true }); }
+});

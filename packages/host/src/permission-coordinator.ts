@@ -16,6 +16,8 @@ import {
   type HumanApprovalRequest,
   type SandboxCapabilities,
   type SandboxWriteTarget,
+  type PermissionTargets,
+  withObjectIdentities,
   type ToolPreauthorizationHooks,
   type ToolReviewFailureGuard,
   type ToolReviewRequest,
@@ -121,6 +123,11 @@ export class PermissionCoordinator {
     // Every in-process Chili listener registers itself; embedders add external ones (remote control, egress).
     const hostOwnedPorts = new Set([...registeredHostOwnedPorts(), ...(this.options.hostOwnedPorts?.() ?? [])]);
     let assessment = assessExecution(request, { profile, hardDeny: this.hardDeny, hostOwnedPorts, ...(capabilities ? { capabilities } : {}) });
+    if (assessment.kind === "escalation" && !request.plan?.action.shell && assessment.requested.write.length) {
+      // Direct-tool Δ.write: bind each target to its current object identity.
+      const write = await withObjectIdentities(assessment.requested.write);
+      assessment = { ...assessment, requested: { ...assessment.requested, write } };
+    }
     if (assessment.kind === "escalation" && request.plan?.action.shell && capabilities) {
       // Before any card: the backend must accept these exact write roots (for example its hard-link scan limit).
       const scoped = await this.options.capabilities?.({ writeRoots: [
@@ -185,16 +192,16 @@ export class PermissionCoordinator {
     this.interruptRootTurn(plan.identity.rootSessionId, plan.identity.rootTurnId, error);
   }
 
-  recall(plan: ExecutionPlan, settings: { revision: number; globalRevision?: number }): boolean {
-    const entry = this.memory.get(plan.identity.rootSessionId)?.get(this.actionKeys.keyFor(plan));
+  recall(plan: ExecutionPlan, settings: { revision: number; globalRevision?: number }, increments?: PermissionTargets): boolean {
+    const entry = this.memory.get(plan.identity.rootSessionId)?.get(this.actionKeys.keyFor(plan, increments));
     return entry !== undefined && entry.actorSessionId === plan.identity.actorSessionId
       && entry.revision === settings.revision && entry.globalRevision === settings.globalRevision;
   }
 
-  remember(plan: ExecutionPlan, settings: { revision: number; globalRevision?: number }): void {
+  remember(plan: ExecutionPlan, settings: { revision: number; globalRevision?: number }, increments?: PermissionTargets): void {
     const root = plan.identity.rootSessionId;
     const entries = this.memory.get(root) ?? new Map<string, RememberedAction>();
-    entries.set(this.actionKeys.keyFor(plan), {
+    entries.set(this.actionKeys.keyFor(plan, increments), {
       actorSessionId: plan.identity.actorSessionId, revision: settings.revision,
       ...(settings.globalRevision === undefined ? {} : { globalRevision: settings.globalRevision }),
     });
@@ -250,7 +257,7 @@ export class PermissionCoordinator {
     if (!plan) return { kind: "denied", reason: "This action needs the user's approval but has no execution plan; it was not run." };
     const mcp = assessment.mcp ? this.options.mcp?.() : undefined;
     if (assessment.mcp && !mcp) return { kind: "denied", reason: "The MCP runtime is not available to record this approval; the call was not run." };
-    if (!mcp && this.recall(plan, settings)) return { kind: "approved", scope: "memory" };
+    if (!mcp && this.recall(plan, settings, assessment.requested)) return { kind: "approved", scope: "memory" };
     const broker = this.options.broker;
     if (!broker) {
       return { kind: "denied", reason: "This action needs the user's approval, but no interactive client is connected; it was not run." };
@@ -300,7 +307,7 @@ export class PermissionCoordinator {
       }
       throw error;
     }
-    const resolution = this.resolveHuman(plan, outcome, settings, approvalId, mcp !== undefined);
+    const resolution = this.resolveHuman(plan, assessment.requested, outcome, settings, approvalId, mcp !== undefined);
     await finish(resolution.kind === "approved" && !signal?.aborted);
     signal?.throwIfAborted();
     const feedback = resolution.kind === "denied" && "feedback" in resolution ? resolution.feedback : undefined;
@@ -316,7 +323,7 @@ export class PermissionCoordinator {
 
   /** Synchronous: a deny-with-feedback ends the root turn before anything else is scheduled. */
   private resolveHuman(
-    plan: ExecutionPlan, outcome: Awaited<ReturnType<HumanApprovalBroker["request"]>>,
+    plan: ExecutionPlan, increments: PermissionTargets, outcome: Awaited<ReturnType<HumanApprovalBroker["request"]>>,
     settings: { revision: number; globalRevision?: number }, approvalId: string, mcp: boolean,
   ): HumanResolution | { kind: "denied"; reason: string; feedback: string } {
     if (!outcome || typeof outcome !== "object") return { kind: "denied", reason: "The approval client returned an invalid outcome; the action was not run." };
@@ -328,7 +335,7 @@ export class PermissionCoordinator {
       case "allow_once":
         return { kind: "approved", scope: "once", approvalId };
       case "allow_session":
-        if (!mcp) this.remember(plan, settings);
+        if (!mcp) this.remember(plan, settings, increments);
         return { kind: "approved", scope: "session", approvalId };
       case "allow_always":
         // Only MCP cards offer it; the MCP runtime has already persisted the user's choice.
