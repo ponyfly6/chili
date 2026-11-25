@@ -6,6 +6,7 @@ const PAGE = 256;
 const MAX_PAGES = 400;
 
 export interface PlanIdentityResolverOptions {
+  nextCallSeq?: (root: SessionId) => number;
   /**
    * The root turn a delegating call ran in, keyed by the child input submission
    * it created (`PermissionCoordinator.inheritedRootTurn`). This is how a
@@ -38,6 +39,7 @@ export function createPlanIdentityResolver(store: EventStore & Partial<SessionIn
     return {
       rootSessionId,
       rootTurnId,
+      ...(options.nextCallSeq ? { callSeq: options.nextCallSeq(rootSessionId) } : {}),
       delegationChain: chain,
       ...(actor ? { actorLabel: `${actor.name} (${actor.path})` } : {}),
     };

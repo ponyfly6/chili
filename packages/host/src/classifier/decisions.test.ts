@@ -1,12 +1,12 @@
 import { describe, expect, test } from "bun:test";
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ClassifierEvidence, classifyDecision, resolveClassifierApiKey } from "./index.js";
 import { binding, ManualClock } from "./fixtures.test-helpers.js";
 
 const key = "sk-test-" + "classifier-private";
-const credential = resolveClassifierApiKey({ env: { OPENAI_API_KEY: key }, hostEnvDir: "/host" });
+const credential = resolveClassifierApiKey({ env: { OPENAI_API_KEY: key } });
 const evidence = { ready: true, input: [], promptCacheKey: "chili-r1-test" } as const;
 const options = { credential, binding, signal: new AbortController().signal, evidence: { ...evidence, input: [] }, clock: new ManualClock() };
 const answer = { name: "eligible_low_risk", type: "predicate", probability: .99 };
@@ -17,16 +17,17 @@ test("resolve only Host locations in order, without mutating environment", () =>
   try {
     mkdirSync(join(host, "home"));
     mkdirSync(join(host, "task"));
-    const env = { CHILI_HOME: "home" };
-    const resolve = () => resolveClassifierApiKey({ env, hostEnvDir: host })?.authorization();
+    const env = { CHILI_HOME: join(host, "home") };
+    const resolve = () => resolveClassifierApiKey({ env, developmentRoot: host })?.authorization();
     writeFileSync(join(host, "task/.env.local"), "OPENAI_API_KEY=sk-test-task");
     expect(resolve()).toBeUndefined();
     writeFileSync(join(host, ".env.local"), 'OPENAI_API_KEY="sk-test-host" # local\n');
     expect(resolve()).toBe("Bearer sk-test-host");
+    expect(resolveClassifierApiKey({ env, developmentRoot: null })).toBeUndefined();
     writeFileSync(join(host, "home/.env.local"), "OPENAI_API_KEY=sk-test-home");
     expect(resolve()).toBe("Bearer sk-test-home");
-    expect(resolveClassifierApiKey({ env: { ...env, OPENAI_API_KEY: key }, hostEnvDir: host })?.authorization() === "Bearer " + key).toBe(true);
-    expect(env).toEqual({ CHILI_HOME: "home" });
+    expect(resolveClassifierApiKey({ env: { ...env, OPENAI_API_KEY: key }, developmentRoot: host })?.authorization() === "Bearer " + key).toBe(true);
+    expect(env.CHILI_HOME).toBe(join(host, "home"));
     expect(JSON.stringify(credential)).toBe("{}");
   } finally { rmSync(host, { recursive: true, force: true }); }
 });
@@ -149,4 +150,29 @@ test("accept a dated gpt-6-luna snapshot but reject other models", async () => {
   expect(dated.result).toBe("score");
   const other = await classifyDecision({ ...options, fetch: respond("gpt-6-lunar") });
   expect(other.result).toBe("review");
+});
+
+test("release executables disable Bun workspace dotenv autoload", () => {
+  for (const script of ["scripts/release/build.ts", "apps/desktop/scripts/build-sidecar.ts"]) {
+    const build = readFileSync(new URL("../../../../" + script, import.meta.url), "utf8");
+    expect(build).toContain('"--no-compile-autoload-dotenv"');
+  }
+  const dir = mkdtempSync(join(tmpdir(), "classifier-compiled-"));
+  try {
+    const task = join(dir, "task"), profile = join(dir, "profile");
+    mkdirSync(task); mkdirSync(profile);
+    const entry = join(dir, "probe.ts"), binary = join(dir, "probe");
+    const resolver = new URL("./credentials.ts", import.meta.url).pathname;
+    writeFileSync(entry, `import { resolveClassifierApiKey } from ${JSON.stringify(resolver)};
+      const key = resolveClassifierApiKey({ env: process.env });
+      console.log(key?.authorization() === "Bearer profile-fixture");`);
+    writeFileSync(join(task, ".env.local"), "OPENAI_API_KEY=workspace-fixture");
+    writeFileSync(join(profile, ".env.local"), "OPENAI_API_KEY=profile-fixture");
+    const build = Bun.spawnSync([process.execPath, "build", "--compile", "--no-compile-autoload-dotenv", entry, "--outfile=" + binary],
+      { cwd: dir, stdout: "pipe", stderr: "pipe" });
+    expect(build.exitCode).toBe(0);
+    const run = Bun.spawnSync([binary], { cwd: task, env: { PATH: process.env.PATH, CHILI_HOME: profile }, stdout: "pipe" });
+    expect(run.exitCode).toBe(0);
+    expect(run.stdout.toString().trim()).toBe("true");
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 });

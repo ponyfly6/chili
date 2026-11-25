@@ -11,17 +11,21 @@ export class ClassifierCredential {
   appearsIn(text: string): boolean { return text.includes(this.#key); }
 }
 
-/** Call once at trusted Host startup, before accepting a task cwd. */
-export function resolveClassifierApiKey({ hostEnvDir, env }: {
-  hostEnvDir: string; env: Readonly<NodeJS.ProcessEnv>;
+/** The source fallback exists only in the unbundled TypeScript checkout. */
+function sourceRoot(): string | undefined {
+  return import.meta.url.endsWith("/packages/host/src/classifier/credentials.ts")
+    && !import.meta.url.includes("/$bunfs/") ? resolve(import.meta.dirname, "../../../..") : undefined;
+}
+
+/** Resolve once, using Host configuration independent of the workspace being opened. */
+export function resolveClassifierApiKey({ env, chiliHome, developmentRoot = sourceRoot() }: {
+  env: Readonly<NodeJS.ProcessEnv>; chiliHome?: string; developmentRoot?: string | null;
 }): ClassifierCredential | undefined {
   const credential = (raw?: string) => raw?.trim() ? new ClassifierCredential(raw.trim()) : undefined;
   const direct = credential(env.OPENAI_API_KEY);
   if (direct) return direct;
-  if (!isAbsolute(hostEnvDir)) return undefined;
-  const chiliHome = env.CHILI_HOME || join(env.HOME || homedir(), ".chili");
-  const dirs = [resolve(hostEnvDir, chiliHome), hostEnvDir];
-  for (const dir of dirs) {
+  for (const dir of [chiliHome ?? env.CHILI_HOME ?? join(env.HOME || homedir(), ".chili"), developmentRoot]) {
+    if (!dir || !isAbsolute(dir)) continue;
     try {
       const found = credential(parseEnv(readFileSync(join(dir, ".env.local"), "utf8")).OPENAI_API_KEY);
       if (found) return found;

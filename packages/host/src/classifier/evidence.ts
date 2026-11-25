@@ -27,6 +27,8 @@ export interface EvidenceCursor {
 export interface EvidenceEvent extends EvidenceCursor {
   source: EvidenceSource;
   content: Json;
+  /** Repository expansion accompanying a literal human prompt command in the same part. */
+  repositoryExpansion?: string;
 }
 export interface ExactAction {
   toolName: string;
@@ -61,7 +63,10 @@ function entry(event: EvidenceEvent): string {
   const trust = source === "human_user" || source === "human_answer" ? "human"
     : source === "approval" || source === "delegation" ? "host_record" : "untrusted";
   // Credential-like env override values are masked wherever they appear in evidence.
-  return JSON.stringify({ seq, messageId, partId, source, trust, content: canonical(redactEnvDeep(content)) });
+  const primary = { seq, messageId, partId, source, trust, content: canonical(redactEnvDeep(content)) };
+  return JSON.stringify(event.repositoryExpansion === undefined ? primary : [primary, {
+    seq, messageId, partId, source: "repository", trust: "untrusted", content: event.repositoryExpansion,
+  }]);
 }
 interface StoredEntry {
   source: EvidenceSource;

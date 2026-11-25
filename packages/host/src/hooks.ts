@@ -3,7 +3,7 @@ import type {
 } from "@chili/core";
 import type { RuntimeEvent } from "@chili/protocol";
 import { EXECUTION_REVIEW_MODULE_ID, ReviewerInfrastructureError } from "./approval.js";
-import { validateToolResultPresentation } from "@chili/tools";
+import { ClassifierScoreExpiredError, validateToolResultPresentation } from "@chili/tools";
 import type { ToolLifecycleHooks, ToolReviewFailureGuard, ToolReviewRequest, ToolReviewResult } from "@chili/tools";
 
 export type HostPromptContext = Omit<Parameters<RuntimePromptFragmentsProvider>[0], "signal"> & {
@@ -198,12 +198,18 @@ export class HostModuleRegistry {
       permits.push({ module, permit });
     }
     if (!permits.length) throw new Error("Automatic review requires a registered review module.");
-    const source = permits.find(({ module }) => module.id === EXECUTION_REVIEW_MODULE_ID)?.permit.source;
-    return { decision: "allow", ...(source ? { source } : {}), reason: permits.map(({ permit }) => permit.reason).filter(Boolean).join("\n"),
+    const builtinEntry = permits.find(({ module }) => module.id === EXECUTION_REVIEW_MODULE_ID);
+    const builtin = builtinEntry?.permit;
+    const source = builtin?.source;
+    // Extension freshness hooks may wait. Re-read a winning score after all those waits.
+    const checkpoints = source === "classifier" && builtinEntry
+      ? [...permits.filter(entry => entry !== builtinEntry), builtinEntry] : permits;
+    return { decision: "allow", ...(source ? { source } : {}),
+      ...(builtin?.classifierActionKey && { classifierActionKey: builtin.classifierActionKey }), reason: permits.map(({ permit }) => permit.reason).filter(Boolean).join("\n"),
       assertCurrent: async () => {
         this.lifecycle.signal.throwIfAborted();
         signal?.throwIfAborted();
-        for (const { module, permit } of permits) {
+        for (const { module, permit } of checkpoints) {
           if (permit.assertCurrent) await this.runAwaited(module, "tools.review", () => permit.assertCurrent!(), signal);
         }
       } };
@@ -266,6 +272,7 @@ export class HostModuleRegistry {
       return result;
     } catch (cause) {
       if (combined.aborted && !timeout.signal.aborted) throw combined.reason;
+      if (module.id === EXECUTION_REVIEW_MODULE_ID && cause instanceof ClassifierScoreExpiredError) throw cause;
       const error = new HostHookError(module.id, point, cause);
       this.report(module.id, point, error);
       throw error;

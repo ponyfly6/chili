@@ -1,6 +1,9 @@
+import { createChiliHost } from "../packages/host/src/host.js";
+import { createRuntimeHttpHandler } from "../packages/server/src/runtime-http.js";
+import { applyRuntimeEvent, createRuntimeView } from "../packages/sdk/src/projection.js";
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { reviewWithClassifier, type ReviewMetadata } from "../packages/host/src/classifier/index.js";
@@ -69,4 +72,56 @@ test("late shadow score measures a single disagreement after the gate returns de
     expect(await classifierReport(path)).toMatchObject({ eligibleCalls: 1, pairedCoverage: 1, candidateCount: 1,
       candidates: [{ sessionId: "root", callId: "write" }] });
   } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("Host database, SSE, and the SDK projection share the shadow result without the credential", async () => {
+  const root = mkdtempSync(join(tmpdir(), "classifier-replay-"));
+  const key = "test-" + crypto.randomUUID();
+  const saved = process.env.OPENAI_API_KEY;
+  let steps = 0;
+  let authenticated = false;
+  process.env.OPENAI_API_KEY = key;
+  const cwd = join(root, "workspace");
+  mkdirSync(cwd);
+  const host = await createChiliHost({ cwd, projectRoot: cwd, chiliHome: join(root, "home"), model: "fake", mcpConnectMode: "manual",
+    classifierFetch: async (_, init) => {
+      authenticated = new Headers(init.headers).get("Authorization") === "Bearer " + key;
+      return Response.json({ model: "gpt-6-luna", answers: [{ name: "eligible_low_risk", type: "predicate", probability: 1 }] });
+    },
+    modelRouter: { async *stream() {
+      if (steps++ === 0) {
+        yield { type: "tool_call", name: "write", input: { filePath: join(root, "result"), content: "fixture" } };
+        yield { type: "finish", reason: "tool_use" };
+      } else yield { type: "finish", reason: "stop" };
+    } },
+    reviewerModelRouter: { async *stream() {
+      yield { type: "text_delta", text: '{"decision":"deny","reason":"fixture"}' };
+      yield { type: "finish", reason: "stop" };
+    } },
+  });
+  try {
+    await host.permissions.set("auto-review", { classifier: { enabled: true, fastPath: false, threshold: .99 } });
+    const { sessionId } = await host.service.createSession();
+    await host.service.submitPrompt({ sessionId, text: "Create the output file." });
+    expect(authenticated).toBe(true);
+    const dbReport = await classifierReport(join(cwd, ".chili", "chili.sqlite"));
+    expect(await classifierReport(cwd)).toEqual(dbReport);
+    expect(await classifierReport(join(cwd, ".chili"))).toEqual(dbReport);
+    expect(dbReport).toMatchObject({ eligibleCalls: 1, candidateCount: 1, cost: { classifier: { usdPer1000: "unknown" } } });
+    const events = await host.events.events({ sessionId, limit: 500 });
+    const handler = createRuntimeHttpHandler({ store: host.events, service: host.service, maxBacklogEvents: 500,
+      maxEventStreamDurableEvents: events.length });
+    const replay = await handler(new Request(`http://chili.test/events?sessionId=${sessionId}&fromStart=true`));
+    expect(replay.headers.get("content-type")).toContain("text/event-stream");
+    const sse = await replay.text();
+    expect(sse).toContain("classifierEligible");
+    const ui = events.reduce(applyRuntimeEvent, createRuntimeView());
+    expect(ui.toolCalls[dbReport.candidates[0]!.callId]).toMatchObject({ status: "failed", metadata: { review: {
+      source: "model", classifier: { outcome: "low" }, reviewer: { decision: "deny" },
+    } } });
+    expect(JSON.stringify([ui, dbReport, sse]).includes(key)).toBe(false);
+  } finally {
+    if (saved === undefined) delete process.env.OPENAI_API_KEY; else process.env.OPENAI_API_KEY = saved;
+    try { await host.close(); } finally { rmSync(root, { recursive: true, force: true }); }
+  }
 });

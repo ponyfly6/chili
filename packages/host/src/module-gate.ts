@@ -12,6 +12,7 @@ import {
 } from "@chili/tools";
 import { EXECUTION_REVIEW_MODULE_ID, assertSupportedPermissionProfile, samePermissionRevision, ToolReviewError, type ReviewSettings } from "./approval.js";
 import type { HostModuleRegistry } from "./hooks.js";
+import { classifierActionKey, type HostClassifier } from "./classifier/host-classifier.js";
 import { PermissionCoordinator } from "./permission-coordinator.js";
 
 export { EXECUTION_REVIEW_MODULE_ID } from "./approval.js";
@@ -40,6 +41,7 @@ export function createModuleExecutionGate(options: {
   settings: (sessionId: SessionId) => ReviewSettings | Promise<ReviewSettings>;
   assertRequestCurrent?: (request: ToolReviewRequest) => Promise<void>;
   coordinator?: PermissionCoordinator;
+  classifier?: HostClassifier;
 }): ToolExecutionGate {
   if (!options.modules.hasReview(EXECUTION_REVIEW_MODULE_ID)) {
     throw new Error(`Host requires the registered ${EXECUTION_REVIEW_MODULE_ID} review module.`);
@@ -72,6 +74,9 @@ export function createModuleExecutionGate(options: {
         return { decision: "deny", source: "policy", reason: PREPARED_UNDER_OTHER_SETTINGS };
       }
       const assessment = await coordinator.assess(request, settings.profile);
+      if (settings.classifier?.enabled && (settings.profile !== "auto-review" || assessment.kind !== "escalation")) {
+        options.classifier?.recordSkipped(request, settings, assessment);
+      }
       if (assessment.kind === "refused") return { decision: "deny", source: "policy", reason: assessment.reason };
       const increments = assessment.kind === "escalation" ? assessment.requested : undefined;
       const mint = (human?: PreauthorizationToken["human"]): ToolPreauthorization => {
@@ -112,7 +117,8 @@ export function createModuleExecutionGate(options: {
           return { decision: "deny", source: "policy", reason: "This call's pre-authorization does not belong to its plan." };
         }
         // A plan prepared in one mode never executes under another: switching modes requires a new call.
-        if (prepared.profile !== settings.profile || prepared.revision !== settings.revision || prepared.globalRevision !== settings.globalRevision) {
+        const freshModelReview = request.fullReviewOnly && settings.profile === "auto-review";
+        if (prepared.profile !== settings.profile || (!freshModelReview && !samePermissionRevision(prepared, settings))) {
           throw new ToolReviewError("Permission settings changed after this call was prepared; prepare and request it again.");
         }
       }
@@ -148,6 +154,10 @@ export function createModuleExecutionGate(options: {
         }
       }
       if (permit.decision === "deny") return { ...permit };
+      if (permit.source === "classifier" && (!request.plan || assessment.kind !== "escalation"
+        || permit.classifierActionKey !== classifierActionKey(request.plan, assessment))) {
+        throw new ToolReviewError("Classifier decision does not cover the prepared increments; prepare and review this action again.");
+      }
       if (request.plan) coordinator.recordDelegation(request.plan);
 
       const executionPermit = request.plan ? coordinator.issuePermit({
@@ -159,10 +169,11 @@ export function createModuleExecutionGate(options: {
         ...(settings.globalRevision === undefined ? {} : { globalRevision: settings.globalRevision }),
       }) : undefined;
       return { ...permit, ...(executionPermit ? { permit: executionPermit } : {}), assertCurrent: async () => {
-        await assertSettingsCurrent();
+        if (permit.source !== "classifier") await assertSettingsCurrent();
         await options.assertRequestCurrent?.(request);
         if ("assertCurrent" in permit) await permit.assertCurrent?.();
-        await assertSettingsCurrent();
+        // The classifier's final checkpoint also reads the live settings.
+        if (permit.source !== "classifier") await assertSettingsCurrent();
       } };
   }
 }

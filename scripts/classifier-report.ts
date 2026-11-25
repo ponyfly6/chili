@@ -1,5 +1,7 @@
 import { Database } from "bun:sqlite";
-import { createReadStream } from "node:fs";
+import { join } from "node:path";
+import { homedir } from "node:os";
+import { createReadStream, existsSync, statSync } from "node:fs";
 import { createInterface } from "node:readline";
 import type { ClassifierMetadata, ReviewerMetadata, ReviewMetadata } from "../packages/host/src/classifier/policy.js";
 
@@ -49,9 +51,14 @@ function costs(values: Array<unknown>) {
     knownSampleUsdPer1000: known.length ? 1000 * knownUsd / known.length : "unknown" };
 }
 
-export async function classifierReport(path: string) {
+export async function classifierReport(path?: string) {
+  // Host state lives under the workspace; some installations supply a profile/state directory.
+  const paths = path ? (statSync(path).isDirectory() ? [join(path, "chili.sqlite"), join(path, ".chili/chili.sqlite")] : [path])
+    : [join(process.cwd(), ".chili/chili.sqlite"), join(process.env.CHILI_HOME || join(homedir(), ".chili"), "chili.sqlite")];
+  const file = paths.find(candidate => existsSync(candidate));
+  if (!file) throw new Error("Session database not found");
   const calls = new Map<string, Sample>();
-  for await (const event of updates(path)) {
+  for await (const event of updates(file)) {
     const callId = event.payload?.callId;
     const review = event.payload?.metadata?.review;
     if (event.type !== "tool.call_updated" || !event.sessionId || !callId || !review) continue;
@@ -89,10 +96,10 @@ export async function classifierReport(path: string) {
 
 if (import.meta.main) {
   try {
-    if (process.argv.length !== 3) throw new Error();
+    if (process.argv.length > 3) throw new Error();
     console.log(JSON.stringify(await classifierReport(process.argv[2]!), null, 2));
   } catch {
-    console.error("无法读取会话事件。用法为 bun scripts/classifier-report.ts <chili.sqlite 或 events.jsonl>");
+    console.error("无法读取会话事件。用法为 bun scripts/classifier-report.ts [工作区、状态目录、chili.sqlite 或 events.jsonl]");
     process.exitCode = 1;
   }
 }

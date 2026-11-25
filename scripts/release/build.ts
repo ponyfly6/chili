@@ -16,7 +16,7 @@ for (const target of builds) {
   // x64 baseline supports CPUs without AVX2 with the pinned Bun 1.3 runtime.
   const bunTarget = target === "linux-x64" ? "bun-linux-x64-baseline" : `bun-${target}`;
   await checked([
-    process.execPath, "build", "--compile", "--production", `--root=${root}`, `--target=${bunTarget}`,
+    process.execPath, "build", "--compile", "--no-compile-autoload-dotenv", "--production", `--root=${root}`, `--target=${bunTarget}`,
     `--define=CHILI_CLI_VERSION=${JSON.stringify(version)}`, `--outfile=${binary}`,
     resolve(root, "apps/cli/src/index.ts"),
     resolve(root, "packages/tools/src/code-mode/worker.ts"),

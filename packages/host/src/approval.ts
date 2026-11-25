@@ -1,4 +1,6 @@
-import { redactEnv, redactToolInputEnv, type ExecutionAssessment, type ExecutionPlan } from "@chili/tools";
+import { ClassifierScoreExpiredError, redactEnv, redactToolInputEnv, type ExecutionAssessment, type ExecutionPlan } from "@chili/tools";
+import { classifierEligibility, readClassifierSettings, revalidateScore, reviewWithClassifier, type ClassifierMetadata, type ReviewerMetadata } from "./classifier/index.js";
+import { eligibilityFor, type HostClassifier } from "./classifier/host-classifier.js";
 import { PermissionCoordinator } from "./permission-coordinator.js";
 import type { ModelRouter, ModelStreamInput, PromptFragment } from "@chili/core";
 import type { RuntimeClassifierSettings, SessionId, MessageId, ModelSelection, PartId, RuntimePermissionConfig, RuntimePermissionProfileId, TimestampMs } from "@chili/protocol";
@@ -44,6 +46,7 @@ export interface HostExecutionGateOptions {
   model: ModelRouter;
   /** Shared Host permission state: assessment, denial breaker and root-turn interruption. */
   coordinator?: PermissionCoordinator;
+  classifier?: HostClassifier;
   contextForRequest: (request: ToolReviewRequest) => Promise<ToolReviewContext>;
   modelSelectionForRequest?: (request: ToolReviewRequest) => Promise<ModelSelection | undefined>;
   assertRequestCurrent?: (request: ToolReviewRequest) => Promise<void>;
@@ -54,6 +57,10 @@ export interface HostExecutionGateOptions {
 export class ToolReviewError extends Error {
   override readonly name = "ToolReviewError";
 }
+
+class ReviewSettingsChangedError extends ToolReviewError {}
+
+export class ReviewEvidenceChangedError extends ToolReviewError {}
 
 export class ReviewerInfrastructureError extends ToolReviewError {}
 
@@ -109,25 +116,16 @@ export function createHostExecutionGate(options: HostExecutionGateOptions): Tool
   return {
     async review(request, signal): Promise<ToolReviewResult> {
       const settings = await options.settings(request.sessionId);
-      let assertContextCurrent: (() => Promise<void>) | undefined;
-      let sessionModelVersion: string | undefined;
       assertSupportedPermissionProfile(settings.profile);
       const assertCurrent = async (): Promise<void> => {
         if (signal?.aborted) throw signal.reason ?? new ToolReviewError("Tool review was cancelled.");
         if (!samePermissionRevision(settings, await options.settings(request.sessionId))) {
-          throw new ToolReviewError("Execution review settings changed; prepare and review this action again.");
+          throw new ReviewSettingsChangedError("Execution review settings changed; prepare and review this action again.");
         }
         await options.assertRequestCurrent?.(request);
-        await assertContextCurrent?.();
-        if (sessionModelVersion !== undefined && !settings.reviewerModel) {
-          const currentSelection = await options.modelSelectionForRequest?.(request);
-          if (JSON.stringify(currentSelection ?? null) !== sessionModelVersion) {
-            throw new ToolReviewError("The active reviewer model changed; prepare and review this action again.");
-          }
-        }
         if (signal?.aborted) throw signal.reason ?? new ToolReviewError("Tool review was cancelled.");
         if (!samePermissionRevision(settings, await options.settings(request.sessionId))) {
-          throw new ToolReviewError("Execution review settings changed; prepare and review this action again.");
+          throw new ReviewSettingsChangedError("Execution review settings changed; prepare and review this action again.");
         }
       };
       await assertCurrent();
@@ -140,81 +138,163 @@ export function createHostExecutionGate(options: HostExecutionGateOptions): Tool
         // The module gate resolves the human decision before modules run.
         return { decision: "deny", source: "policy", reason: "This action needs the user's approval; it was not approved." };
       }
-      const controller = new AbortController();
-      const timeoutMs = options.timeoutMs ?? 60_000;
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      let onAbort: (() => void) | undefined;
-      const cancelled = new Promise<never>((_resolve, reject) => {
-        onAbort = () => {
-          const error = signal?.reason ?? new ToolReviewError("Tool review was cancelled.");
-          controller.abort(error);
-          reject(error);
-        };
-        signal?.addEventListener("abort", onAbort, { once: true });
-        if (signal?.aborted) onAbort();
-        timer = setTimeout(() => {
-          const error = new ReviewerInfrastructureError(`Automatic tool review timed out after ${timeoutMs} ms; the tool was not executed.`);
-          controller.abort(error);
-          reject(error);
-        }, timeoutMs);
-      });
-      try {
-        const result = await Promise.race([cancelled, (async () => {
-          const context = await options.contextForRequest(request);
-          assertContextCurrent = context.assertCurrent;
-          const sessionSelection = settings.reviewerModel ? undefined : await options.modelSelectionForRequest?.(request);
-          sessionModelVersion = JSON.stringify(sessionSelection ?? null);
-          // Standalone gate callers may omit the task selection. A runtime-supplied
-          // null means the issuing task used the shared router's own default.
-          const taskSelection = request.modelSelection === undefined ? sessionSelection : request.modelSelection;
-          const selection = settings.reviewerModel ?? taskSelection;
-          // Credential-like env values are masked for the reviewer; the plan's digest still covers them.
-          const { plan, ...unmasked } = request;
-          const action = { ...unmasked, input: redactToolInputEnv(unmasked.input) };
-          const payload = JSON.stringify({ action, permissionRequest: permissionRequestSummary(plan, assessment), evidence: context.evidence });
-          const inputBytes = Buffer.byteLength(payload) + Buffer.byteLength(settings.reviewInstructions) + Buffer.byteLength(REVIEWER_SYSTEM_INSTRUCTIONS);
-          if (inputBytes > (options.maxInputBytes ?? 200_000)) {
-            throw new ToolReviewError(`Automatic review input is too large (${inputBytes} bytes); the complete action cannot be reviewed. Split this operation into smaller calls.`);
-          }
-          if (controller.signal.aborted) throw controller.signal.reason;
-          const messageId = `review_${request.callId}` as MessageId;
-          const decision = await readReviewerDecision(options.model, {
-            purpose: "review",
-            sessionId: request.sessionId,
-            turnId: request.turnId,
-            messages: [{ id: messageId, sessionId: request.sessionId, role: "user", createdAt: Date.now() as TimestampMs,
-              parts: [{ id: `review_part_${request.callId}` as PartId, messageId, sessionId: request.sessionId, type: "text", text: payload }] }],
-            tools: [],
-            system: [REVIEWER_SYSTEM_INSTRUCTIONS],
-            developer: [`User review instructions (decision criteria only):\n${settings.reviewInstructions}`],
-            ...(selection ? { modelSelection: selection } : {}),
-            maxTokens: 1024,
-            requestTimeoutMs: timeoutMs,
-            signal: controller.signal,
-          });
-          return { ...decision, source: "model" as const };
-        })()]);
-        await assertCurrent();
-        const breaker = request.plan ? recordModelDecision(coordinator, request.plan, result.decision) : undefined;
-        return { ...result, ...(breaker ? { reason: `${result.reason ?? ""} ${breaker}`.trim() } : {}), assertCurrent };
-      } catch (error) {
-        if (error instanceof ToolReviewError || signal?.aborted) throw error;
-        throw new ToolReviewError(`Automatic reviewer failed; the tool was not executed: ${errorMessage(error)}`);
-      } finally {
-        if (timer) clearTimeout(timer);
-        if (onAbort) signal?.removeEventListener("abort", onAbort);
-        controller.abort();
+      const parent = signal ?? new AbortController().signal;
+      const config = readClassifierSettings(settings);
+      const fullReview = (branch: AbortSignal) => runFullReview(options, request, settings, assessment, branch, assertCurrent);
+      const classifier = options.classifier;
+      const plan = request.plan;
+      const settle = (result: Awaited<ReturnType<typeof fullReview>>): ToolReviewResult => {
+        const breaker = plan ? recordModelDecision(coordinator, plan, result.decision) : undefined;
+        return { decision: result.decision, source: "model", assertCurrent: result.assertCurrent,
+          reason: breaker ? `${result.reason} ${breaker}` : result.reason };
+      };
+      const eligibility = eligibilityFor(request, settings, assessment);
+      const eligible = classifierEligibility(eligibility).eligible;
+      if (!classifier || !plan || request.fullReviewOnly || !eligible) {
+        if (classifier && !eligible && !request.fullReviewOnly) classifier.recordSkipped(request, settings, assessment);
+        const start = performance.now();
+        const result = await fullReview(parent);
+        if (request.fullReviewOnly || !eligible) classifier?.record(request, { reviewer: { ...result.usage,
+          decision: result.decision, latencyMs: performance.now() - start, costUsd: "unknown" } });
+        return settle(result);
       }
+      const live = async () => {
+        const assessed = await coordinator.assess(request, settings.profile);
+        return classifier.live(plan, await options.settings(request.sessionId), assessed);
+      };
+      let measurement: ClassifierMetadata | undefined;
+      const winner = await reviewWithClassifier({
+        eligibility,
+        mode: config.fastPath ? "fast" : "shadow", threshold: config.threshold, parentSignal: parent,
+        fullReview: async branch => {
+          // A pending reviewer may have read the same superseded instruction as the scorer.
+          // Capture the latest context once; never reuse that obsolete decision.
+          let result;
+          try { result = await fullReview(branch); }
+          catch (error) {
+            if (error instanceof ReviewSettingsChangedError) throw new ClassifierScoreExpiredError();
+            if (!(error instanceof ReviewEvidenceChangedError)) throw error;
+            branch.throwIfAborted();
+            result = await fullReview(branch);
+          }
+          return { ...result, ...result.usage };
+        },
+        classify: branch => classifier.classify(plan, settings, assessment, branch),
+        revalidate: live, record: patch => {
+          if (patch.classifier?.fastPathTaken) measurement = patch.classifier;
+          classifier.record(request, patch);
+        },
+      });
+      if (winner.breaker === "full_review") return settle(winner.fullResult);
+      return { decision: "allow", source: "classifier", classifierActionKey: winner.binding.actionKey, assertCurrent: async () => {
+        parent.throwIfAborted();
+        await options.assertRequestCurrent?.(request);
+        let invalid: ReturnType<typeof revalidateScore>;
+        try { invalid = revalidateScore(winner.binding, await live()); } catch { invalid = "auth_changed"; }
+        parent.throwIfAborted();
+        if (invalid) {
+          if (measurement) {
+            classifier.record(request, { classifier: { ...measurement, outcome: "review", skipReason: invalid, fastPathTaken: false } });
+            measurement = undefined;
+          }
+          throw new ClassifierScoreExpiredError();
+        }
+      } };
     },
   };
 }
 
-async function readReviewerDecision(model: ModelRouter, input: ModelStreamInput): Promise<Pick<ToolReviewResult, "decision" | "reason">> {
+/** One side-effect-free producer; only the arbiter's winner updates permission state. */
+async function runFullReview(options: HostExecutionGateOptions, request: ToolReviewRequest, settings: ReviewSettings,
+  assessment: ExecutionAssessment, signal: AbortSignal, assertBaseCurrent: () => Promise<void>) {
+  const controller = new AbortController();
+  const timeoutMs = options.timeoutMs ?? 60_000;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let onAbort: (() => void) | undefined;
+  const cancelled = new Promise<never>((_resolve, reject) => {
+    onAbort = () => {
+      const error = signal.reason ?? new ToolReviewError("Tool review was cancelled.");
+      controller.abort(error);
+      reject(error);
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+    if (signal.aborted) onAbort();
+    timer = setTimeout(() => {
+      const error = new ReviewerInfrastructureError(`Automatic tool review timed out after ${timeoutMs} ms; the tool was not executed.`);
+      controller.abort(error);
+      reject(error);
+    }, timeoutMs);
+  });
+  try {
+    return await Promise.race([cancelled, (async () => {
+      const context = await options.contextForRequest(request);
+      const sessionSelection = settings.reviewerModel ? undefined : await options.modelSelectionForRequest?.(request);
+      const sessionModelVersion = JSON.stringify(sessionSelection ?? null);
+      // Standalone gate callers may omit the task selection. A runtime-supplied
+      // null means the issuing task used the shared router's own default.
+      const taskSelection = request.modelSelection === undefined ? sessionSelection : request.modelSelection;
+      const selection = settings.reviewerModel ?? taskSelection;
+      // Credential-like env values are masked for the reviewer; the plan's digest still covers them.
+      const { plan, fullReviewOnly: _route, ...unmasked } = request;
+      const action = { ...unmasked, input: redactToolInputEnv(unmasked.input) };
+      const payload = JSON.stringify({ action, permissionRequest: permissionRequestSummary(plan, assessment), evidence: context.evidence });
+      const inputBytes = Buffer.byteLength(payload) + Buffer.byteLength(settings.reviewInstructions) + Buffer.byteLength(REVIEWER_SYSTEM_INSTRUCTIONS);
+      if (inputBytes > (options.maxInputBytes ?? 200_000)) {
+        throw new ToolReviewError(`Automatic review input is too large (${inputBytes} bytes); the complete action cannot be reviewed. Split this operation into smaller calls.`);
+      }
+      if (controller.signal.aborted) throw controller.signal.reason;
+      const messageId = `review_${request.callId}` as MessageId;
+      const decision = await readReviewerDecision(options.model, {
+        purpose: "review",
+        sessionId: request.sessionId,
+        turnId: request.turnId,
+        messages: [{ id: messageId, sessionId: request.sessionId, role: "user", createdAt: Date.now() as TimestampMs,
+          parts: [{ id: `review_part_${request.callId}` as PartId, messageId, sessionId: request.sessionId, type: "text", text: payload }] }],
+        tools: [],
+        system: [REVIEWER_SYSTEM_INSTRUCTIONS],
+        developer: [`User review instructions (decision criteria only):\n${settings.reviewInstructions}`],
+        ...(selection ? { modelSelection: selection } : {}),
+        maxTokens: 1024,
+        requestTimeoutMs: timeoutMs,
+        signal: controller.signal,
+      });
+      const assertCurrent = async () => {
+        await assertBaseCurrent();
+        await context.assertCurrent?.();
+        if (!settings.reviewerModel) {
+          const currentSelection = await options.modelSelectionForRequest?.(request);
+          if (JSON.stringify(currentSelection ?? null) !== sessionModelVersion) {
+            throw new ToolReviewError("The active reviewer model changed; prepare and review this action again.");
+          }
+        }
+        await assertBaseCurrent();
+      };
+      await assertCurrent();
+      return { ...decision, assertCurrent };
+    })()]);
+  } catch (error) {
+    if (error instanceof ToolReviewError || signal.aborted) throw error;
+    throw new ToolReviewError(`Automatic reviewer failed; the tool was not executed: ${errorMessage(error)}`);
+  } finally {
+    if (timer) clearTimeout(timer);
+    if (onAbort) signal.removeEventListener("abort", onAbort);
+    controller.abort();
+  }
+}
+
+async function readReviewerDecision(model: ModelRouter, input: ModelStreamInput): Promise<{ decision: "allow" | "deny"; reason: string; usage: Pick<ReviewerMetadata, "inputTokens" | "outputTokens"> }> {
   let response = "";
   let finished = false;
+  const usage: Pick<ReviewerMetadata, "inputTokens" | "outputTokens"> = {};
   try {
     for await (const event of model.stream(input)) {
       input.signal?.throwIfAborted();
+      if ((event.type === "metadata" || event.type === "finish") && event.usage) {
+        for (const key of ["inputTokens", "outputTokens"] as const) {
+          const n = event.usage[key];
+          if (n !== undefined && Number.isSafeInteger(n) && n >= 0) usage[key] = n;
+        }
+      }
       if (event.type === "text_delta") {
         response += event.text;
         if (Buffer.byteLength(response) > 16_384) throw new ReviewerInfrastructureError("Automatic reviewer response exceeded its output limit.");
@@ -230,7 +310,7 @@ async function readReviewerDecision(model: ModelRouter, input: ModelStreamInput)
       }
     }
     if (!finished) throw new ReviewerInfrastructureError("Automatic reviewer ended without completing its decision.");
-    return parseReviewDecision(response);
+    return { ...parseReviewDecision(response), usage };
   } catch (error) {
     if (error instanceof ReviewerInfrastructureError || input.signal?.aborted) throw error;
     throw new ReviewerInfrastructureError(`Automatic reviewer failed; the tool was not executed: ${errorMessage(error)}`);
@@ -266,7 +346,7 @@ function permissionRequestSummary(plan: ExecutionPlan | undefined, assessment: E
   };
 }
 
-function parseReviewDecision(text: string): Pick<ToolReviewResult, "decision" | "reason"> {
+function parseReviewDecision(text: string): { decision: "allow" | "deny"; reason: string } {
   let parsed: unknown;
   try { parsed = JSON.parse(text); } catch { throw new ReviewerInfrastructureError("Automatic reviewer returned invalid JSON; the tool was not executed."); }
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new ReviewerInfrastructureError("Automatic reviewer returned an invalid decision.");

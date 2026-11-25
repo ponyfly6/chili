@@ -94,6 +94,8 @@ import { buildToolReviewContext } from "./review-context.js";
 import { createPermissionProfileControl, type HostPermissionProfileControl } from "./session-permissions.js";
 import { createHostBashRunner, createSandboxedHelperLauncher, unavailableHelperLauncher } from "./bash-runner.js";
 import { createEgressProxyManager, type EgressProxyManagerOptions } from "./egress-proxy/index.js";
+import { HostClassifier, type DecisionsFetch } from "./classifier/host-classifier.js";
+import { resolveClassifierApiKey } from "./classifier/credentials.js";
 import { PermissionCoordinator } from "./permission-coordinator.js";
 import { createPlanIdentityResolver, resolveSessionDelegation } from "./plan-identity.js";
 import { compileMcpSandboxPolicy } from "./sandbox-policy.js";
@@ -168,6 +170,7 @@ export interface ChiliHostOptions {
   egressProxy?: EgressProxyManagerOptions;
   modelRouter?: ModelRouter;
   reviewerModelRouter?: ModelRouter;
+  classifierFetch?: DecisionsFetch;
   reviewTimeoutMs?: number;
   staleTurnRecoveryMs?: number;
   staleTurnRecoveryIntervalMs?: number | false;
@@ -401,6 +404,8 @@ export async function createChiliHost(options: ChiliHostOptions): Promise<ChiliH
       : options.sandboxBackend ?? (process.platform === "darwin" ? createMacOsSeatbeltBackend()
         // Probe-gated: an unavailable helper, kernel or AppArmor policy disables restricted Bash.
         : process.platform === "linux" ? createLinuxBwrapBackend() : undefined);
+    const classifier = new HostClassifier(sqliteStore, eventStore,
+      resolveClassifierApiKey({ env: process.env, chiliHome }), options.classifierFetch);
     const permissionCoordinator = new PermissionCoordinator({
       // The real human broker: cards reach attached clients; without one the call is refused.
       broker: approvals,
@@ -421,6 +426,7 @@ export async function createChiliHost(options: ChiliHostOptions): Promise<ChiliH
         ...(settings.globalRevision === undefined ? {} : { globalRevision: settings.globalRevision }) };
     };
     const resolvePlanIdentity = createPlanIdentityResolver(eventStore, {
+      nextCallSeq: root => classifier.nextCallSeq(root),
       inheritedRootTurn: (sessionId, submissionId) => permissionCoordinator.inheritedRootTurn(sessionId, submissionId),
     });
     // Restricted plans start fixed rg/Git helpers only through the backend; without one they are refused.
@@ -428,6 +434,7 @@ export async function createChiliHost(options: ChiliHostOptions): Promise<ChiliH
       ? createSandboxedHelperLauncher({ backend: sandboxBackend, grant })
       : unavailableHelperLauncher;
     const reviewModule = createExecutionReviewModule({
+      classifier,
       coordinator: permissionCoordinator,
       settings: permissions.settings,
       promptSettings: permissions.promptSettings,
@@ -516,7 +523,7 @@ export async function createChiliHost(options: ChiliHostOptions): Promise<ChiliH
       ],
       ...(options.onHookError ? { onError: options.onHookError } : {}),
     });
-    const executionGate = createModuleExecutionGate({ modules: hooks, settings: permissions.settings, coordinator: permissionCoordinator,
+    const executionGate = createModuleExecutionGate({ classifier, modules: hooks, settings: permissions.settings, coordinator: permissionCoordinator,
       assertRequestCurrent: async (request) => { await resolveAgentAncestry(eventStore, request.sessionId); } });
     const promptFragments: RuntimePromptFragmentsProvider = ({ signal, ...context }) =>
       hooks!.collectPrompt({ ...context, agentKind: "root" }, signal);
@@ -676,7 +683,7 @@ export async function createChiliHost(options: ChiliHostOptions): Promise<ChiliH
       stopSessionResources: async (sessionId, reason) => {
         const ending = reason === "session_archived" || reason === "session_deleted";
         // Session approvals and unused permits end with their root conversation (design §1 lifecycle).
-        if (ending) permissionCoordinator.forgetSession(sessionId);
+        if (ending) { permissionCoordinator.forgetSession(sessionId); classifier.forgetSession(sessionId); }
         const [stopped] = await Promise.all([processes.stopSession(sessionId, reason), mcpRuntime?.releaseSession(sessionId, ending)]);
         return stopped;
       },
@@ -809,6 +816,7 @@ export async function createChiliHost(options: ChiliHostOptions): Promise<ChiliH
           errors.push(error);
         } finally {
           try {
+            await classifier.drain();
             unsubscribeObserver();
             hooks?.close();
             try { await sqliteStore.flushInputMirrors(); } finally {

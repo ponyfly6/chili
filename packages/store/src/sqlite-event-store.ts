@@ -20,6 +20,7 @@ import type {
   TimestampMs,
   ToolEvent,
   ToolCallId,
+  ToolCallStatus,
   TurnId,
 } from "@chili/protocol";
 import {
@@ -953,6 +954,46 @@ export class SqliteEventStore
     return readRuntimeStateSnapshot(this.db, query, this.content);
   }
 
+  /** Reserve a durable range for the owner of this root; restarts cannot reuse a call sequence. */
+  reserveReviewCallRange(root: SessionId, size: number): number {
+    this.assertSessionOwnership(root);
+    return this.db.query<{ high_water: number }, [string, number]>(`
+      insert into review_call_sequences values (?, ?) on conflict(root_id) do update
+      set high_water = high_water + excluded.high_water returning high_water`).get(root, size)!.high_water;
+  }
+
+  /** Session-wide grants can be resolved in a sibling's session. Keep an ABA-safe root watermark. */
+  rootApprovalSequence(root: SessionId): number {
+    return this.db.query<{ seq: number }, [string]>(`
+      with recursive tree(id) as (select ? union all select s.id from sessions s join tree on s.parent_session_id = tree.id)
+      select coalesce(max((select max(seq) from events where session_id = tree.id and type = 'approval.resolved')), 0) as seq from tree`
+    ).get(root)!.seq;
+  }
+
+  toolCallStatus(sessionId: SessionId, callId: ToolCallId): ToolCallStatus | undefined {
+    const row = this.db.query<{ status: ToolCallStatus | "rejected" }, [string, string]>(
+      "select status from tool_calls where session_id = ? and id = ?").get(sessionId, callId);
+    return row?.status === "rejected" ? "failed" : row?.status;
+  }
+
+  /** Read one ordered prefix across the selected sessions, resolving only bounded event bodies. */
+  *sequencedEvents(sessions: readonly SessionId[], types: readonly RuntimeEvent["type"][], after: number, maxBytes: number) {
+    const statement = this.db.prepare<StoredEventRow, [number, string, string, number]>(`
+      select seq, id, type, time, session_id, content_version,
+             case when length(cast(payload_json as blob)) <= ? then payload_json end as payload_json
+        from events where session_id in (select value from json_each(?))
+      and type in (select value from json_each(?)) and seq > ? order by seq`);
+    try {
+      for (const row of statement.iterate(maxBytes, JSON.stringify(sessions), JSON.stringify(types), after)) {
+        if (row.payload_json === null ||
+          (row.content_version === 1 && this.content.resolvedJsonBytes(JSON.parse(row.payload_json)) > maxBytes)) {
+          throw new EventPageTooLargeError(row.id, maxBytes + 1, maxBytes);
+        }
+        yield { seq: row.seq, event: this.eventFromRow(row) as RuntimeEvent };
+      }
+    } finally { statement.finalize(); }
+  }
+
   async events(query: EventQuery = {}): Promise<EventEnvelope[]> {
     const { where, params } = this.eventQueryConditions(query);
     const limit = query.limit ?? 500;
@@ -1874,6 +1915,7 @@ export class SqliteEventStore
     }
 
     if (event.type === "tool.call_updated") {
+      if (event.payload.metadata?.reviewObservation === true) return;
       this.db
         .query(`update tool_calls set status = ?, provider_call_id = coalesce(?, provider_call_id), input_content_version = case when ? is null then input_content_version else 1 end, input_json = coalesce(?, input_json), updated_at = ? where id = ?`)
         .run(event.payload.status, event.payload.providerCallId ?? null,
