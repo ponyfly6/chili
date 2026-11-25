@@ -49,7 +49,7 @@ export function createModuleExecutionGate(options: {
   const coordinator = options.coordinator ?? new PermissionCoordinator();
   const tokens = new WeakSet<PreauthorizationToken>();
   const refusal = (assessment: Extract<ExecutionAssessment, { kind: "refused" }>): ToolReviewResult => ({
-    decision: "deny", source: "policy", reason: assessment.reason,
+    decision: "deny", source: "policy", reason: assessment.reason, refusal: assessment.refusal,
   });
 
   return {
@@ -77,7 +77,7 @@ export function createModuleExecutionGate(options: {
       if (settings.classifier?.enabled && (settings.profile !== "auto-review" || assessment.kind !== "escalation")) {
         options.classifier?.recordSkipped(request, settings, assessment);
       }
-      if (assessment.kind === "refused") return { decision: "deny", source: "policy", reason: assessment.reason };
+      if (assessment.kind === "refused") return { decision: "deny", source: "policy", reason: assessment.reason, refusal: assessment.refusal };
       const increments = assessment.kind === "escalation" ? assessment.requested : undefined;
       const mint = (human?: PreauthorizationToken["human"]): ToolPreauthorization => {
         // The plan is bound to the mode and versions it was prepared under (design §2.2 step 5).

@@ -5,7 +5,7 @@ import type { RuntimeDeniedCallCorrectionResult, SessionId } from "@chili/protoc
  * `ChiliHost["correctDeniedCall"]`. Correcting never runs the tool.
  */
 export interface RuntimeCorrectionController {
-  correctDeniedCall(input: { rootSessionId: SessionId; callId: string }): Promise<
+  correctDeniedCall(input: { rootSessionId: SessionId; callId: string; idempotencyKey?: string }): Promise<
     | RuntimeDeniedCallCorrectionResult
     | { status: "not_found" | "used" | "unavailable"; callId: string; message: string }>;
 }
@@ -20,8 +20,10 @@ export async function correctDeniedCallOverHttp(input: {
   controller: RuntimeCorrectionController;
   rootSessionId: SessionId;
   callId: string;
+  idempotencyKey?: string;
 }): Promise<CorrectionHttpResult> {
-  const result = await input.controller.correctDeniedCall({ rootSessionId: input.rootSessionId, callId: input.callId });
+  const result = await input.controller.correctDeniedCall({ rootSessionId: input.rootSessionId, callId: input.callId,
+    ...(input.idempotencyKey === undefined ? {} : { idempotencyKey: input.idempotencyKey }) });
   switch (result.status) {
     case "corrected":
     case "replayed":

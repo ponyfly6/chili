@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 import type { ChiliEvent, SessionId, TimestampMs, ToolCallId, TurnId } from "@chili/protocol";
+import { parseRuntimeEvent } from "@chili/protocol";
 import { applyRuntimeEvent, chatSessionView, createRuntimeView } from "./projection.js";
 
 const sessionId = "session_root" as SessionId;
@@ -31,4 +32,31 @@ test("only a complete-model denial is projected as correctable", () => {
   const tools = chatSessionView(view, { sessionId }).items.filter((item) => item.kind === "tool");
   expect(Object.fromEntries(tools.map((tool) => [tool.id, tool.kind === "tool" ? tool.correctable ?? false : false])))
     .toEqual({ call_model: true, call_extension: false, call_policy: false });
+});
+
+test("a persisted denial source decides correctability after a reload without review metadata", () => {
+  const view = createRuntimeView();
+  const finished = (callId: string, reviewDenialSource: string): ChiliEvent => ({ id: `${callId}-f`, type: "tool.call_finished",
+    time: 5 as TimestampMs, sessionId, payload: { callId: callId as ToolCallId, status: "failed", reviewDenialReason: "denied",
+      reviewDenialSource: reviewDenialSource as "model" } });
+  const started = (callId: string): ChiliEvent => ({ id: `${callId}-s`, type: "tool.call_started", time: 2 as TimestampMs, sessionId,
+    payload: { turnId: "turn_1" as TurnId, callId: callId as ToolCallId, toolName: "bash", input: { command: "true" } } });
+  for (const event of [
+    { id: "s", type: "session.created", time: 1 as TimestampMs, sessionId, payload: { sessionId, cwd: "/repo" } } as ChiliEvent,
+    started("call_model"), finished("call_model", "model"),
+    // Live metadata says model, but the persisted source is authoritative.
+    ...denied("call_hard", { decision: "deny", source: "model", reason: "x" }).slice(0, 3), finished("call_hard", "hard_deny"),
+  ]) applyRuntimeEvent(view, event);
+  expect(view.toolCalls["call_model" as ToolCallId]?.reviewDenialSource).toBe("model");
+  const tools = chatSessionView(view, { sessionId }).items.filter((item) => item.kind === "tool");
+  expect(Object.fromEntries(tools.map((tool) => [tool.id, tool.kind === "tool" ? tool.correctable ?? false : false])))
+    .toEqual({ call_model: true, call_hard: false });
+});
+
+test("the event validator accepts only known denial sources on review denials", () => {
+  const event = (payload: Record<string, unknown>) => ({ id: "e", type: "tool.call_finished", time: 1, sessionId,
+    payload: { callId: "call_1", status: "failed", ...payload } });
+  expect(parseRuntimeEvent(event({ reviewDenialReason: "no", reviewDenialSource: "model" }))).toMatchObject({ payload: { reviewDenialSource: "model" } });
+  expect(() => parseRuntimeEvent(event({ reviewDenialReason: "no", reviewDenialSource: "reviewer" }))).toThrow();
+  expect(() => parseRuntimeEvent(event({ reviewDenialSource: "model" }))).toThrow();
 });

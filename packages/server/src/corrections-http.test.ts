@@ -10,7 +10,7 @@ const child = "session_child" as SessionId;
 type Outcome = Awaited<ReturnType<RuntimeCorrectionController["correctDeniedCall"]>>;
 
 function setup(options: { withController?: boolean } = {}) {
-  const calls: Array<{ rootSessionId: SessionId; callId: string }> = [];
+  const calls: Array<{ rootSessionId: SessionId; callId: string; idempotencyKey?: string }> = [];
   const turnChecks: SessionId[] = [];
   let next: Outcome = { status: "corrected", callId: "call_1", actorSessionId: child };
   const controller: RuntimeCorrectionController = { async correctDeniedCall(input) { calls.push(input); return next; } };
@@ -31,8 +31,11 @@ test("correctDeniedCall posts to the root conversation's tool call and returns t
   const { calls, turnChecks, client } = setup();
   expect(await client.correctDeniedCall({ rootSessionId: root, callId: "call_1" }))
     .toEqual({ status: "corrected", callId: "call_1", actorSessionId: child });
-  expect(calls).toEqual([{ rootSessionId: root, callId: "call_1" }]);
-  expect(turnChecks).toEqual([root]);
+  // The desktop's call shape: a stable idempotency key per click target.
+  await client.correctDeniedCall({ rootSessionId: root, callId: "call_1", idempotencyKey: "desktop_correct_call_1" });
+  expect(calls).toEqual([{ rootSessionId: root, callId: "call_1" },
+    { rootSessionId: root, callId: "call_1", idempotencyKey: "desktop_correct_call_1" }]);
+  expect(turnChecks).toEqual([root, root]);
 });
 
 test("correction outcomes map to HTTP statuses", async () => {

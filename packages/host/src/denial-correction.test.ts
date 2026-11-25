@@ -103,10 +103,14 @@ test("a corrected model denial runs nothing on click and the identical call once
     expect((await host.service.submitPrompt({ sessionId, text: "Check the local service." })).status).toBe("completed");
     const denied = finished()[0]!;
     expect(denied.payload.status).toBe("failed");
+    expect(denied.payload.reviewDenialSource).toBe("model");
     expect(reviewOf(events, denied.payload.callId)).toMatchObject({ decision: "deny", source: "model" });
     expect(reviews).toHaveLength(1);
+    // The source survives a reload: the compacted snapshot rebuilds it from the store.
+    const snapshot = await host.events.runtimeSnapshot!({ sessionId });
+    expect(JSON.stringify(snapshot)).toContain('"reviewDenialSource":"model"');
 
-    const corrected = await host.correctDeniedCall({ rootSessionId: sessionId, callId: denied.payload.callId });
+    const corrected = await host.correctDeniedCall({ rootSessionId: sessionId, callId: denied.payload.callId, idempotencyKey: "click-1" });
     expect(corrected).toEqual({ status: "corrected", callId: denied.payload.callId, actorSessionId: sessionId });
     // The click itself executes nothing; a repeated click is idempotent.
     expect(executed).toEqual([]);
@@ -130,6 +134,9 @@ test("a corrected model denial runs nothing on click and the identical call once
     const noteTurn = taskInputs.find((input) => JSON.stringify(input.messages).includes("approved that exact action once"));
     expect(noteTurn).toBeDefined();
     expect(await host.correctDeniedCall({ rootSessionId: sessionId, callId: denied.payload.callId })).toMatchObject({ status: "used" });
+    // A retried click with the original key still gets its original outcome.
+    expect(await host.correctDeniedCall({ rootSessionId: sessionId, callId: denied.payload.callId, idempotencyKey: "click-1" }))
+      .toMatchObject({ status: "replayed" });
   });
 });
 
@@ -181,6 +188,7 @@ test("extension vetoes still apply and only model denials are correctable", asyn
     expect(vetoed!.payload.status).toBe("failed");
     expect(JSON.stringify(reviewOf(events, vetoed!.payload.callId))).toContain("Extension policy forbids this.");
     expect(hardDenied!.payload.status).toBe("failed");
+    expect([vetoed!.payload.reviewDenialSource, hardDenied!.payload.reviewDenialSource]).toEqual(["extension", "hard_deny"]);
     expect(executed).toEqual([]);
     // Neither an extension veto nor a hard denial offers the correction.
     for (const call of [vetoed!, hardDenied!]) {

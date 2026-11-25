@@ -3,6 +3,7 @@ import { HUMAN_APPROVAL_ACTIONS, validateApprovalRequestedExtension, validateApp
 import {
   parseUserInputAnswers,
   parseUserInputQuestions,
+  TOOL_REVIEW_DENIAL_SOURCES,
   type ChiliEvent,
   type RuntimeEvent,
   type PendingUserInputRequest,
@@ -1236,6 +1237,10 @@ function validateRuntimeEventPayload(
       if (payload.reviewDenialReason !== undefined) {
         if (payload.status !== "failed") throw new RuntimeValidationError(path, "review denial requires a failed tool call");
         parseRuntimeString(payload.reviewDenialReason, `${path}.reviewDenialReason`, { allowEmpty: true, maxChars: TOOL_ERROR_SUMMARY_CHARS });
+      }
+      if (payload.reviewDenialSource !== undefined) {
+        if (payload.reviewDenialReason === undefined) throw new RuntimeValidationError(path, "review denial source requires a review denial");
+        parseRuntimeEnum(payload.reviewDenialSource, TOOL_REVIEW_DENIAL_SOURCES, `${path}.reviewDenialSource`);
       }
       if (payload.errorDetails !== undefined) parseRuntimeRecord(payload.errorDetails, `${path}.errorDetails`);
       optionalEventBoolean(payload.synthetic, `${path}.synthetic`);

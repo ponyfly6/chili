@@ -43,6 +43,7 @@ interface CorrectableDenial {
   summary: string;
   fingerprint: string;
   state: "denied" | "pending" | "used";
+  idempotencyKey?: string;
 }
 /** Recent root turns kept per root session; interleaved decisions of older turns still count correctly. */
 const TURNS_PER_ROOT = 16;
@@ -287,15 +288,17 @@ export class PermissionCoordinator {
    * the actor's context; it never runs the tool. `rollback` undoes the record
    * when the note cannot be delivered, so the two happen together or not at all.
    */
-  beginCorrection(rootSessionId: SessionId, callId: string):
+  beginCorrection(rootSessionId: SessionId, callId: string, idempotencyKey?: string):
     | { status: "ready"; actorSessionId: SessionId; note: string; rollback(): void }
     | { status: "replayed"; actorSessionId: SessionId }
     | { status: "not_found" | "used"; message: string } {
     const denial = this.modelDenials.get(`${rootSessionId}\0${callId}`);
     if (!denial) {
-      return { status: "not_found", message: "Only a call the automatic reviewer explicitly denied in this conversation can be approved once." };
+      return { status: "not_found", message: "Only a call the automatic reviewer explicitly denied in this conversation, since this Chili host started, can be approved once." };
     }
     if (denial.state === "pending") return { status: "replayed", actorSessionId: denial.actorSessionId };
+    // A retried click (same key) gets its original outcome even after the approval was used.
+    if (idempotencyKey !== undefined && denial.idempotencyKey === idempotencyKey) return { status: "replayed", actorSessionId: denial.actorSessionId };
     if (denial.state === "used") return { status: "used", message: "This denial was already corrected and the approved action has run once." };
     const key = `${rootSessionId}\0${denial.fingerprint}`;
     const previous = this.corrections.get(key);
@@ -303,6 +306,7 @@ export class PermissionCoordinator {
     if (previous) return { status: "replayed", actorSessionId: denial.actorSessionId };
     this.corrections.set(key, { denial });
     denial.state = "pending";
+    if (idempotencyKey !== undefined) denial.idempotencyKey = idempotencyKey;
     const note = `The user reviewed the automatic reviewer's denial of your ${denial.toolName} call ${callId} and approved that exact action once:\n`
       + `${denial.summary.slice(0, 2_000)}\n`
       + "Only a call identical in every argument, environment, working directory, justification and requested permission is approved, "
@@ -310,6 +314,7 @@ export class PermissionCoordinator {
     return { status: "ready", actorSessionId: denial.actorSessionId, note, rollback: () => {
       if (this.corrections.get(key)?.denial === denial) this.corrections.delete(key);
       if (denial.state === "pending") denial.state = "denied";
+      delete denial.idempotencyKey;
     } };
   }
 

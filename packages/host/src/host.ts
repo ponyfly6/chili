@@ -206,7 +206,7 @@ export interface ChiliHost {
    * fingerprint; it never runs the tool. Only an identical later call skips
    * the model review, once.
    */
-  correctDeniedCall(input: { rootSessionId: SessionId; callId: string }): Promise<DeniedCallCorrectionOutcome>;
+  correctDeniedCall(input: { rootSessionId: SessionId; callId: string; idempotencyKey?: string }): Promise<DeniedCallCorrectionOutcome>;
   /** Model denials of a root conversation that can still be corrected, oldest first (Host memory only). */
   correctableDenials(rootSessionId: SessionId): Array<{ callId: string; actorSessionId: SessionId; toolName: string; summary: string }>;
   waitForAgents(): Promise<void>;
@@ -877,8 +877,8 @@ export async function createChiliHost(options: ChiliHostOptions): Promise<ChiliH
       ...(runtimeModelSelection ? { defaultModelSelection: runtimeModelSelection } : {}),
       ...(options.reasoningLevel !== undefined ? { defaultReasoningLevel: options.reasoningLevel } : {}),
       ...(options.serviceTier !== undefined ? { defaultServiceTier: options.serviceTier } : {}),
-      async correctDeniedCall({ rootSessionId, callId }) {
-        const begun = permissionCoordinator.beginCorrection(rootSessionId, callId);
+      async correctDeniedCall({ rootSessionId, callId, idempotencyKey }) {
+        const begun = permissionCoordinator.beginCorrection(rootSessionId, callId, idempotencyKey);
         if ("message" in begun) return { status: begun.status, callId, message: begun.message };
         if (begun.status === "replayed") return { status: "replayed", callId, actorSessionId: begun.actorSessionId };
         try {

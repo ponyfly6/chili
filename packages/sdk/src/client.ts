@@ -429,6 +429,8 @@ export interface CorrectDeniedCallRequest {
   /** Root conversation of the denied call; sub-agent calls are corrected through their root. */
   rootSessionId: SessionId;
   callId: string;
+  /** Reuse the key when retrying the same click: the original outcome is returned even after the approval was used. */
+  idempotencyKey?: string;
   signal?: AbortSignal;
 }
 
@@ -859,7 +861,8 @@ export class HttpRuntimeClient implements RuntimeClient {
 
   correctDeniedCall(input: CorrectDeniedCallRequest): Promise<RuntimeDeniedCallCorrectionResult> {
     const path = `sessions/${encodeURIComponent(input.rootSessionId)}/tool-calls/${encodeURIComponent(input.callId)}/correct`;
-    return this.post(path, {}, input.signal, parseRuntimeDeniedCallCorrectionResult);
+    return this.post(path, input.idempotencyKey === undefined ? {} : { idempotencyKey: input.idempotencyKey },
+      input.signal, parseRuntimeDeniedCallCorrectionResult);
   }
 
   async attachApprovalClient(input: AttachApprovalClientRequest): Promise<void> {

@@ -34,6 +34,10 @@ export interface EventEnvelope<TType extends string = string, TPayload = unknown
   payload: TPayload;
 }
 
+/** Origin of an explicit review denial of a tool call (design §6.2). */
+export type ToolReviewDenialSource = "model" | "hard_deny" | "policy" | "extension" | "user" | "infrastructure";
+export const TOOL_REVIEW_DENIAL_SOURCES: readonly ToolReviewDenialSource[] = ["model", "hard_deny", "policy", "extension", "user", "infrastructure"];
+
 export type SessionScopedEventEnvelope<TType extends string, TPayload> =
   EventEnvelope<TType, TPayload> & { sessionId: SessionId };
 
@@ -176,6 +180,8 @@ export type ToolEvent =
     synthetic?: boolean;
     /** Only an explicit review deny sets this bounded summary. Empty when the reviewer supplied no reason. */
     reviewDenialReason?: string;
+    /** Who denied it; only `model` (the complete automatic reviewer) can be corrected (design §6.2). */
+    reviewDenialSource?: ToolReviewDenialSource;
   }>;
 
 /**

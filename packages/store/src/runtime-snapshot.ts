@@ -235,7 +235,7 @@ export function readRuntimeStateSnapshot(
         case when output_content_version = 1 then
           case when length(cast(error as blob)) <= ${JSON_BYTES} then error end
           else substr(error, 1, ${FIELD_CHARS}) end as error, length(error) as error_length,
-        display_error, synthetic, started_at, updated_at,
+        display_error, review_denial_source, synthetic, started_at, updated_at,
         (select min(seq) from events where type = 'tool.call_started' and events.session_id = tool_calls.session_id
           and case when length(cast(payload_json as blob)) <= ${MAX_NATIVE_JSON_BYTES}
             then json_extract(payload_json, '$.callId') end = tool_calls.id) as seq
@@ -259,6 +259,7 @@ export function readRuntimeStateSnapshot(
           const rejected = row.status === "rejected";
           add("tool.call_finished", { callId, status: rejected ? "failed" : row.status,
             ...(rejected ? { reviewDenialReason: row.display_error ?? "" } : {}),
+            ...(rejected && row.review_denial_source ? { reviewDenialSource: row.review_denial_source } : {}),
             ...(!options.controlsOnly && row.output !== null ? { output: storedText(row.output, row.output_length, row.output_content_version === 1) } : {}),
             ...(!options.controlsOnly && row.error !== null ? { error: storedText(row.error, row.error_length, row.output_content_version === 1) } : {}),
             ...(row.synthetic ? { synthetic: true } : {}),

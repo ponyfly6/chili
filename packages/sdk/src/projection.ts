@@ -1,5 +1,6 @@
 import type {
   RuntimePermissionProfileId,
+  ToolReviewDenialSource,
   ApprovalCard,
   ApprovalClosureReason,
   ApprovalId,
@@ -128,6 +129,8 @@ export interface RuntimeToolCallView {
   error?: string;
   synthetic?: boolean;
   reviewDenialReason?: string;
+  /** Persisted origin of the denial; only `model` is correctable (design §6.2). */
+  reviewDenialSource?: ToolReviewDenialSource;
   metadata?: Record<string, unknown>;
   liveOutput?: RuntimeToolOutputDelta[];
 }
@@ -716,8 +719,11 @@ export function applyRuntimeEvent(view: ChiliRuntimeView, inputEvent: EventEnvel
       toolCall.updatedAt = event.time;
       if (event.payload.status === "failed" && event.payload.reviewDenialReason !== undefined) {
         toolCall.reviewDenialReason = event.payload.reviewDenialReason;
+        if (event.payload.reviewDenialSource !== undefined) toolCall.reviewDenialSource = event.payload.reviewDenialSource;
+        else delete toolCall.reviewDenialSource;
       } else {
         delete toolCall.reviewDenialReason;
+        delete toolCall.reviewDenialSource;
       }
       assignOptional(toolCall, "output", event.payload.output);
       assignOptional(toolCall, "error", event.payload.error);
@@ -1265,8 +1271,11 @@ function chatToolCallRow(
 }
 
 function isModelReviewDenial(toolCall: RuntimeToolCallView): boolean {
+  if (toolCall.status !== "failed" || toolCall.reviewDenialReason === undefined) return false;
+  // The persisted source survives reloads and snapshots; live review metadata covers older runtimes.
+  if (toolCall.reviewDenialSource !== undefined) return toolCall.reviewDenialSource === "model";
   const review = toolCall.metadata?.review;
-  return toolCall.status === "failed" && toolCall.reviewDenialReason !== undefined && typeof review === "object" && review !== null
+  return typeof review === "object" && review !== null
     && (review as Record<string, unknown>).decision === "deny" && (review as Record<string, unknown>).source === "model";
 }
 

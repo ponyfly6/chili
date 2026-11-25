@@ -773,8 +773,11 @@ export function createRuntimeHttpHandler(options: RuntimeHttpHandlerOptions): (r
         // Only a client that may write to this root conversation can approve for it.
         await options.service.assertSessionTurnAllowed(route.sessionId);
         const callId = parseRuntimeIdentifier(route.callId, "callId");
-        await readJson<unknown>(request, []);
-        const result = await correctDeniedCallOverHttp({ controller: options.corrections, rootSessionId: route.sessionId, callId });
+        const body = await readJson<{ idempotencyKey?: unknown }>(request, ["idempotencyKey"]);
+        const idempotencyKey = body.idempotencyKey === undefined ? undefined
+          : parseRuntimeString(body.idempotencyKey, "body.idempotencyKey", { maxChars: 200 });
+        const result = await correctDeniedCallOverHttp({ controller: options.corrections, rootSessionId: route.sessionId, callId,
+          ...(idempotencyKey === undefined ? {} : { idempotencyKey }) });
         return json(result.body, result.status);
       }
 

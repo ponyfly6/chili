@@ -8,6 +8,7 @@ import type {
   ToolOutputUpdate,
   ToolResult,
   ToolResultContent,
+  ToolReviewDenialSource,
   TurnId,
 } from "@chili/protocol";
 import {
@@ -31,7 +32,7 @@ import { ToolDispatchScope } from "./dispatch-scope.js";
 import { authorizeToolByPolicy, filterToolsByPolicy, executionPolicyFor, toolPolicyContext } from "./tool-policy.js";
 import { createExecutionPlan, intersectToolAccessPolicies, shellEnvDigest, type ExecutionDelegation, type ExecutionPermissionBinding, type ExecutionPlan } from "./execution-plan/plan.js";
 import { ClassifierScoreExpiredError, type ExecutionPermit, type ToolReviewSource } from "./execution-plan/permit.js";
-import { EMPTY_PERMISSION_TARGETS } from "./sandbox/contract.js";
+import { EMPTY_PERMISSION_TARGETS, type PlanRefusalKind } from "./sandbox/contract.js";
 import type { HelperProcessLauncher } from "./helper-launcher.js";
 import { redactToolInputEnv } from "./execution-plan/env.js";
 import {
@@ -217,6 +218,7 @@ export class ToolExecutor {
       phase: "starting", status: "failed", handlerEntered: false, executionSucceeded: false,
     };
     let reviewDenialReason: string | undefined;
+    let reviewDenialSource: ToolReviewDenialSource | undefined;
     let ownsCallId = false;
     let release: (() => void) | undefined;
 
@@ -283,6 +285,7 @@ export class ToolExecutor {
         });
         if (preauthorization.decision === "deny") {
           reviewDenialReason = preauthorization.reason ? toolErrorSummary(toError(preauthorization.reason).message) : "";
+          reviewDenialSource = denialSource(preauthorization);
           await this.publishReview(input, callId, "deny", preauthorization.source, preauthorization.reason);
           throw ToolDeniedError.fromReview(tool.name, preauthorization.reason);
         }
@@ -305,6 +308,7 @@ export class ToolExecutor {
         });
         if (review.decision === "deny") {
           reviewDenialReason = review.reason ? toolErrorSummary(toError(review.reason).message) : "";
+          reviewDenialSource = denialSource(review);
           throw ToolDeniedError.fromReview(tool.name, review.reason);
         }
         const permits = this.options.permits;
@@ -320,6 +324,7 @@ export class ToolExecutor {
           const fresh = await requestFullReview();
           if (fresh.decision === "deny") {
             reviewDenialReason = toolErrorSummary(fresh.reason ?? "");
+            reviewDenialSource = denialSource(fresh);
             throw ToolDeniedError.fromReview(tool.name, fresh.reason);
           }
           // Each later check uses the full decision. The handler itself is never restarted.
@@ -448,7 +453,7 @@ export class ToolExecutor {
           return await this.cancel(input, callId, normalizedError);
         }
         lifecycle.status = normalizedError.name === "ToolDeniedError" ? "blocked" : "failed";
-        return await this.fail(input, callId, normalizedError, reviewDenialReason);
+        return await this.fail(input, callId, normalizedError, reviewDenialReason, reviewDenialSource);
       }
     } catch (error) {
       // Audit failures escape the ordinary tool-result path and retain their
@@ -640,7 +645,7 @@ export class ToolExecutor {
   private async preauthorize(
     tool: ChiliToolDefinition, request: ToolReviewRequest, input: ExecuteToolInput,
     slot: { release(): void; reacquire(): Promise<void> },
-  ): Promise<{ decision: "deny"; source?: ToolReviewSource; reason?: string } | { decision: "continue"; token?: unknown; waited: boolean }> {
+  ): Promise<{ decision: "deny"; source?: ToolReviewSource; reason?: string; refusal?: PlanRefusalKind } | { decision: "continue"; token?: unknown; waited: boolean }> {
     const gate = this.options.gate;
     if (!gate.preauthorize) return { decision: "continue", waited: false };
     let waited = false;
@@ -665,7 +670,8 @@ export class ToolExecutor {
     throwIfAborted(input.signal);
     if (result?.decision === "deny") {
       const reason = typeof result.reason === "string" ? result.reason : undefined;
-      return { decision: "deny", ...(isReviewSource(result.source) ? { source: result.source } : {}), ...(reason !== undefined ? { reason } : {}) };
+      return { decision: "deny", ...(isReviewSource(result.source) ? { source: result.source } : {}), ...(reason !== undefined ? { reason } : {}),
+        ...(result.refusal === "hard_deny" ? { refusal: "hard_deny" as const } : {}) };
     }
     if (result?.decision !== "continue") throw new ToolDeniedError(tool.name, "Execution pre-authorization returned an invalid decision.");
     return { decision: "continue", ...(result.token === undefined ? {} : { token: result.token }), waited };
@@ -695,6 +701,7 @@ export class ToolExecutor {
     // Copy the permit so a mutable gate result cannot replace its check later.
     return Object.freeze({ decision, ...(reason !== undefined ? { reason } : {}),
       ...(source ? { source } : {}),
+      ...(decision === "deny" && result.refusal === "hard_deny" ? { refusal: "hard_deny" as const } : {}),
       ...(assertCurrent ? { assertCurrent } : {}),
       ...(permit ? { permit } : {}) });
   }
@@ -1176,13 +1183,15 @@ export class ToolExecutor {
     await this.publish("tool.call_updated", input, { callId, status });
   }
 
-  private async fail(input: ExecuteToolInput, callId: ToolCallId, error: Error, reviewDenialReason?: string): Promise<ExecuteToolResult> {
+  private async fail(input: ExecuteToolInput, callId: ToolCallId, error: Error, reviewDenialReason?: string,
+    reviewDenialSource?: ToolReviewDenialSource): Promise<ExecuteToolResult> {
     const normalizedError = toError(error);
     await this.publish("tool.call_finished", input, {
       callId,
       ...(input.providerCallId === undefined ? {} : { providerCallId: input.providerCallId }),
       status: "failed",
       ...(reviewDenialReason !== undefined ? { reviewDenialReason } : {}),
+      ...(reviewDenialReason !== undefined && reviewDenialSource ? { reviewDenialSource } : {}),
       error: normalizedError.message,
       ...errorDetailsPayload(normalizedError),
       synthetic: true,
@@ -1980,4 +1989,15 @@ function freezePreparedValue(value: unknown): unknown {
   }
   freeze(copy);
   return copy;
+}
+
+/** Persisted origin of an explicit denial; only `model` is correctable (design §6.2). */
+function denialSource(result: { source?: ToolReviewSource; refusal?: string }): ToolReviewDenialSource | undefined {
+  switch (result.source) {
+    case "model": return "model";
+    case "extension": return "extension";
+    case "user": return "user";
+    case "policy": return result.refusal === "hard_deny" ? "hard_deny" : "policy";
+    default: return undefined;
+  }
 }
