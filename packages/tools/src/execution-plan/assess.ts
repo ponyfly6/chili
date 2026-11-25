@@ -51,6 +51,15 @@ export const SANDBOXED_BUILTIN_TOOLS = {
   internalReads: ["tool_search", "agent_list", "agent_wait", "delegation_status", "request_user_input", "mcp_status"],
   /** Orchestration only: every nested call passes the gate separately. */
   orchestrators: ["code_mode"],
+  /**
+   * Agent orchestration and Chili's own delegation setting. Children inherit the
+   * same sandbox and the intersected delegation, and their calls are gated on
+   * their own, so none of these crosses the network, local-service or
+   * outside-write boundary that triggers approval (decisions §1).
+   */
+  agentOrchestration: ["agent_spawn", "agent_send", "agent_resume", "agent_stop", "delegation_set"],
+  /** Read-only presentation: loading skill instructions or showing a readable file to the user. */
+  presentation: ["activate_skill", "present_file"],
   /** Manages this session's own managed processes. */
   processControl: ["process"],
   /** Workspace writes outside protected metadata. */
@@ -88,6 +97,16 @@ export function assessExecution(request: ToolReviewRequest, context: ExecutionAs
     return policy === "internal"
       ? { kind: "sandboxed", reason: "Orchestration only; each nested call is gated separately." }
       : escalation("Tool metadata does not match the orchestration built-in.");
+  }
+  if ((SANDBOXED_BUILTIN_TOOLS.agentOrchestration as readonly string[]).includes(name)) {
+    return policy === "internal"
+      ? { kind: "sandboxed", reason: "Agent orchestration; child calls are sandboxed and gated separately." }
+      : escalation("Tool metadata does not match the agent orchestration built-in.");
+  }
+  if ((SANDBOXED_BUILTIN_TOOLS.presentation as readonly string[]).includes(name)) {
+    return request.builtin.staticallyReadOnly && request.risk === "read"
+      ? { kind: "sandboxed", reason: "Read-only presentation inside the whole-disk read boundary." }
+      : escalation("Tool metadata does not match the read-only presentation built-in.");
   }
   if ((SANDBOXED_BUILTIN_TOOLS.processControl as readonly string[]).includes(name)) {
     return policy === "process"

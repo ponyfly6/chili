@@ -48,6 +48,10 @@ const sandboxedRequests = (): ToolReviewRequest[] => {
       ...noResources, toolName, builtin: { staticallyReadOnly: true, resourcePolicy: "internal" as const } })),
     { ...noResources, toolName: "mcp_status", builtin: { staticallyReadOnly: true } },
     { ...noResources, toolName: "code_mode", builtin: { staticallyReadOnly: false, resourcePolicy: "internal" as const } },
+    // Agent orchestration stays inside the boundary: children are sandboxed and gated on their own.
+    ...["agent_spawn", "agent_send", "agent_resume", "agent_stop", "delegation_set"].map((toolName) => ({
+      ...noResources, toolName, risk: "write" as const, builtin: { staticallyReadOnly: false, resourcePolicy: "internal" as const } })),
+    ...["activate_skill", "present_file"].map((toolName) => ({ ...noResources, toolName })),
     { ...noResources, toolName: "process", risk: "execute" as const, builtin: { staticallyReadOnly: false, resourcePolicy: "process" as const } },
     // Whole-disk reads are inside the boundary (decision §2); the tool keeps its own path rules.
     ...["read", "read_image", "grep", "glob"].flatMap((toolName) => ["src", "/outside", "../sibling"].map((pattern) => ({
@@ -67,7 +71,9 @@ const escalatingRequests = (): ToolReviewRequest[] => {
     { ...workspaceRead, builtin: { staticallyReadOnly: false } },
     { ...workspaceRead, resources: { permission: "write", patterns: ["src"], metadata: {} } },
     { ...workspaceRead, toolName: "mcp_status" },
-    ...["activate_skill", "present_file", "mcp_resource_read", "agent_spawn", "delegation_set", "future_builtin"].map((toolName) => ({ ...noResources, toolName })),
+    // Wrong metadata for the name, or a built-in not listed as sandboxed, still needs approval.
+    ...["mcp_resource_read", "agent_spawn", "delegation_set", "future_builtin"].map((toolName) => ({ ...noResources, toolName })),
+    ...["activate_skill", "present_file"].map((toolName) => ({ ...noResources, toolName, risk: "write" as const, builtin: { staticallyReadOnly: false } })),
     // Writes outside the workspace or into protected metadata need approval.
     ...[["/outside/file"], ["../sibling"], [".agents/skill.md"], ["nested/.codex/config"], [".git/config"]].map((patterns) => ({
       ...write, resources: { permission: "write", patterns, metadata: {} } })),
