@@ -594,7 +594,7 @@ test("CLI harness scopes skill catalogs, mentions, and activation to each sessio
   }
 });
 
-test("CLI agents share Bash availability while scoped execution fails closed on an opaque runner", async () => {
+test("CLI agents share Bash availability while execution outside the Host gate fails closed", async () => {
   const root = await mkdtempName();
   const repo = join(root, "repo");
   let harness: CliHarness | undefined;
@@ -644,7 +644,8 @@ test("CLI agents share Bash availability while scoped execution fails closed on 
       metadata: async () => {},
       streamOutput: async () => {},
       registerPersistedOutput: async () => {},
-    })).rejects.toThrow("cannot enforce the current execution policy");
+    // Without a Host-issued permit the shared runner never reaches the injected launcher.
+    })).rejects.toThrow("requires a Host execution permit");
     expect(rootRegistry.list().some((tool) => tool.name === "delegation_status")).toBe(true);
     expect(rootRegistry.list().some((tool) => tool.name === "delegation_set")).toBe(true);
     expect(childRegistry?.list().some((tool) => tool.name === "delegation_status")).toBe(false);

@@ -60,8 +60,10 @@ test("permission changes fence only the issuing root's permits, global changes f
       const control = host.permissions;
       const gate = createHostExecutionGate({ settings: control.settings, contextForRequest: async () => ({ evidence: {} }),
         model: { async *stream() { yield { type: "text_delta", text: '{"decision":"allow","reason":"fixture"}' }; yield { type: "finish", reason: "stop" }; } } });
+      // An in-sandbox read is allowed by policy in every mode, so each permit only fences settings.
       const permit = (sessionId: SessionId) => gate.review({ sessionId, turnId: "turn" as TurnId, callId: "call" as ToolCallId,
-        toolName: "write", toolDescription: "fixture", input: {}, risk: "write", cwd: options.cwd });
+        toolName: "read", toolDescription: "fixture", input: {}, risk: "read", cwd: options.cwd,
+        builtin: { staticallyReadOnly: true, resourcePolicy: "filesystem" }, resources: { permission: "read", patterns: ["file"], metadata: {} } });
       a = (await host.service.createSession({ permissionProfile: "full-access" })).sessionId;
       b = (await host.service.createSession({ permissionProfile: "auto-review" })).sessionId;
       const [permitA, permitB] = await Promise.all([permit(a), permit(b)]);

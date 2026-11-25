@@ -221,8 +221,12 @@ export type ToolPreauthorization =
   | { decision: "continue"; token?: unknown };
 
 export interface ToolPreauthorizationHooks {
-  /** Called when a human wait starts; the returned function ends it (code_mode pauses its budget). */
-  approvalWait?: () => () => void;
+  /**
+   * Called when a human wait starts: the call gives up its dispatch slot and
+   * code_mode pauses its deadline. The returned function ends the wait and
+   * re-acquires the slot; await it before deciding.
+   */
+  approvalWait?: () => () => Promise<void>;
 }
 
 export interface ToolExecutionGate {

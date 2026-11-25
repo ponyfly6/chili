@@ -30,7 +30,7 @@ test("desktop input fixture emits one deterministic single-select request", asyn
   ]);
 });
 
-test("desktop review fixture emits a harmless call for automatic review", async () => {
+test("desktop review fixture emits a harmless call that crosses the sandbox boundary", async () => {
   const events = await streamEvents("desktop review fixture");
 
   expect(events).toEqual([
@@ -39,6 +39,9 @@ test("desktop review fixture emits a harmless call for automatic review", async 
       name: "bash",
       input: {
         command: "/usr/bin/true",
+        sandbox_permissions: "require_escalated",
+        justification: "Review fixture: exercise approval of one harmless command",
+        permission_targets: { network: [{ kind: "loopback", protocol: "tcp", port: 9, operation: "connect" }] },
       },
     },
     { type: "finish", reason: "tool_use" },

@@ -7,7 +7,16 @@ import type { PreparedModelRequest, SessionId } from "@chili/protocol";
 import { createChiliHost, type ChiliHost } from "./host.js";
 import { resolveHostExecutionIdentity } from "./identity.js";
 
-test("Host reads current Markdown Memory through reviewed bash and preserves request snapshots across update and deletion", async () => {
+// Restricted Bash needs a real OS sandbox; elsewhere Full Access keeps these Memory tests portable.
+const restricted = process.platform === "darwin";
+const sandboxedProfile = restricted ? "auto-review" as const : "full-access" as const;
+/** Memory lives outside the workspace, so changing it from Bash is a write increment (decision §2). */
+const writeIncrement = (command: string, file: string) => ({
+  command, sandbox_permissions: "require_escalated", justification: "The user asked to update Memory",
+  permission_targets: { write: [{ path: file, kind: "file" }] },
+});
+
+test("Host reads Memory inside the sandbox, reviews Memory writes, and preserves request snapshots across update and deletion", async () => {
   const workspace = await fixture();
   const requests: ModelStreamInput[] = [];
   let memoryPath = "";
@@ -19,16 +28,16 @@ test("Host reads current Markdown Memory through reviewed bash and preserves req
       requests.push(input);
       const call = requests.length;
       const file = join(memoryLocation(input, "Current project Markdown"), "reconnect.md");
-      const command = call === 1 || call === 3 ? `cat ${quote(file)}`
-        : call === 2 ? `printf '%s' ${quote(revised)} > ${quote(file)}`
-        : call === 4 ? `rm ${quote(file)}`
-        : call === 5 ? `if test -f ${quote(file)}; then cat ${quote(file)}; else printf '%s' 'Memory file missing'; fi` : undefined;
-      if (command) yield { type: "tool_call", name: "bash", input: { command } };
+      const command = call === 1 || call === 3 ? { command: `cat ${quote(file)}` }
+        : call === 2 ? writeIncrement(`printf '%s' ${quote(revised)} > ${quote(file)}`, file)
+        : call === 4 ? writeIncrement(`rm ${quote(file)}`, file)
+        : call === 5 ? { command: `if test -f ${quote(file)}; then cat ${quote(file)}; else printf '%s' 'Memory file missing'; fi` } : undefined;
+      if (command) yield { type: "tool_call", name: "bash", input: command };
       else yield { type: "text_delta", text: "done" };
       yield { type: "finish", reason: command ? "tool_use" : "stop" };
     },
   };
-  const host = await createChiliHost({ ...workspace.options, permissionProfile: "auto-review", modelRouter: model, reviewerModelRouter: approvingReviewer(reviews) });
+  const host = await createChiliHost({ ...workspace.options, permissionProfile: sandboxedProfile, modelRouter: model, reviewerModelRouter: approvingReviewer(reviews) });
   try {
     const directories = await resolveChiliMemoryDirectories(memoryOptionsForHost(host));
     await mkdir(directories.project, { recursive: true });
@@ -48,7 +57,8 @@ test("Host reads current Markdown Memory through reviewed bash and preserves req
     expect(latestToolOutput(requests[5]!)).not.toContain(revised);
     expect(latestToolOutput(requests[5]!)).toContain("Memory file missing");
     await expect(access(memoryPath)).rejects.toThrow();
-    expect(reviews).toHaveLength(5);
+    // Reads run inside the sandbox; only the two Memory writes cross it.
+    expect(reviews).toHaveLength(restricted ? 2 : 0);
     expect(reviews.every((request) => reviewAction(request).toolName === "bash")).toBe(true);
     for (const request of requests) {
       expect(referenceText(request)).not.toContain(original);
@@ -181,7 +191,7 @@ test("root and child Agents discover and read shared profile Memory while isolat
     },
   };
   const reviews: ModelStreamInput[] = [];
-  const host = await createChiliHost({ ...workspace.options, permissionProfile: "auto-review", modelRouter: model, reviewerModelRouter: approvingReviewer(reviews) });
+  const host = await createChiliHost({ ...workspace.options, permissionProfile: sandboxedProfile, modelRouter: model, reviewerModelRouter: approvingReviewer(reviews) });
   try {
     const identityB = await resolveHostExecutionIdentity({ cwd: otherCwd, chiliHome: workspace.options.chiliHome });
     const directoriesA = await resolveChiliMemoryDirectories(memoryOptionsForHost(host));
@@ -204,7 +214,8 @@ test("root and child Agents discover and read shared profile Memory while isolat
     await host.waitForAgents();
     await host.service.waitForIdle();
     expect(requests).toHaveLength(14);
-    expect(reviews.filter((request) => reviewAction(request).toolName === "bash")).toHaveLength(4);
+    // Reading shared Memory from root and child Agents is an in-sandbox action.
+    expect(reviews.filter((request) => reviewAction(request).toolName === "bash")).toHaveLength(0);
     const childrenA = await host.store.childSessions(rootA.sessionId);
     const childrenB = await host.store.childSessions(rootB.sessionId);
     expect(childrenA).toHaveLength(1);

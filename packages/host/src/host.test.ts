@@ -8,8 +8,14 @@ import { SqliteEventStore } from "@chili/store";
 import type { BashRunner } from "@chili/tools";
 import { createChiliHost, type ChiliHost, type ChiliHostOptions } from "./host.js";
 import { createHostMcpRuntime } from "./mcp-control.js";
+import { fakeSandboxBackend } from "./permission-testing.js";
 
 const sessionId = "session_host_boundary" as SessionId;
+/** In-sandbox Bash is allowed by policy; only an escalation reaches the reviewer (design §2.2). */
+const escalated = (command: string) => ({
+  command, sandbox_permissions: "require_escalated", justification: "Host test needs one loopback port",
+  permission_targets: { network: [{ kind: "loopback", protocol: "tcp", port: 9, operation: "connect" }] },
+});
 
 test("headless Host reviews a tool without a human approval interface", async () => {
   await withWorkspace(async (options) => {
@@ -66,7 +72,7 @@ test("the shared reviewer follows the issuing task across inherited and per-prom
         if (input.purpose === "review") {
           yield { type: "text_delta", text: '{"decision":"allow","reason":"fixture"}' };
         } else if (requests.length === 1) {
-          yield { type: "tool_call", name: "code_mode", input: { code: 'await tools.bash({command:"true"});' } };
+          yield { type: "tool_call", name: "code_mode", input: { code: `await tools.bash(${JSON.stringify(escalated("true"))});` } };
           yield { type: "finish", reason: "tool_use" };
           return;
         }
@@ -82,8 +88,9 @@ test("the shared reviewer follows the issuing task across inherited and per-prom
         const result = await host.service.submitPrompt({ sessionId, text: "Run the fixture.",
           ...(override ? { modelSelection: override } : {}) });
         expect(result.status).toBe("completed");
-        expect(requests.map((request) => request.modelSelection)).toEqual(Array(4).fill(override ?? minimax));
-        expect(requests.filter((request) => request.purpose === "review").map((request) => reviewAction(request).toolName)).toEqual(["code_mode", "bash"]);
+        // code_mode is orchestration inside the sandbox; only its escalated child is reviewed.
+        expect(requests.map((request) => request.modelSelection)).toEqual(Array(3).fill(override ?? minimax));
+        expect(requests.filter((request) => request.purpose === "review").map((request) => reviewAction(request).toolName)).toEqual(["bash"]);
       }
       expect(await host.store.events({ sessionId, type: "session.model_changed" })).toHaveLength(0);
     } finally { await host.close(); }
@@ -105,7 +112,7 @@ test("three consecutive reviewer failures stop one user prompt across model cont
           yield { type: "finish", reason: "stop" };
           return;
         }
-        yield { type: "tool_call", name: "bash", input: { command: `echo ${taskCalls}` } };
+        yield { type: "tool_call", name: "bash", input: escalated(`echo ${taskCalls}`) };
         yield { type: "finish", reason: "tool_use" };
       } },
       reviewerModelRouter: { async *stream() {
@@ -294,7 +301,7 @@ test("Host code mode sends nested shell execution through independent automatic 
           : { decision: "allow", reason: "Review nested calls separately." };
       }),
       modelRouter: { async *stream(): AsyncIterable<ModelStreamEvent> {
-        yield { type: "tool_call", name: "code_mode", input: { code: 'await tools.bash({command:"/usr/bin/true"});' } };
+        yield { type: "tool_call", name: "code_mode", input: { code: `await tools.bash(${JSON.stringify(escalated("/usr/bin/true"))});` } };
         yield { type: "finish", reason: "tool_use" };
       } },
     });
@@ -391,7 +398,9 @@ async function withWorkspace(run: (options: ChiliHostOptions) => Promise<void>):
   try {
     const cwd = join(root, "workspace");
     await mkdir(cwd, { recursive: true });
-    await run({ cwd, chiliHome: join(root, "home"), model: "fake", permissionProfile: "full-access", mcpConnectMode: "manual", staleTurnRecoveryIntervalMs: false });
+    await run({ cwd, chiliHome: join(root, "home"), model: "fake", permissionProfile: "full-access", mcpConnectMode: "manual", staleTurnRecoveryIntervalMs: false,
+      // Platform-independent: restricted Bash launches through the injected runner after Host checks.
+      sandboxBackend: fakeSandboxBackend() });
   } finally {
     await rm(root, { recursive: true, force: true });
   }

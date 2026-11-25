@@ -4,10 +4,19 @@ import { join } from "node:path";
 import { expect, test } from "bun:test";
 import type { ChiliEvent, SessionId, TimestampMs, TurnId } from "@chili/protocol";
 import {
-  createBashTool, InMemoryToolRegistry, runProcess, ToolExecutor,
+  BuiltinToolCatalog, createBashTool, EMPTY_PERMISSION_TARGETS, ExecutionPermitIssuer, InMemoryToolRegistry, runProcess, ToolExecutor,
   type ToolReviewRequest, type BashInput, type ExecuteToolResult,
 } from "@chili/tools";
 import { createHostBashRunner } from "./bash-runner.js";
+import { createInterimSeatbeltBackend } from "./sandbox-interim.js";
+
+/** Registers Bash as a Host built-in so its plan carries the exact launch the permit binds. */
+function shellExecutor(gate: ConstructorParameters<typeof ToolExecutor>[0]["gate"], events: ConstructorParameters<typeof ToolExecutor>[0]["events"], permits: ExecutionPermitIssuer) {
+  const registry = new InMemoryToolRegistry();
+  const builtinTools = new BuiltinToolCatalog();
+  builtinTools.register(registry, createBashTool({ runner: createHostBashRunner({ permits, backend: createInterimSeatbeltBackend() }) }));
+  return new ToolExecutor({ registry, builtinTools, permits, events, gate, now: () => Date.now() as TimestampMs });
+}
 
 const macOsTest = process.platform === "darwin" ? test : test.skip;
 
@@ -28,17 +37,13 @@ macOsTest("Git through Bash reviews each action and preserves hooks and unrelate
     const approvals: ToolReviewRequest[] = [];
     const events: ChiliEvent[] = [];
     let allow = false;
-    const registry = new InMemoryToolRegistry();
-    registry.register(createBashTool({ runner: createHostBashRunner({ permissionProfile: () => "auto-review" }) }));
-    const executor = new ToolExecutor({
-      registry,
-      events: { publish: async (event) => { events.push(event); } },
-      gate: { review: async (request) => {
-        approvals.push(request);
-        return { decision: allow ? "allow" : "deny", reason: "Fixture review" };
-      } },
-      now: () => Date.now() as TimestampMs,
-    });
+    const permits = new ExecutionPermitIssuer();
+    const executor = shellExecutor({ review: async (request) => {
+      approvals.push(request);
+      return allow
+        ? { decision: "allow", reason: "Fixture review", permit: permits.issue({ plan: request.plan!, profile: "auto-review", source: "model", approved: EMPTY_PERMISSION_TARGETS, settingsRevision: 0 }) }
+        : { decision: "deny", reason: "Fixture review" };
+    } }, { publish: async (event) => { events.push(event); } }, permits);
     const execute = (input: BashInput) => executor.execute({
       sessionId: "session_git_shell" as SessionId,
       turnId: "turn_git_shell" as TurnId,
@@ -50,7 +55,7 @@ macOsTest("Git through Bash reviews each action and preserves hooks and unrelate
     expect(completed(inspected).structuredData).toMatchObject({ exitCode: 0 });
     expect(completed(inspected).output).toContain("tracked.txt");
     expect(events.some((event) => event.type === "tool.call_updated"
-      && event.payload.callId === inspected.callId && event.payload.metadata?.sandbox === "none")).toBe(true);
+      && event.payload.callId === inspected.callId && event.payload.metadata?.sandbox === "macos-seatbelt")).toBe(true);
     expect(approvals).toHaveLength(1);
 
     allow = false;
@@ -73,7 +78,8 @@ macOsTest("Git through Bash reviews each action and preserves hooks and unrelate
     await writeFile(hook, "#!/bin/sh\nprintf hook-ran > hook-result\n");
     const committed = await execute(commit);
     expect(completed(committed).structuredData).toMatchObject({ exitCode: 0 });
-    expect(completed(committed).metadata).toMatchObject({ readOnly: false, sandbox: "none" });
+    // Hooks and the commit run inside the restricted sandbox, which allows Git working data.
+    expect(completed(committed).metadata).toMatchObject({ readOnly: false, sandbox: "macos-seatbelt" });
     expect(approvals).toHaveLength(4);
     expect(approvals.every((request) => request.toolName === "bash")).toBe(true);
     expect(approvals.at(-1)?.input).toMatchObject({ command: commit.command });
@@ -103,14 +109,10 @@ macOsTest("automatic review can reject git clean before it deletes an untracked 
   try {
     await git(cwd, ["init", "-b", "main"]);
     await writeFile(join(cwd, "keep.txt"), "keep\n");
-    const registry = new InMemoryToolRegistry();
-    registry.register(createBashTool({ runner: createHostBashRunner({ permissionProfile: () => "auto-review" }) }));
-    const executor = new ToolExecutor({ registry, events: { publish: async () => undefined },
-      gate: { review: async (request) => {
-        expect(request.input).toMatchObject({ command: "git clean -fd" });
-        return { decision: "deny", reason: "Untracked user files were not requested for deletion." };
-      } },
-    });
+    const executor = shellExecutor({ review: async (request) => {
+      expect(request.input).toMatchObject({ command: "git clean -fd" });
+      return { decision: "deny", reason: "Untracked user files were not requested for deletion." };
+    } }, { publish: async () => undefined }, new ExecutionPermitIssuer());
     const result = await executor.execute({ sessionId: "session_git_shell_deny" as SessionId,
       turnId: "turn_git_shell_deny" as TurnId, toolName: "bash", cwd, input: { command: "git clean -fd" } });
     expect(result.status).toBe("failed");

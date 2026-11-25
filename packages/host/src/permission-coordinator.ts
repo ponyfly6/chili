@@ -164,7 +164,7 @@ export class PermissionCoordinator {
       signal?.throwIfAborted();
       outcome = await broker.request(card, signal ?? new AbortController().signal);
     } finally {
-      resume?.();
+      await resume?.();
     }
     signal?.throwIfAborted();
     if (!outcome || typeof outcome !== "object") return { kind: "denied", reason: "The approval client returned an invalid outcome; the action was not run." };

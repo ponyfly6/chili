@@ -57,7 +57,9 @@ export function assessExecution(request: ToolReviewRequest, context: ExecutionAs
   const name = request.toolName;
   const policy = request.builtin.resourcePolicy;
   if ((SANDBOXED_BUILTIN_TOOLS.fileReads as readonly string[]).includes(name)) {
+    const permission = name === "read_image" ? "read" : name;
     return policy === "filesystem" && request.builtin.staticallyReadOnly && request.risk === "read"
+      && request.resources?.permission === permission && request.resources.patterns.length > 0
       ? { kind: "sandboxed", reason: "Read-only file access is inside the sandbox boundary." }
       : escalation("Tool metadata does not match the read-only built-in.");
   }

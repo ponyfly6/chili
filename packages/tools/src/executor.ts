@@ -258,27 +258,34 @@ export class ToolExecutor {
         if (input.parentCallId && (tool.codeMode !== true || tool.isOrchestrator)) {
           throw new ToolDeniedError(tool.name, "Tool is not available to code mode.");
         }
+        if (!tool.isOrchestrator) {
+          release = await input.dispatchScope!.acquire(prepared.isConcurrencySafe, input.signal);
+        }
+        await this.assertPreparedCurrent(prepared, input);
         const workerAuthorization = await this.authorizeWorkerPolicy(tool, validated, input, spec);
         const { executionPolicy, callerToolPolicy } = workerAuthorization;
         const plan = await this.plan(tool, validated, input, callId, spec, prepared, workerAuthorization.delegation, executionPolicy);
         const request = this.reviewRequest(tool, validated, input, callId, spec, plan);
 
-        // Human approval waits here: before any dispatch slot or file lock, and
-        // outside module review timeouts (design §2.2 step 2).
+        // A human approval wait gives up the dispatch slot (no file lock is held
+        // yet) and runs outside module review timeouts (design §2.2 step 2).
         lifecycle.phase = "reviewing";
-        const preauthorization = await this.preauthorize(tool, request, input);
+        const preauthorization = await this.preauthorize(tool, request, input, {
+          release: () => { release?.(); release = undefined; },
+          reacquire: async () => {
+            if (!tool.isOrchestrator) release = await input.dispatchScope!.acquire(prepared.isConcurrencySafe, input.signal);
+          },
+        });
         if (preauthorization.decision === "deny") {
           reviewDenialReason = preauthorization.reason ? toolErrorSummary(toError(preauthorization.reason).message) : "";
           await this.publishReview(input, callId, "deny", preauthorization.source, preauthorization.reason);
           throw ToolDeniedError.fromReview(tool.name, preauthorization.reason);
         }
-        lifecycle.phase = "authorizing";
-        if (!tool.isOrchestrator) {
-          release = await input.dispatchScope!.acquire(prepared.isConcurrencySafe, input.signal);
-        }
-        await this.assertPreparedCurrent(prepared, input);
         if (preauthorization.waited) {
-          // Objects, delegation and cancellation may have changed while the human decided.
+          // Objects, delegation, versions and cancellation may have changed while the human decided.
+          lifecycle.phase = "authorizing";
+          throwIfAborted(input.signal);
+          await this.assertPreparedCurrent(prepared, input);
           const current = await this.authorizeWorkerPolicy(tool, validated, input, spec);
           if (JSON.stringify(current) !== JSON.stringify(workerAuthorization)) {
             throw new ToolDeniedError(tool.name, "Execution resource scope or delegation changed while waiting for approval; prepare a new call.");
@@ -584,13 +591,22 @@ export class ToolExecutor {
 
   private async preauthorize(
     tool: ChiliToolDefinition, request: ToolReviewRequest, input: ExecuteToolInput,
+    slot: { release(): void; reacquire(): Promise<void> },
   ): Promise<{ decision: "deny"; source?: ToolReviewSource; reason?: string } | { decision: "continue"; token?: unknown; waited: boolean }> {
     const gate = this.options.gate;
     if (!gate.preauthorize) return { decision: "continue", waited: false };
     let waited = false;
-    const approvalWait = (): (() => void) => {
+    const approvalWait = (): (() => Promise<void>) => {
       waited = true;
-      return input.onApprovalWait?.() ?? (() => undefined);
+      const resumeBudget = input.onApprovalWait?.();
+      slot.release();
+      let resumed = false;
+      return async () => {
+        if (resumed) return;
+        resumed = true;
+        resumeBudget?.();
+        await slot.reacquire();
+      };
     };
     const result: ToolPreauthorization | undefined = await withAbort(
       gate.preauthorize(request, input.signal, { approvalWait }, input.dispatchScope?.reviewFailures), input.signal);
