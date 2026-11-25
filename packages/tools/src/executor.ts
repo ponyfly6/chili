@@ -29,7 +29,7 @@ import { FileReadStateStore } from "./file-read-state.js";
 import type { InMemoryToolRegistry } from "./registry.js";
 import { ToolDispatchScope } from "./dispatch-scope.js";
 import { authorizeToolByPolicy, filterToolsByPolicy, executionPolicyFor, toolPolicyContext } from "./tool-policy.js";
-import { createExecutionPlan, intersectToolAccessPolicies, shellEnvDigest, type ExecutionDelegation, type ExecutionPlan } from "./execution-plan/plan.js";
+import { createExecutionPlan, intersectToolAccessPolicies, shellEnvDigest, type ExecutionDelegation, type ExecutionPermissionBinding, type ExecutionPlan } from "./execution-plan/plan.js";
 import type { ExecutionPermit, ToolReviewSource } from "./execution-plan/permit.js";
 import { EMPTY_PERMISSION_TARGETS } from "./sandbox/contract.js";
 import type { HelperProcessLauncher } from "./helper-launcher.js";
@@ -132,6 +132,7 @@ export class ToolExecutor {
     fingerprint: string;
     spec: false | ExecutableResourceSpec;
     originalSpec: false | ExecutableResourceSpec;
+    permission?: ExecutionPermissionBinding;
   }>();
   private readonly activeCallIds = new Set<string>();
   private readonly eventPublishFailures = new WeakSet<object>();
@@ -471,12 +472,16 @@ export class ToolExecutor {
       ...(registryRevision === undefined ? {} : { registryRevision }),
       isConcurrencySafe,
     });
+    // The mode this call was prepared under; it must not change while the call queues or waits.
+    const permission = await this.options.permissionBinding?.(input.sessionId);
+    throwIfAborted(input.signal);
     this.preparedCalls.set(prepared, {
       tool: this.options.builtinTools?.has(this.options.registry, tool) ? tool : { ...tool },
       context: preparationContext(input),
       fingerprint: toolFingerprint(tool),
       originalSpec,
       spec,
+      ...(permission ? { permission: Object.freeze({ ...permission }) } : {}),
     });
     return prepared;
   }
@@ -730,6 +735,7 @@ export class ToolExecutor {
         ...(executionPolicy ? { executionPolicy } : {}),
       },
       ...(prepared.registryRevision === undefined ? {} : { registryRevision: prepared.registryRevision }),
+      ...(this.preparedCalls.get(prepared)?.permission ? { permission: this.preparedCalls.get(prepared)!.permission! } : {}),
     });
   }
 

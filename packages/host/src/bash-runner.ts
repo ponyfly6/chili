@@ -163,8 +163,10 @@ export function createHostBashRunner(options: HostBashRunnerOptions): BashRunner
         await request.assertCurrentAuthorization?.();
         if (options.settings && request.sessionId) {
           const current = await options.settings(request.sessionId);
+          const bound = grant.plan.version.permission;
           if (current.profile !== grant.profile || current.revision !== grant.settingsRevision
-            || (grant.globalRevision !== undefined && current.globalRevision !== grant.globalRevision)) {
+            || (grant.globalRevision !== undefined && current.globalRevision !== grant.globalRevision)
+            || (bound && (bound.profile !== current.profile || bound.revision !== current.revision))) {
             throw new Error("Shell permission settings changed after approval; prepare the command again before executing.");
           }
         }

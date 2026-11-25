@@ -57,6 +57,9 @@ export function createModuleExecutionGate(options: {
       if (interrupted) return { decision: "deny", source: "policy", reason: `This turn was stopped: ${interrupted.message}` };
       const settings = await options.settings(request.sessionId);
       assertSupportedPermissionProfile(settings.profile);
+      if (!matchesBinding(request, settings)) {
+        return { decision: "deny", source: "policy", reason: PREPARED_UNDER_OTHER_SETTINGS };
+      }
       const assessment = await coordinator.assess(request, settings.profile);
       if (assessment.kind === "refused") return { decision: "deny", source: "policy", reason: assessment.reason };
       const increments = assessment.kind === "escalation" ? assessment.requested : undefined;
@@ -84,10 +87,13 @@ export function createModuleExecutionGate(options: {
       assertSupportedPermissionProfile(settings.profile);
       const assertSettingsCurrent = async (): Promise<void> => {
         reviewSignal?.throwIfAborted();
-        if (!samePermissionRevision(settings, await options.settings(request.sessionId))) {
+        const current = await options.settings(request.sessionId);
+        // Queued, re-slotted, locked or about to spawn: the mode must still be the one the call was prepared under.
+        if (current.profile !== settings.profile || !samePermissionRevision(settings, current) || !matchesBinding(request, current)) {
           throw new ToolReviewError("Execution review settings changed; prepare and review this action again.");
         }
       };
+      if (!matchesBinding(request, settings)) throw new ToolReviewError(PREPARED_UNDER_OTHER_SETTINGS);
       await assertSettingsCurrent();
       const prepared = preauthorization as PreauthorizationToken | undefined;
       if (prepared !== undefined) {
@@ -159,4 +165,12 @@ function sameIncrements(before: PermissionTargets, after: PermissionTargets): bo
     if (!target.identity || !current.identity) return target.identity === current.identity;
     return sameObjectIdentity(target.identity, current.identity);
   });
+}
+
+const PREPARED_UNDER_OTHER_SETTINGS = "Permission settings changed after this call was prepared; prepare and request it again.";
+
+/** The plan was prepared under exactly these settings (design §2 `version`). */
+function matchesBinding(request: ToolReviewRequest, settings: ReviewSettings): boolean {
+  const bound = request.plan?.version.permission;
+  return !bound || (bound.profile === settings.profile && bound.revision === settings.revision && bound.globalRevision === settings.globalRevision);
 }

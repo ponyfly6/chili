@@ -50,6 +50,7 @@ function fixture(options: { profile?: RuntimePermissionProfileId; decisions?: Hu
   const builtinTools = new BuiltinToolCatalog();
   builtinTools.register(registry, createBashTool({ runner }));
   const executor = new ToolExecutor({ registry, builtinTools, gate, permits: coordinator.permits, events: { publish: async () => {} },
+    permissionBinding: async () => ({ profile: settings.profile, revision: settings.revision, ...(settings.globalRevision === undefined ? {} : { globalRevision: settings.globalRevision }) }),
     resolvePlanIdentity: async ({ sessionId, turnId }) => ({ rootSessionId: "session_root" as SessionId, rootTurnId: "turn_root" as TurnId,
       delegationChain: sessionId === "session_root" ? [sessionId] : ["session_root" as SessionId, sessionId],
       ...(options.actor && sessionId !== "session_root" ? { actorLabel: options.actor.label } : {}), ...(turnId ? {} : {}) }) });
@@ -210,4 +211,21 @@ test("cards and model reviews show env override keys with credential-like values
   expect(review.reviewInputs).toHaveLength(1);
   expect(review.reviewInputs[0]).not.toContain("super-secret-value");
   expect(review.reviewInputs[0]).toContain("[redacted]");
+});
+
+test("a restricted call queued for a busy slot never runs after the mode switches to Full Access", async () => {
+  let releaseBusy!: () => void;
+  const busy = new Promise<void>((resolve) => { releaseBusy = resolve; });
+  const state = fixture({ maxConcurrentCalls: 1, block: (command) => command === "busy" ? busy : undefined });
+  const holder = state.run({ command: "busy" });
+  await Bun.sleep(20);
+  // Prepared (and bound) under request-approval, then queued behind the busy call.
+  const queued = state.run({ command: "touch ../outside-the-workspace" });
+  await Bun.sleep(20);
+  state.setSettings({ profile: "full-access", revision: 2 });
+  releaseBusy();
+  // The busy call was already running before the switch; only the queued one is void.
+  expect(await holder).toMatchObject({ status: "completed" });
+  expect(await queued).toMatchObject({ status: "failed", error: { message: expect.stringContaining("changed after this call was prepared") } });
+  expect(state.runs).toEqual(["busy [policy] "]);
 });

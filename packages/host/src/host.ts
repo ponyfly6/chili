@@ -415,6 +415,11 @@ export async function createChiliHost(options: ChiliHostOptions): Promise<ChiliH
         service.submitPromptAsync({ sessionId: rootSessionId, text: feedback, mode: "queue", inputSource: "approval:feedback" });
       },
     });
+    const permissionBinding = async (sessionId: SessionId) => {
+      const settings = await permissions.settings(sessionId);
+      return { profile: settings.profile, revision: settings.revision,
+        ...(settings.globalRevision === undefined ? {} : { globalRevision: settings.globalRevision }) };
+    };
     const resolvePlanIdentity = createPlanIdentityResolver(eventStore, {
       inheritedRootTurn: (sessionId, submissionId) => permissionCoordinator.inheritedRootTurn(sessionId, submissionId),
     });
@@ -529,6 +534,7 @@ export async function createChiliHost(options: ChiliHostOptions): Promise<ChiliH
       gate: executionGate,
       permits: permissionCoordinator.permits,
       resolvePlanIdentity,
+      permissionBinding,
       helperLauncher,
       lifecycle: hooks.toolLifecycle,
       policyResolver: combinedChildToolPolicyResolver,
@@ -611,6 +617,7 @@ export async function createChiliHost(options: ChiliHostOptions): Promise<ChiliH
       gate: executionGate,
       permits: permissionCoordinator.permits,
       resolvePlanIdentity,
+      permissionBinding,
       helperLauncher,
       lifecycle: hooks.toolLifecycle,
       policyResolver: rootToolPolicyResolver,
