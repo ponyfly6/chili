@@ -1,4 +1,4 @@
-import type { ExecutionAssessment, ExecutionPlan } from "@chili/tools";
+import { redactEnv, redactToolInputEnv, type ExecutionAssessment, type ExecutionPlan } from "@chili/tools";
 import { PermissionCoordinator } from "./permission-coordinator.js";
 import type { ModelRouter, ModelStreamInput, PromptFragment } from "@chili/core";
 import type { RuntimeClassifierSettings, SessionId, MessageId, ModelSelection, PartId, RuntimePermissionConfig, RuntimePermissionProfileId, TimestampMs } from "@chili/protocol";
@@ -168,7 +168,9 @@ export function createHostExecutionGate(options: HostExecutionGateOptions): Tool
           // null means the issuing task used the shared router's own default.
           const taskSelection = request.modelSelection === undefined ? sessionSelection : request.modelSelection;
           const selection = settings.reviewerModel ?? taskSelection;
-          const { plan, ...action } = request;
+          // Credential-like env values are masked for the reviewer; the plan's digest still covers them.
+          const { plan, ...unmasked } = request;
+          const action = { ...unmasked, input: redactToolInputEnv(unmasked.input) };
           const payload = JSON.stringify({ action, permissionRequest: permissionRequestSummary(plan, assessment), evidence: context.evidence });
           const inputBytes = Buffer.byteLength(payload) + Buffer.byteLength(settings.reviewInstructions) + Buffer.byteLength(REVIEWER_SYSTEM_INSTRUCTIONS);
           if (inputBytes > (options.maxInputBytes ?? 200_000)) {
@@ -251,7 +253,8 @@ function permissionRequestSummary(plan: ExecutionPlan | undefined, assessment: E
     mode: "auto-review",
     tool: plan.action.toolName,
     sandbox: plan.authority.sandbox,
-    ...(plan.action.shell ? { command: plan.action.shell.command, background: plan.action.shell.background, envKeys: plan.action.shell.envKeys } : {}),
+    ...(plan.action.shell ? { command: plan.action.shell.command, background: plan.action.shell.background, envKeys: plan.action.shell.envKeys,
+      env: redactEnv((plan.action.input as { env?: Record<string, string> }).env ?? {}) } : {}),
     cwd: plan.action.cwd,
     ...(plan.authority.justification !== undefined ? { justification: plan.authority.justification } : {}),
     requestedIncrements: assessment.kind === "escalation" ? assessment.requested : undefined,

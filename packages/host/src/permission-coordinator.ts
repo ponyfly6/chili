@@ -17,6 +17,8 @@ import {
   type SandboxCapabilities,
   type SandboxWriteTarget,
   type PermissionTargets,
+  envCardLines,
+  redactToolInputEnv,
   withObjectIdentities,
   type ToolPreauthorizationHooks,
   type ToolReviewFailureGuard,
@@ -262,7 +264,11 @@ export class PermissionCoordinator {
     if (!broker) {
       return { kind: "denied", reason: "This action needs the user's approval, but no interactive client is connected; it was not run." };
     }
-    const action = plan.action.shell?.command ?? canonicalJson({ tool: plan.action.toolName, input: plan.action.input });
+    // The card shows every env override (values of credential-like names masked), then the exact command.
+    const shellEnv = plan.action.shell?.envKeys.length ? (plan.action.input as { env?: Record<string, string> }).env : undefined;
+    const action = plan.action.shell
+      ? [...envCardLines(shellEnv), plan.action.shell.command].join("\n")
+      : canonicalJson({ tool: plan.action.toolName, input: redactToolInputEnv(plan.action.input) });
     if (action.length > APPROVAL_LIMITS.actionChars) {
       // A card the user cannot read in full must not be offered (design §2.1 "无法授权").
       return { kind: "denied", reason: `This action is too large to show on an approval card (${action.length} characters; limit ${APPROVAL_LIMITS.actionChars}). Split it into smaller calls.` };

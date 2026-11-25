@@ -33,6 +33,7 @@ import { createExecutionPlan, intersectToolAccessPolicies, shellEnvDigest, type 
 import type { ExecutionPermit, ToolReviewSource } from "./execution-plan/permit.js";
 import { EMPTY_PERMISSION_TARGETS } from "./sandbox/contract.js";
 import type { HelperProcessLauncher } from "./helper-launcher.js";
+import { redactToolInputEnv } from "./execution-plan/env.js";
 import {
   persistToolOutput,
   describePersistedOutput,
@@ -161,7 +162,8 @@ export class ToolExecutor {
   private async recordNonExecutionOwned(input: ExecuteToolInput, outcome: ToolNonExecutionOutcome): Promise<void> {
     const callId = input.callId === undefined ? this.id<ToolCallId>("toolcall") : normalizeToolCallId(input.callId);
     const startedAt = this.now();
-    const attemptedInput = boundToolEventValue(input.input, "tool input");
+    // Credential-like env override values never reach events or observers.
+    const attemptedInput = boundToolEventValue(redactToolInputEnv(input.input), "tool input");
     const lifecycle: ToolLifecycleState = {
       context: Object.freeze({
         sessionId: input.sessionId, turnId: input.turnId, callId,
@@ -201,7 +203,8 @@ export class ToolExecutor {
     const outputArtifactId = `tooloutput_${randomUUID()}` as ToolCallId;
     const activeCallKey = [input.cwd, input.sessionId, input.turnId, callId].join("\0");
     const startedAt = this.now();
-    const attemptedInput = boundToolEventValue(input.input, "tool input");
+    // Credential-like env override values never reach events or observers.
+    const attemptedInput = boundToolEventValue(redactToolInputEnv(input.input), "tool input");
     const lifecycle: ToolLifecycleState = {
       context: Object.freeze({
         sessionId: input.sessionId, turnId: input.turnId, callId,
@@ -252,7 +255,7 @@ export class ToolExecutor {
         const validated = prepared.validatedInput;
         lifecycle.context = Object.freeze({
           ...lifecycle.context, toolName: tool.name, toolDescription: tool.description,
-          risk: tool.risk, input: validated, prepared: true,
+          risk: tool.risk, input: freezePreparedValue(redactToolInputEnv(validated)), prepared: true,
           ...(spec === false ? {} : { resources: freezePreparedValue(spec) as ToolResourceSpecWithDefaults }),
         });
         lifecycle.phase = "authorizing";

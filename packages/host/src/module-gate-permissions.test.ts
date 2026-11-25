@@ -19,6 +19,7 @@ function fixture(options: { profile?: RuntimePermissionProfileId; decisions?: Hu
   let settings: ReviewSettings = { profile: options.profile ?? "request-approval", reviewInstructions: DEFAULT_REVIEW_INSTRUCTIONS, revision: 1, globalRevision: 1 };
   const cards: HumanApprovalRequest[] = [];
   let reviews = 0;
+  const reviewInputs: string[] = [];
   const broker: HumanApprovalBroker = { async request(card) {
     cards.push(card);
     await options.onCard?.(card);
@@ -28,8 +29,9 @@ function fixture(options: { profile?: RuntimePermissionProfileId; decisions?: Hu
   const coordinator = new PermissionCoordinator({ broker, capabilities: async () => AVAILABLE_TEST_CAPABILITIES,
     hardDeny: { homeDirectory: "/Users/me", username: "me" } });
   const module = createExecutionReviewModule({ coordinator, settings: () => settings, contextForRequest: async () => ({ evidence: {} }),
-    model: { async *stream() {
+    model: { async *stream(input) {
       reviews++;
+      reviewInputs.push(JSON.stringify(input.messages));
       const decision = options.reviewer?.shift() ?? "allow";
       yield { type: "text_delta", text: JSON.stringify({ decision, reason: `model ${decision}` }) };
       yield { type: "finish", reason: "stop" };
@@ -55,7 +57,7 @@ function fixture(options: { profile?: RuntimePermissionProfileId; decisions?: Hu
   const scope = new ToolDispatchScope({ reviewFailures: guard, ...(options.maxConcurrentCalls ? { maxConcurrentCalls: options.maxConcurrentCalls } : {}) });
   const run = (input: unknown, sessionId = "session_root") => executor.execute({ sessionId: sessionId as SessionId, turnId: "turn_actor" as TurnId,
     cwd: process.cwd(), toolName: "bash", input, dispatchScope: scope });
-  return { run, cards, runs, guard, coordinator, gate, get reviews() { return reviews; }, setSettings(next: Partial<ReviewSettings>) { settings = { ...settings, ...next }; } };
+  return { run, cards, runs, guard, coordinator, gate, reviewInputs, get reviews() { return reviews; }, setSettings(next: Partial<ReviewSettings>) { settings = { ...settings, ...next }; } };
 }
 
 test("request-approval: in-sandbox calls run without a card; an approved escalation runs with exactly its increments", async () => {
@@ -195,4 +197,17 @@ test("a direct-write target replaced while the human decides invalidates the app
     expect(state.cards).toHaveLength(1);
     await expect(state.gate.review(request, undefined, undefined, pre.decision === "continue" ? pre.token : undefined)).rejects.toThrow("changed while this call waited");
   } finally { await remove(outside, { recursive: true, force: true }); }
+});
+
+test("cards and model reviews show env override keys with credential-like values masked", async () => {
+  const card = fixture({ decisions: [{ action: "deny" }] });
+  await card.run({ ...escalated("deploy"), env: { PATH: "/opt/tool/bin", DEPLOY_TOKEN: "super-secret-value" } });
+  expect(card.cards[0]!.action).toBe("[env] DEPLOY_TOKEN=[redacted]\n[env] PATH=/opt/tool/bin\ndeploy");
+  const review = fixture({ profile: "auto-review", reviewer: ["deny"] });
+  // The model reviewer sees the masked value only.
+  const result = await review.run({ ...escalated("deploy"), env: { DEPLOY_TOKEN: "super-secret-value" } });
+  expect(result.status).toBe("failed");
+  expect(review.reviewInputs).toHaveLength(1);
+  expect(review.reviewInputs[0]).not.toContain("super-secret-value");
+  expect(review.reviewInputs[0]).toContain("[redacted]");
 });
