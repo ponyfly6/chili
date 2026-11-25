@@ -26,6 +26,7 @@ import {
 } from "@chili/tools";
 import { APPROVAL_LIMITS, type RuntimePermissionProfileId } from "@chili/protocol";
 import { delegatedAgentInput, hostOwnedPorts as registeredHostOwnedPorts } from "@chili/core";
+import { workspaceBreadth } from "./workspace-breadth.js";
 
 /** Codex guardian thresholds (`circuit_breaker.rs:3-7`). */
 export const AUTO_REVIEW_MAX_CONSECUTIVE_DENIALS = 3;
@@ -126,8 +127,11 @@ export class PermissionCoordinator {
     const capabilities = profile === "full-access" || request.toolName !== "bash" ? undefined : await this.options.capabilities?.();
     // Every in-process Chili listener registers itself; embedders add external ones (remote control, egress).
     const hostOwnedPorts = new Set([...registeredHostOwnedPorts(), ...(this.options.hostOwnedPorts?.() ?? [])]);
+    const breadth = profile !== "full-access" && request.plan?.action.shell
+      ? await workspaceBreadth(request.plan.action.workspaceRoot, this.hardDeny) : undefined;
     let assessment = assessExecution(request, { profile, hardDeny: this.hardDeny, hostOwnedPorts,
-      egressAvailable: this.options.egressAvailable?.() ?? false, ...(capabilities ? { capabilities } : {}) });
+      egressAvailable: this.options.egressAvailable?.() ?? false, ...(capabilities ? { capabilities } : {}),
+      ...(breadth ? { workspaceBreadth: breadth } : {}) });
     if (assessment.kind === "escalation" && !request.plan?.action.shell && assessment.requested.write.length) {
       // Direct-tool Δ.write: bind each target to its current object identity.
       const write = await withObjectIdentities(assessment.requested.write);

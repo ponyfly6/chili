@@ -39,7 +39,14 @@ export interface ExecutionAssessmentContext {
   hostOwnedPorts?: ReadonlySet<number>;
   /** A managed egress grant can be opened for `internet` targets (design §5.1). */
   egressAvailable?: boolean;
+  /**
+   * Host-verified breadth of the workspace by object identity (realpath + dev/ino,
+   * covering firmlinks and bind mounts). Without it a path comparison is used.
+   */
+  workspaceBreadth?: WorkspaceBreadth;
 }
+
+export type WorkspaceBreadth = "home" | "home-ancestor" | "system-root" | "ordinary";
 
 const PROTECTED_WRITE_SEGMENTS = new Set([".git", ...AGENT_METADATA_DIRECTORIES]);
 
@@ -153,7 +160,9 @@ function assessShell(request: ToolReviewRequest, plan: ExecutionPlan | undefined
   if (command === undefined) return { kind: "refused", refusal: "not_authorizable", reason: "Bash call has no resolved command." };
   const hard = detectHardDeny(command, { ...context.hardDeny, cwd: plan?.action.cwd ?? request.cwd });
   if (hard) return { kind: "refused", refusal: "hard_deny", reason: `${hard.reason} This is never allowed in the sandboxed modes.` };
-  const broad = broadWorkspace(plan?.action.workspaceRoot ?? request.cwd, context.hardDeny);
+  const broad = context.workspaceBreadth !== undefined
+    ? { home: "your home directory", "home-ancestor": "a directory that contains your home directory", "system-root": "a system directory", ordinary: undefined }[context.workspaceBreadth]
+    : broadWorkspace(plan?.action.workspaceRoot ?? request.cwd, context.hardDeny);
   if (broad) {
     // The sandbox may delete anything unprotected inside the workspace; a home or system root is too wide.
     return { kind: "refused", refusal: "not_authorizable", reason: `Restricted Bash does not run when the workspace is ${broad}: everything personal under it would be writable. Open a project directory instead, or explicitly switch this session to Full Access.` };
@@ -191,7 +200,7 @@ function assessShell(request: ToolReviewRequest, plan: ExecutionPlan | undefined
   };
 }
 
-const SYSTEM_ROOTS = new Set([
+export const SYSTEM_ROOTS: ReadonlySet<string> = new Set([
   "/", "/Users", "/home", "/root", "/System", "/System/Volumes", "/System/Volumes/Data", "/Library", "/Applications", "/Volumes",
   "/private", "/private/var", "/private/etc", "/private/tmp", "/var", "/etc", "/tmp", "/usr", "/usr/local", "/bin", "/sbin",
   "/opt", "/boot", "/dev", "/proc", "/sys", "/srv", "/mnt", "/media", "/lib", "/lib64", "/snap", "/nix", "/cores",
