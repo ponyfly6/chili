@@ -652,11 +652,19 @@ export function applyRuntimeEvent(view: ChiliRuntimeView, inputEvent: EventEnvel
     }
     case "tool.call_updated": {
       const toolCall = upsertToolCall(view, event.payload.callId, event.time);
+      const metadata = event.payload.metadata;
+      if (metadata?.review && typeof metadata.review === "object") {
+        const previous = toolCall.metadata?.review;
+        toolCall.metadata = { ...toolCall.metadata, ...metadata,
+          review: { ...(previous && typeof previous === "object" ? previous : {}), ...metadata.review } };
+      } else if (metadata !== undefined) {
+        toolCall.metadata = toolCall.metadata?.review ? { ...metadata, review: toolCall.metadata.review } : metadata;
+      }
+      if (metadata?.reviewObservation === true) break;
       toolCall.status = event.payload.status;
       if (event.payload.toolName !== undefined) toolCall.toolName = event.payload.toolName;
       if (hasOwn(event.payload, "input")) toolCall.input = event.payload.input;
       assignOptional(toolCall, "sessionId", event.sessionId);
-      assignOptional(toolCall, "metadata", event.payload.metadata);
       toolCall.updatedAt = event.time;
       linkToolCallToSession(view, toolCall, event.time);
       setToolPartStatus(view, event.payload.callId, event.payload.status);

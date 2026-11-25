@@ -1,18 +1,14 @@
-export const RULE_VERSION = "r1";
-export const DEFAULT_CLASSIFIER_SETTINGS = Object.freeze({ enabled: false, fastPath: false, threshold: 0.99 });
+import { DEFAULT_CLASSIFIER_SETTINGS, type RuntimeClassifierSettings } from "@chili/protocol";
 
-export interface ClassifierSettings {
-  enabled: boolean;
-  fastPath: boolean;
-  threshold: number;
-}
+export { DEFAULT_CLASSIFIER_SETTINGS };
+export const RULE_VERSION = "r1";
 
 export function validProbability(value: unknown): value is number {
   return typeof value === "number" && Number.isFinite(value) && value >= 0 && value <= 1;
 }
 
 /** Normalize a v2 root-session settings snapshot (including snapshots predating classifier). */
-export function readClassifierSettings(settings: { classifier?: Partial<ClassifierSettings> }): ClassifierSettings {
+export function readClassifierSettings(settings: { classifier?: Partial<RuntimeClassifierSettings> }): RuntimeClassifierSettings {
   const config = settings.classifier;
   const threshold = config?.threshold ?? DEFAULT_CLASSIFIER_SETTINGS.threshold;
   if (!validProbability(threshold)) return { ...DEFAULT_CLASSIFIER_SETTINGS };
@@ -90,6 +86,7 @@ export function revalidateScore(score: ScoreBinding, live: LiveReviewState): Inv
 export type ClassifierMode = "shadow" | "fast";
 export type Cost = number | "unknown";
 export interface ClassifierMetadata {
+  purpose?: "classify";
   mode: ClassifierMode;
   outcome: "low" | "review" | "error" | "timeout" | "skipped";
   probability?: number;

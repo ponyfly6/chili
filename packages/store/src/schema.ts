@@ -31,6 +31,9 @@ export const SQLITE_SCHEMA = [
     created_at integer not null,
     updated_at integer not null
   )`,
+  `create table if not exists review_call_sequences (
+    root_id text primary key references sessions(id) on delete cascade, high_water integer not null
+  )`,
   `create index if not exists sessions_updated_idx on sessions(updated_at)`,
   `create unique index if not exists sessions_agent_name on sessions(parent_session_id, agent_name) where parent_session_id is not null`,
   // Reserve deleted identities so delayed, unfenced writers cannot restore
