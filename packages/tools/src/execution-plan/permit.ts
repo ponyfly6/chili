@@ -15,6 +15,7 @@ export interface ExecutionGrant {
   /** Approved increments ("本次已批准"); empty for in-sandbox actions. */
   readonly approved: PermissionTargets;
   readonly settingsRevision?: number;
+  readonly globalRevision?: number;
   readonly issuedAt: number;
 }
 
@@ -69,9 +70,11 @@ export class ExecutionPermitIssuer {
     return permit;
   }
 
-  /** Validates genuineness and that the permit is still unused. */
-  inspect(permit: unknown): ExecutionGrant {
-    return this.usable(permit).grant;
+  /** Validates genuineness, that the permit is still unused and (optionally) that it matches the operation. */
+  inspect(permit: unknown, binding?: ExecutionPermitBinding): ExecutionGrant {
+    const state = this.usable(permit);
+    if (binding) assertBinding(state.grant, binding);
+    return state.grant;
   }
 
   assertUsable(permit: unknown): void {

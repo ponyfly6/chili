@@ -120,6 +120,8 @@ export interface SandboxGrantSummary {
 export interface SandboxLaunchRequest {
   argv: readonly string[];
   cwd: string;
+  /** Canonical workspace root of the issuing session (Git and metadata protections are relative to it). */
+  workspaceRoot?: string;
   env: Readonly<Record<string, string>>;
   policy: SandboxPolicy;
   signal?: AbortSignal;

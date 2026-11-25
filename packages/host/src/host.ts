@@ -62,6 +62,8 @@ import {
   createToolSearchTool,
   createWriteFileTool,
   type BashRunner,
+  type HumanApprovalBroker,
+  type SandboxBackend,
   type ChiliToolDefinition,
   type DelegationToolController,
   type ToolAccessPolicyResolver,
@@ -88,6 +90,9 @@ import {
 import { buildToolReviewContext } from "./review-context.js";
 import { createPermissionProfileControl, type HostPermissionProfileControl } from "./session-permissions.js";
 import { createHostBashRunner } from "./bash-runner.js";
+import { PermissionCoordinator } from "./permission-coordinator.js";
+import { createPlanIdentityResolver } from "./plan-identity.js";
+import { createInterimSeatbeltBackend } from "./sandbox-interim.js";
 import { loadHostConfig, type HostAgentConfig } from "./config.js";
 import { resolveAgentAncestry } from "./agent-expansion.js";
 import { createIdFactory } from "./id.js";
@@ -142,7 +147,12 @@ export interface ChiliHostOptions {
   projectRoot?: string;
   deferMcpConnect?: boolean;
   mcpConnectMode?: "eager" | "background" | "manual";
+  /** Test seam: replaces the process launch after Host permits and policy compilation. */
   bashRunner?: BashRunner;
+  /** Human approval queue for Request Approval (approvals workstream); absent means no interactive client. */
+  approvalBroker?: HumanApprovalBroker;
+  /** Restricted-mode shell backend. Defaults to the platform backend; `null` disables it. */
+  sandboxBackend?: SandboxBackend | null;
   modelRouter?: ModelRouter;
   reviewerModelRouter?: ModelRouter;
   reviewTimeoutMs?: number;
@@ -347,7 +357,22 @@ export async function createChiliHost(options: ChiliHostOptions): Promise<ChiliH
     const model = withModelLifecycle(providerModel, modelHooks, modelScope);
     const reviewerModel = options.reviewerModelRouter
       ? withModelLifecycle(options.reviewerModelRouter, modelHooks, modelScope) : model;
+    // Restricted modes launch Bash only through a probed OS sandbox (design §8);
+    // the interim macOS adapter is replaced by the seatbelt workstream's backend.
+    const sandboxBackend = options.sandboxBackend === null ? undefined
+      : options.sandboxBackend ?? (process.platform === "darwin" ? createInterimSeatbeltBackend() : undefined);
+    const permissionCoordinator = new PermissionCoordinator({
+      ...(options.approvalBroker ? { broker: options.approvalBroker } : {}),
+      capabilities: async () => sandboxBackend ? await sandboxBackend.probe() : undefined,
+      createId,
+      onDenyWithFeedback: ({ rootSessionId, feedback }) => {
+        // Persisted as the root session's next input once the interrupted turn settles.
+        service.submitPromptAsync({ sessionId: rootSessionId, text: feedback, mode: "queue", inputSource: "approval:feedback" });
+      },
+    });
+    const resolvePlanIdentity = createPlanIdentityResolver(eventStore);
     const reviewModule = createExecutionReviewModule({
+      coordinator: permissionCoordinator,
       settings: permissions.settings,
       promptSettings: permissions.promptSettings,
       model: reviewerModel,
@@ -363,11 +388,10 @@ export async function createChiliHost(options: ChiliHostOptions): Promise<ChiliH
       ...(options.reviewTimeoutMs === undefined ? {} : { timeoutMs: options.reviewTimeoutMs }),
     });
     const bashRunner = createHostBashRunner({
-      permissionProfile: async (request) => {
-        if (!request.sessionId) throw new Error("Shell launch has no issuing session");
-        return permissions.settings(request.sessionId);
-      },
-      ...(options.bashRunner ? { sandboxedRunner: options.bashRunner, unsandboxedRunner: options.bashRunner } : {}),
+      permits: permissionCoordinator.permits,
+      ...(sandboxBackend ? { backend: sandboxBackend } : {}),
+      settings: (sessionId) => permissions.settings(sessionId),
+      ...(options.bashRunner ? { launcher: options.bashRunner } : {}),
     });
     processes = new ManagedProcessManager({
       onEvent: (event) => eventStore.publishProcessEvent(event),
@@ -435,7 +459,7 @@ export async function createChiliHost(options: ChiliHostOptions): Promise<ChiliH
       ],
       ...(options.onHookError ? { onError: options.onHookError } : {}),
     });
-    const executionGate = createModuleExecutionGate({ modules: hooks, settings: permissions.settings,
+    const executionGate = createModuleExecutionGate({ modules: hooks, settings: permissions.settings, coordinator: permissionCoordinator,
       assertRequestCurrent: async (request) => { await resolveAgentAncestry(eventStore, request.sessionId); } });
     const promptFragments: RuntimePromptFragmentsProvider = ({ signal, ...context }) =>
       hooks!.collectPrompt({ ...context, agentKind: "root" }, signal);
@@ -451,6 +475,8 @@ export async function createChiliHost(options: ChiliHostOptions): Promise<ChiliH
       executionContext: (operation) => withProcessOwner(owner.token, operation),
       events: { publish: (event: RuntimeEvent) => eventStore.append(event) },
       gate: executionGate,
+      permits: permissionCoordinator.permits,
+      resolvePlanIdentity,
       lifecycle: hooks.toolLifecycle,
       policyResolver: combinedChildToolPolicyResolver,
       snapshotProvider,
@@ -527,6 +553,8 @@ export async function createChiliHost(options: ChiliHostOptions): Promise<ChiliH
       executionContext: (operation) => withProcessOwner(owner.token, operation),
       events: { publish: (event: RuntimeEvent) => eventStore.append(event) },
       gate: executionGate,
+      permits: permissionCoordinator.permits,
+      resolvePlanIdentity,
       lifecycle: hooks.toolLifecycle,
       policyResolver: rootToolPolicyResolver,
       snapshotProvider,

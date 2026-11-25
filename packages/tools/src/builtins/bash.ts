@@ -1,6 +1,6 @@
 import { type SessionId, normalizePersistedError } from "@chili/protocol";
 import type { ChiliToolDefinition, ChiliToolExecutionContext, ToolAccessPolicy, ToolResourceDenials, ToolShellDescription, ValidationResult } from "../types.js";
-import type { BashDenial, PermissionTargets, SandboxGrantSummary } from "../sandbox/contract.js";
+import type { BashDenial, PermissionTargets, SandboxGrantSummary, SandboxPolicy } from "../sandbox/contract.js";
 import { EMPTY_PERMISSION_TARGETS } from "../sandbox/contract.js";
 import type { ExecutionPermit } from "../execution-plan/permit.js";
 import { normalizePermissionTargets, parseBashPermissionRequest } from "../execution-plan/targets.js";
@@ -56,6 +56,8 @@ export interface BashRunRequest {
   background?: boolean;
   /** Host-issued one-time permit. A runner may consume it, never widen or reuse it. */
   permit?: ExecutionPermit;
+  /** Compiled authority handed to an injected launcher after Host checks (test seam). */
+  sandboxPolicy?: SandboxPolicy;
   signal: AbortSignal;
   onOutput: RunProcessOptions["onOutput"];
   onRawOutput?: RunProcessOptions["onRawOutput"];

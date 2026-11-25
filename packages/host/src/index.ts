@@ -54,7 +54,18 @@ export {
 export {
   createHostBashRunner,
   type HostBashRunnerOptions,
+  type ShellPermissionSettings,
 } from "./bash-runner.js";
+export {
+  PermissionCoordinator,
+  ReviewDenialBreaker,
+  hostHardDenyContext,
+  type HumanResolution,
+  type PermissionCoordinatorOptions,
+} from "./permission-coordinator.js";
+export { createInterimSeatbeltBackend, buildInterimSeatbeltProfile } from "./sandbox-interim.js";
+export { compileSandboxPolicy } from "./sandbox-policy.js";
+export { createPlanIdentityResolver } from "./plan-identity.js";
 export {
   createIdFactory,
 } from "./id.js";

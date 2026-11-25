@@ -12,7 +12,15 @@ export interface SandboxDenialInput {
   stderr: string;
   /** Increments the backend actually applied to this launch. */
   granted: PermissionTargets;
+  /**
+   * The approved command text (trusted, unlike program output). Silent network
+   * clients such as `nc` print nothing, so loopback targets in the command are
+   * also used as hints.
+   */
+  command?: string;
 }
+
+const NETWORK_COMMAND = /\b(?:curl|wget|nc|ncat|netcat|telnet|ssh|scp|sftp|rsync|ftp|http|https|psql|mysql|redis-cli|mongosh)\b|\bgit\s+(?:push|pull|fetch|clone|ls-remote)\b|\b(?:npm|pnpm|yarn|bun|pip|pip3|cargo|go)\s+(?:install|add|i|get|fetch|update|publish)\b/;
 
 const KEYWORDS = [
   "operation not permitted",
@@ -40,16 +48,19 @@ export function diagnoseSandboxDenial(input: SandboxDenialInput): BashDenial | u
   }
   const text = `${tail(input.stderr)}\n${tail(input.stdout)}`;
   const lower = text.toLowerCase();
-  if (!KEYWORDS.some((keyword) => lower.includes(keyword))) return undefined;
+  const command = input.command ?? "";
+  const networkCommand = NETWORK_COMMAND.test(command) || /(?:localhost|127\.0\.0\.1|\[?::1\]?)[:\s]\d{1,5}\b/.test(command);
+  if (!KEYWORDS.some((keyword) => lower.includes(keyword)) && !networkCommand) return undefined;
 
   const suggestions: string[] = [];
   const grantedPorts = new Set(input.granted.network.flatMap((target) => target.kind === "loopback" ? [target.port] : []));
   const ports = new Set<number>();
-  for (const pattern of [
-    /(?:localhost|127\.0\.0\.1|\[?::1\]?)(?::|\s+port\s+)(\d{1,5})/gi,
-    /\bport\s+(\d{1,5})\b/gi,
-  ]) {
-    for (const match of text.matchAll(pattern)) {
+  for (const [pattern, source] of [
+    [/(?:localhost|127\.0\.0\.1|\[?::1\]?)(?::|\s+port\s+)(\d{1,5})/gi, text],
+    [/\bport\s+(\d{1,5})\b/gi, text],
+    [/(?:localhost|127\.0\.0\.1|\[?::1\]?)(?::|\s+)(\d{1,5})\b/gi, command],
+  ] as const) {
+    for (const match of source.matchAll(pattern)) {
       const port = Number(match[1]);
       if (Number.isInteger(port) && port > 0 && port <= 65_535 && !grantedPorts.has(port)) ports.add(port);
     }
