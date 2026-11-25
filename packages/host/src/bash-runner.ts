@@ -16,6 +16,7 @@ import {
   type ExecutionGrant,
   type HelperProcessLauncher,
   type BashRunResult,
+  type SandboxGrantViolation,
   type ExecutionPermitBinding,
   type ExecutionPermitIssuer,
   type SandboxBackend,
@@ -202,23 +203,32 @@ export function createHostBashRunner(options: HostBashRunnerOptions): BashRunner
           throw error;
         }
         let result: BashRunResult;
+        let stopWatch: (() => void) | undefined;
         try {
           if (options.launcher) {
             await authorize();
             result = await options.launcher.run({ ...request, sandboxPolicy: policy, assertCurrentAuthorization: authorize });
           } else {
+            // Path-authorized objects swapped outside the sandbox end the whole tree (design §2.1).
+            const replacement = new AbortController();
+            let replaced: SandboxGrantViolation | undefined;
+            stopWatch = prepared.watchGrantedObjects?.((violation) => { replaced = violation; replacement.abort(); });
             result = await runProcess(prepared.executable, prepared.args, {
               beforeSpawn: authorize,
               cwd: prepared.cwd,
               env: { ...prepared.env },
-              signal: request.signal,
+              signal: stopWatch ? (request.signal ? AbortSignal.any([request.signal, replacement.signal]) : replacement.signal) : request.signal,
               timeoutMs: request.timeoutMs,
               maxOutputBytes: request.maxOutputBytes,
               ...(request.onOutput ? { onOutput: request.onOutput } : {}),
               ...(request.onRawOutput ? { onRawOutput: request.onRawOutput } : {}),
+            }).catch((error: unknown) => {
+              throw replaced ? new Error(`Stopped the sandboxed command: an approved object was replaced (${replaced.reason}).`) : error;
             });
+            if (replaced) throw new Error(`Stopped the sandboxed command: an approved object was replaced (${replaced.reason}).`);
           }
         } finally {
+          stopWatch?.();
           await prepared.cleanup();
         }
         const denial = result.denial ?? diagnoseSandboxDenial({
