@@ -93,6 +93,7 @@ import {
 import { buildToolReviewContext } from "./review-context.js";
 import { createPermissionProfileControl, type HostPermissionProfileControl } from "./session-permissions.js";
 import { createHostBashRunner, createSandboxedHelperLauncher, unavailableHelperLauncher } from "./bash-runner.js";
+import { createEgressProxyManager, type EgressProxyManagerOptions } from "./egress-proxy/index.js";
 import { PermissionCoordinator } from "./permission-coordinator.js";
 import { createPlanIdentityResolver, resolveSessionDelegation } from "./plan-identity.js";
 import { compileMcpSandboxPolicy } from "./sandbox-policy.js";
@@ -163,6 +164,8 @@ export interface ChiliHostOptions {
    * proxies); loopback increments to them are never authorizable.
    */
   hostOwnedPorts?: () => Iterable<number>;
+  /** Managed egress proxy options (tests inject a resolver/connector/address policy). */
+  egressProxy?: EgressProxyManagerOptions;
   modelRouter?: ModelRouter;
   reviewerModelRouter?: ModelRouter;
   reviewTimeoutMs?: number;
@@ -387,6 +390,13 @@ export async function createChiliHost(options: ChiliHostOptions): Promise<ChiliH
       ? withModelLifecycle(options.reviewerModelRouter, modelHooks, modelScope) : model;
     // Restricted modes launch Bash only through a probed OS sandbox (design §8);
     // other platforms stay unavailable until their backend passes acceptance.
+    // One managed egress proxy per Host; a lease per approved internet/LAN launch (design §5.1).
+    const egress = createEgressProxyManager({
+      ...options.egressProxy,
+      // Never place a proxy on a port a command may already reach directly.
+      avoidPorts: () => [...(options.egressProxy?.avoidPorts?.() ?? []), ...permissionCoordinator.activeLoopbackPorts()],
+    });
+    initializationDrains.push(() => egress.close());
     const sandboxBackend = options.sandboxBackend === null ? undefined
       : options.sandboxBackend ?? (process.platform === "darwin" ? createMacOsSeatbeltBackend()
         // Probe-gated: an unavailable helper, kernel or AppArmor policy disables restricted Bash.
@@ -396,7 +406,9 @@ export async function createChiliHost(options: ChiliHostOptions): Promise<ChiliH
       broker: approvals,
       mcp: () => mcpRuntime,
       capabilities: async (probe) => sandboxBackend ? await sandboxBackend.probe(probe) : undefined,
-      ...(options.hostOwnedPorts ? { hostOwnedPorts: options.hostOwnedPorts } : {}),
+      // Every proxy port is Chili's own: a loopback grant must never borrow a lease.
+      hostOwnedPorts: () => [...(options.hostOwnedPorts?.() ?? []), ...egress.reservedPorts()],
+      egressAvailable: () => true,
       createId,
       onDenyWithFeedback: ({ rootSessionId, feedback }) => {
         // Persisted as the root session's next input once the interrupted turn settles.
@@ -431,6 +443,7 @@ export async function createChiliHost(options: ChiliHostOptions): Promise<ChiliH
       ...(sandboxBackend ? { backend: sandboxBackend } : {}),
       settings: (sessionId) => permissions.settings(sessionId),
       launches: permissionCoordinator,
+      egress,
       ...(options.bashRunner ? { launcher: options.bashRunner } : {}),
     });
     processes = new ManagedProcessManager({
@@ -770,6 +783,7 @@ export async function createChiliHost(options: ChiliHostOptions): Promise<ChiliH
       startDrain(() => processes.close("runtime_closed"));
       startDrain(() => options.userInputQueue?.denyAll("Runtime closed while waiting for user input."));
       startDrain(() => approvals.closeAll("host_closed"));
+      startDrain(() => egress.close());
       startDrain(() => staleTurnRecoveryRun?.catch(() => undefined));
 
       const cleanupActor = (async (): Promise<void> => {

@@ -31,6 +31,12 @@ export interface CompileSandboxPolicyInput {
   resourceDenials?: ToolResourceDenials;
   /** Scheduling promised a read-only command: only the private temp directory is writable. */
   readOnly?: boolean;
+  /**
+   * The managed egress lease serving this launch's `internet` and `lan`
+   * increments (design §5.1). The sandbox may then reach only this proxy port;
+   * LAN targets are enforced by the proxy, not by the backend.
+   */
+  egressProxy?: { port: number; leaseId: string };
 }
 
 /**
@@ -86,8 +92,9 @@ export async function compileSandboxPolicy(input: CompileSandboxPolicyInput): Pr
       loopback: approved.network.flatMap((target) => target.kind === "loopback"
         ? [{ protocol: target.protocol, port: target.port, operation: target.operation }] : []),
       unixSockets: approved.network.flatMap((target) => target.kind === "unix_socket" ? [target.path] : []),
-      lan: approved.network.flatMap((target) => target.kind === "lan"
+      lan: input.egressProxy ? [] : approved.network.flatMap((target) => target.kind === "lan"
         ? [{ address: target.address, protocol: target.protocol, port: target.port, operation: target.operation }] : []),
+      ...(input.egressProxy ? { egressProxy: { ...input.egressProxy } } : {}),
     },
   };
 }

@@ -15,6 +15,8 @@ import type { ModelRouter, ModelStreamEvent, ModelStreamInput } from "../package
 import { createChiliHost, REVIEWER_SYSTEM_INSTRUCTIONS, type ChiliHost } from "../packages/host/src/index.js";
 import type { ApprovalCard, ApprovalDecisionAction, Message, SessionId, ToolResultPart } from "../packages/protocol/src/index.js";
 import { HttpRuntimeClient } from "../packages/sdk/src/index.js";
+import { directConnector, isPublicAddress } from "../packages/host/src/egress-proxy/index.js";
+import { startOrigin, startTrap } from "../packages/host/src/egress-proxy/test-harness.js";
 import { startRuntimeHttpServer } from "../packages/server/src/index.js";
 
 if (process.platform !== "darwin") {
@@ -74,6 +76,23 @@ const sibling = (() => {
   catch { return Bun.serve({ hostname: "127.0.0.1", port: 0, fetch() { siblingHits++; return new Response("sibling\n"); } }); }
 })();
 const siblingPort = sibling.port!;
+
+// Simulated public internet (as in the egress harness): documentation-block addresses
+// are treated as public and dialed to local origins; every other dial lands on a trap.
+const originA = await startOrigin("alpha");
+const originB = await startOrigin("beta");
+const trap = await startTrap();
+const simulated = new Map<string, number>([["198.51.100.10", originA.port], ["198.51.100.20", originB.port]]);
+const egressProxy = {
+  resolver: async (host: string) => {
+    const answers: Record<string, string[]> = { "alpha.public.test": ["198.51.100.10"], "beta.public.test": ["198.51.100.20"], "private.lan.test": ["10.20.30.40"] };
+    if (!answers[host]) throw Object.assign(new Error(`ENOTFOUND ${host}`), { code: "ENOTFOUND" });
+    return answers[host]!;
+  },
+  connect: (request: Parameters<typeof directConnector>[0]) => directConnector({ ...request, address: "127.0.0.1", family: 4, port: simulated.get(request.address) ?? trap.port }),
+  isPublicAddress: (address: string) => simulated.has(address) || isPublicAddress(address),
+  networkInterfaces: () => ({}),
+};
 
 // ---------- controllable models and broker ----------
 const SCRIPT = "SCRIPT:";
@@ -187,6 +206,7 @@ try {
     reviewerModelRouter: reviewerModel,
     mcpConnectMode: "manual",
     staleTurnRecoveryIntervalMs: false,
+    egressProxy,
   });
   sessionId = (await host.service.createSession()).sessionId;
   assert.equal((await host.permissions.getSession(sessionId)).profile, "request-approval");
@@ -296,9 +316,37 @@ try {
     assert(feedback, "the feedback became the next user input");
   });
 
+  await step("request-approval: an approved internet grant reaches any public address through the proxy, nothing local", async () => {
+    humanDecisions.push({ action: "allow_once" });
+    const before = approvals.length;
+    const hitsBefore = hits;
+    const { results } = await run([{
+      command: [
+        "/usr/bin/curl -sS --max-time 5 http://alpha.public.test/a",
+        // A child process of the same tree reuses the grant.
+        "/bin/bash -c '/usr/bin/curl -sS --max-time 5 http://beta.public.test/b'",
+        // Private addresses behind a public-looking name, direct loopback and the sibling port stay blocked.
+        "(/usr/bin/curl -fsS --max-time 3 http://private.lan.test/ || echo private-blocked)",
+        `(/usr/bin/curl -sS --noproxy '*' --max-time 3 http://127.0.0.1:${port}/ || echo loopback-blocked)`,
+      ].join("; "),
+      sandbox_permissions: "require_escalated", justification: "Download two fixtures",
+      permission_targets: { network: [{ kind: "internet", purpose: "fixtures", domains: ["alpha.public.test"] }] },
+    }]);
+    assert.equal(approvals.length, before + 1);
+    assert.match(approvals.at(-1)!.grants.map((grant) => grant.label).join("\n"), /任意公网地址/);
+    const stdout = structured(results[0]).stdout ?? "";
+    assert.match(stdout, /origin=alpha GET \/a/);
+    assert.match(stdout, /origin=beta GET \/b/, "two unrelated public targets: the domain only states intent");
+    assert.match(stdout, /private-blocked/);
+    assert.match(stdout, /loopback-blocked/);
+    assert.equal(trap.connections(), 0, "no private or loopback dial through the proxy");
+    assert.equal(hits, hitsBefore, "the loopback service was not reachable");
+  });
+
   // ---------------- 2. Auto-review ----------------
   await step("auto-review: escalations go to the review model; in-sandbox calls do not", async () => {
     await setMode("auto-review");
+    const approvalsBefore = approvals.length;
     const reviewsBefore = reviewerCalls;
     await run([{ command: "printf auto > auto.txt" }]);
     assert.equal(reviewerCalls, reviewsBefore, "in-sandbox call made no model review");
@@ -312,7 +360,7 @@ try {
     assert.equal(reviewerCalls, reviewsBefore + 2);
     assert.equal(hits, 5, "model deny blocked the escalation");
     assert.match(denied.results[0]?.error ?? "", /fixture deny/);
-    assert.equal(approvals.length, 5, "auto-review never asks the human");
+    assert.equal(approvals.length, approvalsBefore, "auto-review never asks the human");
   });
 
   await step("auto-review: three consecutive model denials stop the turn", async () => {
@@ -330,12 +378,13 @@ try {
   await step("full-access: the same command runs on the host without approval", async () => {
     await setMode("full-access");
     const reviewsBefore = reviewerCalls;
+    const approvalsBefore = approvals.length;
     const { results } = await run([escalatedCurl()]);
     assert.match(structured(results[0]).stdout ?? "", /service-ok/);
     assert.equal(hits, 6);
     assert.equal(siblingHits, 1, "Full Access has no sandbox, so the sibling port is reachable too");
     assert.equal(reviewerCalls, reviewsBefore);
-    assert.equal(approvals.length, 5);
+    assert.equal(approvals.length, approvalsBefore);
   });
 
   // ---------------- 4. Hard denials (H1) ----------------
@@ -364,6 +413,7 @@ try {
   await host?.close().catch((error: unknown) => console.error("host close failed", error));
   service.stop(true);
   sibling.stop(true);
+  await Promise.all([originA.close(), originB.close(), trap.close()]);
   const failed = results.filter((result) => !result.ok);
   console.log(`\nPermission modes smoke: ${results.length - failed.length}/${results.length} passed`);
   if (failed.length || keep) console.log(`[smoke:permission-modes] retained fixture: ${scratch}`);

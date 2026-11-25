@@ -19,14 +19,25 @@ import {
   type ExecutionPermitBinding,
   type ExecutionPermitIssuer,
   type SandboxBackend,
+  type SandboxGrantSummary,
   type ToolResourceDenials,
 } from "@chili/tools";
 import { assertApprovedWriteTargetsCurrent, compileSandboxPolicy } from "./sandbox-policy.js";
+import { applyEgressProxyEnv, stripInheritedProxyEnv } from "./egress-proxy/env.js";
 
 export interface ShellPermissionSettings {
   profile: RuntimePermissionProfileId;
   revision: number;
   globalRevision?: number;
+}
+
+/** The slice of the egress proxy manager the runner uses. */
+export interface EgressLeaseProvider {
+  openGrant(request:
+    | { leaseId: string; mode?: "internet"; lanTargets?: readonly { address: string; port: number }[]; noProxy?: readonly string[] }
+    | { leaseId: string; mode: "lan"; targets: readonly { address: string; port: number }[]; noProxy?: readonly string[] }): Promise<{
+    port: number; env: Readonly<Record<string, string>>; grants: readonly SandboxGrantSummary[]; close(): Promise<void>;
+  }>;
 }
 
 export interface HostBashRunnerOptions {
@@ -45,6 +56,11 @@ export interface HostBashRunnerOptions {
   launcher?: BashRunner;
   /** Parent directory for per-launch private temp directories. */
   tempRoot?: string;
+  /**
+   * Managed egress proxy (design §5.1). Approved `internet` / `lan` increments
+   * get a per-launch lease whose port is the only network the sandbox reaches.
+   */
+  egress?: EgressLeaseProvider;
   /** Running-launch registry; a tightening mode change ends launches beyond the new boundary. */
   launches?: { beginLaunch(input: { rootSessionId: SessionId; profile: RuntimePermissionProfileId }): { signal: AbortSignal; end(): void } };
   resolveResourceDenials?: (request: BashRunRequest) => Promise<ToolResourceDenials | undefined> | ToolResourceDenials | undefined;
@@ -179,18 +195,24 @@ export function createHostBashRunner(options: HostBashRunnerOptions): BashRunner
       }
       const workspaceRoot = await realpath(resolve(request.workspaceRoot));
       const privateTmp = await realpath(await mkdtemp(join(options.tempRoot ?? tmpdir(), "chili-sandbox-")));
+      // A proxy lease for public-internet / LAN increments; it lives exactly as long as this process tree.
+      let lease: Awaited<ReturnType<EgressLeaseProvider["openGrant"]>> | undefined;
       try {
+        const leaseId = request.leaseId ?? `lease_${grant.permitId.replace(/^permit_/, "")}`;
+        lease = await openEgressLease(options.egress, grant, leaseId);
         const executionPolicy = request.executionPolicy ?? grant.plan.authority.executionPolicy;
         const policy = await compileSandboxPolicy({
           approved: grant.approved, workspaceRoot, privateTmp, readOnly: request.readOnly === true,
           ...(executionPolicy ? { executionPolicy } : {}),
           ...(hasDenials ? { resourceDenials: denials } : {}),
+          ...(lease ? { egressProxy: { port: lease.port, leaseId } } : {}),
         });
+        const commandEnv = lease ? applyEgressProxyEnv(sandboxCommandEnv(request.env), lease) : stripInheritedProxyEnv(sandboxCommandEnv(request.env));
         let prepared: Awaited<ReturnType<SandboxBackend["prepareLaunch"]>>;
         try {
           prepared = await sandbox.prepareLaunch({
             argv: ["/bin/bash", ...bashArguments(request.command)],
-            cwd: request.cwd, workspaceRoot, env: sandboxCommandEnv(request.env), policy, signal: request.signal,
+            cwd: request.cwd, workspaceRoot, env: commandEnv, policy, signal: request.signal,
           });
         } catch (error) {
           if (error instanceof SandboxLaunchRefusedError) {
@@ -228,11 +250,31 @@ export function createHostBashRunner(options: HostBashRunnerOptions): BashRunner
           ...result,
           sandbox: prepared.backend,
           readOnly: request.readOnly === true,
-          ...(prepared.grants.length ? { grants: prepared.grants } : {}),
+          ...(prepared.grants.length || lease?.grants.length ? { grants: mergeGrants(prepared.grants, lease?.grants ?? []) } : {}),
           ...(denial ? { denial } : {}),
         };
       } finally {
+        // The whole tree has exited (the backend reaps it before the run settles): close the lease.
+        await lease?.close().catch(() => undefined);
         await rm(privateTmp, { recursive: true, force: true });
       }
   }
+}
+
+/** Opens the managed egress lease an approved plan needs, or none. */
+async function openEgressLease(egress: EgressLeaseProvider | undefined, grant: ExecutionGrant, leaseId: string) {
+  const internet = grant.approved.network.some((target) => target.kind === "internet");
+  const lan = grant.approved.network.flatMap((target) => target.kind === "lan" ? [{ address: target.address, port: target.port }] : []);
+  if (!internet && !lan.length) return undefined;
+  if (!egress) throw new Error("Public internet and LAN access need Chili's managed egress proxy, which is not running.");
+  // Approved loopback targets stay direct for proxy-aware clients.
+  const noProxy = grant.approved.network.flatMap((target) => target.kind === "loopback" ? [`localhost:${target.port}`, `127.0.0.1:${target.port}`] : []);
+  return internet
+    ? egress.openGrant({ leaseId, mode: "internet", ...(lan.length ? { lanTargets: lan } : {}), ...(noProxy.length ? { noProxy } : {}) })
+    : egress.openGrant({ leaseId, mode: "lan", targets: lan, ...(noProxy.length ? { noProxy } : {}) });
+}
+
+function mergeGrants(left: readonly SandboxGrantSummary[], right: readonly SandboxGrantSummary[]): SandboxGrantSummary[] {
+  const seen = new Set<string>();
+  return [...left, ...right].filter((grant) => !seen.has(grant.label) && seen.add(grant.label));
 }

@@ -303,3 +303,36 @@ test("approved writes follow the object: a replaced file or recreated parent inv
     expect(launches).toBe(0);
   } finally { await rm(root, { recursive: true, force: true }); }
 });
+
+test("internet and LAN increments open one egress lease per launch, route the env through it, and close it after the tree", async () => {
+  const opened: Array<{ request: unknown; closed: boolean }> = [];
+  const egress = { async openGrant(request: unknown) {
+    const record = { request, closed: false };
+    opened.push(record);
+    return { port: 45_000 + opened.length, env: { HTTPS_PROXY: `http://127.0.0.1:${45_000 + opened.length}` }, grants: [{ kind: "internet" as const, label: "via proxy" }],
+      async close() { record.closed = true; } };
+  } };
+  const launches: Array<{ env: Readonly<Record<string, string>>; egressProxy: unknown; lan: unknown }> = [];
+  const backend = fakeSandboxBackend();
+  const prepare = backend.prepareLaunch.bind(backend);
+  backend.prepareLaunch = async (request) => { launches.push({ env: request.env, egressProxy: request.policy.network.egressProxy, lan: request.policy.network.lan }); return prepare(request); };
+  let closedDuringRun: boolean | undefined;
+  const launcher: BashRunner = { async run(input) { closedDuringRun = opened.at(-1)?.closed; return ok(input); } };
+  const permits = new ExecutionPermitIssuer();
+  const runner = createHostBashRunner({ permits, backend, launcher, egress });
+  const run = (approved: PermissionTargets, env?: Record<string, string>) => runner.run({ ...request(repo, "fetch"), ...(env ? { env } : {}),
+    permit: issueTestPermit(permits, { command: "fetch", cwd: repo, approved, ...(env ? { env } : {}) }) });
+  await run({ network: [{ kind: "internet", purpose: "registry" }, { kind: "lan", address: "192.168.1.5", protocol: "tcp", port: 8080, operation: "connect" },
+    { kind: "loopback", protocol: "tcp", port: 3000, operation: "connect" }], write: [] });
+  expect(opened[0]!.request).toMatchObject({ mode: "internet", lanTargets: [{ address: "192.168.1.5", port: 8080 }], noProxy: ["localhost:3000", "127.0.0.1:3000"] });
+  expect(launches[0]).toMatchObject({ env: { HTTPS_PROXY: "http://127.0.0.1:45001" }, egressProxy: { port: 45_001 }, lan: [] });
+  expect(closedDuringRun).toBe(false);
+  expect(opened[0]!.closed).toBe(true);
+  await run({ network: [{ kind: "lan", address: "10.0.0.9", protocol: "tcp", port: 22, operation: "connect" }], write: [] });
+  expect(opened[1]!.request).toMatchObject({ mode: "lan", targets: [{ address: "10.0.0.9", port: 22 }] });
+  // No grant: no lease, and an inherited or overridden proxy setting never provides an exit.
+  await run({ network: [], write: [] }, { HTTPS_PROXY: "http://127.0.0.1:9", MODE: "ci" });
+  expect(opened).toHaveLength(2);
+  expect(launches[2]!.env).not.toHaveProperty("HTTPS_PROXY");
+  expect(launches[2]!.env).toMatchObject({ MODE: "ci" });
+});

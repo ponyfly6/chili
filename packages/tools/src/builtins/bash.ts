@@ -60,6 +60,8 @@ export interface BashRunRequest {
   permit?: ExecutionPermit;
   /** Compiled authority handed to an injected launcher after Host checks (test seam). */
   sandboxPolicy?: SandboxPolicy;
+  /** Lease identity for a managed launch (background processes show it in the process list). */
+  leaseId?: string;
   signal: AbortSignal;
   onOutput: RunProcessOptions["onOutput"];
   onRawOutput?: RunProcessOptions["onRawOutput"];

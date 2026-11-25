@@ -126,3 +126,17 @@ test("restricted Bash refuses a workspace that is the home directory or a system
   expect(at("/tmp/build-123")).toMatchObject({ kind: "sandboxed" });
   expect(assessExecution(shell("ls"), context("full-access"))).toMatchObject({ kind: "sandboxed" });
 });
+
+test("internet and TCP LAN increments are approvable only through the managed egress proxy", () => {
+  const lan = (extra: Record<string, unknown> = {}) => ({ network: [{ kind: "lan", address: "192.168.1.5", protocol: "tcp", port: 8080, operation: "connect", ...extra }], write: [] }) as PermissionTargets;
+  const internet = { network: [{ kind: "internet", purpose: "npm" }], write: [] } as PermissionTargets;
+  const withEgress = context("request-approval", { egressAvailable: true });
+  expect(assessExecution(shell("x", { targets: internet }), withEgress)).toMatchObject({ kind: "escalation", grants: [{ label: expect.stringContaining("不认代理的客户端") }] });
+  expect(assessExecution(shell("x", { targets: lan() }), withEgress)).toMatchObject({ kind: "escalation", grants: [{ label: expect.stringContaining("仅认代理的 TCP 客户端") }] });
+  for (const targets of [lan({ protocol: "udp" }), lan({ operation: "listen" })]) {
+    expect(assessExecution(shell("x", { targets }), withEgress)).toMatchObject({ kind: "refused", refusal: "unsupported_target" });
+  }
+  for (const targets of [internet, lan()]) {
+    expect(assessExecution(shell("x", { targets }), context())).toMatchObject({ kind: "refused", refusal: "unsupported_target" });
+  }
+});

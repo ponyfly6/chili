@@ -263,12 +263,14 @@ function unsupportedTarget(requested: PermissionTargets, capabilities: SandboxCa
     }
   };
   for (const target of requested.network) {
-    const status = capabilities.features[feature(target)];
-    // `partial` loopback connect means TCP only (for example Seatbelt cannot confine UDP to localhost).
+    // LAN targets go through the managed egress proxy when the backend can reach it (TCP connect, proxy-aware clients).
+    const viaProxy = target.kind === "lan" && egressAvailable && capabilities.features.internetViaProxy === "supported";
+    const status = viaProxy ? "partial" : capabilities.features[feature(target)];
+    // `partial` means TCP connect only (Seatbelt cannot confine UDP to localhost; LAN goes through the proxy).
     const ok = status === "supported"
-      || (status === "partial" && target.kind === "loopback" && target.operation === "connect" && target.protocol === "tcp");
+      || (status === "partial" && (target.kind === "loopback" || target.kind === "lan") && target.operation === "connect" && target.protocol === "tcp");
     if (target.kind === "internet" && (!ok || !egressAvailable)) {
-      return "Public internet access needs Chili's managed egress proxy, which is not connected to Bash yet. The user can switch this session to Full Access if the command must reach the internet.";
+      return "Public internet access needs Chili's managed egress proxy, which is not available on this machine. The user can switch this session to Full Access if the command must reach the internet.";
     }
     if (!ok) {
       const note = capabilities.featureNotes?.[feature(target)];

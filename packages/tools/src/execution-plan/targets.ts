@@ -137,12 +137,13 @@ export function permissionGrantSummaries(targets: PermissionTargets): SandboxGra
         grants.push({ kind: "unix_socket", label: `允许此命令及其子进程连接 Unix socket ${target.path}` });
         break;
       case "lan":
-        grants.push({ kind: "lan", label: `允许此命令及其子进程${target.operation === "connect" ? "连接" : "监听"}局域网 ${target.address}:${target.port}/${target.protocol.toUpperCase()}` });
+        grants.push({ kind: "lan", label: `允许此命令及其子进程经 Chili 代理${target.operation === "connect" ? "连接" : "监听"}局域网 ${target.address}:${target.port}/${target.protocol.toUpperCase()}（仅认代理的 TCP 客户端）` });
         break;
       case "internet":
         grants.push({ kind: "internet", label: "此命令及其子进程可访问任意公网地址（经 Chili 代理，包含依赖脚本）。"
-          + (target.domains?.length ? `填写的域名（${target.domains.join(", ")}）仅说明用途。` : "")
-          + "进程可以读取当前用户可读的所有文件，包括凭据。本机服务和局域网仍受限。" });
+          + (target.domains?.length ? `填写的域名（${target.domains.join(", ")}）仅说明用途。` : "填写的域名仅说明用途。")
+          + "进程可以读取当前用户可读的所有文件，包括凭据。本机服务和局域网仍受限。"
+          + "不认代理的客户端（直接建立 socket 的程序）仍然连不出去。" });
         break;
     }
   }

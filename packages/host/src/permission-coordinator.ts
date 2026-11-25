@@ -55,6 +55,8 @@ export interface PermissionCoordinatorOptions {
   capabilities?: (options?: { writeRoots?: readonly SandboxWriteTarget[] }) => Promise<SandboxCapabilities | undefined>;
   /** Loopback ports the Host itself listens on (egress proxies, runtime HTTP). */
   hostOwnedPorts?: () => Iterable<number>;
+  /** A managed egress proxy can open leases for `internet` / `lan` increments. */
+  egressAvailable?: () => boolean;
   hardDeny?: HardDenyContext;
   /** Lazily resolved MCP runtime: session approvals and the scoped human path for MCP tools. */
   mcp?: () => McpApprovalRuntime | undefined;
@@ -124,7 +126,8 @@ export class PermissionCoordinator {
     const capabilities = profile === "full-access" || request.toolName !== "bash" ? undefined : await this.options.capabilities?.();
     // Every in-process Chili listener registers itself; embedders add external ones (remote control, egress).
     const hostOwnedPorts = new Set([...registeredHostOwnedPorts(), ...(this.options.hostOwnedPorts?.() ?? [])]);
-    let assessment = assessExecution(request, { profile, hardDeny: this.hardDeny, hostOwnedPorts, ...(capabilities ? { capabilities } : {}) });
+    let assessment = assessExecution(request, { profile, hardDeny: this.hardDeny, hostOwnedPorts,
+      egressAvailable: this.options.egressAvailable?.() ?? false, ...(capabilities ? { capabilities } : {}) });
     if (assessment.kind === "escalation" && !request.plan?.action.shell && assessment.requested.write.length) {
       // Direct-tool Δ.write: bind each target to its current object identity.
       const write = await withObjectIdentities(assessment.requested.write);
