@@ -404,6 +404,9 @@ class TopologyBuilder {
   }
 
   private async walkProtectedTree(root: string, reason: SandboxProtectedObject["reason"]): Promise<void> {
+    // Direct writes replace files with a new inode, so a hard-link alias never
+    // reaches agent metadata; only Git control trees (small) record identities.
+    const recordIdentities = reason !== "agent-metadata";
     const pending = [root];
     const visited = new Set<string>();
     while (pending.length > 0) {
@@ -423,9 +426,7 @@ class TopologyBuilder {
             throw new GitInspectionError(directory, "E2BIG", `traversal exceeds ${this.limits.maxProtectedTreeEntries} entries`);
           }
           const path = join(directory, entry.name);
-          const info = await lstatIfExists(path);
-          if (!info) continue;
-          if (info.isSymbolicLink()) {
+          if (entry.isSymbolicLink()) {
             this.symlinkTargets += 1;
             if (this.symlinkTargets > this.limits.maxProtectedSymlinkTargets) {
               throw new GitInspectionError(directory, "E2BIG", `traversal exceeds ${this.limits.maxProtectedSymlinkTargets} symlink targets`);
@@ -442,13 +443,32 @@ class TopologyBuilder {
             if (targetInfo?.isDirectory()) pending.push(target);
             continue;
           }
-          if (info.isDirectory()) pending.push(path);
-          else if (info.isFile()) this.identities.add(identityKey(info));
+          if (entry.isDirectory()) pending.push(path);
+          else if (recordIdentities && entry.isFile()) {
+            const info = await lstatIfExists(path);
+            if (info?.isFile()) this.identities.add(identityKey(info));
+          } else if (!entry.isFile() && !entry.isDirectory()) {
+            // Unknown d_type (some filesystems): classify with lstat.
+            const info = await lstatIfExists(path);
+            if (info?.isDirectory()) pending.push(path);
+            else if (info?.isSymbolicLink()) pending.push(...await this.symlinkFallback(path, reason));
+          }
         }
       } catch (error) {
         throw inspectionError(directory, error);
       }
     }
+  }
+
+  private async symlinkFallback(path: string, reason: SandboxProtectedObject["reason"]): Promise<string[]> {
+    const target = await realpathIfExists(path);
+    if (target === undefined) {
+      this.addProtected(await this.danglingTarget(path), "file", reason, true);
+      return [];
+    }
+    const info = await statIfExists(target);
+    this.addProtected(target, info?.isDirectory() ? "tree" : "file", reason, false);
+    return info?.isDirectory() ? [target] : [];
   }
 
   private addProtected(path: string, kind: "file" | "tree", reason: SandboxProtectedObject["reason"], absent: boolean): void {
