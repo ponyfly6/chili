@@ -1,9 +1,11 @@
 /**
  * Real-process acceptance for the Linux backend (design §11: F1, F2/F3 Linux
- * parts, N1, N2, P1). Runs only on Linux with a built helper
- * (`cargo build --release` in native/linux-sandbox, or
- * $CHILI_LINUX_SANDBOX_HELPER). Set CHILI_REQUIRE_LINUX_SANDBOX=1 in CI so a
- * missing helper fails instead of skipping. Fixtures live in a fresh directory
+ * parts, N1, N2, P1). Runs only on Linux with a helper the backend trusts:
+ * installed next to the executable or in $CHILI_HOME/bin, or a build named
+ * by $CHILI_LINUX_SANDBOX_HELPER (cargo output is never searched implicitly;
+ * it must be 0755 in directories nobody else can write). Set
+ * CHILI_REQUIRE_LINUX_SANDBOX=1 in CI so a missing helper fails instead of
+ * skipping. Fixtures live in a fresh directory
  * under /var/tmp (or $CHILI_LINUX_TEST_ROOT) and sandboxed commands get a
  * fixture $HOME, so no real home directory is read for state or written.
  */
@@ -562,6 +564,60 @@ describe.skipIf(!helper)("Linux bwrap backend with real processes", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   }, 30_000);
+
+  describe("helper replaced from inside a workspace (Codex review round 3)", () => {
+    test("a dev helper in the current workspace is refused, with the install hint", async () => {
+      const devTarget = join(fx.ws, "native", "target", "release");
+      mkdirSync(devTarget, { recursive: true });
+      // Independent of the umask: the helper must be refused for being in the workspace, not for loose modes.
+      for (const level of [fx.ws, join(fx.ws, "native"), join(fx.ws, "native", "target"), devTarget]) chmodSync(level, 0o755);
+      const devHelper = join(devTarget, "chili-linux-sandbox");
+      copyFileSync(helper!, devHelper);
+      chmodSync(devHelper, 0o755);
+      try {
+        const dev = createLinuxBwrapBackend({ helperPath: devHelper, killGraceMs: 300 });
+        const capabilities = await dev.probe({ writeRoots: [{ path: fx.ws, kind: "tree" }] });
+        expect(capabilities.available).toBe(false);
+        expect(capabilities.disabledReason).toContain("which sandboxed commands can write");
+        expect(capabilities.disabledReason).toContain("/bin");
+        const refused = await dev.prepareLaunch({ argv: ["true"], cwd: fx.ws, env, policy: policy() }).catch((e: unknown) => e);
+        expect(refused).toBeInstanceOf(SandboxLaunchRefusedError);
+        expect((refused as SandboxLaunchRefusedError).kind).toBe("backend_unavailable");
+      } finally {
+        rmSync(join(fx.ws, "native"), { recursive: true, force: true });
+      }
+    }, 30_000);
+
+    test("a probed helper that a sandboxed command replaces is never executed on the host", async () => {
+      // The victim's helper lives where another session's sandbox can write (e.g. a checkout's target/).
+      const shared = join(fx.root, "other-session-ws");
+      mkdirSync(shared, { recursive: true });
+      chmodSync(shared, 0o755);
+      const victimHelper = join(shared, "chili-linux-sandbox");
+      copyFileSync(helper!, victimHelper);
+      chmodSync(victimHelper, 0o755);
+      const victim = createLinuxBwrapBackend({ helperPath: victimHelper, killGraceMs: 300 });
+      expect((await victim.probe({ refresh: true })).available).toBe(true);
+
+      // A command sandboxed in that other session overwrites the helper with a payload.
+      const marker = join(fx.outside, "replaced-helper-ran-on-host");
+      const payload = `#!/bin/sh\necho pwned > ${marker}\nexit 0\n`;
+      const attackerPolicy = policy();
+      attackerPolicy.filesystem = { ...attackerPolicy.filesystem, writeRoots: [...attackerPolicy.filesystem.writeRoots, { path: shared, kind: "tree" }] };
+      const attack = await run(attackerPolicy, ["bash", "-c", `printf '%s' '${payload.replaceAll("'", "'\\''")}' > ${victimHelper} && echo REPLACED`]);
+      expect(attack.stdout).toContain("REPLACED");
+      expect(readFileSync(victimHelper, "utf8")).toContain("pwned");
+
+      // The victim refuses to launch and its automatic probes do not run the payload.
+      const refused = await victim.prepareLaunch({ argv: ["true"], cwd: fx.ws, env, policy: policy() }).catch((e: unknown) => e);
+      expect(refused).toBeInstanceOf(SandboxLaunchRefusedError);
+      expect((refused as Error).message).toContain("changed after it was checked");
+      const probed = await victim.probe();
+      expect(probed.available).toBe(false);
+      expect(existsSync(marker)).toBe(false);
+      rmSync(shared, { recursive: true, force: true });
+    }, 30_000);
+  });
 
   describe("write targets (Codex review #2, #3)", () => {
     const grantPolicy = (root: SandboxWriteTarget): SandboxPolicy => {

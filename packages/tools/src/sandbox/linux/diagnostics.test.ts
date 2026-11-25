@@ -131,12 +131,42 @@ describe("Linux helper trust", () => {
     expect(linuxHelperTrustProblem(join(dir, "missing"))).toContain("does not exist");
   });
 
-  test("candidates are fixed locations; the override comes from the Host environment", () => {
+  test("only install locations are searched; a cargo build needs the explicit override", () => {
     expect(linuxHelperCandidates({ CHILI_LINUX_SANDBOX_HELPER: "/opt/chili/chili-linux-sandbox" })).toEqual(["/opt/chili/chili-linux-sandbox"]);
-    const candidates = linuxHelperCandidates({ CHILI_HOME: "/home/u/.chili-test" });
-    expect(candidates).toContain("/home/u/.chili-test/bin/chili-linux-sandbox");
-    expect(candidates.some((candidate) => candidate.includes("-unknown-linux-musl/release/chili-linux-sandbox"))).toBe(true);
-    expect(candidates.every((candidate) => isAbsolute(candidate))).toBe(true);
+    // Next to the chili executable, then $CHILI_HOME/bin; never a repository target/ directory.
+    expect(linuxHelperCandidates({ CHILI_HOME: "/home/u/.chili-test" })).toEqual([
+      join(dirname(process.execPath), "chili-linux-sandbox"),
+      "/home/u/.chili-test/bin/chili-linux-sandbox",
+    ]);
+    expect(linuxHelperCandidates({}).some((candidate) => candidate.includes("/target/"))).toBe(false);
+    expect(linuxHelperCandidates({}).every((candidate) => isAbsolute(candidate))).toBe(true);
+  });
+
+  test("a helper path through a symlink the user owns is refused", () => {
+    const helper = fakeHelper(join(dir, "real", "chili-linux-sandbox"));
+    symlinkSync(join(dir, "real"), join(dir, "via-link"));
+    expect(linuxHelperTrustProblem(join(dir, "via-link", "chili-linux-sandbox"))).toContain("goes through a symlink");
+    expect(linuxHelperTrustProblem(helper)).toBeUndefined();
+  });
+
+  test("a helper replaced after its first check is refused, and stays refused until an explicit re-probe", async () => {
+    const helper = fakeHelper(join(dir, "installed", "chili-linux-sandbox"));
+    const backend = createLinuxBwrapBackend({ platform: "linux", procVersion: "Linux version 6.8.0", helperPath: helper });
+    const launch = () => backend.prepareLaunch({ argv: ["true"], cwd: dir, env: {}, policy: basePolicy() });
+    const first = await launch(); // pins dev+ino+size+mtime
+    await first.cleanup();
+    writeFileSync(join(dir, "marker-source"), "x");
+    writeFileSync(helper, "#!/bin/sh\ntouch \"$0.ran\"\nexit 0\n"); // same path, different binary
+    const refused = await launch().catch((e: unknown) => e);
+    expect(refused).toBeInstanceOf(SandboxLaunchRefusedError);
+    expect((refused as SandboxLaunchRefusedError).kind).toBe("backend_unavailable");
+    expect((refused as Error).message).toContain("changed after it was checked");
+    // Automatic probes do not run it; nothing executed the replaced file.
+    const probed = await backend.probe();
+    expect(probed.available).toBe(false);
+    expect(probed.disabledReason).toContain("changed after it was checked");
+    expect(existsSync(`${helper}.ran`)).toBe(false);
+    await expect(launch()).rejects.toBeInstanceOf(SandboxLaunchRefusedError);
   });
 
   test("prepareLaunch and a workspace probe refuse a helper the launch could write", async () => {
