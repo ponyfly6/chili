@@ -1,10 +1,10 @@
 import { canonicalResourcePattern } from "../resource-policy.js";
+import { planDirectWrites, recheckDirectWrite } from "../direct-write-targets.js";
 import { writeFileTextIfUnchanged } from "../file-mutation.js";
 import { withFileOperationLocks } from "../file-operation-lock.js";
 import { mkdir, readFile } from "node:fs/promises";
 import { dirname } from "node:path";
 import type { ChiliToolDefinition, ValidationResult } from "../types.js";
-import { assertDirectWritablePathInsideWorkspace, resolveWorkspacePath } from "../workspace-path.js";
 
 export interface EditInput {
   filePath: string;
@@ -25,7 +25,7 @@ export function createEditTool(): ChiliToolDefinition<EditInput> {
     },
     aliases: ["replace"],
     searchHint: "Replace exact literal text in a workspace file after reading it.",
-    description: "Replace exact literal text in a workspace file.",
+    description: "Replace exact literal text in a workspace file. Paths outside the workspace or to protected metadata need an approved write.",
     risk: "write",
     resourcePolicy: "filesystem",
     isReadOnly: false,
@@ -81,7 +81,7 @@ export function createEditTool(): ChiliToolDefinition<EditInput> {
       return { ok: true, value };
     },
     async prepareInput(input, context) {
-      return { ...input, filePath: await canonicalResourcePattern(context.cwd, input.filePath, true) };
+      return { ...input, filePath: await canonicalResourcePattern(context.cwd, input.filePath, true, { allowOutsideWorkspace: true, allowMultiLink: true }) };
     },
     resources(input) {
       return {
@@ -93,41 +93,47 @@ export function createEditTool(): ChiliToolDefinition<EditInput> {
           instruction: input.instruction,
           oldPreview: preview(input.oldString),
           newPreview: preview(input.newString),
+          writeTargets: [{ path: input.filePath, role: input.oldString === "" ? "overwrite" : "update" }],
         },
       };
     },
     async execute(input, context) {
       const workspace = context.cwd;
-      const target = resolveWorkspacePath(workspace, input.filePath);
-      return withFileOperationLocks([target.absolutePath], context.signal, async () => {
-        await assertDirectWritablePathInsideWorkspace(workspace, target, input.filePath);
-        const existing = await readTextIfExists(target.absolutePath);
+      const role = input.oldString === "" ? "overwrite" : "update";
+      // Classify before waiting for locks; refused targets never acquire one.
+      const [planned] = (await planDirectWrites(context, [{ path: input.filePath, role }])).targets;
+      const target = planned!;
+      return withFileOperationLocks([target.logicalPath], context.signal, async () => {
+        // Read-state checks below explain content changes; identity is compared right before mutation.
+        await recheckDirectWrite(context, target, { compareIdentity: false });
+        const existing = await readTextIfExists(target.canonicalPath);
 
         if (input.oldString === "") {
           if (existing !== undefined) {
-            await context.fileReads?.assertFresh(workspace, target.absolutePath);
+            await context.fileReads?.assertFresh(workspace, target.logicalPath);
           }
-          await assertDirectWritablePathInsideWorkspace(workspace, target, input.filePath);
+          await recheckDirectWrite(context, target);
           await context.assertCurrentAuthorization?.();
-          await mkdir(dirname(target.absolutePath), { recursive: true });
-          await writeFileTextIfUnchanged(target.absolutePath, input.newString, existing, context.assertCurrentAuthorization);
-          await context.fileReads?.recordTextRead(workspace, target.absolutePath, input.newString);
+          await mkdir(dirname(target.canonicalPath), { recursive: true });
+          await writeFileTextIfUnchanged(target.canonicalPath, input.newString, existing, context.assertCurrentAuthorization);
+          await context.fileReads?.recordTextRead(workspace, target.logicalPath, input.newString);
           return {
-            title: target.relativePath,
+            title: target.displayPath,
             output: existing === undefined ? "Created file successfully." : "Replaced file contents successfully.",
-            structuredData: { path: target.relativePath, created: existing === undefined, occurrences: 1 },
+            structuredData: { path: target.displayPath, created: existing === undefined, occurrences: 1 },
             metadata: {
-              filePath: target.relativePath,
+              filePath: target.displayPath,
               created: existing === undefined,
               occurrences: 1,
+              classification: target.classification,
             },
           };
         }
 
         if (existing === undefined) {
-          throw new Error(`File not found: ${target.relativePath}`);
+          throw new Error(`File not found: ${target.displayPath}`);
         }
-        await context.fileReads?.assertObservedText(workspace, target.absolutePath, input.oldString);
+        await context.fileReads?.assertObservedText(workspace, target.logicalPath, input.oldString);
 
         const lineEnding = detectLineEnding(existing);
         const oldString = convertToLineEnding(normalizeLineEndings(input.oldString), lineEnding);
@@ -135,24 +141,25 @@ export function createEditTool(): ChiliToolDefinition<EditInput> {
         const occurrences = countOccurrences(existing, oldString);
 
         if (occurrences === 0) {
-          throw new Error(`Text to replace was not found in ${target.relativePath}`);
+          throw new Error(`Text to replace was not found in ${target.displayPath}`);
         }
         if (!input.replaceAll && occurrences !== 1) {
-          throw new Error(`Text to replace occurs ${occurrences} times in ${target.relativePath}; set replaceAll to true`);
+          throw new Error(`Text to replace occurs ${occurrences} times in ${target.displayPath}; set replaceAll to true`);
         }
 
         const next = input.replaceAll ? existing.split(oldString).join(newString) : existing.replace(oldString, newString);
-        await assertDirectWritablePathInsideWorkspace(workspace, target, input.filePath);
-        await writeFileTextIfUnchanged(target.absolutePath, next, existing, context.assertCurrentAuthorization);
-        await context.fileReads?.recordTextRead(workspace, target.absolutePath, next);
+        await recheckDirectWrite(context, target);
+        await writeFileTextIfUnchanged(target.canonicalPath, next, existing, context.assertCurrentAuthorization);
+        await context.fileReads?.recordTextRead(workspace, target.logicalPath, next);
 
         return {
-          title: target.relativePath,
+          title: target.displayPath,
           output: `Edit applied successfully. Replaced ${input.replaceAll ? occurrences : 1} occurrence(s).`,
-          structuredData: { path: target.relativePath, created: false, occurrences: input.replaceAll ? occurrences : 1 },
+          structuredData: { path: target.displayPath, created: false, occurrences: input.replaceAll ? occurrences : 1 },
           metadata: {
-            filePath: target.relativePath,
+            filePath: target.displayPath,
             occurrences: input.replaceAll ? occurrences : 1,
+            classification: target.classification,
           },
         };
       }, { sessionId: context.sessionId, authorize: () => context.assertCurrentAuthorization?.() ?? Promise.resolve() });

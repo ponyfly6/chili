@@ -141,13 +141,18 @@ class TopologyBuilder {
     this.diagnostics.push(...discovered.diagnostics);
     const layouts: GitRepositoryLayout[] = [];
     if (discovered.layout) layouts.push(discovered.layout);
-    // The workspace root's own `.git` entry is always control metadata: an
-    // absent one must not be created to start a repository with planted hooks.
+    // The workspace root's own `.git` entry is always control metadata. An
+    // absent one must not be created, and an invalid one must not be completed
+    // into a live Git directory with planted hooks or configuration.
     if (!discovered.layout || discovered.layout.worktree !== this.workspace) {
       const ownDotGit = join(this.workspace, ".git");
-      const ownEntry = await lstatIfExists(ownDotGit);
+      const ownEntry = await statIfExists(ownDotGit) ?? await lstatIfExists(ownDotGit);
       if (!ownEntry) await this.protect(ownDotGit, "tree", "git-control");
-      else if (!ownEntry.isDirectory()) await this.protect(ownDotGit, "file", "git-pointer");
+      else if (ownEntry.isDirectory()) await this.protect(ownDotGit, "tree", "git-control");
+      else {
+        await this.protectPointer(ownDotGit);
+        await this.protectPointerTarget(ownDotGit);
+      }
     }
 
     await this.addSubmodules(layouts);
@@ -325,6 +330,23 @@ class TopologyBuilder {
       }
       await visit(modules, 0);
     }
+  }
+
+  /** Control objects of whatever a `.git` file names, even when Git would reject it today. */
+  private async protectPointerTarget(dotGit: string): Promise<void> {
+    const text = await readSmallTextFile(dotGit, MAX_POINTER_BYTES).catch((error) => {
+      if (error instanceof GitInspectionError) return undefined;
+      throw error;
+    });
+    const match = text === undefined ? undefined : /^gitdir: (.+?)[ \t\r\n]*$/s.exec(text);
+    if (!match?.[1] || match[1].includes("\n")) return;
+    const target = resolve(dirname(dotGit), match[1]);
+    for (const name of ["config", "config.lock", "config.worktree", "config.worktree.lock"]) {
+      await this.protect(join(target, name), "file", "git-control");
+    }
+    await this.protect(join(target, "hooks"), "tree", "git-hooks");
+    await this.protectPointer(join(target, "commondir"));
+    await this.protectPointer(join(target, "gitdir"));
   }
 
   private async protectPointer(path: string): Promise<void> {

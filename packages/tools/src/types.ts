@@ -12,6 +12,7 @@ import type {
   TurnId,
 } from "@chili/protocol";
 import type { BuiltinToolCatalog } from "./executor.js";
+import type { DirectWriteAuthority } from "./direct-write-targets.js";
 import type { FileReadStateStore } from "./file-read-state.js";
 import type { ToolDispatchScope, ToolReviewFailureGuard } from "./dispatch-scope.js";
 
@@ -78,6 +79,8 @@ export interface ChiliToolExecutionContext extends ToolExecutionContext {
   assertCurrentAuthorization?: () => Promise<void>;
   currentResourceDenials?: () => Promise<ToolResourceDenials | undefined>;
   assertFileResourceAccess?: (paths: readonly string[], access: "read" | "write") => Promise<void>;
+  /** Host-compiled direct-write authority (approved Δ.write, full access); absent means workspace-only writes. */
+  directWriteAuthority?: DirectWriteAuthority;
   fileReads?: FileReadStateStore;
   visibleTools?: () => Promise<ChiliToolDefinition[]> | ChiliToolDefinition[];
   /** Discovery records model exposure, never grants execution authority. */
