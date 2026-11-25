@@ -14,6 +14,7 @@ import { submissionOutbox } from "./submission-outbox.js";
 import { agentChipSummary, type AgentChip } from "./progress-model.js";
 import { QuoteSelection } from "./QuoteSelection.js";
 import type { QuoteSource } from "./composer-quotes.js";
+import { writeClipboard } from "./clipboard.js";
 
 /** Live runtime detail for a tool call that the stored history does not carry. */
 export interface LiveToolState { output?: string; durationMs?: number }
@@ -302,7 +303,7 @@ function MessageActions({ message }: { message: HistoryMessage }) {
   return <div className="message-actions">
     <time dateTime={new Date(message.createdAt).toISOString()}>{messageTime(message.createdAt)}</time>
     {text ? <button type="button" className="message-copy" aria-label={copied ? "已复制" : "复制"} title={copied ? "已复制" : "复制"}
-      onClick={() => { void navigator.clipboard?.writeText(text).then(() => setCopied(true), () => undefined); }}>
+      onClick={() => { void writeClipboard(text).then(setCopied); }}>
       <svg viewBox="0 0 24 24" aria-hidden="true">{copied ? <path d="m5 12.5 4.5 4.5L19 7.5" />
         : <path d="M9 9h10v11H9zM5 15V4h10" />}</svg>
     </button> : null}

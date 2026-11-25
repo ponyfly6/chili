@@ -217,7 +217,11 @@ try {
     await resolveUserInputThroughUi(currentLaunch.page);
     await renameSearchAndArchiveThroughUi(currentLaunch.page);
     await assertConversationDeletion(currentLaunch.page, workspace, artifacts);
-    await assertPinAndFork(currentLaunch.page, artifacts);
+    const electronApp = currentLaunch.app;
+    await assertPinAndFork(currentLaunch.page, artifacts, {
+      read: () => electronApp.evaluate(({ clipboard }) => clipboard.readText()),
+      write: (text) => electronApp.evaluate(({ clipboard }, value) => clipboard.writeText(value), text),
+    });
     await assertDelegatedConversation(currentLaunch.page, workspace, artifacts);
     await closeDesktop(currentLaunch);
     currentLaunch = undefined;

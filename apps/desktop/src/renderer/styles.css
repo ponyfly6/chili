@@ -3152,3 +3152,8 @@ button.danger:hover:not(:disabled) {
 .agent-history select { max-width: 100%; }
 .agent-history-timeline { height: 28rem; display: flex; flex-direction: column; margin-top: 0.75rem; }
 .agent-history-timeline .timeline-viewport { min-height: 0; flex: 1; }
+
+/* Brief confirmation after a copy action such as 复制会话 ID. */
+.copy-toast { position: fixed; z-index: 31; left: 50%; bottom: 24px; transform: translateX(-50%); padding: 8px 14px; border: 1px solid var(--line);
+  border-radius: 999px; background: var(--panel-raised); color: var(--text); box-shadow: var(--shadow-float); font-size: 13px; pointer-events: none;
+  -webkit-app-region: no-drag; }

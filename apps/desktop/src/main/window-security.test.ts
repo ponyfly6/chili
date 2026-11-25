@@ -3,6 +3,7 @@ import { readFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import {
   decideRendererAsset,
+  isAllowedRendererPermission,
   isTrustedRendererUrl,
   productionSecurityHeaders,
   PRODUCTION_CSP,
@@ -86,6 +87,14 @@ describe("production Electron security boundary", () => {
     expect(source).toContain("requireTrustedDesktopIpcSender");
     expect(dispatcher).toContain("parseDesktopRequest(value)");
     expect(dispatcher).toContain("parseDesktopResponse(request, response)");
+  });
+
+  test("lets the renderer write the clipboard and notify, but not read the clipboard or reach devices", () => {
+    expect(isAllowedRendererPermission("clipboard-sanitized-write")).toBe(true);
+    expect(isAllowedRendererPermission("notifications")).toBe(true);
+    for (const permission of ["clipboard-read", "media", "geolocation", "openExternal", "fullscreen", "hid", "usb", "unknown"]) {
+      expect(isAllowedRendererPermission(permission)).toBe(false);
+    }
   });
 
   test("accepts only the exact packaged custom-scheme host", () => {

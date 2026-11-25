@@ -104,7 +104,13 @@ export async function assertDeletedConversationsStayRemoved(page: Page, workspac
 const BRANCHED_TITLE = "Branch source E2E";
 
 /** Pin and unpin through the menus, then fork with its letter shortcut and confirm the branch carries the history. */
-export async function assertPinAndFork(page: Page, artifacts: string): Promise<void> {
+/** The system clipboard, reached through Electron's main process so the check sees what other apps would paste. */
+export interface SystemClipboard {
+  read(): Promise<string>;
+  write(text: string): Promise<void>;
+}
+
+export async function assertPinAndFork(page: Page, artifacts: string, clipboard: SystemClipboard): Promise<void> {
   await closeSessionSearch(page);
   const taskDialog = await openAdvancedTaskDialog(page);
   await taskDialog.getByLabel("Task title", { exact: true }).fill(BRANCHED_TITLE);
@@ -141,6 +147,24 @@ export async function assertPinAndFork(page: Page, artifacts: string): Promise<v
   await page.getByRole("heading", { name: branchTitle, exact: true }).waitFor();
   await delivery.waitFor();
   assert.equal(await row.count(), 1, "Forking keeps the original conversation");
+
+  // 复制会话 ID puts the full session id on the system clipboard and says so; nothing stale is left to paste.
+  const sessionId = await page.evaluate(async (title) => {
+    const api = (window as unknown as { chiliDesktop: ChiliDesktopApi }).chiliDesktop;
+    return String((await api.invoke({ type: "sessions.list" })).find((session) => session.title === title)?.id ?? "");
+  }, BRANCHED_TITLE);
+  assert.match(sessionId, /^session_/u);
+  const previous = await clipboard.read();
+  try {
+    await clipboard.write("stale clipboard text");
+    await row.click({ button: "right" });
+    await menu.getByRole("menuitem", { name: "复制会话 ID", exact: true }).click();
+    await page.getByRole("status").filter({ hasText: "已复制会话 ID" }).waitFor();
+    for (let attempt = 0; attempt < 80 && await clipboard.read() !== sessionId; attempt += 1) await page.waitForTimeout(25);
+    assert.equal(await clipboard.read(), sessionId, "复制会话 ID copies the session id itself");
+  } finally {
+    await clipboard.write(previous);
+  }
 
   for (const title of [branchTitle, BRANCHED_TITLE]) {
     await page.locator(".project-active .session-row").filter({ has: page.getByText(title, { exact: true }) }).click();

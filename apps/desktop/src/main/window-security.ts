@@ -38,6 +38,16 @@ export function isAllowedResultFrameNavigation(input: {
     && (input.initiatorIsMainFrame || (initialFrame && !input.hasInitiator));
 }
 
+/**
+ * Web permissions the trusted renderer may use: desktop notifications and sanitized clipboard writes
+ * for its copy actions. Clipboard reads, media, location and everything else stay denied.
+ */
+const RENDERER_PERMISSIONS: ReadonlySet<string> = new Set(["notifications", "clipboard-sanitized-write"]);
+
+export function isAllowedRendererPermission(permission: string): boolean {
+  return RENDERER_PERMISSIONS.has(permission);
+}
+
 export function isTrustedRendererUrl(input: string, policy: RendererTrustPolicy): boolean {
   const parsed = parseUrl(input);
   if (!parsed || parsed.username || parsed.password) return false;

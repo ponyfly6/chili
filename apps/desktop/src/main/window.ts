@@ -17,6 +17,7 @@ import {
   isAllowedExternalWindowOpen,
   isAllowedResultFrameNavigation,
   isTrustedRendererUrl,
+  isAllowedRendererPermission,
   productionSecurityHeaders,
   PRODUCTION_CSP,
   RENDERER_HOST,
@@ -63,7 +64,7 @@ export async function installRendererProtocol(): Promise<void> {
 export function configureSessionSecurity(): void {
   const developmentUrl = developmentRendererUrl();
   session.defaultSession.setPermissionCheckHandler((webContents, permission, requestingOrigin) => {
-    return permission === "notifications"
+    return isAllowedRendererPermission(permission)
       && webContents !== null
       && trustedWebContents.has(webContents.id)
       && isTrustedRendererUrl(requestingOrigin, {
@@ -72,7 +73,7 @@ export function configureSessionSecurity(): void {
       });
   });
   session.defaultSession.setPermissionRequestHandler((webContents, permission, callback, details) => {
-    callback(permission === "notifications"
+    callback(isAllowedRendererPermission(permission)
       && webContents !== null
       && trustedWebContents.has(webContents.id)
       && isTrustedRendererUrl(details.requestingUrl, {
