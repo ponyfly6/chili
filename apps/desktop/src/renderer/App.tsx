@@ -203,8 +203,11 @@ export function App({ transport: hostTransport }: { transport: ControlTransport 
   const selectedRef = useRef<string | undefined>(undefined);
   const projectionRef = useRef(projection);
   const projectionRefreshes = useMemo(() => new IndependentRefreshScheduler(), []);
-  // Deleting the open conversation emits its last events before the reply; they must not reload it.
-  const deletingSessions = useRef(new Set<string>());
+  // Deleting a conversation emits its last events before the reply arrives, and a session list read
+  // in flight may still name it. Conversations this window deleted are never listed or reloaded again.
+  const removedSessions = useRef(new Set<string>());
+  const withoutRemoved = useCallback((sessions: RuntimeSessionSummary[]) => (
+    removedSessions.current.size ? sessions.filter((session) => !removedSessions.current.has(String(session.id))) : sessions), []);
   const configRefreshTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const resyncRetryTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const resyncRetryAttempts = useRef(0);
@@ -273,7 +276,7 @@ export function App({ transport: hostTransport }: { transport: ControlTransport 
     ? hostTransport.forProject(state.projectId) : hostTransport, [hostTransport]);
   const coordinator = useMemo(() => new ResyncCoordinator<DesktopState, RuntimeSessionSummary, RuntimeSnapshot, DesktopEvent>({
     loadState: () => hostTransport.state(),
-    listSessions: (state) => projectTransport(state).listSessions(),
+    listSessions: (state) => projectTransport(state).listSessions().then(withoutRemoved),
     loadSnapshot: (sessionId, state) => projectTransport(state).snapshot(sessionId),
     preferredSessionId: (state) => {
       return requestedProjectSession.current.read(state.projectId)
@@ -327,7 +330,7 @@ export function App({ transport: hostTransport }: { transport: ControlTransport 
       ? hostTransport.completeResync(barrierId)
       : { status: "completed" },
     statusChanged: (status) => setResyncing(status.actionsDisabled),
-  }), [hostTransport, projectTransport]);
+  }), [hostTransport, projectTransport, withoutRemoved]);
   const presentation = useMemo(
     () => snapshot && snapshot.sessionId === selectedId ? presentSession(snapshot) : undefined,
     [selectedId, snapshot],
@@ -560,7 +563,7 @@ export function App({ transport: hostTransport }: { transport: ControlTransport 
     let token;
     try {
       token = coordinator.beginRequest("sessions");
-      const next = (await projectTransport().listSessions({ status: "all" }))
+      const next = withoutRemoved(await projectTransport().listSessions({ status: "all" }))
         .sort((left, right) => right.updatedAt - left.updatedAt);
       coordinator.acceptResponse(token);
       setSessions(next);
@@ -585,11 +588,11 @@ export function App({ transport: hostTransport }: { transport: ControlTransport 
         setError(messageFor(cause));
       }
     }
-  }, [coordinator, openSession, setSelectedId, setSessions, setSnapshot, projectTransport]);
+  }, [coordinator, openSession, setSelectedId, setSessions, setSnapshot, projectTransport, withoutRemoved]);
 
   const reloadSelected = useCallback(async () => {
     const current = selectedRef.current;
-    if (current && !deletingSessions.current.has(current)) await openSession(current, { background: true });
+    if (current && !removedSessions.current.has(current)) await openSession(current, { background: true });
   }, [openSession]);
 
   // Message-page views refresh from the store; their intentionally shortened display
@@ -1029,16 +1032,18 @@ export function App({ transport: hostTransport }: { transport: ControlTransport 
 
   const deleteSession = async (session: RuntimeSessionSummary) => {
     const sessionId = String(session.id);
-    deletingSessions.current.add(sessionId);
+    let deleted = false;
+    removedSessions.current.add(sessionId);
     try {
       await runAction(async () => {
         const owner = projectionRef.current.state;
         await transport.deleteSession(sessionId);
+        deleted = true;
         setDeleteTarget(undefined);
         if (removeSessionFromView(sessionId, "delete", owner)) await refreshSessions();
       });
     } finally {
-      deletingSessions.current.delete(sessionId);
+      if (!deleted) removedSessions.current.delete(sessionId);
     }
   };
 
