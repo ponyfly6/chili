@@ -15,6 +15,10 @@ import { egressProxyEnv, type EgressProxyEnvironment, type SshProxyTool } from "
  * Host-managed egress proxy (design §5.1): every public-internet grant gets its
  * own loopback port, and the port is the grant's identity. One port speaks
  * HTTP CONNECT, absolute-URI HTTP forwarding, and SOCKS5 (sniffed from the first byte).
+ *
+ * The proxy only helps clients that honour the injected proxy settings. A program
+ * that opens raw sockets stays offline under an internet grant because the sandbox
+ * backend allows nothing but this port; that guarantee lives in the backends.
  */
 
 export interface EgressProxyManagerOptions {

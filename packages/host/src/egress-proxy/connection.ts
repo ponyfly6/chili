@@ -224,10 +224,6 @@ export class ProxyConnection {
     });
   }
 
-  get established(): boolean {
-    return this.#phase === "tunnel";
-  }
-
   /** Tears down both sides immediately. Idempotent. */
   close(reason: EgressCloseReason | "grant_closed" | "client_closed"): void {
     if (this.#phase === "closed") return;
