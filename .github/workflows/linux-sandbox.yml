@@ -2,9 +2,10 @@
 #
 # Draft: GitHub Actions is currently locked for this account (billing), so this
 # job has not run yet. It is written to exercise what the local spike could not:
-# Ubuntu's own kernel with AppArmor's unprivileged-userns restriction and
-# kernel.yama.ptrace_scope=1 (the user-notify broker reads /proc/<pid>/mem and
-# uses pidfd_getfd on its sandboxed descendants).
+# Ubuntu's own kernel with AppArmor's unprivileged-userns restriction (the
+# OrbStack kernel used for native/linux-sandbox/SPIKE.md has no AppArmor), and
+# to re-check kernel.yama.ptrace_scope=1 on a stock kernel (the user-notify
+# broker reads /proc/<pid>/mem and uses pidfd_getfd on its descendants).
 #
 # AppArmor handling on ubuntu-24.04:
 # 1. Probe once as shipped. If kernel.apparmor_restrict_unprivileged_userns=1

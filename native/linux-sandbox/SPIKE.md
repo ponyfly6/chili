@@ -5,16 +5,16 @@
 
 ## 测试环境（如实记录）
 
-- **OrbStack machine 没建成。** `orbctl create ubuntu:noble chili-linux` 两次都在 `fetching image index` 停约 20 分钟后报 `context deadline exceeded`（OrbStack 走宿主系统代理 127.0.0.1:7897，代理能 CONNECT，但到 `images.orbstack.dev:443` 的 TLS 握手超时；直连同样超时）。没有改宿主或 OrbStack 的代理设置。
-- **替代：同一个 OrbStack 内核上的 Ubuntu 24.04 容器**，以非 root 用户（uid 1000）跑真实进程：
-  - `docker run --security-opt seccomp=unconfined --security-opt apparmor=unconfined --security-opt systempaths=unconfined mcr.microsoft.com/devcontainers/base:ubuntu-24.04`，apt 源换清华镜像，装 `bubblewrap python3 iproute2 netcat-openbsd strace`。
-  - 内核 `7.2.12-orbstack-00394-gbecdd6130068`（aarch64，clang 构建），`/etc/os-release` = Ubuntu 24.04.3 LTS，bubblewrap 0.9.0。
-  - `/proc/sys/kernel/seccomp/actions_avail` = `kill_process kill_thread trap errno user_notif trace log allow`。
-  - **没有 AppArmor**（无 `/sys/kernel/security/lsm`、无 `kernel.apparmor_restrict_unprivileged_userns`），`kernel.yama.ptrace_scope=0`，`user.max_user_namespaces=64281`。
-  - 因此 Ubuntu 原生内核上的 AppArmor userns 限制、`ptrace_scope=1` 下的 `/proc/<pid>/mem` 与 `pidfd_getfd` 权限，**需在 CI/真机复测**（CI 草稿 `.github/workflows/linux-sandbox.yml` 已包含这两项）。
+- **OrbStack machine `chili-linux`（主环境）**：`orbctl create ubuntu:noble chili-linux` 前两次在 `fetching image index` 停约 20 分钟后报 `context deadline exceeded`（宿主系统代理到 `images.orbstack.dev` 的 TLS 握手超时；没有改宿主或 OrbStack 的代理设置），第三次成功。apt 换清华镜像后装 `bubblewrap build-essential git iproute2`，rustup 用清华镜像。
+  - Ubuntu 24.04.5 LTS，内核 `7.2.12-orbstack-00394-gbecdd6130068`（aarch64，clang 构建），bubblewrap 0.9.0，用户 uid 501（非 root）。
+  - LSM：`capability,landlock,yama,bpf`——**没有 AppArmor**，所以不存在 `kernel.apparmor_restrict_unprivileged_userns`；`kernel.yama.ptrace_scope=1`（与 Ubuntu 默认一致）；`user.max_user_namespaces=64281`；`seccomp/actions_avail` 含 `user_notif`。
+  - 下面四项 spike 全部在这台机器上跑过（输出与容器里一致，下文摘录的就是机器上的结果）；`ptrace_scope=1` 下监督进程读 `/proc/<pid>/mem`、`pidfd_getfd` 都可用（监督进程是沙箱进程的祖先）。
+  - 每棵树一个 cgroup：在 `systemd-run --user --scope -p Delegate=yes` 里运行时，helper 建出 `…/run-xxx.scope/chili-sandbox-<pid>`，运行中 `cgroup.procs` 有 5 个进程（bwrap、内层 PID 1、bash、两个 sleep），退出后目录被删除；`orbctl run` 直接运行时 cgroup 是 `0::/.lxc`、未委派，helper 自动跳过。
+- **机器建好之前**先在同一 OrbStack 内核上的 Ubuntu 24.04.3 容器里做了同样的实测（`--security-opt seccomp=unconfined --security-opt apparmor=unconfined --security-opt systempaths=unconfined`，uid 1000，`ptrace_scope=0`），结果相同。
+- **Ubuntu 原生内核上的 AppArmor userns 限制未实测**（OrbStack 内核没有 AppArmor），**需在 CI/真机复测**；CI 草稿 `.github/workflows/linux-sandbox.yml` 先按原样探测（必须给出 AppArmor 修复提示），再装 bwrap 的 AppArmor profile 跑全套。
 - 另外两个容器用来取“降级”证据：
-  - 默认 Docker 安全配置（seccomp 默认档）：`bwrap: No permissions to create new namespace, likely because the kernel does not allow non-privileged user namespaces.`，exit 1 → 映射为 userns 修复提示。
-  - 只放开 seccomp/AppArmor、保留 `/proc` 遮蔽：`bwrap: Can't mount proc on /newroot/proc: Operation not permitted`；去掉 `--proc` 后 rc=0 → 探测里自动改用 `--no-proc`（对应 `Codex/linux-sandbox/src/linux_run_main.rs:505-515` 的退化）。
+  - 默认 Docker 安全配置（seccomp 默认档）：`bwrap: No permissions to create new namespace, likely because the kernel does not allow non-privileged user namespaces.`，exit 1 → TS 探测给出 `userns_denied` + 容器修复提示，`available: false`。
+  - 只放开 seccomp/AppArmor、保留 `/proc` 遮蔽：`bwrap: Can't mount proc on /newroot/proc: Operation not permitted`；探测自动改用 `--no-proc` 后 `available: true, procMounted: false`（对应 `Codex/linux-sandbox/src/linux_run_main.rs:505-515` 的退化）。这里还发现 `bwrap --disable-userns` 依赖新 `/proc`（`cannot open /proc/sys/user/max_user_namespaces: Read-only file system`），所以无 `/proc` 时不传它，改由 seccomp 拒绝 `unshare/clone(CLONE_NEWUSER)`、`clone3 → ENOSYS`。
 
 ## 1. bwrap 基本形态 + 受保护对象 + 祖先目录 EBUSY
 
@@ -102,11 +102,11 @@ host -> 127.0.0.1:43200 after sandbox exit: Connection refused
   - 无网络授权：沿用 Restricted（connect/bind/listen/accept → EPERM，`socket` 只许 AF_UNIX），**另外拒绝 `AF_UNIX`+`SOCK_DGRAM` 的 `socket()` 和 `socketpair()`**，堵上上面的旁路；不必再拒绝 `sendto`（glibc 的 `send()` 在 aarch64/x86_64 上就是 `sendto`，Codex 拒绝它会误伤 socketpair 通信）。
   - 有任何授权：`connect` → USER_NOTIF；只有 listen 授权时 `bind` → USER_NOTIF、`listen/accept` 放行；有回环/出口授权时才放行 `AF_INET/AF_INET6` 的 `SOCK_STREAM`。
   - 始终拒绝 `ptrace`、`process_vm_readv/writev`、`io_uring_*`、`pidfd_getfd`、`request_key`；x86_64 拒绝整个 x32 ABI；架构不符直接 kill。
-- 开销（Rust 版实测，同一容器）：Unix connect 6.7 µs → 47 µs，TCP connect 15 µs → 60 µs（每个通知一个短线程）。
+- 开销（Rust 版实测，容器内）：Unix connect 6.7 µs → 47 µs，TCP connect 15 µs → 60 µs（每个通知一个短线程）。
 
 ## 对设计的影响（无产品行为变化）
 
 - §4.2 “Linux 上跨挂载点的 `link()` 会返回 EXDEV” ✅；启动前扫描在 Linux 也是必需的 ✅。
 - §8.3 “受保护对象的祖先目录做成挂载点 → EBUSY” ✅；补充：宿主侧改动保护对象会解除挂载，需看门狗 fail-closed。
 - §8.3 “seccomp user-notify 代理” ✅；实现细节由“注入 fd”改为“在调用者 socket 上就地 connect”，并补上 DGRAM 旁路。
-- Ubuntu 原生内核（AppArmor `kernel.apparmor_restrict_unprivileged_userns=1`）与 `ptrace_scope=1` 的行为**未实测**，见 CI 草稿。
+- Ubuntu 原生内核（AppArmor `kernel.apparmor_restrict_unprivileged_userns=1`）的行为**未实测**，见 CI 草稿；`ptrace_scope=1` 已在 OrbStack machine 上验证。
