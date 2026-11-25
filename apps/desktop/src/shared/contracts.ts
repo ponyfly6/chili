@@ -22,6 +22,17 @@ import {
   type RuntimeMcpServerDescriptor,
   parseRuntimeModelConfig as parseProtocolModelConfig,
   parseRuntimeModelDescriptor as parseProtocolModelDescriptor,
+  parseCreateProviderRequest,
+  parseCustomProviderDefinition,
+  parseDiscoverProviderModelsRequest,
+  parseDiscoveredProviderModels,
+  parseProviderApiKey,
+  parseProviderId,
+  parseRuntimeProviderList,
+  type CreateProviderRequest,
+  type CustomProviderDefinition,
+  type DiscoverProviderModelsRequest,
+  type RuntimeProviderList,
   parseRuntimePermissionConfig as parseProtocolPermissionConfig,
   parseRuntimeReviewInstructions,
   type ChiliEvent,
@@ -210,6 +221,10 @@ type DesktopOperation =
   | { type: "sessions.list"; query?: string; status?: SessionListStatus }
   | ({ type: "sessions.create" } & DesktopCreateSessionOptions)
   | { type: "models.list"; provider?: string }
+  | { type: "providers.list" }
+  | { type: "providers.change"; change: DesktopProviderChange }
+  | { type: "providers.discover"; discovery: DiscoverProviderModelsRequest }
+  | { type: "providers.config.open" }
   | { type: "session.snapshot"; sessionId: string }
   | { type: "session.history"; sessionId: string; beforeEventId?: string }
   | { type: "session.open"; sessionId: string }
@@ -240,6 +255,14 @@ type DesktopOperation =
   | { type: "result.read"; path: string }
   | { type: "diff.get"; scope: DiffScope; sessionId: string; turnId?: string };
 
+/** One change to the shared model accounts. Keys travel inward only; responses carry at most a 4-character hint. */
+export type DesktopProviderChange =
+  | { action: "credential.set"; id: string; apiKey: string }
+  | { action: "credential.delete"; id: string }
+  | { action: "create"; provider: CreateProviderRequest }
+  | { action: "update"; provider: CustomProviderDefinition }
+  | { action: "delete"; id: string };
+
 /** Every runtime operation can name its owning project independently of the visible project. */
 export type DesktopRequest = DesktopOperation & { projectId?: string };
 
@@ -264,6 +287,10 @@ export interface DesktopResponseMap {
   "sessions.list": RuntimeSessionSummary[];
   "sessions.create": DesktopCreateSessionResult;
   "models.list": RuntimeModelDescriptor[];
+  "providers.list": RuntimeProviderList;
+  "providers.change": RuntimeProviderList;
+  "providers.discover": { models: string[] };
+  "providers.config.open": { opened: boolean };
   "session.snapshot": RuntimeSnapshot;
   "session.history": RuntimeSnapshot;
   "session.open": RuntimeSnapshot;
@@ -414,6 +441,9 @@ function parseDesktopOperation(value: unknown): DesktopOperation {
     return { type, sessionId: requireIdentifier(record.sessionId, "sessionId") };
   }
   if (type === "session.fork") return { type, sessionId: requireIdentifier(record.sessionId, "sessionId") };
+  if (type === "providers.list" || type === "providers.config.open") return { type };
+  if (type === "providers.change") return { type, change: parseProviderChange(record.change) };
+  if (type === "providers.discover") return { type, discovery: parseDiscoverProviderModelsRequest(record.discovery, "discovery") };
   if (type === "session.rename") {
     return {
       type,
@@ -705,6 +735,14 @@ export function parseDesktopResponse<Request extends DesktopRequest>(
   } else if (request.type === "models.list") {
     if (!Array.isArray(value) || value.length > 1_000) throw new TypeError("Invalid model list");
     response = value.map((item, index) => parseRuntimeModelDescriptor(item, `models[${index}]`));
+  } else if (request.type === "providers.list" || request.type === "providers.change") {
+    response = parseRuntimeProviderList(value, "providers");
+  } else if (request.type === "providers.discover") {
+    response = parseDiscoveredProviderModels(value, "discovered models");
+  } else if (request.type === "providers.config.open") {
+    const record = requireRecord(value, "config open response");
+    assertOnlyKeys(record, ["opened"]);
+    response = { opened: requireBoolean(record.opened, "opened") };
   } else if (request.type === "session.stats") {
     response = parseSessionUsageStats(value);
   } else if (request.type === "conversation.page") {
@@ -1246,6 +1284,25 @@ function parseUserInputQuestion(value: unknown): UserInputQuestion {
   return parsed;
 }
 
+function parseProviderChange(value: unknown): DesktopProviderChange {
+  const record = requireRecord(value, "change");
+  const action = requireEnum(record.action, ["credential.set", "credential.delete", "create", "update", "delete"], "change.action") as DesktopProviderChange["action"];
+  if (action === "credential.set") {
+    assertOnlyKeys(record, ["action", "id", "apiKey"]);
+    return { action, id: parseProviderId(record.id, "change.id"), apiKey: parseProviderApiKey(record.apiKey, "change.apiKey") };
+  }
+  if (action === "create") {
+    assertOnlyKeys(record, ["action", "provider"]);
+    return { action, provider: parseCreateProviderRequest(record.provider, "change.provider") };
+  }
+  if (action === "update") {
+    assertOnlyKeys(record, ["action", "provider"]);
+    return { action, provider: parseCustomProviderDefinition(record.provider, "change.provider") };
+  }
+  assertOnlyKeys(record, ["action", "id"]);
+  return { action, id: parseProviderId(record.id, "change.id") };
+}
+
 function requestKeys(type: string): readonly string[] {
   if (type === "workspace.activate" || type === "project.remove" || type === "project.reveal") return ["type", "id"];
   if (type === "project.pin") return ["type", "id", "sessionId", "title", "pinned"];
@@ -1272,6 +1329,9 @@ function requestKeys(type: string): readonly string[] {
     ];
   }
   if (type === "models.list") return ["type", "provider"];
+  if (type === "providers.list" || type === "providers.config.open") return ["type"];
+  if (type === "providers.change") return ["type", "change"];
+  if (type === "providers.discover") return ["type", "discovery"];
   if (type === "session.stats") return ["type", "sessionId", "targetSessionId"];
   if (type === "conversation.page") return ["type", "sessionId", "targetSessionId", "beforeMessageId"];
   if (type === "conversation.message") return ["type", "sessionId", "targetSessionId", "messageId", "partOffset"];

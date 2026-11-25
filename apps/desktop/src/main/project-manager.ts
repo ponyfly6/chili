@@ -46,6 +46,8 @@ export class DesktopProjectManager {
     reveal(path: string): Promise<void>;
     openIn(path: string, app: DesktopProjectOpener): Promise<void>;
     openers(): Promise<DesktopProjectOpener[]>;
+    /** Open the custom model endpoint file in the user's editor. */
+    openProviderConfig(path: string): Promise<void>;
   }) {}
 
   async initialize(): Promise<void> {
@@ -111,6 +113,12 @@ export class DesktopProjectManager {
     const owner = id ? this.entries.get(id) : undefined;
     const runtime = owner?.runtime;
     if (!runtime) throw new Error("Open the project before using its tasks");
+    if (request.type === "providers.config.open") {
+      // The sidecar names the file; the renderer never supplies a path to open.
+      const { configPath } = await runtime.control.invoke({ type: "providers.list" });
+      await this.options.openProviderConfig(configPath);
+      return { opened: true } as DesktopResponse<Request>;
+    }
     // Capture the owner before awaiting; a later UI selection cannot redirect this request.
     const tasksRevision = owner!.tasksRevision;
     const result = await runtime.control.invoke(request);

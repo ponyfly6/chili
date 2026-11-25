@@ -49,6 +49,7 @@ import type {
   RuntimeModelDescriptor,
   RuntimePermissionConfig,
   RuntimePermissionProfileId,
+  ServiceTier,
 } from "@chili/protocol";
 import type {
   ChatMessagePart,
@@ -115,9 +116,7 @@ import {
   newTaskSubmission,
   reconcileNewTaskModel,
   sessionAfterListRefresh,
-  sessionModelSettingsMutations,
   validateNewTaskDraft,
-  validateSessionModelSettingsDraft,
   type NewTaskDraft,
   type ReasoningSelection,
   type ServiceTierSelection,
@@ -188,7 +187,7 @@ export function App({ transport: hostTransport }: { transport: ControlTransport 
   /** A new conversation is only a draft until its first message creates the session. */
   const draftingNewRef = useRef(false);
   /** Explicit composer choices for the next new conversation; unset means the runtime default. */
-  const [newChatChoice, setNewChatChoice] = useState<{ modelKey: string; reasoningLevel: ReasoningSelection }>();
+  const [newChatChoice, setNewChatChoice] = useState<{ modelKey: string; reasoningLevel: ReasoningSelection; serviceTier?: ServiceTier }>();
   const [models, setModels] = useState<RuntimeModelDescriptor[]>([]);
   const [newTaskPermissionConfig, setNewTaskPermissionConfig] = useState<RuntimePermissionConfig>();
   const [sessionConfigState, setSessionConfig] = useState<DesktopSessionConfig>();
@@ -495,6 +494,11 @@ export function App({ transport: hostTransport }: { transport: ControlTransport 
       if (isCurrent()) setError(messageFor(cause));
     }
   }, [projectTransport]);
+  // Account and endpoint changes alter which models the composer can offer.
+  const reloadModelChoices = useCallback(() => {
+    if (selectedRef.current) { void reloadSessionConfig(selectedRef.current); return; }
+    void projectTransport().listModels().then(setModels).catch(() => undefined);
+  }, [projectTransport, reloadSessionConfig]);
 
   useEffect(() => {
     if (!selectedId || !healthy || resyncing) {
@@ -1091,39 +1095,24 @@ export function App({ transport: hostTransport }: { transport: ControlTransport 
     });
   };
 
-  const saveSessionSettings = async (values: SessionSettingsValues, section: "models" | "permissions") => {
+  const saveSessionSettings = async (values: SessionSettingsValues) => {
     if (!selectedId || !sessionConfig || selectedReadOnly) return;
     await runAction(async () => {
-      if (section === "models") {
+      const permission = sessionConfig.permission;
+      const currentReviewerKey = permission.reviewerModel ? modelKey(permission.reviewerModel) : "";
+      if (values.permissionProfile !== permission.profile
+        || values.reviewInstructions !== permission.reviewInstructions
+        || values.reviewerModelKey !== currentReviewerKey) {
         const catalog = models.length > 0 ? models : sessionConfig.model.models;
-        const validation = validateSessionModelSettingsDraft(values, catalog, sessionConfig.model);
-        if (!validation.valid) {
-          throw new TypeError(Object.values(validation.errors)[0] ?? "Invalid task runtime settings.");
-        }
-        const model = modelFromKey(catalog, values.modelKey)!;
-        if (modelKey(model) !== (sessionConfig.model.modelSelection ? modelKey(sessionConfig.model.modelSelection) : "")) {
-          await transport.setModel(selectedId, { provider: model.provider, model: model.model });
-        }
-        const mutations = sessionModelSettingsMutations(values, sessionConfig.model);
-        if (mutations.reasoningLevel) await transport.setReasoning(selectedId, mutations.reasoningLevel);
-        if (mutations.serviceTier) await transport.setServiceTier(selectedId, mutations.serviceTier);
-      } else {
-        const permission = sessionConfig.permission;
-        const currentReviewerKey = permission.reviewerModel ? modelKey(permission.reviewerModel) : "";
-        if (values.permissionProfile !== permission.profile
-          || values.reviewInstructions !== permission.reviewInstructions
-          || values.reviewerModelKey !== currentReviewerKey) {
-          const catalog = models.length > 0 ? models : sessionConfig.model.models;
-          const reviewer = modelFromKey(catalog, values.reviewerModelKey)
-            ?? (values.reviewerModelKey === currentReviewerKey ? permission.reviewerModel : undefined);
-          if (values.reviewerModelKey && !reviewer) throw new TypeError("请选择可用的审查模型。");
-          await transport.setPermission(values.permissionProfile, {
-            reviewInstructions: values.reviewInstructions.trim() ? values.reviewInstructions : permission.reviewInstructions,
-            reviewerModel: reviewer ? { provider: reviewer.provider, model: reviewer.model } : null,
-          });
-        }
-        if (values.delegationPolicy !== sessionConfig.delegation.policy) await transport.setDelegation(selectedId, values.delegationPolicy);
+        const reviewer = modelFromKey(catalog, values.reviewerModelKey)
+          ?? (values.reviewerModelKey === currentReviewerKey ? permission.reviewerModel : undefined);
+        if (values.reviewerModelKey && !reviewer) throw new TypeError("请选择可用的审查模型。");
+        await transport.setPermission(values.permissionProfile, {
+          reviewInstructions: values.reviewInstructions.trim() ? values.reviewInstructions : permission.reviewInstructions,
+          reviewerModel: reviewer ? { provider: reviewer.provider, model: reviewer.model } : null,
+        });
       }
+      if (values.delegationPolicy !== sessionConfig.delegation.policy) await transport.setDelegation(selectedId, values.delegationPolicy);
       setSettingsOpen(false);
       await reloadSessionConfig(selectedId);
     });
@@ -1257,7 +1246,8 @@ export function App({ transport: hostTransport }: { transport: ControlTransport 
         const workspace = desktop.workspace;
         const created = await transport.createSession({ title, prompt, ...(images.length ? { images } : {}),
           ...(chosen ? { modelSelection: { provider: chosen.provider, model: chosen.model } } : {}),
-          ...(chosen && newChatChoice?.reasoningLevel ? { reasoningLevel: newChatChoice.reasoningLevel } : {}) });
+          ...(chosen && newChatChoice?.reasoningLevel ? { reasoningLevel: newChatChoice.reasoningLevel } : {}),
+          ...(chosen && newChatChoice?.serviceTier ? { serviceTier: newChatChoice.serviceTier } : {}) });
         setSessionListStatus("active");
         if (created.startState !== "not_started") projectViews.current.remember(workspace, undefined, "");
         finishImageDraft(created.startState === "not_started" ? created.sessionId : undefined);
@@ -1304,13 +1294,17 @@ export function App({ transport: hostTransport }: { transport: ControlTransport 
   const composerReasoningLevels = missingLocalModel && composerModelKey === modelKey(missingLocalModel)
     ? sessionConfig?.model.availableReasoningLevels ?? []
     : composerModelKey ? availableReasoningLevels(composerCatalog, composerModelKey) : [];
+  const composerServiceTier = selectedId ? sessionConfig?.model.serviceTier ?? "" : newChatChoice?.serviceTier ?? "";
+  const composerServiceTiers = composerModelKey ? availableServiceTiers(composerCatalog, composerModelKey) : [];
   const composerChoicesDisabled = runtimeActionsDisabled || (selectedId ? !sessionConfig : !healthy);
 
   const changeComposerModel = (key: string) => {
     if (!selectedId) {
       const levels = availableReasoningLevels(composerCatalog, key);
+      const tiers = availableServiceTiers(composerCatalog, key);
       setNewChatChoice((current) => ({ modelKey: key,
-        reasoningLevel: current?.reasoningLevel && levels.includes(current.reasoningLevel) ? current.reasoningLevel : "" }));
+        reasoningLevel: current?.reasoningLevel && levels.includes(current.reasoningLevel) ? current.reasoningLevel : "",
+        ...(current?.serviceTier && tiers.includes(current.serviceTier) ? { serviceTier: current.serviceTier } : {}) }));
       return;
     }
     const model = modelFromKey(composerCatalog, key);
@@ -1323,12 +1317,24 @@ export function App({ transport: hostTransport }: { transport: ControlTransport 
 
   const changeComposerReasoning = (level: ReasoningLevel) => {
     if (!selectedId) {
-      setNewChatChoice((current) => ({ modelKey: current?.modelKey ?? composerModelKey, reasoningLevel: level }));
+      setNewChatChoice((current) => ({ ...current, modelKey: current?.modelKey ?? composerModelKey, reasoningLevel: level }));
       return;
     }
     if (selectedReadOnly || level === sessionConfig?.model.reasoningLevel) return;
     void runAction(async () => {
       await transport.setReasoning(selectedId, level);
+      await reloadSessionConfig(selectedId);
+    });
+  };
+
+  const changeComposerServiceTier = (tier: ServiceTier) => {
+    if (!selectedId) {
+      setNewChatChoice((current) => ({ modelKey: current?.modelKey ?? composerModelKey, reasoningLevel: current?.reasoningLevel ?? "", serviceTier: tier }));
+      return;
+    }
+    if (selectedReadOnly || tier === (sessionConfig?.model.serviceTier ?? "standard")) return;
+    void runAction(async () => {
+      await transport.setServiceTier(selectedId, tier);
       await reloadSessionConfig(selectedId);
     });
   };
@@ -1720,9 +1726,10 @@ export function App({ transport: hostTransport }: { transport: ControlTransport 
                 </div>
                 <div className="composer-buttons">
                   {!selectedReadOnly ? <ComposerModelChip models={composerCatalog} modelKey={composerModelKey} reasoning={composerReasoning}
-                    reasoningLevels={composerReasoningLevels} disabled={composerChoicesDisabled || !composerCatalog.length}
+                    reasoningLevels={composerReasoningLevels} serviceTier={composerServiceTier} serviceTiers={composerServiceTiers}
+                    disabled={composerChoicesDisabled || !composerCatalog.length}
                     fallback={missingLocalModel && !isRetiredModel(missingLocalModel.provider, missingLocalModel.model) ? missingLocalModel : undefined}
-                    onModel={changeComposerModel} onReasoning={changeComposerReasoning} /> : null}
+                    onModel={changeComposerModel} onReasoning={changeComposerReasoning} onServiceTier={changeComposerServiceTier} /> : null}
                   {activity.kind === "running" || activity.kind === "reviewing" ? <span className="sr-only" role="status">{activity.label}</span>
                     : activity.kind !== "idle" ? <span className={`composer-status state-${activity.kind}`} role="status">{activity.label}</span> : null}
                   {canResumeSession ? <button type="button" className="composer-resume" disabled={!selectedId || runtimeActionsDisabled}
@@ -1824,7 +1831,8 @@ export function App({ transport: hostTransport }: { transport: ControlTransport 
         <DesktopSettings page={settingsPage} onPage={setSettingsPage} project={projectLabel} session={selectedId} config={sessionConfig}
           models={models} disabled={runtimeActionsDisabled} busy={working} sessionBusy={sessionBusy} appearance={appearance} onAppearance={changeAppearance}
           themeSaveFailed={themeSaveFailed} themeSaving={themeSaving || preferencesSaving} preferences={preferences} onPreferences={savePreferences} preferenceSaveFailed={preferenceSaveFailed}
-          onSave={(values, section) => void saveSessionSettings(values, section)} onReloadMcp={() => void reloadMcp()}
+          transport={transport} providersAvailable={healthy && !resyncing} onProvidersChanged={reloadModelChoices}
+          onSave={(values) => void saveSessionSettings(values)} onReloadMcp={() => void reloadMcp()}
           {...(transport.connectMcp && transport.disconnectMcp ? { onMcpConnection: (server: string, connect: boolean) => void changeMcpConnection(server, connect) } : {})}
           onPrompt={(text) => { if (selectedReadOnly) return; setSettingsOpen(false); setComposer(text); requestAnimationFrame(() => composerRef.current?.focus()); }}
           onNewSession={() => { setSettingsOpen(false); openNewTask(); }} onClose={() => setSettingsOpen(false)} />

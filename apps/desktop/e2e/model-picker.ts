@@ -3,7 +3,6 @@ import { join } from "node:path";
 import type { Locator, Page } from "playwright-core";
 import type { ModelSelection } from "@chili/protocol";
 import { modelKey } from "../src/renderer/task-console-model.js";
-import { openDesktopSettings } from "./conversation-design.js";
 
 export const deepseekFixtureModel = { provider: "deepseek", model: "deepseek-v4-pro" };
 
@@ -14,8 +13,10 @@ export async function chooseDesktopModel(trigger: Locator, selection: ModelSelec
   await picker.getByRole("option", { disabled: false }).and(picker.locator(`[data-model-key=${key}]`)).click();
 }
 
-export async function assertModelPicker(page: Page, settings: Locator, artifacts: string): Promise<void> {
-  const trigger = settings.getByRole("button", { name: "Task model", exact: true });
+/** The session's model, connection, thinking depth and speed all live in the composer's model menu. */
+export async function assertModelPicker(page: Page, artifacts: string): Promise<void> {
+  const trigger = page.getByRole("button", { name: "Composer model", exact: true });
+  const composer = page.getByLabel("Message composer", { exact: true });
   const initial = await trigger.innerText();
   await trigger.click();
   const picker = trigger.locator("..");
@@ -25,7 +26,9 @@ export async function assertModelPicker(page: Page, settings: Locator, artifacts
   assert.equal(await search.evaluate((node) => node === document.activeElement), true);
   assert.equal(await picker.locator('[role="option"][aria-disabled="true"]').count(), 0);
   const bounds = await panel.boundingBox();
-  assert.ok(bounds && bounds.height <= 420 && bounds.width <= 380);
+  const viewport = page.viewportSize();
+  assert.ok(bounds && bounds.width <= 380 && bounds.y >= 0 && (!viewport || bounds.y + bounds.height <= viewport.height),
+    "The composer model menu stays narrow and inside the window");
   const current = picker.getByRole("group", { name: "当前选择", exact: true });
   assert.equal(await current.getByRole("option", { selected: true }).count(), 1);
   await search.fill("no-matching-model-fixture");
@@ -47,7 +50,7 @@ export async function assertModelPicker(page: Page, settings: Locator, artifacts
   assert.equal(await panel.isVisible(), true, "IME Escape keeps the picker open");
   await search.press("Escape");
   assert.equal(await panel.count(), 0);
-  assert.equal(await settings.isVisible(), true, "Escape dismisses only the model picker");
+  assert.equal(await composer.isVisible(), true, "Escape dismisses only the model picker");
   assert.equal(await trigger.evaluate((node) => node === document.activeElement), true);
   await trigger.press("ArrowDown");
   assert.equal(await search.inputValue(), "");
@@ -68,33 +71,60 @@ export async function assertModelPicker(page: Page, settings: Locator, artifacts
   assert.equal(await picker.getByRole("option").count(), 2);
   await picker.getByRole("option", { name: "GPT-6.2 Astra", exact: true }).waitFor();
   await page.screenshot({ path: join(artifacts, "model-picker.png") });
-  await settings.getByRole("heading", { name: "模型与账号", exact: true }).click();
+  await page.locator(".timeline").click({ position: { x: 8, y: 8 } });
   assert.equal(await panel.count(), 0, "Clicking outside dismisses the picker");
 
   await trigger.click();
   await sol.click();
-  const connection = settings.getByRole("combobox", { name: "模型连接", exact: true });
+  await waitForChip(trigger, /GPT-6\.2 Sol/u);
+  const labels: Record<string, string> = { "codex-api": "Third-party API", openai: "OpenAI API" };
   for (const provider of ["codex-api", "openai"]) {
-    const key = modelKey({ provider, model: "gpt-6.2-sol" });
-    await connection.selectOption(key);
-    await settings.getByRole("button", { name: "保存设置", exact: true }).click();
-    await settings.waitFor({ state: "hidden" });
-    const chip = page.getByRole("button", { name: "Composer model", exact: true });
-    await chip.click();
-    const menu = chip.locator("..");
-    await menu.getByRole("combobox").fill("gpt-6.2");
-    assert.equal(await menu.getByRole("option").count(), 2);
-    const astra = menu.getByRole("option", { name: "GPT-6.2 Astra", exact: true });
+    await reopenMenu(trigger, panel);
+    const route = () => picker.getByRole("radiogroup", { name: "连接", exact: true }).getByRole("radio", { name: labels[provider]!, exact: true });
+    if (await route().getAttribute("aria-checked") !== "true") {
+      await route().click();
+      await reopenMenu(trigger, panel);
+    }
+    assert.equal(await route().getAttribute("aria-checked"), "true", `The ${provider} connection is selected for the session`);
+    await search.fill("gpt-6.2");
+    assert.equal(await picker.getByRole("option").count(), 2);
+    const astra = picker.getByRole("option", { name: "GPT-6.2 Astra", exact: true });
     assert.equal(await astra.getAttribute("data-model-key"), modelKey({ provider, model: "gpt-6.2-astra" }));
-    await menu.locator(".model-picker-panel").screenshot({ path: join(artifacts, "composer-model-picker.png") });
-    await menu.getByRole("combobox").press("Escape");
-    await openDesktopSettings(page);
-    await settings.getByRole("button", { name: "模型与账号", exact: true }).click();
-    assert.equal(await connection.inputValue(), key);
+    await panel.screenshot({ path: join(artifacts, `composer-model-picker-${provider}.png`) });
+    await search.press("Escape");
   }
+
+  // Speed is a session choice next to thinking depth, and the chip names the faster tier.
+  await reopenMenu(trigger, panel);
+  const speed = (name: string) => picker.getByRole("radiogroup", { name: "速度", exact: true }).getByRole("radio", { name, exact: true });
+  assert.equal(await speed("标准").getAttribute("aria-checked"), "true");
+  await speed("快速").click();
+  await waitForChip(trigger, /快速/u);
+  await reopenMenu(trigger, panel);
+  assert.equal(await speed("快速").getAttribute("aria-checked"), "true");
+  await speed("标准").click();
+  await waitForChip(trigger, /^(?!.*快速)/u);
+  await panel.waitFor({ state: "hidden", timeout: 1_500 }).catch(() => undefined);
+  if (await panel.isVisible()) await search.press("Escape");
   await chooseDesktopModel(trigger, deepseekFixtureModel);
-  await settings.getByRole("button", { name: "保存设置", exact: true }).click();
-  await settings.waitFor({ state: "hidden" });
+  await waitForChip(trigger, /DeepSeek/u);
+}
+
+/** A session change disables the composer controls while it applies, which closes the menu; open it again once settled. */
+async function reopenMenu(trigger: Locator, panel: Locator): Promise<void> {
+  await panel.waitFor({ state: "hidden", timeout: 1_500 }).catch(() => undefined);
+  if (await panel.isVisible()) return;
+  for (let attempt = 0; attempt < 200 && !(await trigger.isEnabled()); attempt += 1) await new Promise((resolve) => setTimeout(resolve, 25));
+  await trigger.click();
+  await panel.waitFor();
+}
+
+async function waitForChip(trigger: Locator, pattern: RegExp): Promise<void> {
+  for (let attempt = 0; attempt < 200; attempt += 1) {
+    if (pattern.test(await trigger.innerText())) return;
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+  assert.match(await trigger.innerText(), pattern);
 }
 
 /** Exercise Chromium's two composing-key signals without switching the user's macOS input source. */

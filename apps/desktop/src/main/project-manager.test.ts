@@ -57,6 +57,8 @@ test("removing a folder keeps its files, switches away when active, and refuses 
     await expect(f.manager.invoke({ type: "project.reveal", id: b.projectId! })).resolves.toEqual({ opened: true });
     await f.manager.invoke({ type: "project.open", id: b.projectId!, app: "cursor" });
     expect(f.opened).toEqual([`finder:${f.b}`, `cursor:${f.b}`]);
+    await expect(f.manager.invoke({ type: "providers.config.open" })).resolves.toEqual({ opened: true });
+    expect(f.opened.at(-1)).toBe("config:/home/.chili/providers.json");
     expect(await f.manager.invoke({ type: "project.openers" })).toEqual(["terminal"]);
     f.manager.observeEvent(b.projectId!, { id: "run", type: "session.status_changed", time: 1, sessionId: "busy", payload: { sessionId: "busy", status: "running" } } as ChiliEvent);
     await expect(f.manager.invoke({ type: "project.remove", id: b.projectId! })).rejects.toThrow("正在处理");
@@ -324,7 +326,9 @@ class FakeRuntime implements DesktopProjectRuntime {
   control = {
     invoke: async <Request extends DesktopRequest>(request: Request): Promise<DesktopResponse<Request>> => {
       this.calls.push(request);
-      const response = request.type === "sessions.list" ? this.sessions : { status: "accepted" };
+      const response = request.type === "sessions.list" ? this.sessions
+        : request.type === "providers.list" ? { providers: [], configPath: "/home/.chili/providers.json", authPath: "/home/.chili/auth.json" }
+        : { status: "accepted" };
       if (this.held) { const held = this.held; this.held = undefined; await held; }
       return response as DesktopResponse<Request>;
     },
@@ -351,6 +355,7 @@ async function fixture() {
     reveal: async (path) => { opened.push(`finder:${path}`); },
     openIn: async (path, app) => { opened.push(`${app}:${path}`); },
     openers: async () => ["terminal"],
+    openProviderConfig: async (path) => { opened.push(`config:${path}`); },
     createRuntime: (project) => {
       const runtime = new FakeRuntime(project.path === config.failPath);
       runtimes.set(project.id, runtime);

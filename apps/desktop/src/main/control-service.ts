@@ -547,6 +547,31 @@ export class DesktopControlService {
       this.assertClientLease(lease);
       return models;
     }
+    if (request.type === "providers.list") {
+      const lease = this.captureClientLease();
+      const providers = await lease.client.listProviders({ signal: lease.signal });
+      this.assertClientLease(lease);
+      return providers;
+    }
+    if (request.type === "providers.change") {
+      const lease = this.captureClientLease();
+      const { change } = request;
+      const signal = lease.signal;
+      if (change.action === "credential.set") await lease.client.setProviderCredential({ id: change.id, apiKey: change.apiKey, signal });
+      else if (change.action === "credential.delete") await lease.client.deleteProviderCredential({ id: change.id, signal });
+      else if (change.action === "create") await lease.client.createProvider({ ...change.provider, signal });
+      else if (change.action === "update") await lease.client.updateProvider({ ...change.provider, signal });
+      else await lease.client.deleteProvider({ id: change.id, signal });
+      const providers = await lease.client.listProviders({ signal });
+      this.assertClientLease(lease);
+      return providers;
+    }
+    if (request.type === "providers.discover") {
+      const lease = this.captureClientLease();
+      const discovered = await lease.client.discoverProviderModels({ ...request.discovery, signal: lease.signal });
+      this.assertClientLease(lease);
+      return discovered;
+    }
     if (request.type === "session.snapshot") {
       return this.sessionSnapshot(request.sessionId as SessionId, this.captureClientLease());
     }

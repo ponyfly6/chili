@@ -1,6 +1,8 @@
 import { describe, expect, test } from "bun:test";
 import type { RuntimeModelDescriptor } from "@chili/protocol";
-import { composerSubmitMode, modelChipLabel, needsFullAccessConfirmation, permissionProfileLabel, reasoningShortLabel } from "./composer-controls-model.js";
+import {
+  composerSubmitMode, connectionLabel, modelChipLabel, modelConnectionChoices, needsFullAccessConfirmation, permissionProfileLabel, reasoningShortLabel,
+} from "./composer-controls-model.js";
 import { modelKey } from "./task-console-model.js";
 
 const astra = { provider: "openai", model: "gpt-6.2-astra", displayName: "GPT-6.2 Astra" } as RuntimeModelDescriptor;
@@ -18,6 +20,23 @@ describe("composer controls", () => {
     expect(modelChipLabel([], modelKey({ provider: "local", model: "qwen-coder" }), "xhigh")).toBe("qwen-coder · 极高");
     expect(modelChipLabel([], "", "")).toBe("默认模型");
     expect(reasoningShortLabel("")).toBeUndefined();
+  });
+
+  test("the chip adds speed only for the faster tier", () => {
+    expect(modelChipLabel([astra], modelKey(astra), "high", undefined, "fast")).toBe("GPT-6.2 Astra · 高 · 快速");
+    expect(modelChipLabel([astra], modelKey(astra), "", undefined, "standard")).toBe("GPT-6.2 Astra");
+  });
+
+  test("connection choices list every connected source of the selected model", () => {
+    const viaApi = { provider: "codex-api", model: "gpt-6.2-astra", connectionLabel: "Third-party API" } as RuntimeModelDescriptor;
+    const offline = { provider: "zai", model: "gpt-6.2-astra", available: false } as RuntimeModelDescriptor;
+    const other = { provider: "openai", model: "gpt-6.2-sol" } as RuntimeModelDescriptor;
+    const catalog = [astra, viaApi, offline, other];
+    expect(modelConnectionChoices(catalog, modelKey(astra)).map((route) => route.provider)).toEqual(["openai", "codex-api"]);
+    expect(modelConnectionChoices(catalog, modelKey(offline)).map((route) => route.provider)).toEqual(["openai", "codex-api", "zai"]);
+    expect(modelConnectionChoices(catalog, modelKey(other))).toHaveLength(1);
+    expect(connectionLabel(viaApi)).toBe("Third-party API");
+    expect(connectionLabel({ provider: "local", model: "m" })).toBe("local");
   });
 
   test("permission profiles use the composer's plain-language names", () => {

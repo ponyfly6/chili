@@ -1,5 +1,8 @@
 import { execFile } from "node:child_process";
+import { mkdir, writeFile } from "node:fs/promises";
+import { dirname, extname, isAbsolute } from "node:path";
 import { promisify } from "node:util";
+import { shell } from "electron";
 import type { DesktopProjectOpener } from "../shared/contracts.js";
 
 const execFileAsync = promisify(execFile);
@@ -24,4 +27,17 @@ export async function installedProjectOpeners(): Promise<DesktopProjectOpener[]>
 export async function openProjectIn(path: string, opener: DesktopProjectOpener): Promise<void> {
   if (process.platform !== "darwin") throw new Error("Opening a folder in another app is only available on macOS");
   await execFileAsync("/usr/bin/open", ["-a", APPLICATIONS[opener], path], { timeout: 10_000 });
+}
+
+/** Open providers.json, first creating an empty list so there is always something to edit. */
+export async function openProviderConfig(path: string): Promise<void> {
+  if (!isAbsolute(path) || extname(path) !== ".json") throw new Error("Unexpected provider config path");
+  await mkdir(dirname(path), { recursive: true, mode: 0o700 });
+  try {
+    await writeFile(path, "[]\n", { mode: 0o600, flag: "wx" });
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+  }
+  const failure = await shell.openPath(path);
+  if (failure) throw new Error(failure);
 }

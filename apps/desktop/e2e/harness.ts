@@ -227,6 +227,7 @@ try {
     await assertDeletedConversationsStayRemoved(currentLaunch.page, workspace);
     await assertComposerImages(currentLaunch.page, currentLaunch.app);
     await assertQuotedReply(currentLaunch.page);
+    await assertProviderSettings(currentLaunch.page);
     const interruptedInputId = await createSlowProviderTaskThroughUi(currentLaunch.page);
     await assertProgressDismissalDuringWork(currentLaunch.page);
     await assertMultipleProjects(currentLaunch);
@@ -243,9 +244,7 @@ try {
     await resumeStoppedTaskThroughUi(currentLaunch.page);
     await stopSlowTurnThroughUi(currentLaunch.page);
     await sendRecoveryFollowUpThroughUi(currentLaunch.page);
-    const modelSettings = await openDesktopSettings(currentLaunch.page);
-    await modelSettings.getByRole("button", { name: "模型与账号", exact: true }).click();
-    await assertModelPicker(currentLaunch.page, modelSettings, artifacts);
+    await assertModelPicker(currentLaunch.page, artifacts);
     await assertProjectsRestored(currentLaunch.page);
     await assertNativeResponsiveWidths(currentLaunch);
     await assertTimelineFollowStream(currentLaunch.page, provider.timeline, artifacts);
@@ -333,6 +332,7 @@ interface DesktopFixtureEnvironment {
 
 interface ProviderRequest {
   text: string;
+  path: string;
   slow: boolean;
   aborted: boolean;
   finish?: () => void;
@@ -825,9 +825,9 @@ async function recoverSlowInputThroughUi(page: Page, inputId: string): Promise<v
   const settings = await openDesktopSettings(page);
   await settings.getByRole("button", { name: "权限与协作", exact: true }).click();
   assert.equal(await settings.getByLabel("Task permission profile", { exact: true }).inputValue(), "full-access", "Permission mode persists across restart");
-  await settings.getByRole("button", { name: "模型与账号", exact: true }).click();
-  assert.equal(await settings.getByLabel("Task service tier", { exact: true }).inputValue(), "");
   await closeSettings(page);
+  assert.doesNotMatch(await page.getByRole("button", { name: "Composer model", exact: true }).innerText(), /快速/u,
+    "The session keeps the provider's standard speed across restart");
   const requestsBeforeResume = provider.requests.filter((request) => request.text.includes(SLOW_STEER_PROMPT)).length;
   const input = await latestSlowInput();
   assert.equal(input.input_id, inputId);
@@ -1334,6 +1334,81 @@ async function assertQuotedReply(page: Page): Promise<void> {
   await waitForConversationIdle(page);
 }
 
+/** 设置 → 模型与账号: store and remove a key, then add a custom endpoint, chat through it and delete it. */
+async function assertProviderSettings(page: Page): Promise<void> {
+  const authPath = join(chiliHome, "auth.json");
+  const configPath = join(chiliHome, "providers.json");
+  const readAuth = async (): Promise<Record<string, { type: string; key?: string }>> => JSON.parse(await readFile(authPath, "utf8").catch(() => "{}"));
+  const before = await readAuth();
+  const settings = await openDesktopSettings(page);
+  await settings.getByRole("button", { name: "模型与账号", exact: true }).click();
+  const deepseek = settings.getByRole("article", { name: "DeepSeek", exact: true });
+  await expectVisible(deepseek.getByText("来自环境变量", { exact: false }));
+  assert.equal(await deepseek.getByRole("button", { name: "更换密钥", exact: true }).count(), 0, "Environment keys are not edited here");
+
+  const kimiKey = "sk-e2e-kimi-7f2a";
+  await settings.getByRole("article", { name: "Kimi", exact: true }).getByRole("button", { name: "填写密钥", exact: true }).click();
+  await settings.getByLabel("Kimi API Key", { exact: true }).fill(kimiKey);
+  await settings.getByRole("article", { name: "Kimi", exact: true }).getByRole("button", { name: "保存", exact: true }).click();
+  const kimi = settings.locator(".provider-group").filter({ has: page.getByRole("heading", { name: "已连接", exact: true }) })
+    .getByRole("article", { name: "Kimi", exact: true });
+  await expectVisible(kimi.getByText("密钥 ••••7f2a", { exact: false }));
+  assert.equal(await page.getByText(kimiKey).count(), 0, "The page never shows a stored key");
+  const stored = await readAuth();
+  assert.equal(stored.kimi?.key, kimiKey);
+  for (const [id, credential] of Object.entries(before)) assert.deepEqual(stored[id], credential, `Saving a key keeps ${id}`);
+  await page.screenshot({ path: join(artifacts, "provider-settings.png") });
+  await kimi.getByRole("button", { name: "移除 Kimi 的密钥", exact: true }).click();
+  await settings.locator(".provider-group").filter({ has: page.getByRole("heading", { name: "更多服务商", exact: true }) })
+    .getByRole("article", { name: "Kimi", exact: true }).waitFor();
+  assert.equal((await readAuth()).kimi, undefined);
+
+  await settings.getByRole("button", { name: /添加端点/u }).click();
+  const form = settings.locator(".provider-form");
+  await form.getByLabel("名称", { exact: true }).fill("E2E 网关");
+  assert.equal(await form.getByLabel("标识", { exact: true }).inputValue(), "e2e");
+  await form.getByRole("radio", { name: /OpenAI Responses/u }).click();
+  await form.getByLabel("接口地址", { exact: true }).fill(new URL("custom/v1", provider.url).href);
+  await form.getByLabel("API Key", { exact: true }).fill(LOCAL_API_KEY);
+  await form.getByRole("button", { name: "从接口获取模型", exact: true }).click();
+  await form.getByRole("button", { name: "deepseek-v4-pro", exact: true }).click();
+  await page.screenshot({ path: join(artifacts, "provider-custom-endpoint.png") });
+  await form.getByRole("button", { name: "添加端点", exact: true }).click();
+  const gateway = settings.getByRole("article", { name: "E2E 网关", exact: true });
+  await expectVisible(gateway.getByText("密钥 ••••", { exact: false }));
+  assert.deepEqual(JSON.parse(await readFile(configPath, "utf8")), [{ id: "e2e", displayName: "E2E 网关", protocol: "openai-responses",
+    baseUrl: new URL("custom/v1", provider.url).href, models: [{ id: "deepseek-v4-pro" }] }]);
+  assert.equal((await readAuth()).e2e?.key, LOCAL_API_KEY, "The endpoint key lives in auth.json, not providers.json");
+  await closeSettings(page);
+
+  const prompt = "Custom endpoint E2E";
+  await startEmptyConversation(page);
+  // The endpoint serves a model the built-in DeepSeek also offers, so it appears as a second connection of that model.
+  const chip = page.getByRole("button", { name: "Composer model", exact: true });
+  await chooseDesktopModel(chip, deepseekFixtureModel);
+  await chip.click();
+  const connection = chip.locator("..").getByRole("radiogroup", { name: "连接", exact: true });
+  await connection.getByRole("radio", { name: "E2E 网关", exact: true }).click();
+  assert.equal(await connection.getByRole("radio", { name: "E2E 网关", exact: true }).getAttribute("aria-checked"), "true");
+  await page.screenshot({ path: join(artifacts, "provider-custom-connection.png") });
+  await page.keyboard.press("Escape");
+  await page.getByLabel("Message composer", { exact: true }).fill(prompt);
+  await page.getByRole("button", { name: "Send message", exact: true }).click();
+  await expectVisible(page.locator(".timeline").getByText(`Fixture response: ${prompt}`, { exact: true }));
+  assert.equal(provider.requests.findLast((request) => request.text === prompt)?.path, "/custom/v1/responses",
+    "The turn streams through the custom endpoint");
+  await waitForConversationIdle(page);
+
+  const again = await openDesktopSettings(page);
+  await again.getByRole("button", { name: "模型与账号", exact: true }).click();
+  await again.getByRole("article", { name: "E2E 网关", exact: true }).getByRole("button", { name: "删除 E2E 网关", exact: true }).click();
+  await again.getByRole("article", { name: "E2E 网关", exact: true }).getByRole("button", { name: "删除", exact: true }).click();
+  await again.getByRole("article", { name: "E2E 网关", exact: true }).waitFor({ state: "detached" });
+  assert.deepEqual(JSON.parse(await readFile(configPath, "utf8")), []);
+  assert.equal((await readAuth()).e2e, undefined, "Deleting an endpoint removes its key");
+  await closeSettings(page);
+}
+
 async function assertComposerImages(page: Page, app: ElectronApplication): Promise<void> {
   await startEmptyConversation(page);
   const composer = page.getByLabel("Message composer", { exact: true });
@@ -1420,6 +1495,11 @@ async function handleFixtureRequest(
   timeline: TimelineFollowFixture,
 ): Promise<void> {
   const url = new URL(request.url ?? "/", "http://127.0.0.1");
+  if (request.method === "GET" && url.pathname === "/custom/v1/models") {
+    if (request.headers.authorization !== `Bearer ${LOCAL_API_KEY}`) throw new Error("Model discovery received the wrong authorization header");
+    writeJson(response, 200, { object: "list", data: [{ id: "deepseek-v4-pro" }, { id: "fixture-extra" }] });
+    return;
+  }
   if (request.method === "GET") {
     await writeRendererAsset(response, url);
     return;
@@ -1447,7 +1527,7 @@ async function handleFixtureRequest(
     text = providerPromptText(body);
   }
   const slow = text.includes(SLOW_STEER_PROMPT);
-  const observed: ProviderRequest = { text, slow, aborted: false };
+  const observed: ProviderRequest = { text, path: url.pathname, slow, aborted: false };
   requests.push(observed);
   const responseId = nextResponseId();
   if (text.includes(TIMELINE_FOLLOW_PROMPT)) {
@@ -1655,8 +1735,8 @@ async function assertDurablePostconditions(): Promise<void> {
   }
   assert.equal(
     eventCounts.get("session.service_tier_changed") ?? 0,
-    0,
-    "Provider-default deterministic models must not persist a synthetic service tier",
+    2,
+    "Only the composer's explicit 快速 and 标准 choices persist a service tier; provider defaults never do",
   );
   assert.equal(eventCounts.get("approval.requested") ?? 0, 0, "Automatic review must never create manual approval requests");
   assert.equal(eventCounts.get("approval.resolved") ?? 0, 0, "Automatic review must never persist manual approval decisions");

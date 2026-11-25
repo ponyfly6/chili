@@ -4,6 +4,7 @@ import type {
   DesktopCreateSessionOptions,
   DesktopEventEnvelope,
   DesktopProjectOpener,
+  DesktopProviderChange,
   DesktopResponseMap,
   DesktopState,
   DiffScope,
@@ -13,6 +14,7 @@ import type {
 } from "../shared/contracts.js";
 import type {
   DelegationPolicy,
+  DiscoverProviderModelsRequest,
   ModelSelection,
   ReasoningLevel,
   RuntimePermissionProfileId,
@@ -44,6 +46,11 @@ export interface ControlTransport {
   listSessions(options?: { query?: string; status?: SessionListStatus }): Promise<RuntimeSessionSummary[]>;
   createSession(options?: DesktopCreateSessionOptions): Promise<DesktopResponseMap["sessions.create"]>;
   listModels(provider?: string): Promise<DesktopResponseMap["models.list"]>;
+  listProviders?(): Promise<DesktopResponseMap["providers.list"]>;
+  /** Apply one account or endpoint change and return the refreshed provider list. */
+  changeProvider?(change: DesktopProviderChange): Promise<DesktopResponseMap["providers.change"]>;
+  discoverProviderModels?(discovery: DiscoverProviderModelsRequest): Promise<DesktopResponseMap["providers.discover"]>;
+  openProviderConfig?(): Promise<DesktopResponseMap["providers.config.open"]>;
   snapshot(sessionId: string): Promise<RuntimeSnapshot>;
   history?(sessionId: string, beforeEventId?: string): Promise<RuntimeSnapshot>;
   openSession(sessionId: string): Promise<RuntimeSnapshot>;

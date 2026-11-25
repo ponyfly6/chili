@@ -2,7 +2,7 @@ export type SettingsPage = "general" | "models" | "permissions" | "tools" | "mem
 
 export const settingsPages: readonly { id: SettingsPage; label: string; description: string }[] = [
   { id: "general", label: "通用", description: "让 Chili 更合你的习惯。" },
-  { id: "models", label: "模型与账号", description: "选择处理当前会话的模型。" },
+  { id: "models", label: "模型与账号", description: "连接模型服务商，管理密钥与自定义端点。" },
   { id: "permissions", label: "权限与协作", description: "决定 Chili 可以做什么，如何分工。" },
   { id: "tools", label: "工具与技能", description: "连接资料、服务和可复用的工作方法。" },
   { id: "memory", label: "偏好与记忆", description: "沿用这个目录里的说明与工作约定。" },

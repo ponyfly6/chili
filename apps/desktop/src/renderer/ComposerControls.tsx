@@ -1,27 +1,52 @@
 import { useEffect, useId, useRef, useState } from "react";
-import type { ModelSelection, ReasoningLevel, RuntimeModelDescriptor, RuntimePermissionProfileDescriptor, RuntimePermissionProfileId } from "@chili/protocol";
+import type { ModelSelection, ReasoningLevel, RuntimeModelDescriptor, RuntimePermissionProfileDescriptor, RuntimePermissionProfileId, ServiceTier } from "@chili/protocol";
 import { ModelPicker } from "./ModelPicker.js";
-import { modelChipLabel, permissionProfileDescription, permissionProfileLabel, reasoningShortLabel } from "./composer-controls-model.js";
+import {
+  connectionLabel, modelChipLabel, modelConnectionChoices, permissionProfileDescription, permissionProfileLabel, reasoningShortLabel, serviceTierLabel,
+} from "./composer-controls-model.js";
+import { modelKey as keyOf } from "./task-console-model.js";
 import { isCompositionKey, isMenuNavigationKey, menuNavigationTarget } from "./keyboard-navigation.js";
 import "./composer-controls.css";
 
-export function ComposerModelChip({ models, modelKey, reasoning, reasoningLevels, fallback, disabled, onModel, onReasoning }: {
+export function ComposerModelChip({ models, modelKey, reasoning, reasoningLevels, serviceTier, serviceTiers, fallback, disabled,
+  onModel, onReasoning, onServiceTier }: {
   models: readonly RuntimeModelDescriptor[];
   modelKey: string;
   reasoning: ReasoningLevel | "";
   reasoningLevels: readonly ReasoningLevel[];
+  serviceTier: ServiceTier | "";
+  serviceTiers: readonly ServiceTier[];
   fallback?: ModelSelection | undefined;
   disabled: boolean;
   onModel: (key: string) => void;
   onReasoning: (level: ReasoningLevel) => void;
+  onServiceTier: (tier: ServiceTier) => void;
 }) {
+  const connections = modelConnectionChoices(models, modelKey, fallback);
   return <ModelPicker label="Composer model" variant="chip" models={models} value={modelKey} disabled={disabled}
-    fallback={fallback} placeholder="默认模型" triggerText={modelChipLabel(models, modelKey, reasoning)} onChange={onModel}>
+    fallback={fallback} placeholder="默认模型" triggerText={modelChipLabel(models, modelKey, reasoning, undefined, serviceTier)} onChange={onModel}>
     {reasoningLevels.length ? <div className="reasoning-segments">
       <span id="composer-reasoning-label">思考深度</span>
       <div role="radiogroup" aria-labelledby="composer-reasoning-label">
         {reasoningLevels.map((level) => <button key={level} type="button" role="radio" aria-checked={level === reasoning}
           onMouseDown={(event) => event.preventDefault()} onClick={() => onReasoning(level)}>{reasoningShortLabel(level)}</button>)}
+      </div>
+    </div> : null}
+    {connections.length > 1 ? <div className="reasoning-segments">
+      <span id="composer-connection-label">连接</span>
+      <div role="radiogroup" aria-labelledby="composer-connection-label">
+        {connections.map((route) => {
+          const key = keyOf(route);
+          return <button key={key} type="button" role="radio" aria-checked={key === modelKey} disabled={"available" in route && route.available === false}
+            onMouseDown={(event) => event.preventDefault()} onClick={() => { if (key !== modelKey) onModel(key); }}>{connectionLabel(route)}</button>;
+        })}
+      </div>
+    </div> : null}
+    {serviceTiers.length > 1 ? <div className="reasoning-segments">
+      <span id="composer-speed-label">速度</span>
+      <div role="radiogroup" aria-labelledby="composer-speed-label">
+        {serviceTiers.map((tier) => <button key={tier} type="button" role="radio" aria-checked={tier === (serviceTier || "standard")}
+          onMouseDown={(event) => event.preventDefault()} onClick={() => onServiceTier(tier)}>{serviceTierLabel(tier)}</button>)}
       </div>
     </div> : null}
   </ModelPicker>;

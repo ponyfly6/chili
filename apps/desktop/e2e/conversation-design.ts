@@ -112,7 +112,7 @@ export async function assertConversationDesign(page: Page, artifacts: string): P
     "Deliveries are opened intentionally from the conversation rather than automatically replacing it");
   await settings.getByRole("checkbox", { name: /默认展开工作过程/ }).check();
   await settings.getByRole("button", { name: "模型与账号", exact: true }).click();
-  await settings.getByLabel("Task model", { exact: true }).waitFor();
+  await settings.getByRole("article", { name: "DeepSeek", exact: true }).waitFor();
   await page.screenshot({ path: join(artifacts, "conversation-settings.png") });
   await settings.getByRole("button", { name: "工具与技能", exact: true }).click();
   const heading = settings.getByRole("heading", { name: "工具连接 · MCP", exact: true });

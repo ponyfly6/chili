@@ -18,7 +18,7 @@ import { DesktopAppearanceSettings } from "./appearance-settings.js";
 import { DesktopControlService } from "./control-service.js";
 import { DesktopProjectManager } from "./project-manager.js";
 import { DesktopProjectSettings } from "./project-settings.js";
-import { installedProjectOpeners, openProjectIn } from "./project-openers.js";
+import { installedProjectOpeners, openProjectIn, openProviderConfig } from "./project-openers.js";
 import { DesktopRemoteControlManager } from "./remote-control-manager.js";
 import { DesktopRemoteSettings } from "./remote-control-settings.js";
 import { DeferredElectronQuit } from "./deferred-electron-quit.js";
@@ -152,6 +152,7 @@ async function bootstrap(): Promise<void> {
     },
     openIn: openProjectIn,
     openers: installedProjectOpeners,
+    openProviderConfig,
     createRuntime: (project) => {
       const gate = new DesktopNotificationGate();
       let projectControl: DesktopControlService;

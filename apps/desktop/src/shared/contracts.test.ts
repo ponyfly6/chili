@@ -728,3 +728,27 @@ test("desktop accepts bounded user images on first messages and follow-ups", () 
   }
   expect(() => parseDesktopRequest({ type: "session.send", sessionId: "session", mode: "followup", text: "" })).toThrow();
 });
+
+test("provider account changes are validated before they reach the sidecar", () => {
+  expect(parseDesktopRequest({ type: "providers.change", change: { action: "credential.set", id: "deepseek", apiKey: "  sk-test  " } }))
+    .toEqual({ type: "providers.change", change: { action: "credential.set", id: "deepseek", apiKey: "sk-test" } });
+  expect(() => parseDesktopRequest({ type: "providers.change", change: { action: "credential.set", id: "Deep Seek", apiKey: "sk" } })).toThrow();
+  expect(() => parseDesktopRequest({ type: "providers.change", change: { action: "credential.delete", id: "deepseek", apiKey: "sk" } })).toThrow("Unexpected");
+  expect(() => parseDesktopRequest({ type: "providers.change", change: { action: "oauth.replace", id: "openai-codex" } })).toThrow();
+  const provider = { id: "lab", displayName: "Lab", protocol: "openai-chat-completions", baseUrl: "https://lab.example/v1", models: [{ id: "m" }] };
+  expect(parseDesktopRequest({ type: "providers.change", change: { action: "create", provider: { ...provider, apiKey: "sk" } } }))
+    .toMatchObject({ change: { action: "create", provider: { id: "lab", apiKey: "sk" } } });
+  expect(() => parseDesktopRequest({ type: "providers.change", change: { action: "update", provider: { ...provider, baseUrl: "https://lab.example/v1?api_key=x" } } })).toThrow();
+  expect(parseDesktopRequest({ type: "providers.discover", discovery: { protocol: "anthropic-messages", baseUrl: "https://lab.example", providerId: "lab" } }))
+    .toMatchObject({ discovery: { providerId: "lab" } });
+  expect(parseDesktopRequest({ type: "providers.config.open" })).toEqual({ type: "providers.config.open" });
+  expect(() => parseDesktopRequest({ type: "providers.config.open", path: "/etc/passwd" })).toThrow("Unexpected");
+
+  const list = { configPath: "/home/.chili/providers.json", authPath: "/home/.chili/auth.json", providers: [
+    { id: "deepseek", displayName: "DeepSeek", kind: "builtin", auth: "api-key", endpoint: "https://api.deepseek.com/v1",
+      credential: { configured: true, source: "auth-file", hint: "abcd" }, modelCount: 2, availableModelCount: 2 },
+  ] };
+  expect(parseDesktopResponse({ type: "providers.list" }, list)).toEqual(list as never);
+  const leaked = { ...list, providers: [{ ...list.providers[0], credential: { configured: true, source: "auth-file", hint: "sk-full-secret" } }] };
+  expect(() => parseDesktopResponse({ type: "providers.list" }, leaked)).toThrow();
+});
