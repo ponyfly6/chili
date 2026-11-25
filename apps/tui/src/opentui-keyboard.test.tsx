@@ -4685,7 +4685,8 @@ function fakeChatClient(
       records.reloadCommands.push(input);
       return options.commandCatalog ?? ({ roots: [], diagnostics: [] });
     },
-    getPermissionConfig: async () => ({ profile: "auto-review" as const, profiles: [], reviewInstructions: "Review actions", defaultReviewInstructions: "Review actions" }),
+    getPermissionDefaults: async () => ({ profile: "auto-review" as const, profiles: [], reviewInstructions: "Review actions", defaultReviewInstructions: "Review actions" }),
+    getSessionPermissions: async ({ sessionId }: { sessionId: SessionId }) => ({ rootSessionId: sessionId, revision: 1, profile: "auto-review" as const, profiles: [], reviewInstructions: "Review actions", defaultReviewInstructions: "Review actions" }),
     mcpStatus: async () => ({
       servers: [],
       summary: { total: 0, running: 0, disabled: 0, authRequired: 0, errored: 0 },

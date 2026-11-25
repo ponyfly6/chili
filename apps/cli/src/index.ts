@@ -1,4 +1,5 @@
 #!/usr/bin/env bun
+import { PERMISSION_MIGRATION_NOTICE } from "@chili/protocol";
 import { waitForMcpAuthorization } from "./mcp-auth.js";
 import { stat } from "node:fs/promises";
 import { join, resolve as resolvePath } from "node:path";
@@ -30,7 +31,7 @@ import { createCliHarness } from "./harness.js";
 import { formatPromptDebugJson, formatPromptDebugText, type CliPromptDebugOutput } from "./prompt-debug.js";
 import { createCliReplCommandRegistry, dispatchCliReplCommand, type CliReplCommandContext } from "./repl-commands.js";
 import { runSessionCommand, runSessionPrompt } from "./runner.js";
-import { resolveRunSession, resolveSession } from "./session.js";
+import { resolveRunSession } from "./session.js";
 import { revertSessionSnapshot } from "./session-recovery.js";
 import { formatStoreDoctorText } from "./store-doctor.js";
 
@@ -95,7 +96,6 @@ async function runCli(args: CliArgs, output?: CliTaskOutput): Promise<void> {
   const harnessInput: Parameters<typeof createCliHarness>[0] = {
     cwd: args.cwd,
     ...(args.chiliHome !== undefined ? { chiliHome: args.chiliHome } : {}),
-    yes: args.yes,
     quiet: args.command === "sessions" || args.command === "prompt-debug" || args.command === "mcp" || args.json,
     mcpConnectMode,
     ...(output ? { onEvent: (event) => output.event(event) } : {}),
@@ -144,6 +144,7 @@ async function runCli(args: CliArgs, output?: CliTaskOutput): Promise<void> {
       return;
     }
 
+    if (await harness.permissions.consumeMigrationNotice()) console.error(PERMISSION_MIGRATION_NOTICE);
     if (args.command === "mcp") {
       await handleMcpCommand(harness, args, signalLifecycle.signal);
       return;
@@ -235,13 +236,8 @@ async function printPromptDebug(
   harness: Awaited<ReturnType<typeof createCliHarness>>,
   args: ReturnType<typeof parseArgs>,
 ): Promise<void> {
-  const sessionInput: Parameters<typeof resolveSession>[0] = {
-    service: harness.service,
-    store: harness.store,
-    cwd: harness.cwd,
-  };
-  if (args.resume) sessionInput.resume = args.resume;
-  const session = await resolveSession(sessionInput);
+  const session = await resolveRunSession(harness, { ...(args.resume ? { resume: args.resume } : {}),
+    ...(args.permissionMode ? { permissionMode: args.permissionMode } : {}), yes: args.yes });
   const persistedSession = (await harness.store.sessions()).find((candidate) => (
     candidate.id === session.sessionId
   ));

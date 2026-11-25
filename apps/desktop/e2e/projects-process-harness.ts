@@ -245,7 +245,7 @@ async function createTask(page: Page, prompt: string): Promise<void> {
   // This fixture serves one configured model; do not depend on dialog defaults.
   await chooseDesktopModel(dialog.getByLabel("Model", { exact: true }), deepseekFixtureModel);
   const permissions = dialog.getByLabel("Permission profile", { exact: true });
-  const option = await permissions.locator("option").evaluateAll((options) => options.map((option) => ({ value: (option as HTMLOptionElement).value, text: option.textContent ?? "" })).find((option) => /^full access\b/iu.test(option.text))?.value);
+  const option = await permissions.locator("option").evaluateAll((options) => options.map((option) => ({ value: (option as HTMLOptionElement).value, text: option.textContent ?? "" })).find((option) => option.value === "full-access")?.value);
   assert.ok(option);
   await permissions.selectOption(option);
   await acknowledgeFullAccess(dialog);

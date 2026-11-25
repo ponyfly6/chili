@@ -1,0 +1,158 @@
+import { expect, test } from "bun:test";
+import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { DEFAULT_CLASSIFIER_SETTINGS, timestampNow, type SessionId, type ToolCallId, type TurnId } from "@chili/protocol";
+import { createChiliHost, type ChiliHostOptions } from "./host.js";
+import { createHostMcpRuntime } from "./mcp-control.js";
+import { createHostExecutionGate } from "./approval.js";
+
+async function fixture(run: (options: ChiliHostOptions & { chiliHome: string }) => Promise<void>) {
+  const root = await mkdtemp(join(tmpdir(), "chili-session-permissions-"));
+  const cwd = join(root, "repo");
+  const chiliHome = join(root, "home");
+  try {
+    await Promise.all([mkdir(cwd), mkdir(chiliHome)]);
+    await run({ cwd, chiliHome, model: "fake", staleTurnRecoveryIntervalMs: false, mcpConnectMode: "manual",
+      mcpRuntimeFactory: (options, commands) => createHostMcpRuntime({ ...options,
+        createClient: () => { throw new Error("No MCP servers configured"); } }, commands) });
+  } finally { await rm(root, { recursive: true, force: true }); }
+}
+
+test.each(["auto-review", "full-access"] as const)("migrates %s once and restores the upgrade-time snapshot for an old root", async (profile) => {
+  await fixture(async (options) => {
+    const path = join(options.chiliHome, "review-settings.json");
+    const legacy = { profile, reviewInstructions: "   第一行\n\nSecond line. \t", reviewerModel: { provider: "codex-api", model: "gpt-6-astra" } };
+    const original = JSON.stringify(legacy, null, 2) + "\n";
+    await writeFile(path, original);
+    const id = "pre_upgrade" as SessionId;
+    let host = await createChiliHost(options);
+    try {
+      expect(host.permissions.get()).toMatchObject({ ...legacy, revision: 0, classifier: DEFAULT_CLASSIFIER_SETTINGS, migrationNoticePending: true });
+      expect(await readFile(path + ".v1.bak", "utf8")).toBe(original);
+      expect((await stat(path + ".v1.bak")).mode & 0o777).toBe(0o600);
+      expect(JSON.parse(await readFile(path, "utf8"))).toMatchObject({ ...legacy, schemaVersion: 2 });
+      await host.events.append({ type: "session.created", id: crypto.randomUUID(), sessionId: id, time: timestampNow(), payload: { sessionId: id, cwd: options.cwd } });
+      expect(await host.permissions.consumeMigrationNotice()).toBe(true);
+      await host.permissions.set("request-approval", { reviewInstructions: "New default." });
+    } finally { await host.close(); }
+    host = await createChiliHost(options);
+    try {
+      expect(await host.permissions.consumeMigrationNotice()).toBe(false);
+      await host.service.acquireSession(id);
+      expect(await host.permissions.getSession(id)).toMatchObject({ ...legacy, revision: 1 });
+      await host.service.acquireSession(id);
+      expect(await host.store.events({ sessionId: id, type: "session.permission_mode_changed" })).toMatchObject([
+        { payload: { source: "migrated-default", sessionOnly: true, snapshot: legacy } },
+      ]);
+      const fresh = await host.service.createSession();
+      expect((await host.permissions.getSession(fresh.sessionId)).profile).toBe("request-approval");
+      expect(await readFile(path + ".v1.bak", "utf8")).toBe(original);
+    } finally { await host.close(); }
+  });
+});
+
+test("permission changes fence only the issuing root's permits, global changes fence all, and forks keep their mode", async () => {
+  await fixture(async (options) => {
+    let host = await createChiliHost(options);
+    let a: SessionId, b: SessionId, fork: SessionId;
+    try {
+      const control = host.permissions;
+      const gate = createHostExecutionGate({ settings: control.settings, contextForRequest: async () => ({ evidence: {} }),
+        model: { async *stream() { yield { type: "text_delta", text: '{"decision":"allow","reason":"fixture"}' }; yield { type: "finish", reason: "stop" }; } } });
+      const permit = (sessionId: SessionId) => gate.review({ sessionId, turnId: "turn" as TurnId, callId: "call" as ToolCallId,
+        toolName: "write", toolDescription: "fixture", input: {}, risk: "write", cwd: options.cwd });
+      a = (await host.service.createSession({ permissionProfile: "full-access" })).sessionId;
+      b = (await host.service.createSession({ permissionProfile: "auto-review" })).sessionId;
+      const [permitA, permitB] = await Promise.all([permit(a), permit(b)]);
+      const condition = { expectedRevision: 1, idempotencyKey: "set-a" };
+      const change = () => host.permissions.setSession(a, "request-approval", condition);
+      const [first, retry] = await Promise.all([change(), change()]);
+      expect(first).toEqual(retry);
+      expect(first).toMatchObject({ rootSessionId: a, profile: "request-approval", revision: 2 });
+      expect(await host.store.events({ sessionId: a, type: "session.permission_mode_changed" })).toHaveLength(2);
+      await expect(host.permissions.setSession(a, "full-access", condition)).rejects.toThrow("idempotency");
+      await expect(host.permissions.setSession(a, "full-access", { ...condition, idempotencyKey: "stale" })).rejects.toThrow("revision");
+      await expect(permitA.assertCurrent!()).rejects.toThrow("settings changed");
+      await permitB.assertCurrent!();
+      fork = (await host.service.forkSession({ sessionId: a })).id;
+      expect(await host.permissions.getSession(fork)).toMatchObject({ profile: "request-approval", revision: 1 });
+      const child = "child_permissions" as SessionId;
+      await host.events.append({ type: "session.created", id: crypto.randomUUID(), sessionId: child, time: timestampNow(),
+        payload: { sessionId: child, cwd: options.cwd, agent: { parentSessionId: a, name: "helper", path: "/root/helper", policy: {} } } });
+      expect((await control.settings(child)).profile).toBe("request-approval");
+      await expect(host.permissions.setSession(child, "full-access", condition)).rejects.toThrow();
+      const nextA = await permit(a);
+      await host.permissions.set("full-access");
+      await permitB.assertCurrent!();
+      await host.permissions.set("auto-review", { reviewInstructions: "New decision criteria." });
+      await expect(nextA.assertCurrent!()).rejects.toThrow("settings changed");
+      await expect(permitB.assertCurrent!()).rejects.toThrow("settings changed");
+    } finally { await host.close(); }
+    host = await createChiliHost(options);
+    try {
+      for (const [id, profile] of [[a!, "request-approval"], [b!, "auto-review"], [fork!, "request-approval"]] as const) {
+        await host.service.acquireSession(id);
+        expect(await host.permissions.getSession(id)).toMatchObject({ profile });
+      }
+    } finally { await host.close(); }
+  });
+});
+
+test("two Hosts sharing a profile CAS their defaults and claim one migration notice", async () => {
+  await fixture(async (options) => {
+    const otherCwd = join(options.chiliHome, "second-workspace");
+    await mkdir(otherCwd);
+    // An upgrade from v1 is what makes the notice pending.
+    await writeFile(join(options.chiliHome, "review-settings.json"), JSON.stringify({ profile: "auto-review", reviewInstructions: "Legacy." }));
+    const [one, two] = await Promise.all([createChiliHost(options), createChiliHost({ ...options, cwd: otherCwd })]);
+    try {
+      expect((await Promise.all([one.permissions.consumeMigrationNotice(), two.permissions.consumeMigrationNotice()])).sort()).toEqual([false, true]);
+      const baseline = one.permissions.get().revision!;
+      const first = () => one.permissions.set("request-approval", { reviewInstructions: "First edit." }, { expectedRevision: baseline, idempotencyKey: "first" });
+      const second = () => two.permissions.set("auto-review", { classifier: { enabled: true, fastPath: false, threshold: 0.95 } }, { expectedRevision: baseline, idempotencyKey: "second" });
+      const results = await Promise.allSettled([first(), second()]);
+      expect(results.filter((r) => r.status === "fulfilled")).toHaveLength(1);
+      expect(results.find((r) => r.status === "rejected")).toMatchObject({ reason: { name: "PermissionRevisionConflict" } });
+      const winner = results[0]!.status === "fulfilled" ? first : second;
+      expect((await winner()).revision).toBe(baseline + 1);
+      const current = two.permissions.get();
+      await two.permissions.setDefaults(undefined, results[0]!.status === "fulfilled"
+        ? { classifier: { enabled: true, fastPath: false, threshold: 0.95 } } : { reviewInstructions: "First edit." },
+        { expectedRevision: current.revision!, idempotencyKey: "retry" });
+      expect(one.permissions.get()).toMatchObject({ revision: baseline + 2, reviewInstructions: "First edit.", classifier: { enabled: true, threshold: 0.95 } });
+    } finally { await Promise.all([one.close(), two.close()]); }
+  });
+});
+
+test("a fresh install never shows the migration notice, an upgrade without a settings file does", async () => {
+  await fixture(async (options) => {
+    let host = await createChiliHost(options);
+    try {
+      expect(host.permissions.get()).toMatchObject({ migrationNoticePending: false });
+      expect(await host.permissions.consumeMigrationNotice()).toBe(false);
+    } finally { await host.close(); }
+  });
+  await fixture(async (options) => {
+    // Simulate an earlier Host that recorded sessions but never wrote review settings.
+    let host = await createChiliHost(options);
+    await host.close();
+    await rm(join(options.chiliHome, "review-settings.json"), { force: true });
+    host = await createChiliHost(options);
+    try {
+      expect(await host.permissions.consumeMigrationNotice()).toBe(true);
+    } finally { await host.close(); }
+  });
+});
+
+test("prompt assembly for a session that is not recorded yet uses the personal default", async () => {
+  await fixture(async (options) => {
+    const host = await createChiliHost(options);
+    try {
+      await host.permissions.set("request-approval", {});
+      const settings = await host.permissions.promptSettings("not_recorded" as SessionId);
+      expect(settings.profile).toBe("request-approval");
+      await expect(host.permissions.settings("not_recorded" as SessionId)).rejects.toThrow();
+    } finally { await host.close(); }
+  });
+});

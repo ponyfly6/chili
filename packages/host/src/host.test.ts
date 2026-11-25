@@ -206,15 +206,15 @@ test("Host initialization failure drains runtimes and closes SQLite", async () =
   });
 });
 
-test("Host exposes exactly two modes and rejects retired or unknown live modes", async () => {
+test("Host exposes all three modes and rejects retired or unknown live modes", async () => {
   await withWorkspace(async (options) => {
     for (const value of ["default", "unrecognized"]) {
       await expect(createChiliHost({ ...options, permissionProfile: value as RuntimePermissionProfileId }))
         .rejects.toThrow("Unsupported permission profile");
     }
-    const host = await createChiliHost({ ...options, permissionProfile: "auto-review" });
+    const host = await createChiliHost({ ...options, permissionProfile: "auto-review", mcpRuntimeFactory: fixtureMcp });
     try {
-      expect(host.permissions.get().profiles.map((profile) => profile.id).sort()).toEqual(["auto-review", "full-access"]);
+      expect(host.permissions.get().profiles.map((profile) => profile.id).sort()).toEqual(["auto-review", "full-access", "request-approval"]);
       expect((await host.permissions.set("full-access")).profile).toBe("full-access");
       expect((await host.permissions.set("auto-review")).profile).toBe("auto-review");
       await expect(host.permissions.set("default" as RuntimePermissionProfileId)).rejects.toThrow("Unsupported permission profile");

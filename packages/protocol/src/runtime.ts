@@ -114,7 +114,36 @@ export interface RuntimePermissionProfileDescriptor {
   disabledReason?: string;
 }
 
+export interface RuntimeClassifierSettings {
+  enabled: boolean;
+  fastPath: boolean;
+  threshold: number;
+}
+
+export const DEFAULT_CLASSIFIER_SETTINGS: Readonly<RuntimeClassifierSettings> = Object.freeze({
+  enabled: false, fastPath: false, threshold: 0.99,
+});
+
+export const PERMISSION_MIGRATION_NOTICE = "读取和工作区内操作不再审查；越界动作才会送审";
+
+export interface RuntimePermissionSnapshot {
+  profile: RuntimePermissionProfileId;
+  reviewInstructions: string;
+  reviewerModel?: ModelSelection;
+  classifier: RuntimeClassifierSettings;
+}
+
+export interface PermissionWriteCondition {
+  expectedRevision: number;
+  idempotencyKey: string;
+}
+
 export interface RuntimePermissionConfig {
+  rootSessionId?: SessionId;
+  revision?: number;
+  globalRevision?: number;
+  classifier?: RuntimeClassifierSettings;
+  migrationNoticePending?: boolean;
   profile: RuntimePermissionProfileId;
   profiles: RuntimePermissionProfileDescriptor[];
   reviewInstructions: string;
@@ -122,7 +151,23 @@ export interface RuntimePermissionConfig {
   reviewerModel?: ModelSelection;
 }
 
+/** Versioned scoped responses. The legacy GET may omit these fields. */
+export interface RuntimeVersionedPermissions extends RuntimePermissionConfig {
+  revision: number;
+  globalRevision: number;
+  classifier: RuntimeClassifierSettings;
+}
+
+export interface RuntimePermissionDefaults extends RuntimeVersionedPermissions {
+  migrationNoticePending: boolean;
+}
+
+export interface RuntimeSessionPermissions extends RuntimeVersionedPermissions {
+  rootSessionId: SessionId;
+}
+
 export interface RuntimePermissionUpdateOptions {
+  classifier?: RuntimeClassifierSettings;
   reviewInstructions?: string;
   /** null resets the reviewer to the host-selected default model. */
   reviewerModel?: ModelSelection | null;

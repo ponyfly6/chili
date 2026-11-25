@@ -1,7 +1,7 @@
 import { win32 } from "node:path";
 import { canonicalResourcePattern } from "@chili/tools";
 import type { ModelRouter, ModelStreamInput, PromptFragment } from "@chili/core";
-import type { MessageId, ModelSelection, PartId, RuntimePermissionConfig, RuntimePermissionProfileId, TimestampMs } from "@chili/protocol";
+import type { RuntimeClassifierSettings, SessionId, MessageId, ModelSelection, PartId, RuntimePermissionConfig, RuntimePermissionProfileId, TimestampMs } from "@chili/protocol";
 
 import type { HostModule } from "./hooks.js";
 import type { ToolExecutionGate, ToolReviewRequest, ToolReviewResult } from "@chili/tools";
@@ -22,6 +22,13 @@ export interface ReviewSettings {
   reviewInstructions: string;
   reviewerModel?: ModelSelection;
   revision: number;
+  globalRevision?: number;
+  rootSessionId?: SessionId;
+  classifier?: RuntimeClassifierSettings;
+}
+
+export function samePermissionRevision(left: Pick<ReviewSettings, "revision" | "globalRevision">, right: Pick<ReviewSettings, "revision" | "globalRevision">): boolean {
+  return left.revision === right.revision && left.globalRevision === right.globalRevision;
 }
 
 export interface ToolReviewContext {
@@ -30,7 +37,9 @@ export interface ToolReviewContext {
 }
 
 export interface HostExecutionGateOptions {
-  settings: () => ReviewSettings;
+  settings: (sessionId: SessionId) => ReviewSettings | Promise<ReviewSettings>;
+  /** Prompt assembly only; may fall back for sessions not yet recorded. Defaults to `settings`. */
+  promptSettings?: (sessionId: SessionId) => ReviewSettings | Promise<ReviewSettings>;
   model: ModelRouter;
   contextForRequest: (request: ToolReviewRequest) => Promise<ToolReviewContext>;
   modelSelectionForRequest?: (request: ToolReviewRequest) => Promise<ModelSelection | undefined>;
@@ -46,7 +55,7 @@ export class ToolReviewError extends Error {
 export class ReviewerInfrastructureError extends ToolReviewError {}
 
 export function assertSupportedPermissionProfile(profile: RuntimePermissionProfileId): void {
-  if (profile !== "auto-review" && profile !== "full-access") {
+  if (profile !== "request-approval" && profile !== "auto-review" && profile !== "full-access") {
     throw new Error(`Unsupported permission profile: ${String(profile)}`);
   }
 }
@@ -58,8 +67,9 @@ export function runtimePermissionConfig(settings: Omit<ReviewSettings, "revision
     defaultReviewInstructions: DEFAULT_REVIEW_INSTRUCTIONS,
     ...(settings.reviewerModel ? { reviewerModel: { ...settings.reviewerModel } } : {}),
     profiles: [
-      { id: "full-access", label: "Full Access", description: "Execute tools directly without automated review.", current: settings.profile === "full-access" },
-      { id: "auto-review", label: "Auto-review", description: "With default instructions, the host allows verified workspace reads by policy. An independent model reviews other calls and applies custom instructions.", current: settings.profile === "auto-review" },
+      { id: "request-approval", label: "请求批准", description: "越界动作由你批准。", current: settings.profile === "request-approval" },
+      { id: "auto-review", label: "帮我批准", description: "越界动作由审批模型判断。", current: settings.profile === "auto-review" },
+      { id: "full-access", label: "完全访问", description: "使用当前用户的系统权限直接执行。", current: settings.profile === "full-access" },
     ],
   };
 }
@@ -70,7 +80,9 @@ export function reviewPromptFragment(settings: Omit<ReviewSettings, "revision">)
     lifecycle: "turn", trust: "system",
     content: settings.profile === "full-access"
       ? "Tool execution mode: Full Access. The host executes tool calls without permission review. Continue following the user's task and any delegated scope."
-      : `Tool execution mode: Auto-review. The host automatically reviews prepared tool calls; do not request permission or invoke a reviewer yourself. If review denies an action, ask the user if it is still needed before pursuing that outcome. Current user review instructions:\n${settings.reviewInstructions}`,
+      : settings.profile === "request-approval"
+        ? "Tool execution mode: Request approval. The host handles permission requests for this session."
+        : `Tool execution mode: Auto-review. The host automatically reviews prepared tool calls; do not request permission or invoke a reviewer yourself. If review denies an action, ask the user if it is still needed before pursuing that outcome. Current user review instructions:\n${settings.reviewInstructions}`,
   };
 }
 
@@ -82,7 +94,7 @@ export function createExecutionReviewModule(options: HostExecutionGateOptions): 
   return {
     id: EXECUTION_REVIEW_MODULE_ID,
     timeoutMs: 60_000,
-    prompt: { collect: () => [reviewPromptFragment(options.settings())] },
+    prompt: { collect: async ({ sessionId }) => [reviewPromptFragment(await (options.promptSettings ?? options.settings)(sessionId))] },
     tools: { review: (request, signal) => reviewer.review(request, signal) },
   };
 }
@@ -90,13 +102,14 @@ export function createExecutionReviewModule(options: HostExecutionGateOptions): 
 export function createHostExecutionGate(options: HostExecutionGateOptions): ToolExecutionGate {
   return {
     async review(request, signal): Promise<ToolReviewResult> {
-      const settings = options.settings();
+      // TODO(core): route request-approval through the human decision flow.
+      const settings = await options.settings(request.sessionId);
       let assertContextCurrent: (() => Promise<void>) | undefined;
       let sessionModelVersion: string | undefined;
       assertSupportedPermissionProfile(settings.profile);
       const assertCurrent = async (): Promise<void> => {
         if (signal?.aborted) throw signal.reason ?? new ToolReviewError("Tool review was cancelled.");
-        if (options.settings().revision !== settings.revision) {
+        if (!samePermissionRevision(settings, await options.settings(request.sessionId))) {
           throw new ToolReviewError("Execution review settings changed; prepare and review this action again.");
         }
         await options.assertRequestCurrent?.(request);
@@ -108,7 +121,7 @@ export function createHostExecutionGate(options: HostExecutionGateOptions): Tool
           }
         }
         if (signal?.aborted) throw signal.reason ?? new ToolReviewError("Tool review was cancelled.");
-        if (options.settings().revision !== settings.revision) {
+        if (!samePermissionRevision(settings, await options.settings(request.sessionId))) {
           throw new ToolReviewError("Execution review settings changed; prepare and review this action again.");
         }
       };

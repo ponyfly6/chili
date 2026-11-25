@@ -35,7 +35,7 @@ test("CLI Agent inputs inherit the model configuration and expose Code Mode", as
       model: "fake",
       modelRouter: model,
       quiet: true,
-      yes: true,
+      permissionProfile: "full-access",
       mcpConnectMode: "manual",
       staleTurnRecoveryIntervalMs: false,
     });
@@ -110,7 +110,7 @@ test("CLI Agent creation retains the invoking prompt's tool policy through the H
     await mkdir(cwd);
     harness = await createCliHarness({
       cwd, chiliHome: join(root, "home"), model: "fake", modelRouter: model,
-      quiet: true, yes: true, mcpConnectMode: "manual", staleTurnRecoveryIntervalMs: false,
+      quiet: true, permissionProfile: "full-access", mcpConnectMode: "manual", staleTurnRecoveryIntervalMs: false,
     });
     await harness.service.createSession({ sessionId, cwd });
     const completed = await harness.service.submitPrompt({

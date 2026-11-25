@@ -1,4 +1,5 @@
 import type {
+  RuntimePermissionProfileId,
   ApprovalId,
   ApprovalDecisionAction,
   ApprovalScope,
@@ -71,6 +72,8 @@ export interface RuntimeSessionView {
   statusReason?: string;
   /** Event that most recently established this session's projected lifecycle status. */
   statusEventId?: string;
+  permissionProfile?: RuntimePermissionProfileId;
+  permissionRevision?: number;
   delegationPolicy?: DelegationPolicy;
   /** True once session.status_changed establishes the modern lifecycle source. */
   hasExplicitStatus?: boolean;
@@ -412,6 +415,15 @@ export function applyRuntimeEvent(view: ChiliRuntimeView, inputEvent: EventEnvel
       if (event.payload.turnId && event.payload.status === "cancelled") {
         view.turnStatuses[event.payload.turnId] = "cancelled";
       }
+      break;
+    }
+    case "session.permission_mode_changed": {
+      const sessionId = matchingEnvelopeSessionId(event.sessionId, event.payload?.sessionId);
+      if (!sessionId) break;
+      const session = upsertSession(view, sessionId, event.time);
+      session.permissionProfile = event.payload.mode;
+      session.permissionRevision = event.payload.revision;
+      session.updatedAt = event.time;
       break;
     }
     case "session.delegation_changed": {

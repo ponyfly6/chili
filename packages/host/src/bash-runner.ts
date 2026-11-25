@@ -7,8 +7,12 @@ import {
   type ToolResourceDenials,
 } from "@chili/tools";
 
+import { samePermissionRevision, type ReviewSettings } from "./approval.js";
+
+type ShellSettings = Pick<ReviewSettings, "profile" | "revision" | "globalRevision">;
+
 export interface HostBashRunnerOptions {
-  permissionProfile: () => RuntimePermissionProfileId;
+  permissionProfile: (request: BashRunRequest) => RuntimePermissionProfileId | ShellSettings | Promise<ShellSettings>;
   allowHostSandboxEscape?: boolean;
   platform?: NodeJS.Platform;
   sandboxedRunner?: BashRunner;
@@ -21,7 +25,11 @@ export function createHostBashRunner(options: HostBashRunnerOptions): BashRunner
   const allowHostSandboxEscape = options.allowHostSandboxEscape ?? true;
   const unsandboxed = options.unsandboxedRunner ?? createUnsandboxedBashRunner();
   const prepare = async (request: BashRunRequest): Promise<BashRunRequest> => {
-    const expectedProfile = options.permissionProfile();
+    const settings = async () => {
+      const value = await options.permissionProfile(request);
+      return typeof value === "string" ? { profile: value, revision: 0 } : value;
+    };
+    const expected = await settings();
     const latest = await options.resolveResourceDenials?.(request);
     const readPaths = [...new Set([...(request.resourceDenials?.readPaths ?? []), ...(latest?.readPaths ?? [])])];
     const writePaths = [...new Set([...(request.resourceDenials?.writePaths ?? []), ...(latest?.writePaths ?? [])])];
@@ -31,14 +39,15 @@ export function createHostBashRunner(options: HostBashRunnerOptions): BashRunner
     }
     const originalRead = [...(request.resourceDenials?.readPaths ?? [])];
     const originalWrite = [...(request.resourceDenials?.writePaths ?? [])];
-    const expected = denialVersion({ readPaths, writePaths });
+    const expectedDenials = denialVersion({ readPaths, writePaths });
     const assertCurrentAuthorization = async (): Promise<void> => {
       await request.assertCurrentAuthorization?.();
-      if (options.permissionProfile() !== expectedProfile) {
+      const currentSettings = await settings();
+      if (currentSettings.profile !== expected.profile || !samePermissionRevision(currentSettings, expected)) {
         throw new Error("Shell permission profile changed during preparation; prepare the command again before executing.");
       }
       const current = await options.resolveResourceDenials?.(request);
-      if (denialVersion({ readPaths: [...originalRead, ...(current?.readPaths ?? [])], writePaths: [...originalWrite, ...(current?.writePaths ?? [])] }) !== expected) {
+      if (denialVersion({ readPaths: [...originalRead, ...(current?.readPaths ?? [])], writePaths: [...originalWrite, ...(current?.writePaths ?? [])] }) !== expectedDenials) {
         throw new Error("File resource policy changed during shell preparation; prepare the command again before executing.");
       }
     };

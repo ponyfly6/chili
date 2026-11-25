@@ -2268,13 +2268,14 @@ test("validates user input HTTP filters and answer bodies before resolving", asy
   expect(unknownFilter.status).toBe(400);
 });
 
-test("gets and updates both permission modes and custom review settings", async () => {
+test("gets and updates three permission modes and custom review settings", async () => {
   const store = new ObservableEventStore(new MemoryEventStore());
   const service = new FakeRuntimeService(store);
   let config = permissionConfig("auto-review");
   const permissions = {
     get: () => config,
-    async set(profile: RuntimePermissionProfileId, options: RuntimePermissionUpdateOptions = {}) {
+    async setDefaults(mode: RuntimePermissionProfileId | undefined, options: RuntimePermissionUpdateOptions = {}) {
+      const profile = mode ?? config.profile;
       config = { ...config, profile, profiles: permissionConfig(profile).profiles };
       if (options.reviewInstructions !== undefined) config.reviewInstructions = options.reviewInstructions;
       if (options.reviewerModel === null) delete config.reviewerModel;
@@ -2287,18 +2288,21 @@ test("gets and updates both permission modes and custom review settings", async 
   expect(initial.status).toBe(200);
   expect(await initial.json()).toEqual(permissionConfig("auto-review"));
 
-  for (const profile of ["full-access", "auto-review"] as const) {
-    const response = await handler(new Request("http://chili.test/permissions", {
-      method: "POST",
-      body: JSON.stringify({ profile, reviewInstructions: "Review irreversible changes.", reviewerModel: { provider: "test", model: "reviewer" } }),
+  const legacy = await handler(new Request("http://chili.test/permissions", { method: "POST", body: "{}" }));
+  expect(legacy.status).toBe(409);
+  expect(await legacy.text()).toContain("Upgrade");
+  for (const profile of ["request-approval", "full-access", "auto-review"] as const) {
+    const response = await handler(new Request("http://chili.test/permissions/default", {
+      method: "PATCH",
+      body: JSON.stringify({ expectedRevision: 0, idempotencyKey: "update", profile, reviewInstructions: "Review irreversible changes.", reviewerModel: { provider: "test", model: "reviewer" } }),
       headers: { "content-type": "application/json" },
     }));
     expect(response.status).toBe(200);
     expect(await response.json()).toMatchObject({ profile, reviewInstructions: "Review irreversible changes.", reviewerModel: { provider: "test", model: "reviewer" } });
   }
 
-  const reset = await handler(new Request("http://chili.test/permissions", {
-    method: "POST", body: JSON.stringify({ profile: "auto-review", reviewerModel: null }),
+  const reset = await handler(new Request("http://chili.test/permissions/default", {
+    method: "PATCH", body: JSON.stringify({ expectedRevision: 0, idempotencyKey: "reset", profile: "auto-review", reviewerModel: null }),
     headers: { "content-type": "application/json" },
   }));
   expect(reset.status).toBe(200);
@@ -2311,7 +2315,7 @@ test("permission updates reject old modes, grants, and malformed review settings
   const calls: unknown[] = [];
   const handler = createRuntimeHttpHandler({ service, store, permissions: {
     get: () => permissionConfig("auto-review"),
-    set(profile, options) { calls.push({ profile, options }); return permissionConfig(profile); },
+    setDefaults(profile, options) { calls.push({ profile, options }); return permissionConfig(profile ?? "auto-review"); },
   } });
   for (const body of [
     { profile: "default" }, { profile: "unsafe" }, {},
@@ -2325,8 +2329,8 @@ test("permission updates reject old modes, grants, and malformed review settings
     { profile: "full-access", rules: [{ action: "allow" }] },
     { profile: "auto-review", reviewInstructions: null },
   ]) {
-    const response = await handler(new Request("http://chili.test/permissions", {
-      method: "POST", body: JSON.stringify(body), headers: { "content-type": "application/json" },
+    const response = await handler(new Request("http://chili.test/permissions/default", {
+      method: "PATCH", body: JSON.stringify({ expectedRevision: 0, idempotencyKey: "update", ...body }), headers: { "content-type": "application/json" },
     }));
     expect(response.status).toBe(400);
   }
@@ -4069,4 +4073,44 @@ test("disconnecting an Agent wait cancels only its waiter", async () => {
   abort.abort();
   expect((await response).status).toBe(499);
   expect(stopped).toBe(false);
+});
+
+test("SDK permission routes preserve scope, write conditions and upgrade errors", async () => {
+  const base = new MemoryEventStore();
+  const store = new ObservableEventStore(base);
+  const service = new FakeRuntimeService(store);
+  const sessionId = "settings_root" as SessionId;
+  const classifier = { enabled: false, fastPath: false, threshold: 0.99 };
+  const defaults = { ...permissionConfig("auto-review"), classifier, revision: 0, globalRevision: 0, migrationNoticePending: true };
+  const session = { ...defaults, rootSessionId: sessionId, revision: 1 };
+  const updates: unknown[] = [];
+  const handler = createRuntimeHttpHandler({ service, store, permissions: {
+    get: () => defaults,
+    setDefaults(profile, options, condition) { updates.push({ profile, options, condition }); return { ...defaults, profile: profile ?? defaults.profile }; },
+    async getSession(id) { expect(id).toBe(sessionId); return session; },
+    async setSession(id, profile, condition) { updates.push({ id, profile, condition }); return { ...session, profile }; },
+    async consumeMigrationNotice() { return true; },
+  } });
+  const client = new HttpRuntimeClient({ baseUrl: "http://chili.test", fetch: ((url, init) => handler(new Request(url, init))) as typeof fetch });
+  await client.createSession({ sessionId, permissionProfile: "request-approval" });
+  expect(await client.getPermissionDefaults()).toMatchObject({ revision: 0, globalRevision: 0, classifier });
+  expect(await client.getSessionPermissions({ sessionId })).toMatchObject({ rootSessionId: sessionId, revision: 1 });
+  expect(await client.consumePermissionMigrationNotice()).toBe(true);
+  const condition = { expectedRevision: 1, idempotencyKey: "session-update" };
+  await client.setSessionPermissions({ sessionId, profile: "request-approval", ...condition });
+  await client.setPermissionDefaults({ classifier, expectedRevision: 0, idempotencyKey: "defaults-update" });
+  expect(updates).toEqual([
+    { id: sessionId, profile: "request-approval", condition },
+    { profile: undefined, options: { classifier }, condition: { expectedRevision: 0, idempotencyKey: "defaults-update" } },
+  ]);
+  await expect(client.setPermissionProfile({ profile: "full-access" })).rejects.toThrow("Upgrade");
+  const url = "http://chili.test/sessions/settings_root/permissions";
+  for (const body of [{ profile: "full-access" }, { profile: "full-access", ...condition, reviewerModel: null }]) {
+    expect((await handler(new Request(url, { method: "PATCH", body: JSON.stringify(body) }))).status).toBe(400);
+  }
+  const row = base.sessionRows.get(sessionId)!;
+  base.sessionRows.set(sessionId, { ...row, agent: { parentSessionId: "other" as SessionId, name: "helper", path: "/root/helper", policy: {} } });
+  expect((await handler(new Request(url))).status).toBe(403);
+  expect((await handler(new Request(url, { method: "PATCH", body: JSON.stringify({ profile: "full-access", ...condition }) }))).status).toBe(403);
+  expect(updates).toHaveLength(2);
 });

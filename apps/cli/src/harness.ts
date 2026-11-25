@@ -13,19 +13,17 @@ export {
 
 export type CliHarness = ChiliHost;
 
-export interface CliHarnessOptions extends Omit<ChiliHostOptions, "permissionProfile" | "onEvent"> {
-  yes?: boolean;
+export interface CliHarnessOptions extends Omit<ChiliHostOptions, "onEvent"> {
   quiet?: boolean;
   onEvent?: ChiliHostOptions["onEvent"];
 }
 
 /** The CLI owns terminal interaction; all execution state and policy live in Host. */
 export function createCliHarness(options: CliHarnessOptions): Promise<CliHarness> {
-  const { yes, quiet, onEvent, ...shared } = options;
+  const { quiet, onEvent, ...shared } = options;
   const printer = quiet ? undefined : new CliPrinter();
   return createChiliHost({
     ...shared,
-    ...(yes ? { permissionProfile: "full-access" as const } : {}),
     ...((printer || onEvent) ? { onEvent: (event) => { printer?.event(event); onEvent?.(event); } } : {}),
   });
 }
