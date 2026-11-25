@@ -112,7 +112,8 @@ function ModelConnectionSelect({ catalog, value, fallback, disabled, label, onCh
 }) {
   const routes: readonly RuntimeModelDescriptor[] = fallback ? [...catalog, fallback] : catalog;
   const selected = routes.find((route) => modelKey(route) === value);
-  const choices = routes.filter((route) => route.model === selected?.model);
+  // Only connected sources are choices; the current one stays listed even if it lost its connection.
+  const choices = routes.filter((route) => route.model === selected?.model && (route.available !== false || route === selected));
   if (choices.length < 2) return null;
   return <label className="settings-row"><span>{label}</span><select value={value} disabled={disabled}
     onChange={(event) => onChange(event.target.value)}>

@@ -2588,7 +2588,11 @@ function modelPickerCandidates(
   current: ModelSelection | undefined,
   provider: string | undefined,
 ): ModelCandidate[] {
-  const scoped = provider ? candidates.filter((candidate) => candidate.provider === provider) : candidates;
+  // "All" lists only sources that can serve a request now (and the current choice); picking a
+  // source with tab shows everything it offers, including models still waiting for configuration.
+  const scoped = provider
+    ? candidates.filter((candidate) => candidate.provider === provider)
+    : candidates.filter((candidate) => candidate.available !== false || sameModelSelection(current, modelDescriptorSelection(candidate)));
   return filterModelCandidates(scoped, query, current);
 }
 

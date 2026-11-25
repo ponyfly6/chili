@@ -3422,6 +3422,45 @@ test("/model uses runtime catalog and persists the selected model", async () => 
   }
 });
 
+test("/model search under All shows connected sources only, and each connected source of a shared model", async () => {
+  const chatgpt = (model: string) => ({ provider: "openai-codex", providerDisplayName: "ChatGPT", model, available: true });
+  const openai = (model: string, available: boolean) => ({ provider: "openai", providerDisplayName: "OpenAI", model, available });
+  const app = await mountShell(runtimeFixture(), {
+    runtime: {
+      modelCandidates: [
+        chatgpt("gpt-6.2-sol"), chatgpt("gpt-6.2-astra"),
+        openai("gpt-6.2-sol", true), openai("gpt-6.2-astra", false),
+        { provider: "codex-api", providerDisplayName: "Api", model: "gpt-6.2-sol", available: false },
+        { provider: "deepseek", providerDisplayName: "DeepSeek", model: "deepseek-v4-pro", available: false },
+      ],
+    },
+  });
+
+  try {
+    await typeText(app, "/model");
+    await waitForFrameText(app, "> /model — Configure the active model");
+    await press(app, () => app.mockInput.pressEnter());
+    await waitForFrameText(app, "Select model");
+    await typeText(app, "opena");
+    let frame = app.captureCharFrame();
+    expect(frame).toContain("Source  All · 3 matches  tab switch");
+    expect(frame).toContain("gpt-6.2-sol [ChatGPT]");
+    expect(frame).toContain("gpt-6.2-sol [OpenAI]");
+    expect(frame).toContain("gpt-6.2-astra [ChatGPT]");
+    expect(frame).not.toContain("not configured");
+    expect(frame).not.toContain("[Api]");
+
+    for (let attempt = 0; attempt < 6 && !app.captureCharFrame().includes("Source  OpenAI"); attempt++) {
+      await press(app, () => app.mockInput.pressTab());
+    }
+    frame = app.captureCharFrame();
+    expect(frame).toContain("Source  OpenAI · 2 matches  tab switch");
+    expect(frame).toContain("gpt-6.2-astra [OpenAI] not configured");
+  } finally {
+    app.renderer.destroy();
+  }
+});
+
 test("/model uses a focused search surface and skips empty sources", async () => {
   const app = await mountShell(runtimeFixture(), {
     runtime: {

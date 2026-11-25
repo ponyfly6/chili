@@ -56,16 +56,12 @@ export async function assertModelPicker(page: Page, settings: Locator, artifacts
   await search.press("Enter");
   assert.equal(await trigger.innerText(), initial, "Keyboard selection preserves the original model after moving back");
   await trigger.click();
-  const unavailable = picker.getByRole("button", { name: /^显示不可用模型/ });
-  await unavailable.click();
-  await search.fill("gpt-5");
-  assert.equal(await picker.getByRole("option").count(), 0, "Retired GPT models are absent even with unavailable entries visible");
-  await search.fill("");
-  const disabled = picker.getByRole("option", { disabled: true }).first();
-  await disabled.click({ force: true });
-  assert.equal(await trigger.innerText(), initial);
-  assert.equal(await panel.isVisible(), true, "Unavailable models cannot be selected");
-  await picker.getByRole("button", { name: /^收起不可用模型/ }).click();
+  assert.equal(await picker.getByRole("button", { name: /不可用模型/ }).count(), 0, "Unconfigured sources add no unavailable section");
+  assert.equal(await picker.getByRole("option", { disabled: true }).count(), 0, "Only models with a connected source are listed");
+  for (const retired of ["gpt-5", "gpt-6.1", "gpt-6-sol", "gpt-6-astra"]) {
+    await search.fill(retired);
+    assert.equal(await picker.getByRole("option").count(), 0, `Retired ${retired} models are absent`);
+  }
   await search.fill("gpt-6.2");
   const sol = picker.getByRole("option", { name: "GPT-6.2 Sol", exact: true });
   await sol.waitFor();

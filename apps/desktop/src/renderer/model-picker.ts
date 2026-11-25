@@ -31,6 +31,8 @@ export function modelPickerOptions(
   const options: ModelPickerOption[] = [];
   for (const routes of byModel.values()) {
     const available = routes.filter((route) => route.available !== false);
+    // Models without a connected source stay out of the list; the current choice remains visible.
+    if (!available.length && current?.model !== routes[0]!.model) continue;
     const route = available.find((route) => route.provider === current?.provider)
       ?? available.find((route) => route.provider === "openai-codex")
       ?? available[0] ?? routes.find((route) => route === current) ?? routes[0]!;
@@ -45,12 +47,9 @@ export function modelPickerOptions(
   return options;
 }
 
-export function modelPickerGroups(
-  options: readonly ModelPickerOption[], query: string, showUnavailable: boolean,
-): ModelPickerGroup[] {
+export function modelPickerGroups(options: readonly ModelPickerOption[], query: string): ModelPickerGroup[] {
   const terms = query.trim().toLocaleLowerCase().split(/\s+/u).filter(Boolean);
-  const visible = options.filter((option) => (option.selected || option.available || showUnavailable)
-    && terms.every((term) => option.searchText.includes(term)));
+  const visible = options.filter((option) => terms.every((term) => option.searchText.includes(term)));
   return [
     { key: "current", label: "当前选择", options: visible.filter((option) => option.selected) },
     { key: "models", label: "模型", options: visible.filter((option) => !option.selected) },

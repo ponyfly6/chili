@@ -28,15 +28,13 @@ export function ModelPicker({ label, models, value, onChange, disabled = false, 
   const searchRef = useRef<HTMLInputElement>(null);
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState("");
-  const [showUnavailable, setShowUnavailable] = useState(false);
   const [activeKey, setActiveKey] = useState<string | undefined>();
   const options = useMemo(() => modelPickerOptions(models, value, fallback, defaultLabel), [models, value, fallback, defaultLabel]);
-  const groups = modelPickerGroups(options, query, showUnavailable);
+  const groups = modelPickerGroups(options, query);
   const visible = groups.flatMap((group) => group.options);
   const selectable = visible.filter((option) => option.available);
   const active = selectable.find((option) => option.key === activeKey) ?? selectable[0];
   const selected = options.find((option) => option.selected);
-  const unavailableCount = options.filter((option) => !option.available).length;
   const expanded = open && !disabled;
   const optionId = (option: ModelPickerOption) => `${id}-option-${visible.indexOf(option)}`;
 
@@ -53,7 +51,6 @@ export function ModelPicker({ label, models, value, onChange, disabled = false, 
 
   function show(): void {
     setQuery("");
-    setShowUnavailable(false);
     setActiveKey(selected?.key);
     setOpen(true);
   }
@@ -156,13 +153,11 @@ export function ModelPicker({ label, models, value, onChange, disabled = false, 
             {option.selected ? <span className="model-picker-check" aria-hidden="true">✓</span> : null}
           </div>)}
         </div>)}
-        {!visible.length ? <p className="model-picker-empty" role="status">{query.trim() ? (showUnavailable ? "没有匹配的模型" : "没有匹配的可用模型") : "暂无可用模型"}{unavailableCount && !showUnavailable ? <span>可展开下方不可用模型查看。</span> : null}</p> : null}
+        {!visible.length ? <p className="model-picker-empty" role="status">{query.trim() ? "没有匹配的可用模型" : "暂无可用模型"}<span>可在设置 › 模型与账号中连接更多服务。</span></p> : null}
       </div>
       {children ? <div className="model-picker-extra">{children}</div> : null}
       <div className="model-picker-footer">
-        {unavailableCount ? <button type="button" aria-pressed={showUnavailable} onClick={() => { setShowUnavailable(!showUnavailable); searchRef.current?.focus(); }}>
-          {showUnavailable ? "收起" : "显示"}不可用模型 <span>{unavailableCount}</span>
-        </button> : <span>{options.length} 个模型</span>}
+        <span>{options.filter((option) => option.available && option.key).length} 个可用模型</span>
         <span aria-hidden="true">↑↓ 选择 · ↵ 确认</span>
       </div>
     </div> : null}
