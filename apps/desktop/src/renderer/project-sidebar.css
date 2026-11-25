@@ -7,7 +7,7 @@
 .sidebar .directory-heading { margin: 18px 0 4px; }
 
 /* 置顶 */
-.sidebar .pinned-tasks { display: grid; gap: 1px; margin: 18px 0 0; }
+.sidebar .pinned-tasks { display: grid; grid-template-columns: minmax(0, 1fr); gap: 1px; margin: 18px 0 0; }
 .sidebar .sidebar-section-label { margin: 0 0 4px; padding-left: 9px; }
 .sidebar .pinned-row { display: flex; align-items: center; gap: 8px; width: 100%; min-height: 32px; padding: 6px 9px; border: 0; border-radius: 8px;
   background: transparent; color: var(--text); font: inherit; font-size: 13px; text-align: left; cursor: pointer; }
@@ -49,7 +49,7 @@
 
 /* Conversations sit under the folder name: 30px folder column + 2px. */
 .sidebar .project-group .session-section { padding: 2px 0 0 32px; }
-.sidebar .project-task-preview { display: grid; gap: 1px; padding: 2px 0 0 32px; }
+.sidebar .project-task-preview { display: grid; grid-template-columns: minmax(0, 1fr); gap: 1px; padding: 2px 0 0 32px; }
 .sidebar .project-task-preview .project-task-row { display: flex; align-items: center; gap: 8px; min-height: 32px; padding: 6px 10px; border-radius: 8px;
   color: var(--text); font-size: 13px; }
 .sidebar .project-task-preview .project-task-row:hover:not(:disabled) { background: var(--panel-hover); }
