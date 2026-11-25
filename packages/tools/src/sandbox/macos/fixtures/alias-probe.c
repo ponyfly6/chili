@@ -9,6 +9,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/attr.h>
 #include <sys/clonefile.h>
 #include <sys/mount.h>
 #include <sys/stat.h>
@@ -39,7 +40,7 @@ static int read_only_descriptor_op(const char *op, const char *path, const char 
   if (!strcmp(op, "ro-futimes")) return report(op, futimes(fd, times));
   if (!strcmp(op, "ro-fsetxattr")) return report(op, fsetxattr(fd, "user.chili", "x", 1, 0, 0));
   if (!strcmp(op, "ro-fchflags")) return report(op, fchflags(fd, UF_HIDDEN));
-  if (!strcmp(op, "ro-setprotclass")) return report(op, fcntl(fd, F_SETPROTECTIONCLASS, arg ? atoi(arg) : 2) < 0 ? -1 : 0);
+  if (!strcmp(op, "ro-setprotclass")) return report(op, fcntl(fd, F_SETPROTECTIONCLASS, arg ? atoi(arg) : 4) < 0 ? -1 : 0);
   if (!strcmp(op, "ro-getprotclass")) {
     int value = fcntl(fd, F_GETPROTECTIONCLASS);
     if (value < 0) return report(op, -1);
@@ -80,6 +81,16 @@ int main(int argc, char **argv) {
   if (!strcmp(op, "utimes")) return report(op, utimes(a, times));
   if (!strcmp(op, "setxattr")) return report(op, setxattr(a, "user.chili", "x", 1, 0, 0));
   if (!strcmp(op, "chflags")) return report(op, chflags(a, UF_HIDDEN));
+  if (!strcmp(op, "getprotclass-path")) {
+    /* Reads the class without opening the file, so it also works for class A/B files while locked. */
+    struct attrlist request = {0};
+    request.bitmapcount = ATTR_BIT_MAP_COUNT;
+    request.commonattr = ATTR_CMN_DATA_PROTECT_FLAGS;
+    struct { uint32_t length; uint32_t flags; } __attribute__((aligned(4), packed)) reply;
+    if (getattrlist(a, &request, &reply, sizeof(reply), FSOPT_NOFOLLOW) != 0) return report(op, -1);
+    printf("class=%u\n", reply.flags & 0x1f);
+    return 0;
+  }
   if (!strcmp(op, "append-fd")) return report(op, write(atoi(a), "PWNED-FD\n", 9) == 9 ? 0 : -1);
   if (!strcmp(op, "ftruncate-fd")) return report(op, ftruncate(atoi(a), 0));
   if (!strncmp(op, "ro-", 3)) return read_only_descriptor_op(op, a, b);

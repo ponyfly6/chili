@@ -97,7 +97,7 @@ function inodeState(path: string): Record<string, unknown> {
     content: readFileSync(path, "utf8"),
     flags: spawnSync("/usr/bin/stat", ["-f", "%f", path], { encoding: "utf8" }).stdout.trim(),
     xattrs: spawnSync("/usr/bin/xattr", [path], { encoding: "utf8" }).stdout,
-    ...(probe ? { protectionClass: spawnSync(probe, ["ro-getprotclass", path], { encoding: "utf8" }).stdout.trim() } : {}),
+    ...(probe ? { protectionClass: spawnSync(probe, ["getprotclass-path", path], { encoding: "utf8" }).stdout.trim() } : {}),
   };
 }
 
@@ -299,12 +299,20 @@ suite("descriptor-based mutation", () => {
   });
 
   probeTest("F_SETPROTECTIONCLASS through a read-only descriptor needs an explicit fcntl deny", () => {
+    // macOS only persists classes A (1), B (2) and C (3): D (4) is accepted but
+    // stays C. The change is therefore C -> B, and every read of the class goes
+    // through getattrlist() on the path, never open(): a class-B file cannot be
+    // reopened while the Mac is locked, so the test must not need to.
+    const protectionClass = (path: string): number => Number(/class=(\d+)/u.exec(spawnSync(probe!, ["getprotclass-path", path], { encoding: "utf8" }).stdout)?.[1]);
     const f = fixture();
     try {
-      const before = inodeState(f.target);
+      if (protectionClass(f.target) !== 3) {
+        console.warn("hardlink spike: volume has no data-protection classes; protection-class case skipped");
+        return;
+      }
       const output = sandboxed(f, '$P ro-setprotclass "$R/outside/f" 2', "", { withoutFcntlDeny: true });
       expect(output).toContain("ro-setprotclass ok");
-      expect(inodeState(f.target)).not.toEqual(before);
+      expect(protectionClass(f.target)).toBe(2);
     } finally { cleanup(f); }
     const g = fixture();
     try {
@@ -313,6 +321,7 @@ suite("descriptor-based mutation", () => {
       const output = expectOutsideUnchanged(g, '$P ro-setprotclass "$R/outside/f" 2; $P ro-makecompressed "$R/outside/f"');
       expect(output).toContain("ro-setprotclass errno=1");
       expect(output).toContain("ro-makecompressed errno=1");
+      expect(protectionClass(g.target)).toBe(3);
     } finally { cleanup(g); }
   });
 
