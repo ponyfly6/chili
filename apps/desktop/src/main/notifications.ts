@@ -110,6 +110,10 @@ export function desktopNotificationForEvent(event: ChiliEvent): DesktopNotificat
   if (event.type === "user_input.requested") {
     return { title: "Chili 需要你的回复", body: "有任务在等你回答。" };
   }
+  // Only decidable human cards; the action text itself never reaches the OS surface.
+  if (event.type === "approval.requested" && event.payload.card && event.payload.revision !== undefined) {
+    return { title: "Chili 需要你的批准", body: "有操作在等你批准。" };
+  }
   return undefined;
 }
 

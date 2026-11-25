@@ -32,7 +32,8 @@ test("present_file returns a canonical deliverable without changing or creating 
   const bytes = Buffer.from([0x25, 0x50, 0x44, 0x46, 0, 0xff]);
   await writeFile(path, bytes);
   const before = await stat(path);
-  const files = await readdir(cwd, { recursive: true });
+  // Recursive readdir order is not guaranteed across platforms; compare as sets.
+  const files = (await readdir(cwd, { recursive: true })).sort();
   const result = await call(harness(), cwd, { filePath: "output/report.pdf", title: "  Report  ", description: "  Final report  " });
   expect(result.status).toBe("completed");
   if (result.status !== "completed") return;
@@ -42,7 +43,7 @@ test("present_file returns a canonical deliverable without changing or creating 
   expect(result.result.title).toBe("Presented file: Report");
   expect(await readFile(path)).toEqual(bytes);
   expect((await stat(path)).mtimeMs).toBe(before.mtimeMs);
-  expect(await readdir(cwd, { recursive: true })).toEqual(files);
+  expect((await readdir(cwd, { recursive: true })).sort()).toEqual(files);
 }));
 
 test("present_file resolves permitted aliases and defaults its title to the canonical file name", async () => workspace(async (cwd) => {

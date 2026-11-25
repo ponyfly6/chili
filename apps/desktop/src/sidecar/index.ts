@@ -189,7 +189,8 @@ try {
     store: host.events,
     agents: host.agents,
     userInputs: userInputQueue,
-    // Desktop cards come later; until a renderer attaches, request-approval reports unavailable.
+    // The desktop main process attaches per root conversation (main/approval-presence.ts);
+    // a root without an attached client reports request-approval cards as unavailable.
     approvals: host.approvals,
     corrections: host,
     permissions: host.permissions,

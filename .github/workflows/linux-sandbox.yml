@@ -68,10 +68,14 @@ jobs:
           cat /proc/sys/kernel/seccomp/actions_avail
           sudo aa-status --enabled && echo "AppArmor enabled" || echo "AppArmor not enabled"
 
-      - name: Build and unit-test the helper
+      - name: Build (static musl) and unit-test the helper
         working-directory: native/linux-sandbox
         run: |
-          cargo build --release --locked
+          sudo apt-get install -y --no-install-recommends musl-tools
+          rustup target add x86_64-unknown-linux-musl
+          # Static: no dynamic loader, so no LD_* variable can load code into the host-side helper.
+          cargo build --release --locked --target x86_64-unknown-linux-musl
+          file target/x86_64-unknown-linux-musl/release/chili-linux-sandbox | tee /dev/stderr | grep -q "statically linked"
           cargo test --release --locked
 
       - name: Probe as shipped (AppArmor restriction must map to a repair hint)
@@ -112,7 +116,7 @@ jobs:
         run: |
           set +e
           out=$(docker run --rm \
-            -v "$PWD/native/linux-sandbox/target/release/chili-linux-sandbox:/usr/local/bin/chili-linux-sandbox:ro" \
+            -v "$PWD/native/linux-sandbox/target/x86_64-unknown-linux-musl/release/chili-linux-sandbox:/usr/local/bin/chili-linux-sandbox:ro" \
             ubuntu:24.04 bash -c '
               apt-get update -qq && apt-get install -y -qq --no-install-recommends bubblewrap >/dev/null
               mkdir -p /tmp/w && chown 1000:1000 /tmp/w

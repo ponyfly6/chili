@@ -2,11 +2,17 @@
 //!
 //! ```text
 //! chili-linux-sandbox run (--policy-file FILE | --policy-json JSON) --cwd DIR
-//!     [--bwrap PATH] [--no-proc] [--tree-exit main|all] [--kill-grace-ms N]
-//!     [--no-hardlink-prescan] -- COMMAND [ARGS...]
+//!     [--env-file FILE] [--bwrap PATH] [--no-proc] [--tree-exit main|all]
+//!     [--kill-grace-ms N] [--no-hardlink-prescan] -- COMMAND [ARGS...]
 //! chili-linux-sandbox info          # JSON: version, kernel, features
 //! chili-linux-sandbox probe-client  # used by the capability probe
 //! ```
+//!
+//! The command's environment comes only from `--env-file` (a JSON object) and
+//! is applied inside the sandbox right before exec; the helper's own
+//! environment never reaches the command, and dynamic-loader variables in it
+//! are refused. Release builds target `*-unknown-linux-musl` (static), so no
+//! shared library is loaded into the helper at all.
 //!
 //! Parts of this helper are adapted from Codex's `codex-rs/linux-sandbox`
 //! (Copyright OpenAI, Apache-2.0); see the per-module notes.
@@ -24,6 +30,7 @@ mod prescan;
 mod probe_client;
 mod seccomp;
 mod sys;
+mod write_targets;
 
 use std::ffi::OsString;
 use std::path::PathBuf;
@@ -34,7 +41,7 @@ use inner::TreeExit;
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 fn usage() -> ! {
-    eprintln!("usage: chili-linux-sandbox run (--policy-file FILE | --policy-json JSON) --cwd DIR [--bwrap PATH] [--no-proc] [--tree-exit main|all] [--kill-grace-ms N] [--no-hardlink-prescan] -- COMMAND [ARGS...]");
+    eprintln!("usage: chili-linux-sandbox run (--policy-file FILE | --policy-json JSON) --cwd DIR [--env-file FILE] [--bwrap PATH] [--no-proc] [--tree-exit main|all] [--kill-grace-ms N] [--no-hardlink-prescan] -- COMMAND [ARGS...]");
     std::process::exit(2);
 }
 
@@ -53,6 +60,34 @@ fn find_bwrap() -> Option<PathBuf> {
     None
 }
 
+/// Variables glibc treats as unsafe for privileged programs (`unsecvars.h`):
+/// they make the dynamic loader or libc load code or data from caller paths.
+const LOADER_ENV: [&str; 11] = [
+    "GCONV_PATH", "GETCONF_DIR", "HOSTALIASES", "LOCALDOMAIN", "LOCPATH", "MALLOC_TRACE", "NIS_PATH", "NLSPATH", "RESOLV_HOST_CONF", "RES_OPTIONS", "TZDIR",
+];
+
+fn refuse_loader_environment() {
+    for (key, _) in std::env::vars_os() {
+        let key = key.to_string_lossy();
+        if key.starts_with("LD_") || LOADER_ENV.contains(&key.as_ref()) {
+            report_and_exit(&Error::setup(format!(
+                "refusing to run with {key} in the helper's environment; pass the command's environment with --env-file"
+            )));
+        }
+    }
+}
+
+fn read_env_file(path: &str) -> Result<Vec<(String, String)>, Error> {
+    let text = std::fs::read_to_string(path).map_err(|err| Error::io(format!("read env file {path}"), err))?;
+    let map: std::collections::BTreeMap<String, String> = serde_json::from_str(&text).map_err(|err| Error::policy(format!("invalid env file: {err}")))?;
+    for (key, value) in &map {
+        if key.is_empty() || key.contains('=') || key.contains('\0') || value.contains('\0') {
+            return Err(Error::policy(format!("invalid environment variable name or value: {key:?}")));
+        }
+    }
+    Ok(map.into_iter().collect())
+}
+
 fn kernel_release() -> String {
     std::fs::read_to_string("/proc/sys/kernel/osrelease").unwrap_or_default().trim().to_string()
 }
@@ -66,6 +101,7 @@ fn info() -> ! {
     let read = |path: &str| std::fs::read_to_string(path).ok().map(|value| value.trim().to_string());
     let value = serde_json::json!({
         "helperVersion": VERSION,
+        "staticallyLinked": cfg!(target_feature = "crt-static"),
         "kernel": kernel_release(),
         "arch": std::env::consts::ARCH,
         "bwrap": bwrap,
@@ -90,6 +126,7 @@ fn parse_run(args: &[OsString]) -> Result<outer::RunOptions, Error> {
     let mut tree_exit = TreeExit::Main;
     let mut kill_grace_ms = 1000;
     let mut hardlink_prescan = true;
+    let mut command_env: Vec<(String, String)> = Vec::new();
     let mut i = 0;
     let text = |value: Option<&OsString>| -> Result<String, Error> {
         value.and_then(|v| v.to_str()).map(str::to_string).ok_or_else(|| Error::setup("missing or non-UTF-8 option value"))
@@ -104,6 +141,10 @@ fn parse_run(args: &[OsString]) -> Result<outer::RunOptions, Error> {
             }
             "--policy-json" => {
                 policy_json = Some(text(args.get(i + 1))?);
+                i += 2;
+            }
+            "--env-file" => {
+                command_env = read_env_file(&text(args.get(i + 1))?)?;
                 i += 2;
             }
             "--cwd" => {
@@ -151,12 +192,15 @@ fn parse_run(args: &[OsString]) -> Result<outer::RunOptions, Error> {
         Some(path) => path,
         None => find_bwrap().ok_or_else(|| Error::setup("bubblewrap (bwrap) is not installed in a root-owned system location"))?,
     };
-    Ok(outer::RunOptions { policy, cwd, argv, bwrap, mount_proc, tree_exit, kill_grace_ms, hardlink_prescan })
+    Ok(outer::RunOptions { policy, command_env, cwd, argv, bwrap, mount_proc, tree_exit, kill_grace_ms, hardlink_prescan })
 }
 
 fn main() {
     let args: Vec<OsString> = std::env::args_os().collect();
     let command = args.get(1).and_then(|arg| arg.to_str()).unwrap_or("");
+    if matches!(command, "run" | "inner" | "info") {
+        refuse_loader_environment();
+    }
     match command {
         "run" => match parse_run(&args[2..]) {
             Ok(options) => outer::run(options),

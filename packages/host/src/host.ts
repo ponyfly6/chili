@@ -19,7 +19,7 @@ import {
   type RuntimePromptFragmentsProvider,
   type RuntimePromptTurnContext,
 } from "@chili/core";
-import type { ChiliEvent, ExecutionIdentity, ModelSelection, RuntimeDeniedCallCorrectionResult, RuntimeEvent, RuntimePermissionProfileId, ServiceTier, SessionId } from "@chili/protocol";
+import type { ChiliEvent, ExecutionIdentity, ModelSelection, RuntimeDeniedCallCorrectionResult, RuntimeEvent, RuntimePermissionProfileId, RuntimeSandboxBackendStatus, ServiceTier, SessionId } from "@chili/protocol";
 import { compactRuntimeEvent, processNoticeSource } from "@chili/protocol";
 import { HostOwnerClaim, ObservableEventStore, SqliteEventStore } from "@chili/store";
 import {
@@ -371,8 +371,11 @@ export async function createChiliHost(options: ChiliHostOptions): Promise<ChiliH
     };
     await skillRegistryForCwd(cwd);
     let mcpRuntime: HostMcpRuntime | undefined;
+    // Assigned once the sandbox backend exists below; probes before that report nothing.
+    let permissionBackendStatus: (() => Promise<RuntimeSandboxBackendStatus>) | undefined;
     const permissions = await createPermissionProfileControl(chiliHome, sqliteStore, eventStore, options.permissionProfile, {
       priorInstall,
+      backendStatus: () => permissionBackendStatus ? permissionBackendStatus() : Promise.reject(new Error("Sandbox backend is not ready")),
       // Pools are partitioned by session authority; a mode change must not reuse old stdio servers.
       onChanged: async (change) => {
         await mcpRuntime?.invalidateSessionConnections();
@@ -419,6 +422,14 @@ export async function createChiliHost(options: ChiliHostOptions): Promise<ChiliH
         : process.platform === "linux" ? createLinuxBwrapBackend() : undefined);
     const classifier = new HostClassifier(sqliteStore, eventStore,
       resolveClassifierApiKey({ env: process.env, chiliHome }), options.classifierFetch);
+    // Clients show why restricted Bash is off; the probe result is cached by the backend.
+    permissionBackendStatus = async () => {
+      if (!sandboxBackend) return { backend: "none", available: false, disabledReason: "这台机器没有可用的沙箱后端" };
+      const capabilities = await sandboxBackend.probe();
+      return { backend: capabilities.backend, available: capabilities.available,
+        ...(capabilities.disabledReason ? { disabledReason: capabilities.disabledReason } : {}) };
+    };
+    void permissions.refreshBackendStatus();
     const permissionCoordinator = new PermissionCoordinator({
       // The real human broker: cards reach attached clients; without one the call is refused.
       broker: approvals,

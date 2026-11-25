@@ -78,7 +78,10 @@ export async function compileSandboxPolicy(input: CompileSandboxPolicyInput): Pr
     protectedObjects.push({ path, kind: "tree", reason: "explicit-deny" });
   }
   // Per-command increments outside the shared roots; the backend isolates their inodes.
-  for (const target of approved.write) writeRoots.push({ path: target.path, kind: target.kind, origin: "grant" });
+  // The approval's object identity travels with the root so the backend can refuse a replaced object.
+  for (const target of approved.write) {
+    writeRoots.push({ path: target.path, kind: target.kind, origin: "grant", ...(target.identity ? { identity: target.identity } : {}) });
+  }
   return {
     filesystem: {
       readAll: true,

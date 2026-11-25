@@ -331,3 +331,14 @@ test("fork provenance requires a distinct source and matching session identity",
     expect(() => parseChiliEvent({ ...event, payload })).toThrow(RuntimeValidationError);
   }
 });
+
+test("permission configs carry the restricted-mode backend status when the host reports it", () => {
+  const base = {
+    profile: "auto-review", reviewInstructions: "Review.", defaultReviewInstructions: "Review.",
+    profiles: [{ id: "auto-review", label: "帮我批准", description: "", current: true }],
+  };
+  expect(parseRuntimePermissionConfig(base).backendCapabilities).toBeUndefined();
+  expect(parseRuntimePermissionConfig({ ...base, backendCapabilities: { backend: "none", available: false, disabledReason: "无后端" } }).backendCapabilities)
+    .toEqual({ backend: "none", available: false, disabledReason: "无后端" });
+  expect(() => parseRuntimePermissionConfig({ ...base, backendCapabilities: { backend: "none" } })).toThrow("available");
+});

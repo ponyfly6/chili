@@ -583,6 +583,9 @@ export function visibleToolLiveOutput(
 export function runtimeEventRelated(snapshot: RuntimeSnapshot, event: ChiliEvent): boolean {
   if (!event.sessionId) return false;
   if (event.sessionId === snapshot.sessionId) return true;
+  // Sub-agent cards are shown and decided by their root, even before the agent list catches up.
+  if (event.type === "approval.requested" && event.payload.card?.rootSessionId === snapshot.sessionId) return true;
+  if (event.type === "approval.resolved" && snapshot.pendingApprovals.some((approval) => approval.id === String(event.payload.approvalId))) return true;
   if (event.type === "session.created" && event.payload.agent) {
     const parentId = event.payload.agent.parentSessionId;
     if (parentId === snapshot.sessionId || snapshot.agents.some((agent) => agent.agentId === parentId)) return true;
@@ -632,6 +635,13 @@ function projectPendingApprovals(
   if (event.payload.callId) row.callId = event.payload.callId;
   if (event.payload.maxApprovalScope) row.maxApprovalScope = event.payload.maxApprovalScope;
   if (event.payload.metadata) row.metadata = event.payload.metadata;
+  // Decidable human cards (design §6.1) keep their CAS revision and routing.
+  if (event.payload.revision !== undefined) row.revision = event.payload.revision;
+  if (event.payload.card) {
+    row.card = event.payload.card;
+    row.rootSessionId = event.payload.card.rootSessionId;
+    row.actorSessionId = event.payload.card.actorSessionId;
+  }
   const approvals = [
     ...pendingApprovals.filter((approval) => approval.id !== row.id),
     row,
@@ -656,6 +666,10 @@ function authoritativeApprovalView(approval: RuntimePendingApprovalRequest): Run
     ...(approval.callId ? { callId: approval.callId as never } : {}),
     ...(approval.maxApprovalScope ? { maxApprovalScope: approval.maxApprovalScope } : {}),
     ...(approval.metadata ? { metadata: approval.metadata } : {}),
+    ...(approval.revision !== undefined ? { revision: approval.revision } : {}),
+    ...(approval.card ? { card: approval.card } : {}),
+    ...(approval.rootSessionId ? { rootSessionId: approval.rootSessionId } : {}),
+    ...(approval.actorSessionId ? { actorSessionId: approval.actorSessionId } : {}),
   };
 }
 

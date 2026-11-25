@@ -1,7 +1,10 @@
 import type { DesktopPromptImage } from "../shared/prompt-images.js";
 import type { RuntimeSessionSummary } from "@chili/sdk";
 import type {
+  DesktopApprovalDecision,
+  DesktopApprovalResolveResult,
   DesktopCreateSessionOptions,
+  DesktopRuntimeFeatures,
   DesktopEventEnvelope,
   DesktopProjectOpener,
   DesktopProviderChange,
@@ -78,6 +81,12 @@ export interface ControlTransport {
   stopAgent(sessionId: string, agentId: string): Promise<DesktopResponseMap["agent.stop"]>;
   resumeAgent(sessionId: string, agentId: string): Promise<DesktopResponseMap["agent.resume"]>;
   resolveUserInput(inputId: string, answers: Record<string, string[]>): Promise<DesktopResponseMap["user-input.resolve"]>;
+  /** Decide one human approval card (design §6.1). */
+  resolveApproval?(decision: DesktopApprovalDecision): Promise<DesktopApprovalResolveResult>;
+  /** Let a model-denied action run once when it is re-sent unchanged (design §6.2). */
+  correctDeniedCall?(rootSessionId: string, callId: string, idempotencyKey: string): Promise<DesktopResponseMap["tool-call.correct"]>;
+  stopProcess?(sessionId: string, processId: string): Promise<DesktopResponseMap["process.stop"]>;
+  runtimeFeatures?(): Promise<DesktopRuntimeFeatures>;
   completeResync(barrierId: string): Promise<DesktopResponseMap["events.resync.complete"]>;
   diff(scope: DiffScope, sessionId: string, turnId?: string): Promise<DesktopResponseMap["diff.get"]>;
   readResult?(path: string): Promise<DesktopResponseMap["result.read"]>;

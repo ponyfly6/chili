@@ -126,6 +126,18 @@ export const DEFAULT_CLASSIFIER_SETTINGS: Readonly<RuntimeClassifierSettings> = 
 
 export const PERMISSION_MIGRATION_NOTICE = "读取和工作区内操作不再审查；越界动作才会送审";
 
+/**
+ * Whether restricted modes can launch Bash on this host (design §8, §10).
+ * When `available` is false, request-approval and auto-review refuse Bash and
+ * clients point the person at full access.
+ */
+export interface RuntimeSandboxBackendStatus {
+  /** Backend id such as `macos-seatbelt`, or `none` when the platform has no backend. */
+  backend: string;
+  available: boolean;
+  disabledReason?: string;
+}
+
 export interface RuntimePermissionSnapshot {
   profile: RuntimePermissionProfileId;
   reviewInstructions: string;
@@ -144,6 +156,8 @@ export interface RuntimePermissionConfig {
   globalRevision?: number;
   classifier?: RuntimeClassifierSettings;
   migrationNoticePending?: boolean;
+  /** Restricted-mode Bash backend; absent when the host has not probed it yet. */
+  backendCapabilities?: RuntimeSandboxBackendStatus;
   profile: RuntimePermissionProfileId;
   profiles: RuntimePermissionProfileDescriptor[];
   reviewInstructions: string;

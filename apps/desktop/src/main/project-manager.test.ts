@@ -267,6 +267,15 @@ test("resolving one background input keeps other inputs visible without requesti
     expect(count()).toBe(0);
     f.manager.observeEvent(a.projectId!, statusEvent("session-a", "idle"));
     expect(count()).toBe(0);
+    // A sub-agent's approval card counts on its root conversation until someone decides it.
+    const card = { rootSessionId: "session-a", rootTurnId: "turn", actorSessionId: "child", toolName: "bash", action: "true",
+      cwd: "/repo", background: false, grants: [], options: ["allow_once", "deny"], planDigest: "plan" };
+    f.manager.observeEvent(a.projectId!, { id: "approval-requested", type: "approval.requested", sessionId: "child", time: 1,
+      payload: { approvalId: "approval_1", permission: "bash", patterns: [], revision: 1, card } } as unknown as ChiliEvent);
+    expect(count()).toBe(1);
+    f.manager.observeEvent(a.projectId!, { id: "approval-resolved", type: "approval.resolved", sessionId: "child", time: 2,
+      payload: { approvalId: "approval_1", decision: "allow_once", revision: 1 } } as unknown as ChiliEvent);
+    expect(count()).toBe(0);
   } finally { await f.close(); }
 });
 

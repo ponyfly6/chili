@@ -1,0 +1,203 @@
+.approval-dock {
+  display: grid;
+  gap: 8px;
+}
+
+.approval-card.request-card {
+  padding: 15px 17px;
+  border-color: color-mix(in srgb, var(--yellow) 34%, transparent);
+}
+
+.approval-card-heading {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 10px;
+}
+
+.approval-card-title {
+  color: var(--text);
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.approval-card-title small {
+  margin-left: 8px;
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 400;
+}
+
+.approval-card-tool {
+  color: var(--muted);
+  font-family: ui-monospace, "SFMono-Regular", Menlo, monospace;
+  font-size: 12px;
+}
+
+.approval-facts {
+  display: grid;
+  gap: 6px;
+  margin: 0;
+}
+
+.approval-facts > div {
+  display: grid;
+  grid-template-columns: 76px minmax(0, 1fr);
+  gap: 10px;
+  align-items: baseline;
+}
+
+.approval-facts dt {
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.approval-facts dt small {
+  display: block;
+  color: var(--faint);
+  font-size: 11px;
+}
+
+.approval-facts dd {
+  min-width: 0;
+  margin: 0;
+  color: var(--text);
+  font-size: 13px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.approval-facts dd small {
+  margin-left: 8px;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.approval-facts code,
+.approval-action pre {
+  font-family: ui-monospace, "SFMono-Regular", Menlo, monospace;
+  font-size: 12px;
+}
+
+.approval-action pre {
+  max-height: 220px;
+  margin: 0;
+  padding: 8px 10px;
+  overflow: auto;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  background: var(--panel);
+  white-space: pre-wrap;
+  word-break: break-all;
+}
+
+.approval-subagent-badge {
+  display: inline-block;
+  margin-right: 6px;
+  padding: 0 6px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--blue) 18%, transparent);
+  color: var(--blue);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.approval-grants {
+  margin: 0;
+  padding-left: 16px;
+}
+
+.approval-grants .grant-internet {
+  color: var(--red);
+  font-weight: 600;
+}
+
+.approval-warning {
+  margin-top: 10px;
+  padding: 9px 11px;
+  border: 1px solid color-mix(in srgb, var(--red) 40%, transparent);
+  border-radius: var(--radius-sm);
+  background: color-mix(in srgb, var(--red) 10%, transparent);
+  color: var(--text);
+  font-size: 12px;
+  line-height: 1.55;
+}
+
+.approval-warning strong {
+  color: var(--red);
+}
+
+.approval-warning p {
+  margin: 3px 0 0;
+}
+
+.approval-policy-note {
+  margin: 10px 0 0;
+  color: var(--yellow);
+  font-size: 12px;
+}
+
+.approval-actions {
+  align-items: flex-start;
+}
+
+.approval-button {
+  display: inline-grid;
+  justify-items: center;
+  gap: 2px;
+}
+
+.approval-button small {
+  color: var(--yellow);
+  font-size: 11px;
+}
+
+.approval-feedback {
+  display: grid;
+  gap: 6px;
+  margin-top: 11px;
+}
+
+.approval-feedback label {
+  display: grid;
+  gap: 5px;
+  color: var(--text-secondary);
+  font-size: 12px;
+}
+
+.approval-feedback textarea {
+  width: 100%;
+  resize: vertical;
+  font: inherit;
+}
+
+.approval-feedback-hint,
+.approval-status {
+  margin: 6px 0 0;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.approval-card-settled {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.approval-settled-text {
+  margin: 0;
+  color: var(--text-secondary);
+  font-size: 13px;
+}
+
+/* The card carries every fact needed to decide; give it room so its buttons stay in view. */
+.blocking-dock.approval-dock,
+.conversation-dialogue > .blocking-dock.approval-dock {
+  max-height: min(68vh, 760px);
+}
+
+.approval-facts code {
+  color: var(--text-secondary);
+}

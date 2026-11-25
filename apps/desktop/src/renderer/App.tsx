@@ -14,10 +14,14 @@ import { SidebarResizeHandle } from "./SidebarResizeHandle.js";
 import { SessionActivityBadge, SessionList } from "./SessionList.js";
 import { SidebarActivityMemory } from "./sidebar-activity-memory.js";
 import { UserInputCard } from "./UserInputCard.js";
+import { ApprovalDock } from "./ApprovalDock.js";
+import { decidableApprovals } from "./approval-card-model.js";
+import { ProcessList } from "./ProcessList.js";
+import { processList } from "./process-list-model.js";
 import { createUserInputDraft, type UserInputDraft } from "./user-input-drafts.js";
 import { ComposerAddMenu, ComposerModelChip, ComposerPermissionChip, ComposerSubmitButton } from "./ComposerControls.js";
 import { ComposerStats, useSessionStats } from "./ComposerStats.js";
-import { composerSubmitMode, FULL_ACCESS_WARNING, needsFullAccessConfirmation } from "./composer-controls-model.js";
+import { bashDisabledNotice, composerSubmitMode, FULL_ACCESS_WARNING, needsFullAccessConfirmation } from "./composer-controls-model.js";
 import { conversationActivity } from "./conversation-activity.js";
 import { ResultsPanel } from "./ResultsPanel.js";
 import { DeliveryCard } from "./DeliveryCard.js";
@@ -60,10 +64,12 @@ import type {
   DesktopCreateSessionResult,
   DesktopEvent,
   DesktopProjectOpener,
+  DesktopRuntimeFeatures,
   DesktopSessionConfig,
   DesktopState,
   RuntimeSnapshot,
 } from "../shared/contracts.js";
+import { correctionIdempotencyKey, isModelDeniedCall, type ToolCorrectionStatus } from "./tool-correction-model.js";
 import type { ControlTransport } from "./transport.js";
 import {
   RecoveryInProgressError,
@@ -126,7 +132,7 @@ import {
 type DesktopProjection = CoordinatedProjection<DesktopState, RuntimeSessionSummary, RuntimeSnapshot>;
 const MAX_OUTER_RESYNC_RETRIES = 4;
 const OUTER_RESYNC_RETRY_DELAY_MS = 500;
-type ConversationPanel = "progress" | "files" | "changes";
+type ConversationPanel = "progress" | "files" | "changes" | "processes";
 
 const ActionNoticeContext = createContext<ReactNode>(null);
 
@@ -379,7 +385,10 @@ export function App({ transport: hostTransport }: { transport: ControlTransport 
   const quotes = quoteDrafts[conversationScope] ?? [];
   const hasDraft = Boolean(composer.trim() || images.length || quotes.length);
   const resultTarget = resultTargets[conversationScope];
+  const approvalCards = useMemo(() => selectedId && snapshot?.sessionId === selectedId && !selectedReadOnly
+    ? decidableApprovals(snapshot.pendingApprovals, selectedId) : [], [selectedId, selectedReadOnly, snapshot]);
   const activity = conversationActivity({ status: presentation?.chat.status, paused: snapshot?.inputQueue?.paused ?? false,
+    pendingApprovals: approvalCards.length,
     pendingQuestions: presentation?.pendingInputs.length ?? 0, readOnly: selectedReadOnly });
   const results = useMemo(() => desktop.workspace && presentation
     ? discoverDesktopResults(presentation.chat.items, desktop.workspace) : [], [desktop.workspace, presentation]);
@@ -387,13 +396,43 @@ export function App({ transport: hostTransport }: { transport: ControlTransport 
     ? latestFileChange(snapshot, presentation?.runtime) : undefined, [snapshot, selectedId, presentation]);
   const hasResults = results.length > 0 && Boolean(transport.readResult);
   const turnChanges = useTurnChanges(transport, changeTarget, String(projection.diffRevision), !sessionBusy);
+  const [runtimeFeatures, setRuntimeFeatures] = useState<DesktopRuntimeFeatures>();
+  useEffect(() => {
+    setRuntimeFeatures(undefined);
+    if (!healthy || !transport.runtimeFeatures) return;
+    let current = true;
+    void transport.runtimeFeatures().then((features) => { if (current) setRuntimeFeatures(features); }, () => undefined);
+    return () => { current = false; };
+  }, [healthy, transport]);
+  const [corrections, setCorrections] = useState<{ scope: string; byCall: Record<string, ToolCorrectionStatus> }>({ scope: "", byCall: {} });
+  const correctDeniedCall = useCallback(async (callId: string) => {
+    const scope = conversationScope;
+    const rootSessionId = selectedId;
+    if (!rootSessionId || !transport.correctDeniedCall) return;
+    const set = (status: ToolCorrectionStatus) => setCorrections((current) => ({ scope,
+      byCall: { ...(current.scope === scope ? current.byCall : {}), [callId]: status } }));
+    set({ kind: "submitting" });
+    try {
+      await transport.correctDeniedCall(rootSessionId, callId, correctionIdempotencyKey(callId));
+      set({ kind: "recorded" });
+    } catch (cause) {
+      set({ kind: "failed", message: messageFor(cause) });
+    }
+  }, [conversationScope, selectedId, transport]);
   const liveTool = useCallback((callId: string): LiveToolState | undefined => {
     const call = presentation?.runtime.toolCalls[callId];
     if (!call) return undefined;
     const output = visibleToolLiveOutput(call.output, call.liveOutput);
     const finished = call.status === "completed" || call.status === "failed" || call.status === "cancelled";
-    return { ...(output ? { output } : {}), ...(finished && call.startedAt ? { durationMs: Math.max(0, call.updatedAt - call.startedAt) } : {}) };
-  }, [presentation]);
+    const corrected = corrections.scope === conversationScope ? corrections.byCall[callId] : undefined;
+    // Design §6.2: only the full approval model's explicit deny is correctable, never hard denials or vetoes.
+    const correctable = runtimeFeatures?.correctDeniedCall === true && !selectedReadOnly && isModelDeniedCall(call);
+    return { ...(output ? { output } : {}), ...(finished && call.startedAt ? { durationMs: Math.max(0, call.updatedAt - call.startedAt) } : {}),
+      ...(correctable || corrected ? { correction: { status: corrected ?? { kind: "available" }, correct: () => void correctDeniedCall(callId) } } : {}) };
+  }, [conversationScope, correctDeniedCall, corrections, presentation, runtimeFeatures, selectedReadOnly]);
+  const processes = useMemo(() => presentation && selectedId
+    ? processList({ runtime: presentation.runtime, rootSessionId: selectedId, agents: descendantAgents }) : undefined,
+  [descendantAgents, presentation, selectedId]);
   const activePanel = sidePanel?.scope === conversationScope ? sidePanel : undefined;
   const narrowPanel = viewportWidth <= 1000;
   const workItems = useMemo(() => timelineItems.filter((item): item is DesktopWorkItem => item.kind === "work"), [timelineItems]);
@@ -513,9 +552,17 @@ export function App({ transport: hostTransport }: { transport: ControlTransport 
     return () => configRequestGate.current.invalidate();
   }, [healthy, reloadSessionConfig, resyncing, selectedId]);
 
+  // Shown once (design §1 迁移): the host records it as shown only after the person confirms.
   useEffect(() => {
-    if (healthy) void transport.consumePermissionMigrationNotice().then((show) => { if (show) setMigrationNotice(true); }).catch(() => {});
+    if (!healthy) return;
+    let current = true;
+    void transport.permissionConfig().then((config) => { if (current && config.migrationNoticePending) setMigrationNotice(true); }).catch(() => {});
+    return () => { current = false; };
   }, [healthy, transport]);
+  const confirmMigrationNotice = useCallback(() => {
+    setMigrationNotice(false);
+    void transport.consumePermissionMigrationNotice().catch(() => {});
+  }, [transport]);
 
   useEffect(() => {
     setDraftMode(undefined);
@@ -1307,6 +1354,7 @@ export function App({ transport: hostTransport }: { transport: ControlTransport 
 
   const permissionConfig = selectedId ? sessionConfig?.permission : newTaskPermissionConfig;
   const composerMode = selectedId ? permissionConfig?.profile : draftMode ?? permissionConfig?.profile;
+  const bashNotice = selectedReadOnly ? undefined : bashDisabledNotice(permissionConfig, composerMode);
   const composerCatalog = models.length ? models : sessionConfig?.model.models ?? [];
   const localModel = sessionConfig?.model.modelSelection;
   const missingLocalModel = localModel && !composerCatalog.some((model) => modelKey(model) === modelKey(localModel)) ? localModel : undefined;
@@ -1409,7 +1457,8 @@ export function App({ transport: hostTransport }: { transport: ControlTransport 
   return (
     <ActionNoticeContext.Provider value={actionNotice}>
     <div className="app-shell">
-      {migrationNotice ? <aside className="floating-alert" role="status">{PERMISSION_MIGRATION_NOTICE}<button type="button" aria-label="关闭迁移提示" onClick={() => setMigrationNotice(false)}>×</button></aside> : null}
+      {migrationNotice ? <aside className="floating-alert migration-notice" role="status"><span>{PERMISSION_MIGRATION_NOTICE}</span>
+        <button type="button" className="secondary" aria-label="确认迁移提示" onClick={confirmMigrationNotice}>知道了</button></aside> : null}
       <header className="titlebar">
         <div className="titlebar-leading">
           <button
@@ -1434,6 +1483,7 @@ export function App({ transport: hostTransport }: { transport: ControlTransport 
         <div className="titlebar-actions">
           {selectedId ? <button type="button" className="conversation-panel-trigger" aria-pressed={activePanel?.view === "progress"} onClick={() => activePanel?.view === "progress" ? closePanel() : openPanel("progress")}><Icon name="activity" />进展</button> : null}
           {hasResults ? <button type="button" className="conversation-panel-trigger" aria-pressed={activePanel?.view === "files"} onClick={() => activePanel?.view === "files" ? closePanel() : openPanel("files")}>交付文件</button> : null}
+          {processes?.rows.length ? <button type="button" className="conversation-panel-trigger" aria-pressed={activePanel?.view === "processes"} onClick={() => activePanel?.view === "processes" ? closePanel() : openPanel("processes")}>进程{processes.running ? ` ${processes.running}` : ""}</button> : null}
           {changeTarget ? <button type="button" className="conversation-panel-trigger" aria-pressed={activePanel?.view === "changes"} onClick={() => activePanel?.view === "changes" ? closePanel() : openPanel("changes")}>改动{turnChanges?.files.length ? ` ${turnChanges.files.length}` : ""}</button> : null}
           {selectedId && !selectedReadOnly ? <button className="icon-button" aria-label="Task runtime settings" title="会话设置" disabled={runtimeActionsDisabled || !sessionConfig} onClick={() => openSettings("models")}><Icon name="more" /></button> : null}
         </div>
@@ -1647,6 +1697,11 @@ export function App({ transport: hostTransport }: { transport: ControlTransport 
           </div>
           </div>
 
+          {presentation && transport.resolveApproval ? (
+            <ApprovalDock key={conversationScope} approvals={approvalCards} records={presentation.runtime.approvals}
+              disabled={runtimeActionsDisabled} resolve={transport.resolveApproval.bind(transport)} />
+          ) : null}
+
           {presentation && presentation.pendingInputs.length > 0 ? (
             <div className="blocking-dock">
               {presentation.pendingInputs.map((input) => {
@@ -1766,6 +1821,9 @@ export function App({ transport: hostTransport }: { transport: ControlTransport 
                 </div>
               </div>
             </div>
+            {bashNotice ? <p className="composer-backend-notice" role="status"><span>{bashNotice}</span>
+              {composerMode !== "full-access" && !selectedReadOnly ? <button type="button" className="text-button" disabled={composerChoicesDisabled}
+                onClick={() => changeComposerPermission("full-access")}>切换到完全访问</button> : null}</p> : null}
             {emptyConversation ? null : activity.hint ? <p className="composer-key-hint">{activity.hint}</p>
               : sessionStats && sessionStats.turns > 0 ? <ComposerStats stats={sessionStats} /> : null}
             {emptyConversation ? <div className="conversation-examples">{[
@@ -1775,13 +1833,15 @@ export function App({ transport: hostTransport }: { transport: ControlTransport 
             ].map(([label, prompt]) => <button key={label} disabled={!composerEditable} onClick={() => { setComposer(prompt!); composerRef.current?.focus(); }}>{label}</button>)}</div> : null}
           </div>
           </div>
-          {activePanel && selectedId ? <ConversationSidePanel key={conversationScope} title={activePanel.view === "progress" ? "进展" : activePanel.view === "files" ? "交付文件" : "改动"}
+          {activePanel && selectedId ? <ConversationSidePanel key={conversationScope} title={activePanel.view === "progress" ? "进展" : activePanel.view === "files" ? "交付文件" : activePanel.view === "processes" ? "后台进程" : "改动"}
             narrow={narrowPanel} onClose={closePanel} returnFocus={panelReturnFocus.current}>
             {activePanel.view === "progress" ? <ProgressPanel projectId={desktop.projectId} sessionId={selectedId} agents={descendantAgents}
               renderHistory={transport.conversationPage ? (agentId) => <ConversationTimeline key={`${conversationScope}:${agentId}`} transport={projectTransport(desktop)} sessionId={selectedId} targetSessionId={agentId} revision={snapshot} /> : undefined}
               workItems={workItems} pendingQuestions={presentation?.pendingInputs.length ?? 0} {...(presentation ? { runtime: presentation.runtime } : {})}
               inputQueues={Object.fromEntries(Object.entries(presentation?.runtime.sessions ?? {})
                 .flatMap(([id, session]) => session.inputQueue ? [[id, session.inputQueue]] : []))} /> : null}
+            {activePanel.view === "processes" && processes ? <ProcessList list={processes} stop={transport.stopProcess && !selectedReadOnly
+              ? async (row) => { await transport.stopProcess!(row.sessionId, row.id); } : undefined} /> : null}
             {activePanel.view === "changes" ? <ChangesPanel transport={transport} sessionId={changeTarget?.sessionId ?? selectedId}
               {...(changeTarget ? { turnId: changeTarget.turnId } : {})} revision={projection.diffRevision} /> : null}
             {activePanel.view === "files" && desktop.workspace ? <ResultsPanel key={conversationScope} transport={transport} sessionId={selectedId} workspace={desktop.workspace}
