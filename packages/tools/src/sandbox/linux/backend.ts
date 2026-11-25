@@ -5,25 +5,36 @@
  * the Unix-socket broker. There is no Landlock fallback: when the probe fails
  * the backend reports `available: false` and restricted Bash stays disabled.
  */
-import { existsSync, readFileSync, statSync } from "node:fs";
-import { chmod, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { existsSync, readFileSync } from "node:fs";
+import { chmod, lstat, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
-import type {
-  PreparedSandboxLaunch,
-  SandboxBackend,
-  SandboxCapabilities,
-  SandboxGrantSummary,
-  SandboxLaunchRequest,
-  SandboxPolicy,
+import { join } from "node:path";
+import { objectIdentity, sameObjectIdentity } from "../../execution-plan/identity.js";
+import {
+  SandboxLaunchRefusedError,
+  type PreparedSandboxLaunch,
+  type SandboxBackend,
+  type SandboxCapabilities,
+  type SandboxGrantSummary,
+  type SandboxLaunchRequest,
+  type SandboxPolicy,
+  type SandboxWriteTarget,
 } from "../contract.js";
 import { classifyLinuxFailure, classifyProcVersion, PROC_MOUNT_FAILURE, type LinuxFailure, type LinuxHelperInfo } from "./diagnostics.js";
 import { readLinuxHelperInfo } from "./helper-process.js";
+import { LINUX_SANDBOX_HELPER_ENV, LINUX_SANDBOX_HELPER_NAME, linuxHelperTrustProblem, resolveTrustedLinuxHelper } from "./helper-trust.js";
 import { runLinuxProbe, type LinuxProbeDetails } from "./probe.js";
 
-export const LINUX_SANDBOX_HELPER_ENV = "CHILI_LINUX_SANDBOX_HELPER";
-export const LINUX_SANDBOX_HELPER_NAME = "chili-linux-sandbox";
+export { LINUX_SANDBOX_HELPER_ENV, LINUX_SANDBOX_HELPER_NAME } from "./helper-trust.js";
+
+/**
+ * The helper's own environment. It is fixed: the command's environment (which
+ * the model can influence, e.g. LD_PRELOAD) travels in `--env-file` and is
+ * only applied inside the sandbox, right before exec.
+ */
+export const LINUX_HELPER_ENV: Readonly<Record<string, string>> = Object.freeze({ PATH: "/usr/bin:/bin", LC_ALL: "C" });
+/** How long an unavailable probe result is reused before probing again. */
+export const LINUX_UNAVAILABLE_PROBE_TTL_MS = 60_000;
 
 export interface LinuxBwrapBackendOptions {
   /** Absolute path of the helper; defaults to `resolveLinuxSandboxHelper()`. */
@@ -38,48 +49,55 @@ export interface LinuxBwrapBackendOptions {
   /** Directory for per-launch policy files. */
   tempRoot?: string;
   probeTimeoutMs?: number;
+  /** Reuse an unavailable probe result for this long (default 60 s); available results are kept. */
+  unavailableProbeTtlMs?: number;
   /** Test seams. */
   platform?: NodeJS.Platform;
   procVersion?: string;
 }
 
-/** Thrown by `prepareLaunch` for grants the Linux backend cannot enforce yet (maps to PlanRefusalKind). */
-export class LinuxSandboxRefusal extends Error {
-  readonly kind: "unsupported_target" | "backend_unavailable";
-  constructor(kind: "unsupported_target" | "backend_unavailable", message: string) {
-    super(message);
-    this.name = "LinuxSandboxRefusal";
-    this.kind = kind;
-  }
-}
+/** `prepareLaunch` refusals are the shared contract error, so the Bash runner maps them. */
+export const LinuxSandboxRefusal = SandboxLaunchRefusedError;
+export type LinuxSandboxRefusal = SandboxLaunchRefusedError;
 
 export interface LinuxSandboxCapabilities extends SandboxCapabilities {
   linux?: LinuxProbeDetails;
 }
 
-function isExecutableFile(path: string): boolean {
-  try {
-    const stat = statSync(path);
-    return stat.isFile() && (stat.mode & 0o111) !== 0;
-  } catch {
-    return false;
-  }
+/** The trusted helper for launches that may write `writable`, if any. */
+export function resolveLinuxSandboxHelper(env: NodeJS.ProcessEnv = process.env, writable: readonly string[] = []): string | undefined {
+  return resolveTrustedLinuxHelper(writable, env).path;
+}
+
+/** Everything a launch with this policy can write (the helper must be outside all of it). */
+function writablePaths(policy: SandboxPolicy, workspaceRoot?: string): string[] {
+  return [
+    ...policy.filesystem.writeRoots.map((root) => root.path),
+    ...(policy.filesystem.privateTmp ? [policy.filesystem.privateTmp] : []),
+    ...(workspaceRoot ? [workspaceRoot] : []),
+  ];
 }
 
 /**
- * Helper lookup order: `$CHILI_LINUX_SANDBOX_HELPER`, next to the running
- * executable (packaged CLI), then the in-repo cargo build output.
+ * A `file` approval must name a regular file (or something not yet created), a
+ * `tree` approval a directory, and both must still be the approved object.
+ * The helper re-checks under its own fds; this refuses early with the contract error.
  */
-export function resolveLinuxSandboxHelper(env: NodeJS.ProcessEnv = process.env): string | undefined {
-  const fromEnv = env[LINUX_SANDBOX_HELPER_ENV];
-  if (fromEnv) return isExecutableFile(fromEnv) ? resolve(fromEnv) : undefined;
-  const here = dirname(fileURLToPath(import.meta.url));
-  const candidates = [
-    join(dirname(process.execPath), LINUX_SANDBOX_HELPER_NAME),
-    resolve(here, "../../../../../native/linux-sandbox/target/release", LINUX_SANDBOX_HELPER_NAME),
-    resolve(here, "../../../../../native/linux-sandbox/target/debug", LINUX_SANDBOX_HELPER_NAME),
-  ];
-  return candidates.find(isExecutableFile);
+async function writeTargetRefusal(root: SandboxWriteTarget): Promise<string | undefined> {
+  let info: Awaited<ReturnType<typeof lstat>> | undefined;
+  try { info = await lstat(root.path); }
+  catch (error) {
+    if (!(typeof error === "object" && error !== null && "code" in error && (error.code === "ENOENT" || error.code === "ENOTDIR"))) throw error;
+  }
+  if (info) {
+    const actual = info.isFile() ? "file" : info.isDirectory() ? "directory" : info.isSymbolicLink() ? "symlink" : "special file";
+    if (root.kind === "file" && !info.isFile()) return `${root.path} was approved as a single file but is a ${actual}`;
+    if (root.kind === "tree" && !info.isDirectory()) return `${root.path} was approved as a directory tree but is a ${actual}`;
+  }
+  if (root.identity && !sameObjectIdentity(root.identity, await objectIdentity(root.path))) {
+    return `${root.path} is no longer the object that was approved; request the call again`;
+  }
+  return undefined;
 }
 
 export function summarizeLinuxGrants(policy: SandboxPolicy): SandboxGrantSummary[] {
@@ -137,18 +155,36 @@ function unavailable(version: string, disabledReason: string, details?: LinuxPro
   };
 }
 
+export interface LinuxProbeOptions {
+  signal?: AbortSignal;
+  /** Workspace-specific check: the helper must not be writable through these roots. */
+  writeRoots?: readonly SandboxWriteTarget[];
+  /** Probe again even if a result is cached. */
+  refresh?: boolean;
+}
+
 export function createLinuxBwrapBackend(options: LinuxBwrapBackendOptions = {}): SandboxBackend & {
-  probe(probeOptions?: { signal?: AbortSignal; refresh?: boolean }): Promise<LinuxSandboxCapabilities>;
+  probe(probeOptions?: LinuxProbeOptions): Promise<LinuxSandboxCapabilities>;
 } {
   const platform = options.platform ?? process.platform;
   const treeExit = options.treeExit ?? "main";
   const killGraceMs = options.killGraceMs ?? 1_000;
   const hardlinkPrescan = options.hardlinkPrescan ?? "helper";
-  let cachedProbe: Promise<LinuxSandboxCapabilities> | undefined;
+  const unavailableTtlMs = options.unavailableProbeTtlMs ?? LINUX_UNAVAILABLE_PROBE_TTL_MS;
+  let cachedProbe: { result: Promise<LinuxSandboxCapabilities>; at: number } | undefined;
   /** Set by the probe when this host cannot mount a fresh /proc (restricted containers). */
   let mountProc = true;
 
-  const helperPath = (): string | undefined => options.helperPath ?? resolveLinuxSandboxHelper();
+  /** The helper for a launch that can write `writable`, or why there is none. */
+  const helperFor = (writable: readonly string[]): { path?: string; problem?: string } => {
+    if (options.helperPath) {
+      const problem = linuxHelperTrustProblem(options.helperPath, writable);
+      return problem ? { problem } : { path: options.helperPath };
+    }
+    const resolved = resolveTrustedLinuxHelper(writable);
+    if (resolved.path || resolved.problem) return resolved;
+    return { problem: `The Linux sandbox helper (${LINUX_SANDBOX_HELPER_NAME}) was not found. Build it with \`cargo build --release\` in native/linux-sandbox, install it next to the chili executable or in $CHILI_HOME/bin, or set ${LINUX_SANDBOX_HELPER_ENV}.` };
+  };
 
   const environmentRefusal = (): string | undefined => {
     if (platform !== "linux") return `The Linux sandbox backend only runs on Linux (this is ${platform}).`;
@@ -173,10 +209,8 @@ export function createLinuxBwrapBackend(options: LinuxBwrapBackendOptions = {}):
   async function probeOnce(signal?: AbortSignal): Promise<LinuxSandboxCapabilities> {
     const refusal = environmentRefusal();
     if (refusal) return unavailable(`linux-bwrap/${platform}`, refusal);
-    const helper = helperPath();
-    if (!helper) {
-      return unavailable("linux-bwrap/no-helper", `The Linux sandbox helper (${LINUX_SANDBOX_HELPER_NAME}) was not found. Build it with \`cargo build --release\` in native/linux-sandbox or set ${LINUX_SANDBOX_HELPER_ENV}.`);
-    }
+    const { path: helper, problem } = helperFor([]);
+    if (!helper) return unavailable("linux-bwrap/no-helper", problem ?? "The Linux sandbox helper is unavailable.");
     let info: LinuxHelperInfo;
     try { info = await readLinuxHelperInfo(helper); }
     catch (error) { return unavailable("linux-bwrap/helper-error", error instanceof Error ? error.message : String(error)); }
@@ -222,34 +256,48 @@ export function createLinuxBwrapBackend(options: LinuxBwrapBackendOptions = {}):
 
   return {
     id: "linux-bwrap",
-    probe(probeOptions: { signal?: AbortSignal; refresh?: boolean } = {}) {
-      if (!cachedProbe || probeOptions.refresh) {
-        cachedProbe = probeOnce(probeOptions.signal);
-        // A failed or aborted probe must not stay cached forever.
-        cachedProbe.catch(() => { cachedProbe = undefined; });
+    async probe(probeOptions: LinuxProbeOptions = {}) {
+      const stale = cachedProbe && !(await cachedProbe.result.then((result) => result.available, () => false))
+        && Date.now() - cachedProbe.at >= unavailableTtlMs;
+      if (!cachedProbe || probeOptions.refresh || stale) {
+        const entry = { result: probeOnce(probeOptions.signal), at: Date.now() };
+        cachedProbe = entry;
+        // A failed or aborted probe must not stay cached at all.
+        entry.result.catch(() => { if (cachedProbe === entry) cachedProbe = undefined; });
       }
-      return cachedProbe;
+      const base = await cachedProbe.result;
+      if (!base.available || !probeOptions.writeRoots?.length) return base;
+      // Per workspace, never cached: the helper must not be writable from it.
+      const { problem } = helperFor(probeOptions.writeRoots.map((root) => root.path));
+      return problem ? { ...base, available: false, disabledReason: problem } : base;
     },
     async prepareLaunch(request: SandboxLaunchRequest): Promise<PreparedSandboxLaunch> {
       if (request.signal?.aborted) throw abortError();
       const refusal = environmentRefusal();
-      if (refusal) throw new LinuxSandboxRefusal("backend_unavailable", refusal);
-      const helper = helperPath();
-      if (!helper) throw new LinuxSandboxRefusal("backend_unavailable", `The Linux sandbox helper (${LINUX_SANDBOX_HELPER_NAME}) was not found.`);
+      if (refusal) throw new SandboxLaunchRefusedError("backend_unavailable", refusal);
+      const { path: helper, problem } = helperFor(writablePaths(request.policy, request.workspaceRoot));
+      if (!helper) throw new SandboxLaunchRefusedError("backend_unavailable", problem ?? "The Linux sandbox helper is unavailable.");
       const unsupported = unsupportedLinuxTarget(request.policy);
-      if (unsupported) throw new LinuxSandboxRefusal("unsupported_target", unsupported);
+      if (unsupported) throw new SandboxLaunchRefusedError("unsupported_target", unsupported);
+      for (const root of request.policy.filesystem.writeRoots) {
+        const mismatch = await writeTargetRefusal(root);
+        if (mismatch) throw new SandboxLaunchRefusedError("not_authorizable", mismatch);
+      }
       if (request.argv.length === 0) throw new Error("Sandbox launch needs a command");
 
       const dir = await mkdtemp(join(options.tempRoot ?? tmpdir(), "chili-linux-policy-"));
       await chmod(dir, 0o700);
       const policyFile = join(dir, "policy.json");
       await writeFile(policyFile, JSON.stringify(request.policy), { mode: 0o600 });
+      // The command's environment is data for the helper, not the helper's environment.
+      const envFile = join(dir, "env.json");
+      await writeFile(envFile, JSON.stringify(request.env), { mode: 0o600 });
       let cleaned = false;
       return {
         backend: "linux-bwrap",
         executable: helper,
-        args: ["run", "--policy-file", policyFile, "--cwd", request.cwd, ...baseArgs(), "--", ...request.argv],
-        env: { ...request.env },
+        args: ["run", "--policy-file", policyFile, "--env-file", envFile, "--cwd", request.cwd, ...baseArgs(), "--", ...request.argv],
+        env: { ...LINUX_HELPER_ENV },
         cwd: request.cwd,
         grants: summarizeLinuxGrants(request.policy),
         async cleanup() {

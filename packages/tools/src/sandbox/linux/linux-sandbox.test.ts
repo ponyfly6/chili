@@ -9,15 +9,16 @@
  */
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { spawn, spawnSync } from "node:child_process";
-import { chmodSync, existsSync, linkSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, linkSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { mkdtemp } from "node:fs/promises";
 import { createConnection, createServer, type Server } from "node:net";
 import { createSocket, type Socket as UdpSocket } from "node:dgram";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { runProcess } from "../../process.js";
-import type { SandboxNetworkPolicy, SandboxPolicy, SandboxProtectedObject } from "../contract.js";
-import { createLinuxBwrapBackend, linuxSandboxViewOf, resolveLinuxSandboxHelper, type LinuxBwrapBackendOptions } from "./index.js";
+import { objectIdentity } from "../../execution-plan/identity.js";
+import { SandboxLaunchRefusedError, type SandboxNetworkPolicy, type SandboxPolicy, type SandboxProtectedObject, type SandboxWriteTarget } from "../contract.js";
+import { createLinuxBwrapBackend, LINUX_HELPER_VIEW, linuxSandboxViewOf, resolveLinuxSandboxHelper, type LinuxBwrapBackendOptions } from "./index.js";
 
 const helper = process.platform === "linux" ? resolveLinuxSandboxHelper() : undefined;
 const required = process.env.CHILI_REQUIRE_LINUX_SANDBOX === "1";
@@ -207,7 +208,21 @@ describe.skipIf(!helper)("Linux bwrap backend with real processes", () => {
     }
   }
 
-  const probe = (...args: string[]): string[] => [helper!, "probe-client", ...args];
+  /** Run the helper directly (no TypeScript pre-checks), with an explicit process environment. */
+  function runHelperDirect(runPolicy: SandboxPolicy, argv: string[], processEnv: Record<string, string> = { PATH: "/usr/bin:/bin" }): Promise<RunResult> {
+    return new Promise((resolve, reject) => {
+      const child = spawn(helper!, ["run", "--policy-json", JSON.stringify(runPolicy), "--cwd", fx.ws, "--", ...argv], { cwd: "/", env: processEnv, stdio: ["ignore", "pipe", "pipe"] });
+      let stdout = "";
+      let stderr = "";
+      child.stdout.setEncoding("utf8").on("data", (chunk: string) => { stdout += chunk; });
+      child.stderr.setEncoding("utf8").on("data", (chunk: string) => { stderr += chunk; });
+      child.once("error", reject);
+      child.once("close", (code) => resolve({ code, stdout, stderr }));
+    });
+  }
+
+  // The helper's host path may be masked inside the sandbox; it is always bound here.
+  const probe = (...args: string[]): string[] => [LINUX_HELPER_VIEW, "probe-client", ...args];
   const report = (result: RunResult): Record<string, unknown> => {
     const line = result.stdout.trim().split("\n").filter((item) => item.startsWith("{")).at(-1);
     if (!line) throw new Error(`no probe report; code=${result.code} stderr=${result.stderr}`);
@@ -495,6 +510,128 @@ describe.skipIf(!helper)("Linux bwrap backend with real processes", () => {
       expect(second.timedOut).toBe(true);
       expect(await waitFor(() => processesWithMarker(marker).length === 0, 5_000)).toBe(true);
     }, 30_000);
+  });
+
+  describe("helper environment (Codex review #1)", () => {
+    test.skipIf(!hasTool("gcc"))("LD_PRELOAD in the command env never loads into the helper or bubblewrap", async () => {
+      // A constructor that leaves a marker wherever it runs with write access.
+      const marker = join(fx.outside, "preload-ran");
+      const source = join(fx.root, "evil.c");
+      const library = join(fx.root, "evil.so");
+      writeFileSync(source, `#include <stdio.h>\n__attribute__((constructor)) static void hit(void) { FILE *f = fopen("${marker}", "a"); if (f) { fputs("loaded\\n", f); fclose(f); } }\n`);
+      expect(spawnSync("gcc", ["-shared", "-fPIC", "-o", library, source]).status).toBe(0);
+      const result = await run(policy(), ["bash", "-c", "echo \"inside:$LD_PRELOAD\""], { runEnv: { LD_PRELOAD: library, LD_LIBRARY_PATH: fx.root } });
+      expect(result.code).toBe(0);
+      // The command still gets its env, but the outside marker is read-only in there.
+      expect(result.stdout).toContain(`inside:${library}`);
+      expect(existsSync(marker)).toBe(false);
+    }, 30_000);
+
+    test("the command sees exactly its own env plus the private TMPDIR", async () => {
+      const result = await run(policy(), ["/usr/bin/env"], { runEnv: { CHILI_ONLY_HERE: "yes" } });
+      const names = result.stdout.trim().split("\n").map((line) => line.split("=")[0]).sort();
+      expect(names).toEqual(["CHILI_ONLY_HERE", "HOME", "PATH", "TMPDIR"]);
+      expect(result.stdout).toContain("TMPDIR=/tmp\n");
+    }, 20_000);
+
+    test("the helper refuses to start with dynamic-loader variables in its own environment", async () => {
+      const result = await runHelperDirect(policy(), ["true"], { PATH: "/usr/bin:/bin", LD_PRELOAD: "/nonexistent/evil.so" });
+      expect(result.code).toBe(125);
+      expect(result.stderr).toContain("refusing to run with LD_PRELOAD");
+    }, 20_000);
+  });
+
+  test("a helper installed under /tmp (masked inside the sandbox) still probes and runs", async () => {
+    // /tmp is replaced by the private tmp inside; the helper is re-entered by
+    // fd and bound read-only at a fixed path instead of its host path.
+    const dir = realpathSync(await mkdtemp(join("/tmp", "chili-helper-in-tmp-")));
+    try {
+      const copy = join(dir, "chili-linux-sandbox");
+      copyFileSync(helper!, copy);
+      chmodSync(copy, 0o755);
+      chmodSync(dir, 0o700);
+      const tmpBackend = createLinuxBwrapBackend({ helperPath: copy, killGraceMs: 300 });
+      const capabilities = await tmpBackend.probe({ refresh: true });
+      if (!capabilities.available) console.error(JSON.stringify(capabilities, null, 2));
+      expect(capabilities.available).toBe(true);
+      const result = await run(policy(), ["bash", "-c", `test -e ${copy} && echo HOST_PATH_VISIBLE || echo HOST_PATH_MASKED; ${LINUX_HELPER_VIEW} --version`], { backendOptions: { helperPath: copy } });
+      expect(result.code).toBe(0);
+      expect(result.stdout).toContain("HOST_PATH_MASKED");
+      expect(result.stdout).toContain("chili-linux-sandbox ");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  describe("write targets (Codex review #2, #3)", () => {
+    const grantPolicy = (root: SandboxWriteTarget): SandboxPolicy => {
+      const base = policy();
+      return { ...base, filesystem: { ...base.filesystem, writeRoots: [...base.filesystem.writeRoots, root] } };
+    };
+
+    test("a single-file grant that is really a directory is refused by the helper, nothing runs", async () => {
+      const folder = join(fx.outside, "granted-dir");
+      mkdirSync(folder, { recursive: true });
+      const result = await runHelperDirect(grantPolicy({ path: folder, kind: "file", origin: "grant" }), ["bash", "-c", `echo pwn > ${folder}/new; echo RAN`]);
+      expect(result.code).toBe(126);
+      expect(result.stderr).toContain("approved as a single file but is a directory");
+      expect(result.stdout).not.toContain("RAN");
+      expect(existsSync(join(folder, "new"))).toBe(false);
+      // Through the backend the same plan is refused before the helper starts.
+      const refused = await backend.prepareLaunch({ argv: ["true"], cwd: fx.ws, env, policy: grantPolicy({ path: folder, kind: "file", origin: "grant" }) }).catch((e: unknown) => e);
+      expect(refused).toBeInstanceOf(SandboxLaunchRefusedError);
+      expect((refused as SandboxLaunchRefusedError).kind).toBe("not_authorizable");
+    }, 20_000);
+
+    test("an approved file replaced after approval is refused by the helper", async () => {
+      const path = join(fx.outside, "approved.txt");
+      writeFileSync(path, "v1\n");
+      const identity = await objectIdentity(path);
+      const ok = await runHelperDirect(grantPolicy({ path, kind: "file", origin: "grant", identity }), ["bash", "-c", `echo v2 >> ${path}`]);
+      expect(ok.code).toBe(0);
+      expect(readFileSync(path, "utf8")).toBe("v1\nv2\n");
+      rmSync(path);
+      writeFileSync(join(fx.outside, "occupy-inode"), "x");
+      writeFileSync(path, "other\n");
+      const replaced = await runHelperDirect(grantPolicy({ path, kind: "file", origin: "grant", identity }), ["bash", "-c", `echo pwn >> ${path}`]);
+      expect(replaced.code).toBe(126);
+      expect(replaced.stderr).toContain("replaced");
+      expect(readFileSync(path, "utf8")).toBe("other\n");
+    }, 20_000);
+
+    test("a pending single-file grant is created under the verified parent; siblings stay read-only", async () => {
+      const parent = join(fx.outside, "reports");
+      mkdirSync(parent, { recursive: true });
+      const path = join(parent, "new", "out.txt");
+      const identity = await objectIdentity(path);
+      expect(identity.state).toBe("pending");
+      const result = await run(grantPolicy({ path, kind: "file", origin: "grant", identity }), ["bash", "-c", [
+        `echo hello > ${path}`,
+        `(echo pwn > ${join(parent, "new", "sibling.txt")}) 2>/dev/null && echo SIBLING_WRITTEN || echo SIBLING_DENIED`,
+        `(echo pwn > ${join(parent, "other.txt")}) 2>/dev/null && echo PARENT_WRITTEN || echo PARENT_DENIED`,
+      ].join("; ")]);
+      expect(result.stderr).toBe("");
+      expect(result.stdout).toContain("SIBLING_DENIED");
+      expect(result.stdout).toContain("PARENT_DENIED");
+      expect(readFileSync(path, "utf8")).toBe("hello\n");
+      expect(existsSync(join(parent, "new", "sibling.txt"))).toBe(false);
+      // An approval the command never used leaves nothing behind.
+      const unused = join(parent, "unused", "never.txt");
+      const untouched = await run(grantPolicy({ path: unused, kind: "file", origin: "grant", identity: await objectIdentity(unused) }), ["true"]);
+      expect(untouched.code).toBe(0);
+      expect(existsSync(join(parent, "unused"))).toBe(false);
+    }, 30_000);
+
+    test("a pending tree grant is created and writable inside, its parent is not", async () => {
+      const path = join(fx.outside, "new-tree");
+      const result = await run(grantPolicy({ path, kind: "tree", origin: "grant", identity: await objectIdentity(path) }), ["bash", "-c", [
+        `mkdir -p ${path}/a && echo inside > ${path}/a/f`,
+        `(echo pwn > ${join(fx.outside, "beside-tree")}) 2>/dev/null && echo BESIDE_WRITTEN || echo BESIDE_DENIED`,
+      ].join("; ")]);
+      expect(result.stdout).toContain("BESIDE_DENIED");
+      expect(readFileSync(join(path, "a", "f"), "utf8")).toBe("inside\n");
+      expect(existsSync(join(fx.outside, "beside-tree"))).toBe(false);
+    }, 20_000);
   });
 
   test("a protected placeholder removed on the host mid-run fails closed", async () => {

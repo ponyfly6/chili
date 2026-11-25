@@ -1,11 +1,18 @@
-import { describe, expect, test } from "bun:test";
-import { existsSync, readFileSync } from "node:fs";
-import type { SandboxPolicy } from "../contract.js";
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, isAbsolute, join } from "node:path";
+import { objectIdentity } from "../../execution-plan/identity.js";
+import { SandboxLaunchRefusedError, type SandboxPolicy, type SandboxWriteTarget } from "../contract.js";
 import {
   BWRAP_APPARMOR_PROFILE,
   classifyLinuxFailure,
   classifyLinuxProcVersion,
   createLinuxBwrapBackend,
+  LINUX_HELPER_ENV,
+  LINUX_UNAVAILABLE_PROBE_TTL_MS,
+  linuxHelperCandidates,
+  linuxHelperTrustProblem,
   LinuxSandboxRefusal,
   linuxSandboxViewOf,
   summarizeLinuxGrants,
@@ -89,6 +96,121 @@ describe("Linux plan helpers", () => {
   });
 });
 
+describe("Linux helper trust", () => {
+  let dir: string;
+  beforeEach(() => { dir = realpathSync(mkdtempSync(join(tmpdir(), "chili-helper-trust-"))); });
+  afterEach(() => { rmSync(dir, { recursive: true, force: true }); });
+
+  const fakeHelper = (path: string, mode = 0o755): string => {
+    mkdirSync(dirname(path), { recursive: true });
+    // Independent of the process umask (some containers run with 000).
+    for (let level = dirname(path); level.startsWith(dir) && level !== dir; level = dirname(level)) chmodSync(level, 0o755);
+    writeFileSync(path, "#!/bin/sh\nexit 0\n");
+    chmodSync(path, mode);
+    return path;
+  };
+
+  test("a helper inside a write root, the private tmp or the workspace is refused", () => {
+    const ws = join(dir, "ws");
+    const helper = fakeHelper(join(ws, "bin", "chili-linux-sandbox"));
+    expect(linuxHelperTrustProblem(helper, [join(dir, "elsewhere")])).toBeUndefined();
+    expect(linuxHelperTrustProblem(helper, [ws])).toContain("which sandboxed commands can write");
+    expect(linuxHelperTrustProblem(helper, [join(ws, "bin")])).toContain("which sandboxed commands can write");
+  });
+
+  test("writable or foreign helpers and directories are refused", () => {
+    const helper = fakeHelper(join(dir, "a", "chili-linux-sandbox"), 0o777);
+    chmodSync(helper, 0o777);
+    expect(linuxHelperTrustProblem(helper)).toContain("writable by other users");
+    chmodSync(helper, 0o755);
+    chmodSync(join(dir, "a"), 0o777);
+    expect(linuxHelperTrustProblem(helper)).toContain("directory");
+    chmodSync(join(dir, "a"), 0o755);
+    chmodSync(helper, 0o644);
+    expect(linuxHelperTrustProblem(helper)).toContain("not executable");
+    expect(linuxHelperTrustProblem(join(dir, "missing"))).toContain("does not exist");
+  });
+
+  test("candidates are fixed locations; the override comes from the Host environment", () => {
+    expect(linuxHelperCandidates({ CHILI_LINUX_SANDBOX_HELPER: "/opt/chili/chili-linux-sandbox" })).toEqual(["/opt/chili/chili-linux-sandbox"]);
+    const candidates = linuxHelperCandidates({ CHILI_HOME: "/home/u/.chili-test" });
+    expect(candidates).toContain("/home/u/.chili-test/bin/chili-linux-sandbox");
+    expect(candidates.some((candidate) => candidate.includes("-unknown-linux-musl/release/chili-linux-sandbox"))).toBe(true);
+    expect(candidates.every((candidate) => isAbsolute(candidate))).toBe(true);
+  });
+
+  test("prepareLaunch and a workspace probe refuse a helper the launch could write", async () => {
+    const ws = join(dir, "ws");
+    const helper = fakeHelper(join(ws, "chili-linux-sandbox"));
+    const backend = createLinuxBwrapBackend({ platform: "linux", procVersion: "Linux version 6.8.0", helperPath: helper });
+    const policy = basePolicy();
+    policy.filesystem = { ...policy.filesystem, writeRoots: [{ path: ws, kind: "tree" }] };
+    const error = await backend.prepareLaunch({ argv: ["true"], cwd: ws, env: {}, policy }).catch((e: unknown) => e);
+    expect(error).toBeInstanceOf(SandboxLaunchRefusedError);
+    expect((error as SandboxLaunchRefusedError).kind).toBe("backend_unavailable");
+    expect((error as Error).message).toContain("which sandboxed commands can write");
+  });
+
+  test("an unavailable probe is retried after its TTL, and refresh forces a new probe", async () => {
+    const helper = join(dir, "late", "chili-linux-sandbox");
+    const cached = createLinuxBwrapBackend({ platform: "linux", procVersion: "Linux version 6.8.0", helperPath: helper });
+    const retried = createLinuxBwrapBackend({ platform: "linux", procVersion: "Linux version 6.8.0", helperPath: helper, unavailableProbeTtlMs: 0 });
+    expect((await cached.probe()).disabledReason).toContain("does not exist");
+    expect((await retried.probe()).disabledReason).toContain("does not exist");
+    // The user installs something (here: a helper whose `info` fails).
+    fakeHelper(helper);
+    writeFileSync(helper, "#!/bin/sh\necho broken >&2\nexit 3\n");
+    expect((await cached.probe()).disabledReason).toContain("does not exist"); // still within 60 s
+    expect((await retried.probe()).disabledReason).toContain("info failed");
+    expect((await cached.probe({ refresh: true })).disabledReason).toContain("info failed");
+    expect(LINUX_UNAVAILABLE_PROBE_TTL_MS).toBe(60_000);
+  });
+});
+
+describe("Linux write targets are checked before launch", () => {
+  let dir: string;
+  beforeEach(() => { dir = realpathSync(mkdtempSync(join(tmpdir(), "chili-linux-targets-"))); });
+  afterEach(() => { rmSync(dir, { recursive: true, force: true }); });
+
+  const backend = () => createLinuxBwrapBackend({ platform: "linux", procVersion: "Linux version 6.8.0", helperPath: "/bin/sh" });
+  const withRoot = (root: SandboxWriteTarget): SandboxPolicy => {
+    const policy = basePolicy();
+    policy.filesystem = { ...policy.filesystem, writeRoots: [root] };
+    return policy;
+  };
+  const refusal = (policy: SandboxPolicy) => backend().prepareLaunch({ argv: ["true"], cwd: dir, env: {}, policy }).catch((e: unknown) => e);
+
+  test("a single-file approval that names a directory or symlink is refused, not widened", async () => {
+    mkdirSync(join(dir, "folder"));
+    writeFileSync(join(dir, "file"), "x");
+    symlinkSync(join(dir, "file"), join(dir, "link"));
+    for (const [path, word] of [[join(dir, "folder"), "directory"], [join(dir, "link"), "symlink"]] as const) {
+      const error = await refusal(withRoot({ path, kind: "file", origin: "grant" }));
+      expect(error).toBeInstanceOf(SandboxLaunchRefusedError);
+      expect((error as SandboxLaunchRefusedError).kind).toBe("not_authorizable");
+      expect((error as Error).message).toContain(word);
+    }
+    expect(await refusal(withRoot({ path: join(dir, "file"), kind: "tree", origin: "grant" }))).toBeInstanceOf(SandboxLaunchRefusedError);
+  });
+
+  test("a replaced object no longer matches its approval identity", async () => {
+    const path = join(dir, "approved.txt");
+    writeFileSync(path, "v1");
+    const identity = await objectIdentity(path);
+    const ok = await backend().prepareLaunch({ argv: ["true"], cwd: dir, env: {}, policy: withRoot({ path, kind: "file", origin: "grant", identity }) });
+    await ok.cleanup();
+    rmSync(path);
+    writeFileSync(join(dir, "keep-inode-busy"), "x");
+    writeFileSync(path, "v2");
+    const error = await refusal(withRoot({ path, kind: "file", origin: "grant", identity }));
+    expect((error as SandboxLaunchRefusedError).kind).toBe("not_authorizable");
+    // A pending approval stops matching once something appears at the path.
+    const pending = await objectIdentity(join(dir, "later.txt"));
+    writeFileSync(join(dir, "later.txt"), "planted");
+    expect(((await refusal(withRoot({ path: join(dir, "later.txt"), kind: "file", origin: "grant", identity: pending }))) as SandboxLaunchRefusedError).kind).toBe("not_authorizable");
+  });
+});
+
 describe("Linux backend without a usable Linux host", () => {
   test("is unavailable on other platforms and never falls back", async () => {
     const backend = createLinuxBwrapBackend({ platform: "darwin" });
@@ -122,10 +244,34 @@ describe("Linux backend without a usable Linux host", () => {
     expect(JSON.parse(readFileSync(policyFile, "utf8"))).toEqual(basePolicy());
     expect(launch.args).toContain("--kill-grace-ms");
     expect(launch.args.slice(launch.args.indexOf("--") + 1)).toEqual(["bash", "-lc", "echo hi"]);
-    expect(launch.env).toEqual({ A: "1" });
+    // The command env is data for the helper; the helper itself starts with a fixed env.
+    expect(launch.env).toEqual(LINUX_HELPER_ENV);
+    const envFile = launch.args[launch.args.indexOf("--env-file") + 1]!;
+    expect(JSON.parse(readFileSync(envFile, "utf8"))).toEqual({ A: "1" });
     await launch.cleanup();
     await launch.cleanup();
     expect(existsSync(policyFile)).toBe(false);
+    expect(existsSync(envFile)).toBe(false);
+  });
+
+  test("model-controlled loader variables never reach the helper process", async () => {
+    const backend = createLinuxBwrapBackend({ platform: "linux", procVersion: "Linux version 6.8.0", helperPath: "/bin/sh" });
+    const commandEnv = { PATH: "/usr/bin:/bin", LD_PRELOAD: "/work/repo/evil.so", LD_LIBRARY_PATH: "/work/repo", GCONV_PATH: "/work/repo" };
+    const launch = await backend.prepareLaunch({ argv: ["true"], cwd: "/work/repo", env: commandEnv, policy: basePolicy() });
+    try {
+      expect(Object.keys(launch.env).sort()).toEqual(["LC_ALL", "PATH"]);
+      expect(launch.env.PATH).toBe("/usr/bin:/bin");
+      expect(JSON.parse(readFileSync(launch.args[launch.args.indexOf("--env-file") + 1]!, "utf8"))).toEqual(commandEnv);
+    } finally {
+      await launch.cleanup();
+    }
+  });
+
+  test("refusals are the shared contract error the Bash runner understands", async () => {
+    const backend = createLinuxBwrapBackend({ platform: "darwin" });
+    const error = await backend.prepareLaunch({ argv: ["true"], cwd: "/", env: {}, policy: basePolicy() }).catch((e: unknown) => e);
+    expect(error).toBeInstanceOf(SandboxLaunchRefusedError);
+    expect((error as SandboxLaunchRefusedError).kind).toBe("backend_unavailable");
   });
 
   test("an aborted request does not prepare anything", async () => {
