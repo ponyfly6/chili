@@ -46,9 +46,11 @@ export function createInterimSeatbeltBackend(options: InterimSeatbeltBackendOpti
       const capabilities = await this.probe();
       if (!capabilities.available) throw new Error(`macOS Seatbelt is unavailable: ${capabilities.disabledReason ?? "unknown reason"}`);
       const workspace = request.workspaceRoot ?? request.cwd;
-      const profile = buildInterimSeatbeltProfile(request.policy, workspace);
-      const privateTmp = request.policy.filesystem.privateTmp;
-      if (!privateTmp) throw new Error("Restricted launches require a Host-created private temp directory.");
+      // Long-lived launches (MCP stdio) may leave the private temp directory to the backend.
+      const ownedTmp = request.policy.filesystem.privateTmp ? undefined : await realpath(await mkdtemp(join(tmpdir(), "chili-sandbox-")));
+      const privateTmp = request.policy.filesystem.privateTmp ?? ownedTmp!;
+      const policy = ownedTmp ? { ...request.policy, filesystem: { ...request.policy.filesystem, privateTmp } } : request.policy;
+      const profile = buildInterimSeatbeltProfile(policy, workspace);
       const gitPath = join(workspace, ".git");
       const chiliPath = join(workspace, ".chili");
       const definitions = [
@@ -74,7 +76,10 @@ export function createInterimSeatbeltBackend(options: InterimSeatbeltBackendOpti
         },
         cwd: request.cwd,
         grants: policyGrantSummaries(request.policy, workspace),
-        async cleanup() { /* The profile is passed inline; the Host owns the private temp directory. */ },
+        async cleanup() {
+          // The profile is passed inline; only a backend-created temp directory is removed here.
+          if (ownedTmp) await rm(ownedTmp, { recursive: true, force: true });
+        },
       };
     },
   };

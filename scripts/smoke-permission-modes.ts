@@ -13,8 +13,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ModelRouter, ModelStreamEvent, ModelStreamInput } from "../packages/core/src/index.js";
 import { createChiliHost, REVIEWER_SYSTEM_INSTRUCTIONS, type ChiliHost } from "../packages/host/src/index.js";
-import type { Message, SessionId, ToolResultPart } from "../packages/protocol/src/index.js";
-import type { HumanApprovalBroker, HumanApprovalDecision, HumanApprovalRequest } from "../packages/tools/src/index.js";
+import type { ApprovalCard, ApprovalDecisionAction, Message, SessionId, ToolResultPart } from "../packages/protocol/src/index.js";
+import { HttpRuntimeClient } from "../packages/sdk/src/index.js";
+import { startRuntimeHttpServer } from "../packages/server/src/index.js";
 
 if (process.platform !== "darwin") {
   console.log("[smoke:permission-modes] skipped: the M1 acceptance runs on macOS Seatbelt only.");
@@ -109,21 +110,34 @@ const reviewerModel: ModelRouter = {
   },
 };
 
-const approvals: HumanApprovalRequest[] = [];
-const humanDecisions: HumanApprovalDecision[] = [];
-const broker: HumanApprovalBroker = {
-  async request(request, signal) {
-    signal.throwIfAborted();
-    approvals.push(request);
-    const decision = humanDecisions.shift();
-    if (!decision) return { status: "unavailable", reason: "smoke broker has no scripted decision" };
-    return { status: "decided", decision };
-  },
-};
+// A fake human client: it attaches presence over HTTP, reads pending cards through
+// the SDK and decides with `resolveApproval`, exactly like the CLI/TUI/desktop clients.
+const approvals: ApprovalCard[] = [];
+const humanDecisions: Array<{ action: ApprovalDecisionAction; feedback?: string }> = [];
+const seenApprovals = new Set<string>();
 
 // ---------- helpers ----------
 let host: ChiliHost | undefined;
 let sessionId: SessionId;
+let server: ReturnType<typeof startRuntimeHttpServer> | undefined;
+const clientShutdown = new AbortController();
+
+async function runFakeHumanClient(client: HttpRuntimeClient): Promise<void> {
+  while (!clientShutdown.signal.aborted) {
+    const pending = await client.listPendingApprovals({ sessionId }).catch(() => []);
+    for (const approval of pending) {
+      if (!approval.card || approval.revision === undefined || seenApprovals.has(approval.id)) continue;
+      seenApprovals.add(approval.id);
+      approvals.push(approval.card);
+      const decision = humanDecisions.shift();
+      if (!decision) throw new Error(`No scripted decision for approval ${approval.id}`);
+      const result = await client.resolveApproval({ rootSessionId: sessionId, approvalId: approval.id, revision: approval.revision,
+        action: decision.action, ...(decision.feedback ? { feedback: decision.feedback } : {}) });
+      assert.equal(result.status, "resolved", JSON.stringify(result));
+    }
+    await Bun.sleep(10);
+  }
+}
 
 function git(args: string[]): string {
   return execFileSync("git", args, { cwd: workspace, encoding: "utf8", env: { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" } });
@@ -171,12 +185,18 @@ try {
     permissionProfile: "request-approval",
     modelRouter: taskModel,
     reviewerModelRouter: reviewerModel,
-    approvalBroker: broker,
     mcpConnectMode: "manual",
     staleTurnRecoveryIntervalMs: false,
   });
   sessionId = (await host.service.createSession()).sessionId;
   assert.equal((await host.permissions.getSession(sessionId)).profile, "request-approval");
+  server = startRuntimeHttpServer({ service: host.service, store: host.store, agents: host.agents, approvals: host.approvals });
+  const client = new HttpRuntimeClient({ baseUrl: server.url });
+  await new Promise<void>((attached, failed) => {
+    client.attachApprovalClient({ rootSessionId: sessionId, kind: "smoke", signal: clientShutdown.signal, onAttached: attached }).catch(failed);
+  });
+  const humanClient = runFakeHumanClient(client);
+  humanClient.catch((error: unknown) => console.error("[smoke:permission-modes] fake client failed", error));
 
   // ---------------- 1. Request Approval ----------------
   await step("request-approval: in-sandbox read, write and git commit need zero approvals", async () => {
@@ -222,6 +242,8 @@ try {
     assert.equal(card.justification, "Integration test must reach the local fixture service");
     assert.match(card.grants.map((grant) => grant.label).join("\n"), new RegExp(`localhost:${port}/TCP`));
     assert.deepEqual([...card.options].sort(), ["allow_once", "allow_session", "deny", "deny_with_feedback"]);
+    const updates = await host!.store.events({ sessionId, type: "tool.call_updated" });
+    assert(updates.some((event) => (event.payload as { status?: string }).status === "waiting_for_approval"), "the call reported waiting_for_approval");
     assert.match(structured(results[0]).stdout ?? "", /service-ok/);
     assert.equal(hits, 1, "the approved service received the connection");
     assert.equal(siblingHits, 0, `port ${siblingPort} stayed blocked`);
@@ -328,6 +350,8 @@ try {
     });
   }
 } finally {
+  clientShutdown.abort();
+  await server?.close().catch(() => undefined);
   await host?.close().catch((error: unknown) => console.error("host close failed", error));
   service.stop(true);
   sibling.stop(true);

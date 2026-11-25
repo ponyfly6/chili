@@ -142,7 +142,7 @@ test("a workspace read is policy while look-alike registrations cannot inherit t
     registry.unregister("read");
     registry.replaceContextualSource("mcp", () => [{ ...replacement, inputSchemaSource: "external", isReadOnly: true }]);
     expect(await read("local")).toMatchObject({ status: "failed", error: { message: expect.stringContaining("Model reviewed") } });
-    expect(review.modelCalls).toBe(4);
+    expect(review.modelCalls).toBe(3);
   } finally { await rm(root, { recursive: true, force: true }); }
 });
 

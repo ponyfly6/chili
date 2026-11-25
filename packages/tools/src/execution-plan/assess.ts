@@ -3,6 +3,7 @@ import type { RuntimePermissionProfileId } from "@chili/protocol";
 import type { PermissionTargets, PlanRefusalKind, SandboxCapabilities, SandboxGrantSummary, SandboxNetworkTarget } from "../sandbox/contract.js";
 import { EMPTY_PERMISSION_TARGETS } from "../sandbox/contract.js";
 import type { ToolReviewRequest } from "../types.js";
+import { AGENT_METADATA_DIRECTORIES } from "../git-topology/topology.js";
 import { detectHardDeny, type HardDenyContext } from "./hard-deny.js";
 import type { ExecutionDelegation, ExecutionPlan } from "./plan.js";
 import { networkTargetKey, permissionGrantSummaries } from "./targets.js";
@@ -15,8 +16,16 @@ import { networkTargetKey, permissionGrantSummaries } from "./targets.js";
  */
 export type ExecutionAssessment =
   | { kind: "sandboxed"; reason: string }
-  | { kind: "escalation"; reason: string; requested: PermissionTargets; grants: readonly SandboxGrantSummary[] }
+  | { kind: "escalation"; reason: string; requested: PermissionTargets; grants: readonly SandboxGrantSummary[]; mcp?: McpApprovalTarget }
   | { kind: "refused"; refusal: PlanRefusalKind; reason: string };
+
+/** An MCP call routed by its adapter's `approval_mode` metadata (design §7.1). */
+export interface McpApprovalTarget {
+  server: string;
+  tool: string;
+  identity: string;
+  route: "review" | "always_review";
+}
 
 export interface ExecutionAssessmentContext {
   profile: RuntimePermissionProfileId;
@@ -25,8 +34,6 @@ export interface ExecutionAssessmentContext {
   hardDeny: HardDenyContext;
 }
 
-/** Workspace metadata that write increments, memory or classifiers can never open (design §4.1). */
-export const AGENT_METADATA_DIRECTORIES = [".chili", ".agents", ".codex"] as const;
 const PROTECTED_WRITE_SEGMENTS = new Set([".git", ...AGENT_METADATA_DIRECTORIES]);
 
 /** Built-ins whose effects stay inside the sandbox boundary; listed explicitly (brief §2). */
@@ -53,6 +60,7 @@ export function assessExecution(request: ToolReviewRequest, context: ExecutionAs
     return { kind: "sandboxed", reason: "Full Access runs tools with the user's operating-system permissions." };
   }
   if (shell) return assessShell(request, plan, context);
+  if (request.resources?.permission === "mcp") return assessMcp(request);
   if (!request.builtin) return escalation("Tool is not a host-registered built-in; it needs approval.");
   const name = request.toolName;
   const policy = request.builtin.resourcePolicy;
@@ -83,12 +91,34 @@ export function assessExecution(request: ToolReviewRequest, context: ExecutionAs
     if (policy !== "filesystem") return escalation("Tool metadata does not match the file-writing built-in.");
     const patterns = request.resources?.patterns ?? [];
     if (!patterns.length) return escalation("File write has no resolved target.");
-    const outside = patterns.find((path) => !isWorkspaceRelative(path) || protectedSegment(path) !== undefined);
-    return outside === undefined
-      ? { kind: "sandboxed", reason: "Workspace write outside protected metadata." }
-      : escalation(`Write target ${outside} is outside the workspace or in protected metadata.`);
+    const crossing = patterns.filter((path) => !isWorkspaceRelative(path) || protectedSegment(path) !== undefined);
+    if (!crossing.length) return { kind: "sandboxed", reason: "Workspace write outside protected metadata." };
+    // The Host computes the exact Δ.write; the approval grants these files only (design §3.2).
+    const workspace = plan?.action.workspaceRoot ?? request.cwd;
+    const write = crossing.flatMap((path) => {
+      const absolute = posix.isAbsolute(path) ? path : posix.join(workspace, path);
+      return absolute.split("/").includes("..") ? [] : [{ path: absolute, kind: "file" as const }];
+    });
+    if (write.length !== crossing.length) return escalation(`Write target ${crossing[0]} is outside the workspace or in protected metadata.`);
+    const requested = { network: [], write };
+    return { kind: "escalation", reason: `Write targets outside the workspace or in protected metadata: ${write.map((target) => target.path).join(", ")}`,
+      requested, grants: permissionGrantSummaries(requested) };
   }
   return escalation("This tool needs approval in the restricted modes.");
+}
+
+function assessMcp(request: ToolReviewRequest): ExecutionAssessment {
+  const metadata = request.resources?.metadata ?? {};
+  const approval = isRecord(metadata.approval) ? metadata.approval : undefined;
+  const route = approval?.route;
+  const reason = typeof approval?.reason === "string" ? approval.reason : "MCP tool call needs approval.";
+  if (metadata.annotationSource !== "tools/list" || typeof metadata.server !== "string" || typeof metadata.tool !== "string"
+    || typeof metadata.resourceIdentity !== "string" || (route !== "direct" && route !== "review" && route !== "always_review")) {
+    return escalation("MCP call has no verified approval route; it needs approval.");
+  }
+  if (route === "direct") return { kind: "sandboxed", reason: `MCP approval mode: ${reason}` };
+  return { kind: "escalation", reason, requested: EMPTY_PERMISSION_TARGETS, grants: [],
+    mcp: { server: metadata.server, tool: metadata.tool, identity: metadata.resourceIdentity, route } };
 }
 
 function assessShell(request: ToolReviewRequest, plan: ExecutionPlan | undefined, context: ExecutionAssessmentContext): ExecutionAssessment {

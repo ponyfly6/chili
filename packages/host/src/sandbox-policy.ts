@@ -3,7 +3,9 @@ import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import {
   AGENT_METADATA_DIRECTORIES,
   canonicalAbsoluteResourcePath,
+  parsePermissionTargets,
   type ExecutionGrant,
+  type PermissionTargets,
   type SandboxPolicy,
   type SandboxProtectedObject,
   type SandboxWriteTarget,
@@ -12,11 +14,12 @@ import {
 } from "@chili/tools";
 
 export interface CompileSandboxPolicyInput {
-  grant: ExecutionGrant;
+  /** Approved increments Δ (from the permit, or a user-confirmed MCP server declaration). */
+  approved: PermissionTargets;
   /** Canonical workspace root of the session. */
   workspaceRoot: string;
-  /** Host-created private temp directory owned by this process tree. */
-  privateTmp: string;
+  /** Host-created private temp directory owned by this process tree; the backend creates one when omitted. */
+  privateTmp?: string;
   executionPolicy?: ToolAccessPolicy;
   resourceDenials?: ToolResourceDenials;
   /** Scheduling promised a read-only command: only the private temp directory is writable. */
@@ -34,7 +37,7 @@ export interface CompileSandboxPolicyInput {
  */
 export async function compileSandboxPolicy(input: CompileSandboxPolicyInput): Promise<SandboxPolicy> {
   const workspace = input.workspaceRoot;
-  const approved = input.grant.approved;
+  const approved = input.approved;
   const scoped = input.executionPolicy?.writeScope !== undefined && !input.executionPolicy.writeScope.includes("*");
   const writeRoots: SandboxWriteTarget[] = [];
   if (input.readOnly) {
@@ -85,7 +88,7 @@ export async function compileSandboxPolicy(input: CompileSandboxPolicyInput): Pr
       readAll: true,
       denyRead: [...new Set(input.resourceDenials?.readPaths ?? [])],
       writeRoots: dedupeRoots(writeRoots),
-      privateTmp: input.privateTmp,
+      ...(input.privateTmp ? { privateTmp: input.privateTmp } : {}),
       protectedObjects: dedupeObjects(protectedObjects),
       protectedAncestors: [...protectedAncestors].sort(),
     },
@@ -97,6 +100,27 @@ export async function compileSandboxPolicy(input: CompileSandboxPolicyInput): Pr
         ? [{ address: target.address, protocol: target.protocol, port: target.port, operation: target.operation }] : []),
     },
   };
+}
+
+/**
+ * Local MCP stdio servers in the restricted modes (design §7.2): the workspace
+ * baseline plus only the targets the user confirmed in the server's
+ * `permissions` declaration. A narrowly delegated actor gets no increments.
+ */
+export async function compileMcpSandboxPolicy(
+  session: { restrictedDelegation?: boolean }, targets: PermissionTargets, workspace: string, signal: AbortSignal,
+): Promise<SandboxPolicy> {
+  signal.throwIfAborted();
+  const parsed = parsePermissionTargets(targets);
+  if (!parsed.ok) throw new Error(`MCP server permissions are invalid: ${parsed.message}`);
+  if (session.restrictedDelegation && parsed.value.network.length + parsed.value.write.length > 0) {
+    throw new Error("A delegated Agent cannot start an MCP server that declares extra permissions.");
+  }
+  if (parsed.value.network.some((target) => target.kind === "internet" || target.kind === "lan")) {
+    throw new Error("MCP servers cannot be granted internet or LAN access by this sandbox yet.");
+  }
+  const write = await Promise.all(parsed.value.write.map(async (target) => ({ ...target, path: await canonicalAbsoluteResourcePath("/", target.path) })));
+  return compileSandboxPolicy({ approved: { network: parsed.value.network, write }, workspaceRoot: await realpath(workspace) });
 }
 
 /** Re-resolves approved write targets right before launch; a replaced target invalidates the approval. */

@@ -332,6 +332,13 @@ export class ToolExecutor {
         };
         const context = this.context(tool, validated, input, callId, outputArtifactId, registerPersistedOutput,
           executionPolicy, assertCurrentAuthorization, callerToolPolicy, review.permit, review.source);
+        if (review.permit && permits) {
+          // Direct file tools enforce exactly the approved Δ.write, or none of the sandbox in Full Access.
+          const grant = permits.inspect(review.permit);
+          context.directWriteAuthority = grant.profile === "full-access"
+            ? { unrestricted: true }
+            : { approvedWrites: grant.approved.write.map((target) => ({ ...target })) };
+        }
         // No lifecycle event or policy preparation may await after this final check.
         lifecycle.phase = "authorizing";
         await context.assertCurrentAuthorization?.();
@@ -596,8 +603,9 @@ export class ToolExecutor {
     const gate = this.options.gate;
     if (!gate.preauthorize) return { decision: "continue", waited: false };
     let waited = false;
-    const approvalWait = (): (() => Promise<void>) => {
+    const approvalWait = async (): Promise<() => Promise<void>> => {
       waited = true;
+      await this.publish("tool.call_updated", input, { callId: request.callId, status: "waiting_for_approval" });
       const resumeBudget = input.onApprovalWait?.();
       slot.release();
       let resumed = false;
@@ -606,6 +614,7 @@ export class ToolExecutor {
         resumed = true;
         resumeBudget?.();
         await slot.reacquire();
+        await this.update(input, request.callId, "validating");
       };
     };
     const result: ToolPreauthorization | undefined = await withAbort(

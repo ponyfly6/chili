@@ -232,7 +232,7 @@ export interface ToolPreauthorizationHooks {
    * code_mode pauses its deadline. The returned function ends the wait and
    * re-acquires the slot; await it before deciding.
    */
-  approvalWait?: () => () => Promise<void>;
+  approvalWait?: () => Promise<() => Promise<void>>;
 }
 
 export interface ToolExecutionGate {

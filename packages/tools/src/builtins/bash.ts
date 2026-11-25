@@ -6,6 +6,7 @@ import type { ExecutionPermit } from "../execution-plan/permit.js";
 import { normalizePermissionTargets, parseBashPermissionRequest } from "../execution-plan/targets.js";
 import { canonicalAbsoluteResourcePath } from "../resource-policy.js";
 import { ToolResourceError } from "../errors.js";
+import { requireGitBash } from "../windows-shell.js";
 import { realpath } from "node:fs/promises";
 import { stat } from "node:fs/promises";
 import { resolve } from "node:path";
@@ -100,7 +101,8 @@ const DEFAULT_BASH_RUNNER: BashRunner = {
     if (request.env) processOptions.env = request.env;
     if (request.onOutput) processOptions.onOutput = request.onOutput;
     if (request.onRawOutput) processOptions.onRawOutput = request.onRawOutput;
-    const executable = process.platform === "win32" ? "bash" : "/bin/bash";
+    // Windows: only the trusted Git Bash, never a workspace bash.exe or WSL launcher.
+    const executable = process.platform === "win32" ? (await requireGitBash({ workspaceRoots: [request.workspaceRoot] })).path : "/bin/bash";
     const result = await runProcess(executable, bashArguments(request.command), processOptions);
     return { ...result, sandbox: "none" };
   },

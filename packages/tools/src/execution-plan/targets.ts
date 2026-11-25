@@ -87,14 +87,13 @@ export function parsePermissionTargets(value: unknown): TargetParseResult<Permis
 /** Sorted, de-duplicated and frozen; rejects contradictions that cannot be granted safely. */
 export function normalizePermissionTargets(targets: PermissionTargets): TargetParseResult<PermissionTargets> {
   const network = new Map<string, SandboxNetworkTarget>();
-  for (const target of targets.network) network.set(networkTargetKey(target), target);
-  if ([...network.values()].filter((target) => target.kind === "internet").length > 1) {
-    const merged = [...network.values()].filter((target) => target.kind === "internet") as Extract<SandboxNetworkTarget, { kind: "internet" }>[];
-    for (const target of merged) network.delete(networkTargetKey(target));
-    const purpose = merged.map((target) => target.purpose).filter((text): text is string => !!text).join("; ");
-    const domains = [...new Set(merged.flatMap((target) => target.domains ?? []))].sort();
-    const combined: SandboxNetworkTarget = { kind: "internet", ...(purpose ? { purpose } : {}), ...(domains.length ? { domains } : {}) };
-    network.set(networkTargetKey(combined), combined);
+  const internet = targets.network.filter((target): target is Extract<SandboxNetworkTarget, { kind: "internet" }> => target.kind === "internet");
+  for (const target of targets.network) if (target.kind !== "internet") network.set(networkTargetKey(target), target);
+  if (internet.length) {
+    // One public-internet grant; every stated purpose and domain is kept for the card.
+    const purpose = [...new Set(internet.map((target) => target.purpose).filter((text): text is string => !!text))].join("; ");
+    const domains = [...new Set(internet.flatMap((target) => target.domains ?? []))].sort();
+    network.set("internet", { kind: "internet", ...(purpose ? { purpose } : {}), ...(domains.length ? { domains } : {}) });
   }
   const write = new Map<string, SandboxWriteTarget>();
   for (const target of targets.write) {

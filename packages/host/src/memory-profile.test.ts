@@ -132,8 +132,9 @@ test("Memory paths do not expand ordinary file access or a child Agent's write s
       yield { type: "finish", reason: step === 1 ? "tool_use" : "stop" };
     }
   } };
+  const reviews: ModelStreamInput[] = [];
   const host = await createChiliHost({ cwd, chiliHome: join(root, "profile"), model: "fake", permissionProfile: "auto-review", modelRouter: model,
-    reviewerModelRouter: approvingReviewer([]), mcpConnectMode: "manual", staleTurnRecoveryIntervalMs: false });
+    reviewerModelRouter: approvingReviewer(reviews), mcpConnectMode: "manual", staleTurnRecoveryIntervalMs: false });
   try {
     const directories = await resolveChiliMemoryDirectories({ cwd, chiliHome: host.identity.profilePath, projectRoot: host.identity.projectRoot, projectId: host.identity.projectId });
     await mkdir(directories.personal, { recursive: true });
@@ -148,8 +149,17 @@ test("Memory paths do not expand ordinary file access or a child Agent's write s
         .filter((part) => part.type === "tool_result");
       expect(results).toHaveLength(1);
       // Reads may cover the whole disk (design §3.2); writes outside the workspace still need an approved increment.
-      if (operation === "read") expect(results[0]!.output).toBe("original preference");
-      else expect(results[0]!.error).toContain("inside the workspace");
+      if (operation === "read") {
+        expect(results[0]!.output).toBe("original preference");
+        expect(reviews).toHaveLength(0);
+      } else {
+        // The Memory path grants nothing: the write is an explicit Δ.write escalation that must be reviewed,
+        // and even when approved the tool still requires a fresh read before modifying.
+        expect(reviews).toHaveLength(1);
+        expect(JSON.parse(reviews[0]!.messages.at(-1)!.parts.flatMap((part) => part.type === "text" ? [part.text] : []).join("")).permissionRequest)
+          .toMatchObject({ requestedIncrements: { write: [{ path: await realpath(personalFile), kind: "file" }] } });
+        expect(results[0]!.error).toContain("before modifying");
+      }
       expect(await readFile(personalFile, "utf8")).toBe("original preference");
     }
     directFileAttempt = undefined;

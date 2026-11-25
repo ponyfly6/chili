@@ -7,6 +7,7 @@ import {
   assessExecution,
   canonicalJson,
   ExecutionPermitIssuer,
+  HumanApprovalClosedError,
   type ExecutionAssessment,
   type ExecutionPlan,
   type HardDenyContext,
@@ -18,7 +19,7 @@ import {
   type ToolReviewFailureGuard,
   type ToolReviewRequest,
 } from "@chili/tools";
-import type { RuntimePermissionProfileId } from "@chili/protocol";
+import { APPROVAL_LIMITS, type RuntimePermissionProfileId } from "@chili/protocol";
 
 /** Codex guardian thresholds (`circuit_breaker.rs:3-7`). */
 export const AUTO_REVIEW_MAX_CONSECUTIVE_DENIALS = 3;
@@ -26,7 +27,13 @@ export const AUTO_REVIEW_MAX_RECENT_DENIALS = 10;
 export const AUTO_REVIEW_DENIAL_WINDOW = 50;
 
 const HUMAN_OPTIONS: readonly HumanApprovalAction[] = Object.freeze(["allow_once", "allow_session", "deny", "deny_with_feedback"]);
-const MAX_CARD_ACTION_CHARS = 16_000;
+
+/** The MCP runtime's approval surface (design §7.1, `packages/mcp/README.md`). */
+export interface McpApprovalRuntime {
+  sessionApprovals: { has(target: { rootSessionId: SessionId; identity: string; tool: string }): boolean };
+  requestToolApproval(broker: HumanApprovalBroker, request: HumanApprovalRequest,
+    target: { server: string; tool: string; identity: string }, signal: AbortSignal): ReturnType<HumanApprovalBroker["request"]>;
+}
 
 export interface PermissionCoordinatorOptions {
   /** Human approval queue; absent means no interactive client can decide. */
@@ -34,6 +41,8 @@ export interface PermissionCoordinatorOptions {
   /** Capabilities of the restricted shell backend (cached by the caller). */
   capabilities?: () => Promise<SandboxCapabilities | undefined>;
   hardDeny?: HardDenyContext;
+  /** Lazily resolved MCP runtime: session approvals and the scoped human path for MCP tools. */
+  mcp?: () => McpApprovalRuntime | undefined;
   /** Persist the feedback and submit it as the root session's next input (design §6.3). */
   onDenyWithFeedback?: (input: { rootSessionId: SessionId; rootTurnId: TurnId; callId: ToolCallId; feedback: string }) => void | Promise<void>;
   permits?: ExecutionPermitIssuer;
@@ -75,7 +84,12 @@ export class PermissionCoordinator {
 
   async assess(request: ToolReviewRequest, profile: RuntimePermissionProfileId): Promise<ExecutionAssessment> {
     const capabilities = profile === "full-access" || request.toolName !== "bash" ? undefined : await this.options.capabilities?.();
-    return assessExecution(request, { profile, hardDeny: this.hardDeny, ...(capabilities ? { capabilities } : {}) });
+    const assessment = assessExecution(request, { profile, hardDeny: this.hardDeny, ...(capabilities ? { capabilities } : {}) });
+    // A human "allow for this session" on an MCP tool changes its policy for the root session.
+    if (assessment.kind === "escalation" && assessment.mcp && request.plan && this.options.mcp?.()?.sessionApprovals.has({
+      rootSessionId: request.plan.identity.rootSessionId, identity: assessment.mcp.identity, tool: assessment.mcp.tool,
+    })) return { kind: "sandboxed", reason: "The user allowed this MCP tool for this session." };
+    return assessment;
   }
 
   /** Registers the prompt guard under its root turn; returns the interruption if that turn already ended. */
@@ -136,10 +150,17 @@ export class PermissionCoordinator {
   ): Promise<HumanResolution> {
     const plan = request.plan;
     if (!plan) return { kind: "denied", reason: "This action needs the user's approval but has no execution plan; it was not run." };
-    if (this.recall(plan, settings)) return { kind: "approved", scope: "memory" };
+    const mcp = assessment.mcp ? this.options.mcp?.() : undefined;
+    if (assessment.mcp && !mcp) return { kind: "denied", reason: "The MCP runtime is not available to record this approval; the call was not run." };
+    if (!mcp && this.recall(plan, settings)) return { kind: "approved", scope: "memory" };
     const broker = this.options.broker;
     if (!broker) {
       return { kind: "denied", reason: "This action needs the user's approval, but no interactive client is connected; it was not run." };
+    }
+    const action = plan.action.shell?.command ?? canonicalJson({ tool: plan.action.toolName, input: plan.action.input });
+    if (action.length > APPROVAL_LIMITS.actionChars) {
+      // A card the user cannot read in full must not be offered (design §2.1 "无法授权").
+      return { kind: "denied", reason: `This action is too large to show on an approval card (${action.length} characters; limit ${APPROVAL_LIMITS.actionChars}). Split it into smaller calls.` };
     }
     const approvalId = this.options.createId?.("approval") ?? `approval_${randomUUID()}`;
     const card: HumanApprovalRequest = {
@@ -147,10 +168,10 @@ export class PermissionCoordinator {
       rootSessionId: plan.identity.rootSessionId,
       rootTurnId: plan.identity.rootTurnId,
       actorSessionId: plan.identity.actorSessionId,
-      ...(plan.identity.actorLabel ? { actorLabel: plan.identity.actorLabel } : {}),
+      ...(plan.identity.actorLabel ? { actorLabel: plan.identity.actorLabel.slice(0, APPROVAL_LIMITS.labelChars) } : {}),
       callId: plan.identity.callId,
       toolName: plan.action.toolName,
-      action: cardAction(plan),
+      action,
       cwd: plan.action.cwd,
       background: plan.action.shell?.background ?? false,
       ...(plan.authority.justification !== undefined ? { justification: plan.authority.justification } : {}),
@@ -158,11 +179,20 @@ export class PermissionCoordinator {
       options: HUMAN_OPTIONS,
       planDigest: plan.digest,
     };
-    const resume = hooks?.approvalWait?.();
+    signal?.throwIfAborted();
+    const resume = await hooks?.approvalWait?.();
     let outcome: Awaited<ReturnType<HumanApprovalBroker["request"]>>;
     try {
-      signal?.throwIfAborted();
-      outcome = await broker.request(card, signal ?? new AbortController().signal);
+      const waitSignal = signal ?? new AbortController().signal;
+      // MCP calls go through the runtime, which offers allow_always and applies the chosen scope.
+      outcome = mcp && assessment.mcp
+        ? await mcp.requestToolApproval(broker, card, { server: assessment.mcp.server, tool: assessment.mcp.tool, identity: assessment.mcp.identity }, waitSignal)
+        : await broker.request(card, waitSignal);
+    } catch (error) {
+      if (error instanceof HumanApprovalClosedError && !signal?.aborted) {
+        return { kind: "denied", reason: `${error.message} The action was not run.` };
+      }
+      throw error;
     } finally {
       await resume?.();
     }
@@ -171,13 +201,17 @@ export class PermissionCoordinator {
     if (outcome.status === "unavailable") {
       return { kind: "denied", reason: `This action needs the user's approval, but no interactive client can decide (${String(outcome.reason).slice(0, 500)}); it was not run.` };
     }
-    const action = outcome.status === "decided" ? outcome.decision?.action : undefined;
-    switch (action) {
+    const decided = outcome.status === "decided" ? outcome.decision?.action : undefined;
+    switch (decided) {
       case "allow_once":
         return { kind: "approved", scope: "once", approvalId };
       case "allow_session":
-        this.remember(plan, settings);
+        if (!mcp) this.remember(plan, settings);
         return { kind: "approved", scope: "session", approvalId };
+      case "allow_always":
+        // Only MCP cards offer it; the MCP runtime has already persisted the user's choice.
+        if (mcp) return { kind: "approved", scope: "session", approvalId };
+        return { kind: "denied", reason: "The approval client returned an action this card did not offer; the action was not run." };
       case "deny_with_feedback": {
         const feedback = typeof outcome.decision.feedback === "string" ? outcome.decision.feedback.trim() : "";
         if (!feedback) return { kind: "denied", reason: "The user denied this action." };
@@ -259,11 +293,6 @@ export function hostHardDenyContext(): HardDenyContext {
     if (canonical !== info.homedir) aliases.push(canonical);
   } catch { /* A missing home still matches its literal path. */ }
   return { homeDirectory: info.homedir, username: info.username, homeAliases: aliases };
-}
-
-function cardAction(plan: ExecutionPlan): string {
-  const text = plan.action.shell?.command ?? canonicalJson({ tool: plan.action.toolName, input: plan.action.input });
-  return text.length > MAX_CARD_ACTION_CHARS ? `${text.slice(0, MAX_CARD_ACTION_CHARS)}\n[… ${text.length - MAX_CARD_ACTION_CHARS} more characters; the full action is in the plan digest ${plan.digest}]` : text;
 }
 
 function turnKey(rootSessionId: SessionId, rootTurnId: TurnId): string {

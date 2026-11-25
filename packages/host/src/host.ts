@@ -63,7 +63,6 @@ import {
   createToolSearchTool,
   createWriteFileTool,
   type BashRunner,
-  type HumanApprovalBroker,
   type SandboxBackend,
   type ChiliToolDefinition,
   type DelegationToolController,
@@ -94,6 +93,7 @@ import { createHostBashRunner } from "./bash-runner.js";
 import { PermissionCoordinator } from "./permission-coordinator.js";
 import { createPlanIdentityResolver } from "./plan-identity.js";
 import { createInterimSeatbeltBackend } from "./sandbox-interim.js";
+import { compileMcpSandboxPolicy } from "./sandbox-policy.js";
 import { loadHostConfig, type HostAgentConfig } from "./config.js";
 import { resolveAgentAncestry } from "./agent-expansion.js";
 import { createIdFactory } from "./id.js";
@@ -154,8 +154,6 @@ export interface ChiliHostOptions {
   mcpConnectMode?: "eager" | "background" | "manual";
   /** Test seam: replaces the process launch after Host permits and policy compilation. */
   bashRunner?: BashRunner;
-  /** Human approval queue for Request Approval (approvals workstream); absent means no interactive client. */
-  approvalBroker?: HumanApprovalBroker;
   /** Restricted-mode shell backend. Defaults to the platform backend; `null` disables it. */
   sandboxBackend?: SandboxBackend | null;
   modelRouter?: ModelRouter;
@@ -381,7 +379,9 @@ export async function createChiliHost(options: ChiliHostOptions): Promise<ChiliH
     const sandboxBackend = options.sandboxBackend === null ? undefined
       : options.sandboxBackend ?? (process.platform === "darwin" ? createInterimSeatbeltBackend() : undefined);
     const permissionCoordinator = new PermissionCoordinator({
-      ...(options.approvalBroker ? { broker: options.approvalBroker } : {}),
+      // The real human broker: cards reach attached clients; without one the call is refused.
+      broker: approvals,
+      mcp: () => mcpRuntime,
       capabilities: async () => sandboxBackend ? await sandboxBackend.probe() : undefined,
       createId,
       onDenyWithFeedback: ({ rootSessionId, feedback }) => {
@@ -681,7 +681,8 @@ export async function createChiliHost(options: ChiliHostOptions): Promise<ChiliH
       chiliHome,
       registries: [registry, childRegistry],
       ...(options.userInputQueue ? { userInputQueue: options.userInputQueue } : {}),
-      ...(options.mcpSandbox ? { sandbox: options.mcpSandbox } : {}),
+      ...(options.mcpSandbox ? { sandbox: options.mcpSandbox }
+        : sandboxBackend ? { sandbox: { backend: sandboxBackend, compilePolicy: compileMcpSandboxPolicy } } : {}),
       resolveSession: options.resolveMcpSession ?? (async (actor) => {
         const ancestry = await resolveAgentAncestry(eventStore, actor);
         const session = await eventStore.session(actor);

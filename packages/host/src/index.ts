@@ -76,3 +76,4 @@ export {
   userModelStatePath,
   type UserModelStateOptions,
 } from "./user-model-state.js";
+export { compileMcpSandboxPolicy } from "./sandbox-policy.js";

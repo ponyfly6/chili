@@ -109,7 +109,7 @@ export function createHostBashRunner(options: HostBashRunnerOptions): BashRunner
       try {
         const executionPolicy = request.executionPolicy ?? grant.plan.authority.executionPolicy;
         const policy = await compileSandboxPolicy({
-          grant, workspaceRoot, privateTmp, readOnly: request.readOnly === true,
+          approved: grant.approved, workspaceRoot, privateTmp, readOnly: request.readOnly === true,
           ...(executionPolicy ? { executionPolicy } : {}),
           ...(hasDenials ? { resourceDenials: denials } : {}),
         });
