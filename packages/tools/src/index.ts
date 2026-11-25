@@ -24,6 +24,7 @@ export * from "./structured-data.js";
 export * from "./builtins/code-mode.js";
 export * from "./file-read-state.js";
 export * from "./macos-seatbelt.js";
+export * from "./sandbox/contract.js";
 export * from "./managed-process.js";
 export * from "./process.js";
 export * from "./registry.js";

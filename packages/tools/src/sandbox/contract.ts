@@ -1,0 +1,153 @@
+/**
+ * Shared contract between the host execution plan and the per-platform sandbox
+ * backends (docs/permission-modes-design-2026-11-25.md §2, §3.1, §5, §8).
+ *
+ * Workstreams may ADD optional fields here. Do not rename or repurpose existing
+ * fields without updating every backend and the acceptance suite.
+ */
+
+/** A boundary-crossing grant requested by the model via Bash `permission_targets`. */
+export type SandboxNetworkTarget =
+  | { kind: "loopback"; protocol: "tcp" | "udp"; port: number; operation: "connect" | "listen" }
+  | { kind: "unix_socket"; path: string }
+  | { kind: "lan"; address: string; protocol: "tcp" | "udp"; port: number; operation: "connect" | "listen" }
+  /** Public-internet egress through the host managed proxy. Domains only explain intent. */
+  | { kind: "internet"; purpose?: string; domains?: readonly string[] };
+
+export interface SandboxWriteTarget {
+  /** Absolute, canonical path once normalized by the host. */
+  path: string;
+  kind: "file" | "tree";
+}
+
+export interface PermissionTargets {
+  network: readonly SandboxNetworkTarget[];
+  write: readonly SandboxWriteTarget[];
+}
+
+export const EMPTY_PERMISSION_TARGETS: PermissionTargets = Object.freeze({ network: Object.freeze([]), write: Object.freeze([]) });
+
+export type BashSandboxRequest = "use_default" | "require_escalated";
+
+/** A path the backend must keep read-only (or absent) even inside a write root. */
+export interface SandboxProtectedObject {
+  path: string;
+  kind: "file" | "tree";
+  /** The object does not exist yet; the backend must refuse its creation. */
+  absent?: boolean;
+  /** Why it is protected; shown in diagnostics only. */
+  reason: "git-control" | "git-hooks" | "git-pointer" | "agent-metadata" | "hardlink-alias" | "package-store-link" | "explicit-deny";
+}
+
+/** Effective filesystem authority after D ∩ … − X − protected (design §2.1). */
+export interface SandboxFilesystemPolicy {
+  /** Phase one: the current user's whole-disk read access, minus `denyRead`. */
+  readAll: true;
+  denyRead: readonly string[];
+  writeRoots: readonly SandboxWriteTarget[];
+  /** Host-created private temp directory owned by this process tree. */
+  privateTmp?: string;
+  protectedObjects: readonly SandboxProtectedObject[];
+  /** Directories whose rename/unlink/replace must be refused (ancestors of write roots and protected objects). */
+  protectedAncestors: readonly string[];
+}
+
+export interface SandboxLoopbackGrant {
+  protocol: "tcp" | "udp";
+  port: number;
+  operation: "connect" | "listen";
+}
+
+export interface SandboxLanGrant {
+  address: string;
+  protocol: "tcp" | "udp";
+  port: number;
+  operation: "connect" | "listen";
+}
+
+export interface SandboxEgressProxyGrant {
+  /** Loopback port of the per-grant managed egress proxy (HTTP CONNECT + SOCKS5). */
+  port: number;
+  leaseId: string;
+}
+
+/** Effective network authority; empty means fully offline (design §5). */
+export interface SandboxNetworkPolicy {
+  loopback: readonly SandboxLoopbackGrant[];
+  unixSockets: readonly string[];
+  lan: readonly SandboxLanGrant[];
+  egressProxy?: SandboxEgressProxyGrant;
+}
+
+export interface SandboxPolicy {
+  filesystem: SandboxFilesystemPolicy;
+  network: SandboxNetworkPolicy;
+}
+
+export type SandboxBackendId = "macos-seatbelt" | "linux-bwrap" | "windows-helper";
+
+export type SandboxFeatureStatus = "supported" | "partial" | "unsupported" | "unknown";
+
+export interface SandboxCapabilities {
+  backend: SandboxBackendId;
+  /** Backend implementation + OS build; used as the capability version in plans. */
+  version: string;
+  /** False when any mandatory feature is not `supported`; restricted Bash is then disabled. */
+  available: boolean;
+  disabledReason?: string;
+  features: {
+    readAll: SandboxFeatureStatus;
+    writeRoots: SandboxFeatureStatus;
+    protectedObjects: SandboxFeatureStatus;
+    hardlinkPrescan: SandboxFeatureStatus;
+    runtimeHardlinkBlock: SandboxFeatureStatus;
+    offlineByDefault: SandboxFeatureStatus;
+    loopbackConnect: SandboxFeatureStatus;
+    loopbackListen: SandboxFeatureStatus;
+    unixSocketPath: SandboxFeatureStatus;
+    lan: SandboxFeatureStatus;
+    internetViaProxy: SandboxFeatureStatus;
+    processTree: SandboxFeatureStatus;
+  };
+}
+
+/** One human-readable statement of what the compiled launch actually opens. */
+export interface SandboxGrantSummary {
+  kind: "write" | "loopback" | "unix_socket" | "lan" | "internet";
+  label: string;
+}
+
+export interface SandboxLaunchRequest {
+  argv: readonly string[];
+  cwd: string;
+  env: Readonly<Record<string, string>>;
+  policy: SandboxPolicy;
+  signal?: AbortSignal;
+}
+
+/** A ready-to-spawn command line; foreground and managed background launches share it. */
+export interface PreparedSandboxLaunch {
+  backend: SandboxBackendId;
+  executable: string;
+  args: readonly string[];
+  env: Readonly<Record<string, string>>;
+  cwd: string;
+  grants: readonly SandboxGrantSummary[];
+  /** Release backend resources (temp profiles, bridges, ACLs) after the whole process tree ends. */
+  cleanup(): Promise<void>;
+}
+
+export interface SandboxBackend {
+  readonly id: SandboxBackendId;
+  probe(options?: { signal?: AbortSignal }): Promise<SandboxCapabilities>;
+  prepareLaunch(request: SandboxLaunchRequest): Promise<PreparedSandboxLaunch>;
+}
+
+/** Attached to Bash results so the model can re-request with explicit targets (design §6.1). */
+export interface BashDenial {
+  kind: "suspected_sandbox" | "launcher_failed" | "backend_unavailable";
+  hint: string;
+}
+
+/** Structured refusal before any review or side effect (design §2.1 "无法授权"). */
+export type PlanRefusalKind = "not_authorizable" | "backend_unavailable" | "unsupported_target" | "hard_deny";

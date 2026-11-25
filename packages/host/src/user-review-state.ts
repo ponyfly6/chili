@@ -1,11 +1,12 @@
 import { randomUUID } from "node:crypto";
 import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
-import { parseRuntimeReviewInstructions, type ModelSelection } from "@chili/protocol";
+import { parseRuntimeReviewInstructions, type ModelSelection, type RuntimePermissionProfileId } from "@chili/protocol";
 import { defaultChiliHome, restoreOpenAIModelSelection } from "@chili/providers";
 
 export interface UserReviewSettings {
-  profile: "full-access" | "auto-review";
+  /** `request-approval` is accepted by the type; Phase A owns its persistence semantics. */
+  profile: RuntimePermissionProfileId;
   reviewInstructions: string;
   reviewerModel?: ModelSelection;
 }

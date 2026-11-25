@@ -102,7 +102,7 @@ export interface RuntimeModelConfig {
   serviceTier?: ServiceTier;
 }
 
-export const RUNTIME_PERMISSION_PROFILE_IDS = ["full-access", "auto-review"] as const;
+export const RUNTIME_PERMISSION_PROFILE_IDS = ["request-approval", "auto-review", "full-access"] as const;
 
 export type RuntimePermissionProfileId = (typeof RUNTIME_PERMISSION_PROFILE_IDS)[number];
 
