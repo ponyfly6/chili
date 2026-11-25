@@ -14,6 +14,11 @@ import type {
 import type { BuiltinToolCatalog } from "./executor.js";
 import type { FileReadStateStore } from "./file-read-state.js";
 import type { ToolDispatchScope, ToolReviewFailureGuard } from "./dispatch-scope.js";
+import type { ExecutionPlan } from "./execution-plan/plan.js";
+import type { BashSandboxRequest, PermissionTargets } from "./sandbox/contract.js";
+import type { ExecutionPermit, ExecutionPermitIssuer, ToolReviewSource } from "./execution-plan/permit.js";
+
+export type { ToolReviewSource } from "./execution-plan/permit.js";
 
 export type ValidationResult<Input> =
   | { ok: true; value: Input }
@@ -39,6 +44,18 @@ export interface ChiliToolDefinition<Input = any, Output extends ToolResult = To
   outputSchema?: unknown;
   /** An orchestrator does not hold its child tools' execution permit. */
   isOrchestrator?: boolean;
+  /**
+   * Trusted host declaration: the tool's backend consumes the execution permit
+   * itself at its last pre-effect boundary (for Bash: immediately before spawn).
+   * Otherwise the executor consumes it right before calling `execute`.
+   */
+  consumesPermit?: boolean;
+  /**
+   * Trusted host declaration for process launchers: the exact launch and the
+   * permission request described by this validated input. Honored for
+   * host-registered built-ins only.
+   */
+  describeShell?(input: Input, context: ToolRegistryContext): Promise<ToolShellDescription> | ToolShellDescription;
   isReadOnly?: ToolBooleanPredicate<Input>;
   isConcurrencySafe?: ToolBooleanPredicate<Input>;
   isDestructive?: ToolBooleanPredicate<Input>;
@@ -48,6 +65,17 @@ export interface ChiliToolDefinition<Input = any, Output extends ToolResult = To
   /** Resource identities for scope enforcement and snapshots; never bypasses execution review. */
   resources?(input: Input): false | ToolResourceSpec;
   execute(input: Input, context: ChiliToolExecutionContext): Promise<Output>;
+}
+
+export interface ToolShellDescription {
+  command: string;
+  /** Canonical absolute working directory used by the launch. */
+  cwd: string;
+  background: boolean;
+  env?: Readonly<Record<string, string>>;
+  sandbox: BashSandboxRequest;
+  justification?: string;
+  targets: PermissionTargets;
 }
 
 export interface ToolResourceSpec {
@@ -76,6 +104,10 @@ export interface ChiliToolExecutionContext extends ToolExecutionContext {
   callerToolPolicy?: ToolAccessPolicy;
   /** Recheck revocation after waiting on a resource lock, immediately before effects. */
   assertCurrentAuthorization?: () => Promise<void>;
+  /** Host-issued one-time permit for this call; a runner may consume it but never widen it. */
+  permit?: ExecutionPermit;
+  /** Who admitted this call (policy, human, model, …). */
+  reviewSource?: ToolReviewSource;
   currentResourceDenials?: () => Promise<ToolResourceDenials | undefined>;
   assertFileResourceAccess?: (paths: readonly string[], access: "read" | "write") => Promise<void>;
   fileReads?: FileReadStateStore;
@@ -83,7 +115,7 @@ export interface ChiliToolExecutionContext extends ToolExecutionContext {
   /** Discovery records model exposure, never grants execution authority. */
   loadTools?: (names: readonly string[]) => Promise<string[]>;
   invocationMode?: "direct" | "code";
-  invokeTool?: (name: string, input: unknown, signal?: AbortSignal) => Promise<ToolResult>;
+  invokeTool?: (name: string, input: unknown, signal?: AbortSignal, onApprovalWait?: () => () => void) => Promise<ToolResult>;
   persistedOutputLimits?: {
     maxBytes?: number;
     maxDirectoryBytes?: number;
@@ -169,18 +201,45 @@ export interface ToolReviewRequest {
     readonly resourcePolicy?: ChiliToolDefinition["resourcePolicy"];
   };
   readonly resources?: ToolResourceSpecWithDefaults;
+  /** Immutable effective-permission plan built by the executor (design §2). */
+  readonly plan?: ExecutionPlan;
 }
 
 export interface ToolReviewResult {
   decision: "allow" | "deny";
-  source?: "policy" | "model" | "extension";
+  source?: ToolReviewSource;
   reason?: string;
   /** Check revocation/configuration changes without calling the model again. */
   assertCurrent?: () => Promise<void>;
+  /** Host-issued, unforgeable one-time permit bound to the reviewed plan. */
+  permit?: ExecutionPermit;
+}
+
+/** Result of the pre-slot authorization step (human approval waits here). */
+export type ToolPreauthorization =
+  | { decision: "deny"; source?: ToolReviewSource; reason?: string }
+  | { decision: "continue"; token?: unknown };
+
+export interface ToolPreauthorizationHooks {
+  /** Called when a human wait starts; the returned function ends it (code_mode pauses its budget). */
+  approvalWait?: () => () => void;
 }
 
 export interface ToolExecutionGate {
-  review(request: ToolReviewRequest, signal?: AbortSignal, failures?: ToolReviewFailureGuard): Promise<ToolReviewResult>;
+  /**
+   * Optional step that runs before the call takes a dispatch slot or file lock
+   * and outside module review timeouts (design §2.2 step 2).
+   */
+  preauthorize?(request: ToolReviewRequest, signal?: AbortSignal, hooks?: ToolPreauthorizationHooks, failures?: ToolReviewFailureGuard): Promise<ToolPreauthorization>;
+  review(request: ToolReviewRequest, signal?: AbortSignal, failures?: ToolReviewFailureGuard, preauthorization?: unknown): Promise<ToolReviewResult>;
+}
+
+/** Host-resolved identity facts for an execution plan. */
+export interface ExecutionPlanIdentityFacts {
+  rootSessionId: SessionId;
+  rootTurnId: TurnId;
+  delegationChain: readonly SessionId[];
+  actorLabel?: string;
 }
 
 export type ToolLifecyclePhase =
@@ -260,6 +319,10 @@ export interface ToolExecutorOptions {
   createId?: (prefix: string) => string;
   now?: () => TimestampMs;
   executionContext?: <T>(operation: () => T) => T;
+  /** Host resolver for the root session, root turn and delegation chain of a call. */
+  resolvePlanIdentity?: (input: { sessionId: SessionId; turnId: TurnId; callId: ToolCallId; parentCallId?: ToolCallId }) => Promise<ExecutionPlanIdentityFacts>;
+  /** Host permit authority shared with the gate and process backends. */
+  permits?: ExecutionPermitIssuer;
 }
 
 export interface ExecuteToolInput {
@@ -278,6 +341,8 @@ export interface ExecuteToolInput {
   /** Trusted catalog snapshot held by the parent orchestration call. */
   catalogTool?: ChiliToolDefinition;
   catalogRevision?: number;
+  /** Supplied by an orchestrator to pause its own budget while a nested call waits for a human. */
+  onApprovalWait?: () => () => void;
 }
 
 export interface PreparedToolCall {
@@ -298,6 +363,10 @@ export interface ToolAccessPolicy {
   deniedTools?: readonly string[];
   writeScope?: readonly string[];
   executeScope?: readonly string[];
+  /** Delegable network increments (target keys, kinds or `*`); undefined inherits the parent cap. */
+  network?: readonly string[];
+  /** Delegable write roots outside the workspace (absolute paths or `*`); undefined inherits. */
+  extraWrite?: readonly string[];
   metadata?: Record<string, unknown>;
 }
 

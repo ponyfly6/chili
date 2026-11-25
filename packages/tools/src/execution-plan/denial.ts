@@ -1,0 +1,82 @@
+import type { BashDenial, PermissionTargets } from "../sandbox/contract.js";
+
+/**
+ * Heuristic diagnosis of a sandboxed command failure (design §6.1, after
+ * `Codex/sandboxing/src/denial.rs`). Program output is untrusted: the result is
+ * only a hint for the model to re-request explicitly. It never grants anything
+ * and never triggers an automatic retry.
+ */
+export interface SandboxDenialInput {
+  exitCode: number | null;
+  stdout: string;
+  stderr: string;
+  /** Increments the backend actually applied to this launch. */
+  granted: PermissionTargets;
+}
+
+const KEYWORDS = [
+  "operation not permitted",
+  "permission denied",
+  "read-only file system",
+  "sandbox",
+  "failed to write file",
+  "couldn't connect to server",
+  "could not connect",
+  "connection refused",
+  "network is unreachable",
+  "could not resolve host",
+  "nodename nor servname",
+  "temporary failure in name resolution",
+  "getaddrinfo",
+] as const;
+const MAX_SCAN_BYTES = 64_000;
+const MAX_HINT_CHARS = 1_200;
+
+export function diagnoseSandboxDenial(input: SandboxDenialInput): BashDenial | undefined {
+  if (input.exitCode === 0) return undefined;
+  // Quick rejects: usage errors and missing commands are not sandbox denials.
+  if (input.exitCode === 2 || input.exitCode === 126 || input.exitCode === 127) {
+    if (!/operation not permitted|sandbox/i.test(tail(input.stderr))) return undefined;
+  }
+  const text = `${tail(input.stderr)}\n${tail(input.stdout)}`;
+  const lower = text.toLowerCase();
+  if (!KEYWORDS.some((keyword) => lower.includes(keyword))) return undefined;
+
+  const suggestions: string[] = [];
+  const grantedPorts = new Set(input.granted.network.flatMap((target) => target.kind === "loopback" ? [target.port] : []));
+  const ports = new Set<number>();
+  for (const pattern of [
+    /(?:localhost|127\.0\.0\.1|\[?::1\]?)(?::|\s+port\s+)(\d{1,5})/gi,
+    /\bport\s+(\d{1,5})\b/gi,
+  ]) {
+    for (const match of text.matchAll(pattern)) {
+      const port = Number(match[1]);
+      if (Number.isInteger(port) && port > 0 && port <= 65_535 && !grantedPorts.has(port)) ports.add(port);
+    }
+  }
+  for (const port of [...ports].slice(0, 4)) {
+    suggestions.push(`network {kind:"loopback",protocol:"tcp",port:${port},operation:"connect"}`);
+  }
+  if (/could not resolve host|nodename nor servname|name resolution|getaddrinfo|network is unreachable/i.test(text)
+    && !input.granted.network.some((target) => target.kind === "internet")) {
+    suggestions.push(`network {kind:"internet",purpose:"…",domains:["…"]}`);
+  }
+  const paths = new Set<string>();
+  for (const match of text.matchAll(/(\/[^\s:'"`]+)[^\n]{0,40}?(?:operation not permitted|permission denied|read-only file system)/gi)) {
+    if (match[1] && !match[1].startsWith("/dev/")) paths.add(match[1]);
+  }
+  for (const path of [...paths].slice(0, 4)) suggestions.push(`write {path:${JSON.stringify(path)},kind:"file"}`);
+
+  const hint = [
+    "Suspected sandbox denial (heuristic from program output, not a verified backend report).",
+    "Nothing was retried. Check which steps already completed before running anything again.",
+    suggestions.length
+      ? `If the task really needs it, re-run with sandbox_permissions="require_escalated", a justification, and permission_targets such as: ${suggestions.join("; ")}.`
+      : "If the task really needs access beyond the sandbox, re-run with sandbox_permissions=\"require_escalated\", a justification, and explicit permission_targets.",
+  ].join(" ");
+  return { kind: "suspected_sandbox", hint: hint.slice(0, MAX_HINT_CHARS) };
+}
+
+function tail(text: string): string {
+  return text.length > MAX_SCAN_BYTES ? text.slice(-MAX_SCAN_BYTES) : text;
+}

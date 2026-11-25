@@ -47,7 +47,7 @@ export function createCodeModeTool(): ChiliToolDefinition<CodeModeInput> {
         tools: callable.map((tool) => ({ name: tool.name, description: tool.description })),
         ...(input.timeoutMs === undefined ? {} : { timeoutMs: input.timeoutMs }),
         signal: context.signal,
-        invokeTool: (name, args, signal) => invoke(name, args, signal),
+        invokeTool: (name, args, signal, control) => invoke(name, args, signal, control.pauseDeadline),
       });
       if (!result.ok) {
         const calls = result.calls.length ? `\nTool calls (earlier effects are not undone): ${result.calls.map((call) => `${call.name} (${call.status})`).join(", ")}` : "";

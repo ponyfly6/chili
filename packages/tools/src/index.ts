@@ -26,6 +26,7 @@ export * from "./file-read-state.js";
 export * from "./macos-seatbelt.js";
 export * from "./sandbox/contract.js";
 export * from "./approval-broker.js";
+export * from "./execution-plan/index.js";
 export * from "./managed-process.js";
 export * from "./process.js";
 export * from "./registry.js";
@@ -36,3 +37,4 @@ export * from "./types.js";
 export * from "./user-input.js";
 
 export { validateExternalInputSchema } from "./input-schema.js";
+export { bashArguments } from "./bash-invocation.js";
