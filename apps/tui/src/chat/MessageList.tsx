@@ -217,6 +217,23 @@ function displayItemCell(item: ChatDisplayItem, width: number, theme: TuiTheme, 
       fallbackLines: toolGroupCellLines(item, width, theme),
     });
   }
+  if (item.kind === "notice") {
+    const key = `display:${item.kind}:${item.id}`;
+    return lineBackedCell(key, [
+      ...wrapLine(`◇ ${item.title}`, {
+        key,
+        fg: item.tone === "error" ? theme.colors.status.error : theme.colors.text.muted,
+        width,
+        hangingIndent: "  ",
+      }),
+      ...item.detailLines.flatMap((line, index) => wrapLine(`  ${line}`, {
+        key: `${key}:detail:${index}`,
+        fg: theme.colors.text.disabled,
+        width,
+        hangingIndent: "  ",
+      })),
+    ]);
+  }
   if (item.kind === "summary") {
     return lineBackedCell(`display:${item.kind}:${item.id}`, wrapLine(`summary: ${item.text || "..."}`, {
       key: `display:${item.kind}:${item.id}`,

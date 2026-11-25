@@ -24,6 +24,32 @@ test("user message presentation keeps text and images in one card", () => {
   }]);
 });
 
+test("runtime notices render as one status line instead of a user card", () => {
+  const notice = (id: string, text: string, value: NonNullable<Extract<ChatTranscriptItem, { kind: "message" }>["notice"]>): ChatTranscriptItem => ({
+    id: id as MessageId, kind: "message", role: "user", createdAt: 2, notice: value,
+    parts: [{ type: "text", id: `${id}_text` as PartId, text }],
+  });
+  const items = [
+    notice("msg_process", "Background process process_dev (bun test (unit)) exited with code 1 after 4200 ms.\nUnread output:\n1 fail\nsrc/a.test.ts",
+      { kind: "process", processId: "process_dev", status: "exited" }),
+    notice("msg_signal", "Background process process_srv (bun run dev) exited on signal SIGTERM after 61000 ms.",
+      { kind: "process", processId: "process_srv", status: "exited" }),
+    notice("msg_agent", "Agent /root/worker finished input input_1 (completed).\nFinal response:\nAll green.",
+      { kind: "agent", agentId: "session_worker", inputId: "input_1", outcome: "completed" }),
+    notice("msg_failed", "Agent /root/reviewer finished input input_2 (failed).\nIt left no final response.",
+      { kind: "agent", agentId: "session_reviewer", inputId: "input_2", outcome: "failed" }),
+  ];
+  expect(buildChatDisplayItems(items)).toEqual([
+    { kind: "notice", id: "msg_process", title: "Background process exited 1 after 4s · bun test (unit)", detailLines: [], tone: "error", time: 2 },
+    { kind: "notice", id: "msg_signal", title: "Background process exited on SIGTERM after 1m 1s · bun run dev", detailLines: [], tone: "muted", time: 2 },
+    { kind: "notice", id: "msg_agent", title: "Agent /root/worker finished", detailLines: [], tone: "muted", time: 2 },
+    { kind: "notice", id: "msg_failed", title: "Agent /root/reviewer failed", detailLines: [], tone: "error", time: 2 },
+  ]);
+  expect(buildChatDisplayItems(items.slice(0, 1), { showToolDetails: true })[0]).toMatchObject({
+    detailLines: ["Unread output:", "1 fail", "src/a.test.ts"],
+  });
+});
+
 test("synthetic provider errors are sanitized before chat presentation", () => {
   const jwt = "eyJhbGciOiJIUzI1NiJ9.c2VjcmV0LXBheWxvYWQ.c2lnbmF0dXJl";
   const display = buildChatDisplayItems([{

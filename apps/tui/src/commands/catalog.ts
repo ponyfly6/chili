@@ -95,6 +95,9 @@ export function createTuiCommandRegistry(runtimeCatalog?: RuntimeCommandCatalog)
     "agents.list": { run: () => ({ type: "open_view", view: "agents" }) },
     "agents.stop": { run: (_context, input) => agentActionResult("stop", input.raw) },
     "agents.resume": { run: (_context, input) => agentActionResult("resume", input.raw) },
+    processes: { run: () => ({ type: "open_view", view: "processes" }) },
+    "processes.list": { run: () => ({ type: "open_view", view: "processes" }) },
+    "processes.stop": { complete: processCompletions, run: (_context, input) => processStopResult(input.raw) },
     auth: { run: () => authResult("status") },
     "auth.status": { run: () => authResult("status") },
     "auth.login": { available: idle, run: () => authResult("login") },
@@ -172,6 +175,18 @@ function serverCompletions(context: TuiCommandContext, input: CommandCompletionI
       `${server.status} ${server.transport ?? "mcp"} tools=${server.toolCount ?? "?"}`,
       "mcp",
     ));
+}
+
+function processCompletions(context: TuiCommandContext, input: CommandCompletionInput): CommandSuggestion[] {
+  const query = input.query.toLowerCase();
+  const running = context.runningProcesses ?? [];
+  const choices = [
+    ...(running.length > 0 ? [["all", `Stop ${running.length} running ${running.length === 1 ? "process" : "processes"}`] as const] : []),
+    ...running.map((process) => [process.id, process.command] as const),
+  ];
+  return choices
+    .filter(([value, description]) => !query || fuzzy(`${value} ${description}`.toLowerCase(), query))
+    .map(([value, description]) => suggestion(`${input.invocation} ${value}`, value, description, "processes"));
 }
 
 function skillCompletions(action: "enable" | "disable") {
@@ -346,6 +361,11 @@ function reasoningDescription(level: ReasoningLevel): string {
     case "max": return "Maximum reasoning for the hardest problems";
     case "ultra": return "Maximum reasoning with proactive agents";
   }
+}
+
+function processStopResult(raw: string): TuiCommandResult {
+  const target = raw.trim();
+  return target ? { type: "process_stop", target } : localError("Process stop requires a process id or all.");
 }
 
 function agentActionResult(action: "stop" | "resume", raw: string): TuiCommandResult {

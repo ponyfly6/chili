@@ -13,6 +13,7 @@ export function buildReadableTranscriptLines(items: readonly ChatTranscriptItem[
           return part.text.trim() ? block(key, `Thinking${completionLabel(part)}`, part.text, "muted", true) : [];
         }
         if (part.type === "text") {
+          if (item.notice) return block(key, "Notice", part.text, "muted");
           const label = item.role === "user" ? "You" : part.phase === "commentary" ? "Progress" : "Assistant";
           return block(key, `${label}${completionLabel(part)}`, publicSyntheticAssistantText(part.text, part.synthetic), "text", true);
         }

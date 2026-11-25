@@ -7,11 +7,12 @@ import type {
   RuntimeMcpAuthRequest,
   RuntimeMcpServerDescriptor,
   ServiceTier,
+  SessionId,
 } from "@chili/protocol";
 import type { ModelCandidate, ModelSelection, ReasoningLevel } from "../model-state.js";
 
 export type TuiCommandResult =
-  | { type: "open_view"; view: "help" | "agents" | "status" | "mcp" }
+  | { type: "open_view"; view: "help" | "agents" | "processes" | "status" | "mcp" }
   | { type: "open_permissions_picker" }
   | { type: "open_theme_picker" }
   | { type: "reload_commands" }
@@ -37,6 +38,7 @@ export type TuiCommandResult =
   | { type: "skills_action"; action: "enable" | "disable"; name: string; scope?: SkillSettingsScope }
   | McpTuiCommandResult
   | { type: "agent_action"; action: "stop" | "resume"; agentId: string }
+  | { type: "process_stop"; target: string }
   | { type: "confirm"; title: string; result: TuiCommandResult };
 
 export type McpTuiCommandResult =
@@ -59,6 +61,7 @@ export interface TuiCommandContext {
   allSkills?: readonly SkillSummary[];
   mcpServers?: readonly RuntimeMcpServerDescriptor[];
   commandDiagnostics?: readonly RuntimeCommandDiagnostic[];
+  runningProcesses?: readonly { id: string; command: string; sessionId: SessionId }[];
 }
 
 export type TuiCommand = CommandDefinition<TuiCommandContext, TuiCommandResult>;

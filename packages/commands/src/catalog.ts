@@ -30,6 +30,9 @@ export const BUILTIN_COMMAND_IDS = [
   "agents.list",
   "agents.stop",
   "agents.resume",
+  "processes",
+  "processes.list",
+  "processes.stop",
   "memory",
   "memory.show",
   "memory.add",
@@ -174,6 +177,14 @@ const BUILTIN_COMMAND_SPECS: readonly BuiltinCommandSpec[] = [
     leaf("agents.resume", "resume", "Resume agent", "Resume a paused agent", "agents", {
       argumentMode: "required",
       argumentHint: "<agent-id>",
+      selectionMode: "complete",
+    }),
+  ]),
+  parent("processes", "processes", "Processes", "Inspect and stop background processes", "processes", [
+    leaf("processes.list", "list", "List processes", "Show background processes in this session", "processes"),
+    leaf("processes.stop", "stop", "Stop process", "Stop a background process, or all of them", "processes", {
+      argumentMode: "required",
+      argumentHint: "<process-id|all>",
       selectionMode: "complete",
     }),
   ]),

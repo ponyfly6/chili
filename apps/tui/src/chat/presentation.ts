@@ -21,6 +21,7 @@ import {
   type ToolRenderMode,
 } from "./tool-renderers.js";
 import { publicSyntheticAssistantText } from "./public-error.js";
+import { formatActivityElapsed } from "./ActivityStatus.js";
 
 export type ChatDisplayItem =
   | { kind: "user_message"; id: string; text: string; imageLabels: string[]; time?: number }
@@ -37,7 +38,8 @@ export type ChatDisplayItem =
   | { kind: "tool_activity"; id: string; activity: ToolActivityDisplay; time?: number }
   | { kind: "tool_group"; id: string; label: string; tone: ToolActivityTone; metadata: ToolGroupMetadata; activities: ToolActivityDisplay[]; time?: number }
   | { kind: "approval"; id: string; approval: ChatApprovalRow; time?: number }
-  | { kind: "summary"; id: string; text: string; time?: number };
+  | { kind: "summary"; id: string; text: string; time?: number }
+  | { kind: "notice"; id: string; title: string; detailLines: string[]; tone: "muted" | "error"; time?: number };
 
 export type ToolActivityTone = "muted" | "pending" | "error";
 
@@ -202,6 +204,40 @@ function groupNestedTools(items: readonly ChatDisplayItem[]): ChatDisplayItem[] 
 
 
 
+const MAX_NOTICE_DETAIL_LINES = 12;
+
+/** A runtime notice reads as one status line; its body is the model's context, shown with details. */
+function noticeDisplayItem(
+  id: string,
+  notice: NonNullable<ChatMessageRow["notice"]>,
+  text: string,
+  showDetails: boolean,
+  time?: number,
+): Extract<ChatDisplayItem, { kind: "notice" }> {
+  const [header = "", ...body] = text.split("\n");
+  let title: string;
+  let tone: "muted" | "error" = "muted";
+  if (notice.kind === "process") {
+    const parsed = /^Background process \S+ \((.*)\) (?:exited|failed)(?: with code (-?\d+)| on signal ([A-Z0-9]+))? after (\d+) ms\.$/u.exec(header);
+    const command = parsed?.[1] || notice.processId;
+    const outcome = notice.status === "failed" ? "failed"
+      : parsed?.[3] ? `exited on ${parsed[3]}`
+        : parsed?.[2] !== undefined ? `exited ${parsed[2]}` : "exited";
+    const duration = parsed?.[4] ? ` after ${formatActivityElapsed(Number(parsed[4]))}` : "";
+    title = `Background process ${outcome}${duration} · ${command}`;
+    if (notice.status === "failed" || (parsed?.[2] !== undefined && parsed[2] !== "0")) tone = "error";
+  } else {
+    const path = /^Agent (\S+) finished input /u.exec(header)?.[1] ?? notice.agentId;
+    title = `Agent ${path} ${notice.outcome === "completed" ? "finished" : notice.outcome}`;
+    if (notice.outcome === "failed") tone = "error";
+  }
+  const detail = showDetails ? body.filter((line, index) => index > 0 || line.trim().length > 0) : [];
+  const detailLines = detail.length > MAX_NOTICE_DETAIL_LINES
+    ? [...detail.slice(0, MAX_NOTICE_DETAIL_LINES), `… ${detail.length - MAX_NOTICE_DETAIL_LINES} more lines`]
+    : detail;
+  return { kind: "notice", id, title, detailLines, tone, ...(time === undefined ? {} : { time }) };
+}
+
 function displayItemTime(item: ChatDisplayItem): number {
   return typeof item.time === "number" && Number.isFinite(item.time) ? item.time : Number.MAX_SAFE_INTEGER;
 }
@@ -225,6 +261,7 @@ function messageDisplayItems(
       if (part.type !== "image") return [];
       return [part.displayText ?? part.sourcePath ?? part.filename ?? part.mimeType];
     });
+    if (message.notice) return [noticeDisplayItem(message.id, message.notice, text, showToolDetails, message.createdAt)];
     if (!text && imageLabels.length === 0) return [];
     return [{ kind: "user_message", id: message.id, text, imageLabels, time: message.createdAt }];
   }

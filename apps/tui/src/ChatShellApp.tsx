@@ -52,6 +52,7 @@ import {
   type ReasoningLevel,
 } from "./model-state.js";
 import { AgentsView, agentsViewModel, type AgentsViewModel } from "./chat/AgentsView.js";
+import { ProcessesView, processesViewModel, type ProcessesViewModel } from "./chat/ProcessesView.js";
 import { BrandMark } from "./chat/BrandMark.js";
 import { zedPathWithPosition, type FileLinkTarget } from "./chat/file-links.js";
 import { MessageList } from "./chat/MessageList.js";
@@ -90,7 +91,7 @@ import {
   type TuiThemeOption,
 } from "./theme/index.js";
 
-type ShellView = "chat" | "help" | "agents" | "status" | "mcp" | "transcript";
+type ShellView = "chat" | "help" | "agents" | "processes" | "status" | "mcp" | "transcript";
 type AppendLocalItem = (level: "info" | "error", text: string, options?: { persistent?: boolean | undefined; bare?: boolean | undefined }) => void;
 type LocalShellItem = Extract<LocalTranscriptItem, { kind: "shell" }>;
 type AppendShellItem = (item: Omit<LocalShellItem, "id" | "kind" | "createdAt">) => string;
@@ -459,10 +460,20 @@ export function ChatShellSurface(props: {
     ...(currentSessionId ? { sessionId: currentSessionId } : {}),
     ...(capabilitySupported === undefined ? {} : { capabilitySupported }),
   });
+  const processExperience = processesViewModel({
+    runtimeView: props.runtime.runtimeView,
+    ...(currentSessionId ? { sessionId: currentSessionId } : {}),
+  });
+  const runningProcesses = useMemo(
+    () => processExperience.processes.filter((process) => process.status === "running")
+      .map((process) => ({ id: process.id, command: process.command, sessionId: process.sessionId })),
+    [processExperience],
+  );
   const statusPage = statusPageModel({
     runtime: props.runtime,
     options: statusOptions,
     agentExperience,
+    processExperience,
     showToolDetails,
     transcriptActive: view === "transcript",
   });
@@ -483,7 +494,8 @@ export function ChatShellSurface(props: {
     allSkills: props.allSkills ?? props.skills ?? [],
     mcpServers: props.runtime.mcpStatus?.servers ?? [],
     commandDiagnostics: props.runtime.commandList?.diagnostics ?? [],
-  }), [availableReasoningLevels, cwd, modelCandidates, modelSelection, props.allSkills, props.runtime.chatView.status, props.runtime.commandList?.diagnostics, props.runtime.mcpStatus?.servers, props.skills, reasoningConfigurable, reasoningLevel, serviceTier, serviceTierConfigurable]);
+    runningProcesses,
+  }), [availableReasoningLevels, cwd, modelCandidates, modelSelection, props.allSkills, props.runtime.chatView.status, props.runtime.commandList?.diagnostics, props.runtime.mcpStatus?.servers, props.skills, reasoningConfigurable, reasoningLevel, runningProcesses, serviceTier, serviceTierConfigurable]);
   const skillTrigger = activeSkillMentionTrigger(prompt);
   const skillCompletionItems = skillTrigger && !prompt.startsWith("/") && !shellInputActive
     ? skillCompletions(props.skills ?? [], skillTrigger.query)
@@ -1804,6 +1816,7 @@ export function ChatShellSurface(props: {
           paletteItems={paletteItems}
           paletteIndex={paletteIndex}
           agentExperience={agentExperience}
+          processExperience={processExperience}
           options={shellOptions}
           runtime={props.runtime}
           showToolDetails={showToolDetails}
@@ -1867,6 +1880,7 @@ export function ChatShellSurface(props: {
           paletteItems={paletteItems}
           paletteIndex={paletteIndex}
           agentExperience={agentExperience}
+          processExperience={processExperience}
           options={shellOptions}
           runtime={props.runtime}
           mcpManager={mcpManager}
@@ -1914,6 +1928,7 @@ function HomeScreen(props: {
   paletteItems: readonly TuiCommandSuggestion[];
   paletteIndex: number;
   agentExperience: AgentsViewModel;
+  processExperience: ProcessesViewModel;
   runtime: ChatRuntimeState;
   options: StatusFooterOptions;
   showToolDetails: boolean;
@@ -1996,7 +2011,7 @@ function HomeScreen(props: {
         />
       </box>
       <box flexGrow={3} />
-      <StatusFooter options={props.options} agentExperience={props.agentExperience} chatView={props.runtime.chatView} canSubmit={props.runtime.canSubmit} width={props.width} theme={props.theme} showToolDetails={props.showToolDetails} transcriptActive={props.transcriptActive} />
+      <StatusFooter options={props.options} agentExperience={props.agentExperience} processExperience={props.processExperience} chatView={props.runtime.chatView} canSubmit={props.runtime.canSubmit} width={props.width} theme={props.theme} showToolDetails={props.showToolDetails} transcriptActive={props.transcriptActive} />
     </box>
   );
 }
@@ -2028,6 +2043,7 @@ function SessionScreen(props: {
   paletteItems: readonly TuiCommandSuggestion[];
   paletteIndex: number;
   agentExperience: AgentsViewModel;
+  processExperience: ProcessesViewModel;
   runtime: ChatRuntimeState;
   mcpManager: McpManagerState;
   statusPage: StatusPageModel;
@@ -2118,6 +2134,8 @@ function SessionScreen(props: {
               <McpManager state={props.mcpManager} runtime={props.runtime} theme={props.theme} />
             ) : props.view === "agents" ? (
               <AgentsView model={props.agentExperience} theme={props.theme} />
+            ) : props.view === "processes" ? (
+              <ProcessesView model={props.processExperience} theme={props.theme} />
             ) : props.view === "transcript" ? (
               <TranscriptView
                 chatView={props.runtime.chatView}
@@ -2165,7 +2183,7 @@ function SessionScreen(props: {
           maxCommandItems={maxCommandItems}
         />
       </box>
-      <StatusFooter options={props.options} agentExperience={props.agentExperience} chatView={props.runtime.chatView} canSubmit={props.runtime.canSubmit} width={props.width} theme={props.theme} showToolDetails={props.showToolDetails} transcriptActive={props.transcriptActive} />
+      <StatusFooter options={props.options} agentExperience={props.agentExperience} processExperience={props.processExperience} chatView={props.runtime.chatView} canSubmit={props.runtime.canSubmit} width={props.width} theme={props.theme} showToolDetails={props.showToolDetails} transcriptActive={props.transcriptActive} />
     </box>
   );
 }
@@ -2956,6 +2974,7 @@ interface StatusPageInput {
   runtime: ChatRuntimeState;
   options: StatusFooterOptions;
   agentExperience: AgentsViewModel;
+  processExperience: ProcessesViewModel;
   showToolDetails: boolean;
   transcriptActive: boolean;
 }
@@ -3032,6 +3051,7 @@ function statusPageModel(input: StatusPageInput): StatusPageModel {
     { key: "status:agent-capability", text: `agent capability: ${input.agentExperience.capability}`, tone: input.agentExperience.capability.startsWith("unavailable") ? "error" : "text" },
     { key: "status:delegation", text: `delegation: ${input.agentExperience.delegation}`, tone: "text" },
     { key: "status:agents", text: `agents: ${input.agentExperience.summary}`, tone: "text" },
+    { key: "status:processes", text: `background processes: ${input.processExperience.summary}`, tone: "text" },
     { key: "status:session", text: `session: ${input.runtime.activeSessionId ?? "none"}`, tone: "text" },
     { key: "status:mode", text: `mode: ${input.options.modeName}`, tone: "text" },
     { key: "status:model", text: `model: ${modelLabel}`, tone: "text" },
@@ -3400,6 +3420,10 @@ async function applyCommandResult(
     await performMcpAction(result, runtime, actions.appendLocalItem);
     return;
   }
+  if (result.type === "process_stop") {
+    await stopProcessesFromCommand(result.target, ctx, runtime, actions.appendLocalItem);
+    return;
+  }
   if (result.type === "agent_action") {
     try {
       if (result.action === "stop") await runtime.stopAgent(result.agentId);
@@ -3409,6 +3433,37 @@ async function applyCommandResult(
       actions.appendLocalItem("error", errorMessage(error));
     }
     return;
+  }
+}
+
+async function stopProcessesFromCommand(
+  target: string,
+  ctx: TuiCommandContext,
+  runtime: ChatRuntimeState,
+  appendLocalItem: CommandActions["appendLocalItem"],
+): Promise<void> {
+  const running = ctx.runningProcesses ?? [];
+  try {
+    if (!runtime.stopProcesses) throw new Error("Process control is unavailable in this runtime.");
+    if (target === "all") {
+      if (running.length === 0) {
+        appendLocalItem("info", "No background processes are running.");
+        return;
+      }
+      const sessions = [...new Set(running.map((process) => process.sessionId))];
+      await Promise.all(sessions.map((sessionId) => runtime.stopProcesses!(sessionId)));
+      appendLocalItem("info", `Stopped ${running.length} background ${running.length === 1 ? "process" : "processes"}.`);
+      return;
+    }
+    const process = running.find((item) => item.id === target);
+    if (!process) {
+      appendLocalItem("error", `No running background process ${target}. Use /processes to list them.`);
+      return;
+    }
+    const stopped = await runtime.stopProcesses(process.sessionId, process.id);
+    appendLocalItem("info", stopped ? `Stopped background process ${process.id}.` : `Background process ${process.id} had already finished.`);
+  } catch (error) {
+    appendLocalItem("error", errorMessage(error));
   }
 }
 

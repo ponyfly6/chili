@@ -4,6 +4,7 @@ import { basename, resolve } from "node:path";
 import type { ModelSelection, ReasoningLevel } from "../model-state.js";
 import type { TuiTheme } from "../theme/index.js";
 import type { AgentsViewModel } from "./AgentsView.js";
+import type { ProcessesViewModel } from "./ProcessesView.js";
 
 export interface StatusFooterOptions {
   modeName: string;
@@ -21,6 +22,7 @@ export interface StatusFooterOptions {
 export function StatusFooter(props: {
   options: StatusFooterOptions;
   agentExperience?: AgentsViewModel | undefined;
+  processExperience?: ProcessesViewModel | undefined;
   chatView: ChatSessionView;
   canSubmit: boolean;
   width: number;
@@ -33,7 +35,7 @@ export function StatusFooter(props: {
     contextText(props.chatView.latestModelMetadata?.usage, contextWindowFor(props.chatView)),
     statusFooterWorkspaceText(props.chatView, props.options),
   ].filter(Boolean).join(" · ");
-  const status = statusFooterStatusText(props.chatView, props.canSubmit, props.agentExperience);
+  const status = statusFooterStatusText(props.chatView, props.canSubmit, props.agentExperience, props.processExperience);
   const right = [
     props.options.modeName,
     props.showToolDetails ? "Details on" : undefined,
@@ -66,6 +68,7 @@ export function statusFooterStatusText(
   chatView: ChatSessionView,
   canSubmit: boolean,
   agentExperience: AgentsViewModel | undefined,
+  processExperience?: ProcessesViewModel | undefined,
 ): string | undefined {
   const session = chatView.status === "failed"
     ? "failed"
@@ -81,7 +84,9 @@ export function statusFooterStatusText(
   const agents = agentExperience && agentExperience.activeAgents > 0
     ? `${agentExperience.activeAgents} agent${agentExperience.activeAgents === 1 ? "" : "s"}`
     : undefined;
-  const status = [session, agents].filter(Boolean).join(" · ");
+  const running = processExperience?.runningProcesses ?? 0;
+  const processes = running > 0 ? `${running} process${running === 1 ? "" : "es"}` : undefined;
+  const status = [session, agents, processes].filter(Boolean).join(" · ");
   return status || undefined;
 }
 

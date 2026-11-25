@@ -114,9 +114,17 @@ export function renderToolActivity(input: ToolRenderInput, registry = defaultToo
 const bashRenderer: ToolRenderer = {
   name: "bash",
   match: (toolName) => matchesTool(toolName, ["bash", "run_shell_command"]),
+  mode: (input) => isBackgroundBash(input) && !input.showToolDetails && !isFailedDisplayStatus(input.displayStatus)
+    ? "inline"
+    : defaultToolMode(input),
+  summary: (input) => isBackgroundBash(input) ? managedProcessSummary(input.output) : undefined,
+  // Inline rows show the hint, not the summary: a started handle beats "output hidden".
+  outputHint: (input) => isBackgroundBash(input) ? managedProcessSummary(input.output) : undefined,
   label: (input) => {
     const label = labelWithTarget(
-      statusVerb(input.displayStatus, "Ran", "Running"),
+      isBackgroundBash(input)
+        ? statusVerb(input.displayStatus, "Started in background", "Starting in background")
+        : statusVerb(input.displayStatus, "Ran", "Running"),
       input.inputSummary.command ?? input.inputSummary.detail ?? input.inputSummary.title,
     );
     const explicitCwd = stringFromInput(input.input, "cwd", "workingDirectory", "working_directory")
@@ -220,6 +228,24 @@ const agentRenderer: ToolRenderer = {
   },
 };
 
+const processRenderer: ToolRenderer = {
+  name: "process",
+  match: (toolName) => matchesTool(toolName, ["process"]),
+  mode: (input) => input.showToolDetails || isFailedDisplayStatus(input.displayStatus) ? defaultToolMode(input) : "inline",
+  summary: (input) => processSummary(input),
+  outputHint: (input) => processSummary(input),
+  label: (input) => {
+    const action = stringFromInput(input.input, "action");
+    const processId = stringFromInput(input.input, "processId");
+    if (action === "list") return statusVerb(input.displayStatus, "Listed background processes", "Listing background processes");
+    if (action === "stop") return labelWithTarget(statusVerb(input.displayStatus, "Stopped process", "Stopping process"), processId);
+    const waitMs = recordValue(input.input)?.waitMs;
+    return typeof waitMs === "number" && waitMs > 0
+      ? labelWithTarget(statusVerb(input.displayStatus, "Waited for process", "Waiting for process"), processId)
+      : labelWithTarget(statusVerb(input.displayStatus, "Read process output", "Reading process output"), processId);
+  },
+};
+
 const fallbackToolRenderer: ToolRenderer = {
   name: "fallback",
   match: () => true,
@@ -244,6 +270,7 @@ const defaultToolRenderers: readonly ToolRenderer[] = [
   applyPatchRenderer,
   gitRenderer,
   agentRenderer,
+  processRenderer,
 ];
 
 export const defaultToolRendererRegistry = new ToolRendererRegistry();
@@ -652,6 +679,41 @@ function agentSummary(input: ToolRenderInput): string | undefined {
   const agentId = firstString(output, ["agentId"]);
   return [name === "agent_spawn" && agentId ? `agent ${agentId}` : undefined, inputId ? `input ${inputId}` : undefined]
     .filter(Boolean).join(" · ") || undefined;
+}
+
+function processSummary(input: ToolRenderInput): string | undefined {
+  return stringFromInput(input.input, "action") === "list"
+    ? managedProcessListSummary(input.output)
+    : managedProcessSummary(input.output);
+}
+
+function isBackgroundBash(input: ToolRenderInput): boolean {
+  return booleanFromInput(input.input, "background");
+}
+
+/** Status of a managed process from the bash/process tool text result. */
+function managedProcessSummary(output: string | undefined): string | undefined {
+  const lines = output?.split("\n") ?? [];
+  const header = /^Process (\S+): (running|exited|stopped|failed)$/u.exec(lines[0] ?? "");
+  if (!header) return undefined;
+  const exitCode = lines.map((line) => /^Exit code: (.+)$/u.exec(line)?.[1]).find((value) => value !== undefined);
+  const status = header[2] !== "exited" || exitCode === undefined ? header[2]!
+    : exitCode === "signal" ? "exited by signal" : `exited ${exitCode}`;
+  return middleElideText(`${header[1]} · ${status}`, MAX_COMPACT_LABEL_TARGET_LENGTH);
+}
+
+function managedProcessListSummary(output: string | undefined): string | undefined {
+  if (!output) return undefined;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(output);
+  } catch {
+    return undefined;
+  }
+  if (!Array.isArray(parsed)) return undefined;
+  const running = parsed.filter((item) => recordValue(item)?.status === "running").length;
+  return [`${parsed.length} ${plural(parsed.length, "process", "processes")}`, running > 0 ? `${running} running` : undefined]
+    .filter(Boolean).join(" · ");
 }
 
 function matchesTool(toolName: string, names: readonly string[]): boolean {

@@ -26,7 +26,7 @@ export function buildTranscriptText(items: readonly ChatTranscriptItem[]): strin
 
 function messageLines(item: Extract<ChatTranscriptItem, { kind: "message" }>, isLast: boolean): TranscriptSourceLine[] {
   const lines: TranscriptSourceLine[] = [
-    sourceLine(`message:${item.id}:header`, `message ${item.role} ${item.id}`, "heading"),
+    sourceLine(`message:${item.id}:header`, `message ${item.role} ${item.id}${item.notice ? ` notice=${item.notice.kind}` : ""}`, "heading"),
   ];
   appendOptionalField(lines, `message:${item.id}`, "createdAt", String(item.createdAt));
   appendOptionalField(lines, `message:${item.id}`, "completedAt", item.completedAt === undefined ? undefined : String(item.completedAt));

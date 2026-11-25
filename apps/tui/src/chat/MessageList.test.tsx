@@ -169,6 +169,31 @@ test("streaming assistant text does not prematurely close unfinished code fences
   expect(occurrences(frame, "```")).toBe(0);
 });
 
+test("runtime notices render as a muted status line, not as the user's message", async () => {
+  const frame = await renderMessageList([
+    {
+      id: "msg_notice_process" as MessageId,
+      kind: "message",
+      role: "user",
+      createdAt: 1,
+      notice: { kind: "process", processId: "process_dev", status: "exited" },
+      parts: [{ type: "text", id: "part_notice_process" as PartId, text: "Background process process_dev (bun test) exited with code 1 after 4200 ms.\nUnread output:\nNOTICE_BODY" }],
+    },
+    {
+      id: "msg_notice_agent" as MessageId,
+      kind: "message",
+      role: "user",
+      createdAt: 2,
+      notice: { kind: "agent", agentId: "session_worker", inputId: "input_1", outcome: "completed" },
+      parts: [{ type: "text", id: "part_notice_agent" as PartId, text: "Agent /root/worker finished input input_1 (completed).\nFinal response:\nAll green." }],
+    },
+  ]);
+  expect(frame).toContain("◇ Background process exited 1 after 4s · bun test");
+  expect(frame).toContain("◇ Agent /root/worker finished");
+  expect(frame).not.toContain("NOTICE_BODY");
+  expect(frame).not.toContain("You");
+});
+
 test("hidden thinking removes finished reasoning without leaving placeholder rows", async () => {
   const frame = await renderMessageList([
     {

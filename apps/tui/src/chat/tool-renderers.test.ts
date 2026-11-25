@@ -645,6 +645,68 @@ test("removed Team and task tools use the generic historical renderer", () => {
   expect(defaultToolRendererRegistry.rendererFor("tool.agent_wait").name).toBe("agent");
 });
 
+test("background bash reads as a started process rather than a finished command", () => {
+  const started = renderToolActivity(toolInput({
+    toolName: "bash",
+    input: { command: "bun run dev", background: true },
+    inputSummary: { title: "bash", command: "bun run dev", detail: "bun run dev" },
+    output: "Process process_dev: running\nCommand: bun run dev\nDirectory: /repo\nThe command is still running.\n\nlistening on :3000",
+  }));
+  expect(started).toMatchObject({
+    label: "Started in background bun run dev",
+    mode: "inline",
+    summary: "process_dev · running",
+    outputHint: "process_dev · running",
+  });
+  expect(renderToolActivity(toolInput({
+    toolName: "bash",
+    status: "running",
+    displayStatus: "running",
+    input: { command: "bun run dev", background: true },
+    inputSummary: { title: "bash", command: "bun run dev", detail: "bun run dev" },
+  })).label).toBe("Starting in background bun run dev");
+  expect(renderToolActivity(toolInput({
+    toolName: "bash",
+    input: { command: "echo ok" },
+    inputSummary: { title: "bash", command: "echo ok", detail: "echo ok" },
+    output: "ok",
+  })).label).toBe("Ran echo ok");
+});
+
+test.each([
+  { input: { action: "read", processId: "process_dev" }, label: "Read process output process_dev" },
+  { input: { action: "read", processId: "process_dev", waitMs: 5000 }, label: "Waited for process process_dev" },
+  { input: { action: "stop", processId: "process_dev" }, label: "Stopped process process_dev" },
+  { input: { action: "list" }, label: "Listed background processes" },
+])("process renderer names the $input.action action", ({ input, label }) => {
+  expect(renderToolActivity(toolInput({ toolName: "process", input }))).toMatchObject({ label, mode: "inline" });
+});
+
+test("process summaries report the actual process status", () => {
+  const exited = renderToolActivity(toolInput({
+    toolName: "process",
+    input: { action: "read", processId: "process_test" },
+    output: "Process process_test: exited\nCommand: bun test\nDirectory: /repo\nExit code: 1\n\n1 fail",
+  }));
+  expect(exited.summary).toBe("process_test · exited 1");
+  expect(exited.outputHint).toBe("process_test · exited 1");
+  const signalled = renderToolActivity(toolInput({
+    toolName: "process",
+    input: { action: "stop", processId: "process_dev" },
+    output: "Process process_dev: exited\nCommand: bun run dev\nDirectory: /repo\nExit code: signal",
+  }));
+  expect(signalled.summary).toBe("process_dev · exited by signal");
+  const listed = renderToolActivity(toolInput({
+    toolName: "process",
+    input: { action: "list" },
+    output: JSON.stringify([
+      { processId: "process_dev", status: "running" },
+      { processId: "process_test", status: "exited" },
+    ]),
+  }));
+  expect(listed.summary).toBe("2 processes · 1 running");
+});
+
 function toolInput(overrides: Partial<ToolRenderInput> & { toolName: string }): ToolRenderInput {
   return {
     id: overrides.id ?? `tool_${overrides.toolName}`,

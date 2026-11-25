@@ -210,3 +210,23 @@ test("TUI exposes one agent list and stop/resume controls", async () => {
     expect(await match.command.run(context, match.args)).toEqual({ type: "agent_action", action, agentId: "session_child" });
   }
 });
+
+test("TUI opens the process list and stops one or all running processes", async () => {
+  const registry = createTuiCommandRegistry();
+  for (const command of ["/processes", "/processes list"]) {
+    const match = resolveCommand(registry, context, command);
+    if (match.status !== "matched" || !match.command.run) throw new Error("Missing process list command");
+    expect(await match.command.run(context, match.args)).toEqual({ type: "open_view", view: "processes" });
+  }
+  for (const target of ["process_dev", "all"]) {
+    const match = resolveCommand(registry, context, `/processes stop ${target}`);
+    if (match.status !== "matched" || !match.command.run) throw new Error("Missing process stop command");
+    expect(await match.command.run(context, match.args)).toEqual({ type: "process_stop", target });
+  }
+  const running = {
+    ...context,
+    runningProcesses: [{ id: "process_dev", command: "bun run dev", sessionId: "session_root" }],
+  } as unknown as TuiCommandContext;
+  expect(completeCommandsSync(registry, running, "/processes stop ").map((item) => item.label)).toEqual(["all", "process_dev"]);
+  expect(completeCommandsSync(registry, context, "/processes stop ")).toEqual([]);
+});

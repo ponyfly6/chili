@@ -86,6 +86,8 @@ export interface ChatRuntimeState extends RuntimeEventsState {
   interruptActiveSession: () => Promise<void>;
   stopAgent: (agentId: string) => Promise<void>;
   resumeAgent: (agentId: string) => Promise<void>;
+  /** Stop one background process, or every process of a session, owned by `sessionId`. */
+  stopProcesses?: (sessionId: SessionId, processId?: string) => Promise<boolean>;
 }
 
 export interface ChatSubmitOptions {
@@ -1119,10 +1121,18 @@ export function useChatRuntime(input: UseChatRuntimeInput): ChatRuntimeState {
     await client.resumeAgent({ sessionId, agentId });
   }, [client]);
 
+  const stopProcesses = useCallback(async (sessionId: SessionId, processId?: string): Promise<boolean> => {
+    const result = processId
+      ? await client.stopProcess({ sessionId, processId })
+      : await client.stopSessionProcesses({ sessionId });
+    return result.stopped;
+  }, [client]);
+
   return useMemo(() => ({
     ...eventRuntime,
     stopAgent,
     resumeAgent,
+    stopProcesses,
     ...(activeSessionId ? { activeSessionId } : {}),
     chatView,
     ...(chatFeedback ? { chatFeedback } : {}),
@@ -1157,7 +1167,7 @@ export function useChatRuntime(input: UseChatRuntimeInput): ChatRuntimeState {
     resumeSession,
     renameSession,
     interruptActiveSession,
-  }), [activeSessionId, canSubmit, chatFeedback, chatView, interruptActiveSession, modelCandidates, modelConfig, delegationConfig, permissionConfig, commandList, mcpStatus, refreshModelConfig, refreshDelegationConfig, refreshPermissionConfig, reloadCommands, refreshMcpStatus, getMcpServer, reloadMcp, addMcpServer, removeMcpServer, listMcpTools, authMcpServer, logoutMcpServer, setRuntimeModel, setRuntimePermissionProfile, setRuntimeReasoning, setRuntimeServiceTier, setRuntimeDelegationPolicy, startNewSession, listSessions, resumeSession, renameSession, submitCommand, submitPrompt, eventRuntime, stopAgent, resumeAgent]);
+  }), [activeSessionId, canSubmit, chatFeedback, chatView, interruptActiveSession, modelCandidates, modelConfig, delegationConfig, permissionConfig, commandList, mcpStatus, refreshModelConfig, refreshDelegationConfig, refreshPermissionConfig, reloadCommands, refreshMcpStatus, getMcpServer, reloadMcp, addMcpServer, removeMcpServer, listMcpTools, authMcpServer, logoutMcpServer, setRuntimeModel, setRuntimePermissionProfile, setRuntimeReasoning, setRuntimeServiceTier, setRuntimeDelegationPolicy, startNewSession, listSessions, resumeSession, renameSession, submitCommand, submitPrompt, eventRuntime, stopAgent, resumeAgent, stopProcesses]);
 }
 
 function upsertMcpServer(current: RuntimeMcpStatusResponse | undefined, server: RuntimeMcpServerDescriptor): RuntimeMcpStatusResponse {
