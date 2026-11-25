@@ -34,8 +34,12 @@ pub struct Registration {
 
 fn lock_dir() -> Result<PathBuf> {
     let uid = unsafe { libc::geteuid() };
+    // Derived from the uid only, never from the caller's environment: every
+    // helper of this user must agree on the same lock files.
+    let runtime = PathBuf::from(format!("/run/user/{uid}"));
+    let runtime_ok = std::fs::symlink_metadata(&runtime).is_ok_and(|meta| meta.is_dir() && meta.uid() == uid);
     let candidates = [
-        std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).filter(|p| p.is_absolute()).map(|p| p.join("chili-linux-sandbox")),
+        runtime_ok.then(|| runtime.join("chili-linux-sandbox")),
         Some(PathBuf::from(format!("/tmp/chili-linux-sandbox-{uid}"))),
     ];
     for dir in candidates.into_iter().flatten() {
