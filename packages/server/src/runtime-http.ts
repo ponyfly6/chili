@@ -1,5 +1,11 @@
 import {
   DELEGATION_POLICIES,
+  parseCreateProviderRequest,
+  parseCustomProviderDefinition,
+  parseDiscoverProviderModelsRequest,
+  parseProviderApiKey,
+  parseProviderId,
+  type RuntimeProviderControl,
   compactRuntimeEvent,
   compactRuntimeMessage,
   normalizePersistedError,
@@ -51,6 +57,7 @@ export interface RuntimeHttpSessionOperation {
 }
 
 export interface RuntimeHttpService {
+  readonly providers?: RuntimeProviderControl | undefined;
   withSessionOperation<T>(
     sessionId: SessionId,
     fn: (operation: RuntimeHttpSessionOperation) => Promise<T> | T,
@@ -172,6 +179,8 @@ export function createRuntimeHttpHandler(options: RuntimeHttpHandlerOptions): (r
       if (route.name === "listSessions") {
         return json(await options.store.sessions());
       }
+
+      if (route.name === "providers") return await handleProviders(request, route, options.service.providers);
 
       if (route.name === "models") {
         const provider = url.searchParams.get("provider") ?? undefined;
@@ -895,7 +904,37 @@ function ipv6Hextets(value: string): number[] | undefined {
   return parts.map((part) => Number.parseInt(part, 16));
 }
 
+type ProviderRoute =
+  | { name: "providers"; action: "list" | "create" | "discover" }
+  | { name: "providers"; action: "update" | "delete" | "setCredential" | "deleteCredential"; id: string };
+
+async function handleProviders(request: Request, route: ProviderRoute, control?: RuntimeProviderControl): Promise<Response> {
+  if (!control) return jsonError(501, "No provider settings controller is configured");
+  switch (route.action) {
+    case "list": return json(await control.listProviders());
+    case "discover": return json(await control.discoverProviderModels(parseDiscoverProviderModelsRequest(await readJson(request)), request.signal));
+    case "create":
+      await control.createProvider(parseCreateProviderRequest(await readJson(request)));
+      break;
+    case "update": {
+      const body = await readJson<Record<string, unknown>>(request);
+      if (body.id !== undefined && body.id !== route.id) throw badRequest("Provider id must match the URL");
+      await control.updateProvider(parseCustomProviderDefinition({ ...body, id: route.id }));
+      break;
+    }
+    case "delete": await control.deleteProvider(route.id); break;
+    case "setCredential": {
+      const body = await readJson<{ apiKey?: unknown }>(request, ["apiKey"]);
+      await control.setProviderCredential(route.id, parseProviderApiKey(body.apiKey));
+      break;
+    }
+    case "deleteCredential": await control.deleteProviderCredential(route.id); break;
+  }
+  return new Response(null, { status: 204 });
+}
+
 type Route =
+  | ProviderRoute
   | { name: "health" }
   | { name: "events" }
   | { name: "agents"; sessionId: SessionId }
@@ -1097,6 +1136,17 @@ function routeRequest(method: string, pathname: string): Route {
   if (method === "GET" && path === "/sessions") return { name: "listSessions" };
   if (method === "GET" && path === "/user-inputs") return { name: "listUserInputs" };
   if (method === "GET" && path === "/approvals") return { name: "listPendingApprovals" };
+  if (path === "/providers") {
+    if (method === "GET") return { name: "providers", action: "list" };
+    if (method === "POST") return { name: "providers", action: "create" };
+  }
+  if (method === "POST" && path === "/providers/discover-models") return { name: "providers", action: "discover" };
+  const providerRoute = /^\/providers\/([^/]+)(\/credential)?$/.exec(path);
+  if (providerRoute && (method === "PUT" || method === "DELETE")) {
+    const id = parseProviderId(decodeURIComponent(providerRoute[1]!));
+    if (method === "DELETE") return { name: "providers", action: providerRoute[2] ? "deleteCredential" : "delete", id };
+    return { name: "providers", action: providerRoute[2] ? "setCredential" : "update", id };
+  }
   if (method === "GET" && path === "/models") return { name: "models" };
   if (method === "GET" && path === "/commands") return { name: "commands" };
   if (method === "POST" && path === "/commands/reload") return { name: "commandsReload" };

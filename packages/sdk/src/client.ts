@@ -1,3 +1,10 @@
+import {
+  parseCreateProviderRequest, parseCustomProviderDefinition, parseDiscoveredProviderModels, parseDiscoverProviderModelsRequest,
+  parseProviderApiKey, parseProviderId, parseRuntimeProviderList,
+  type CreateProviderRequest, type CustomProviderDefinition, type DiscoverProviderModelsRequest, type RuntimeProviderList,
+} from "@chili/protocol";
+export type { CreateProviderRequest, CustomProviderDefinition, CustomProviderModel, CustomProviderProtocol,
+  DiscoverProviderModelsRequest, RuntimeProvider, RuntimeProviderList } from "@chili/protocol";
 import { parseRuntimeAgentProgress } from "@chili/protocol";
 import { parseSessionUsageStats, type SessionUsageStats, parseConversationPage, parseHistoryMessage, parseHistoryContent, parseHistoryToolPage,
   type ConversationPage, type HistoryMessage, type HistoryContent, type HistoryToolPage } from "@chili/protocol";
@@ -89,7 +96,17 @@ export type { RuntimeAgentRecord, RuntimeAgentSubmission, RuntimeAgentWaitResult
 export interface SessionProcessRequest { sessionId: SessionId; signal?: AbortSignal }
 export interface StopProcessRequest extends SessionProcessRequest { processId: string }
 
+interface ProviderRequestOptions { signal?: AbortSignal }
+type ProviderIdRequest = { id: string } & ProviderRequestOptions;
+
 export interface RuntimeClient {
+  listProviders(input?: ProviderRequestOptions): Promise<RuntimeProviderList>;
+  createProvider(input: CreateProviderRequest & ProviderRequestOptions): Promise<void>;
+  updateProvider(input: CustomProviderDefinition & ProviderRequestOptions): Promise<void>;
+  deleteProvider(input: ProviderIdRequest): Promise<void>;
+  setProviderCredential(input: ProviderIdRequest & { apiKey: string }): Promise<void>;
+  deleteProviderCredential(input: ProviderIdRequest): Promise<void>;
+  discoverProviderModels(input: DiscoverProviderModelsRequest & ProviderRequestOptions): Promise<{ models: string[] }>;
   sessionStats?(input: SessionStatsRequest): Promise<SessionUsageStats>;
   conversationPage?(input: ConversationPageRequest): Promise<ConversationPage>;
   historyMessage?(input: HistoryMessageRequest): Promise<HistoryMessage>;
@@ -519,6 +536,45 @@ export class HttpRuntimeClient implements RuntimeClient {
 
   async openSession(sessionId: SessionId, signal?: AbortSignal): Promise<void> {
     await this.post(`sessions/${encodeURIComponent(sessionId)}/open`, {}, signal, parseRuntimeSessionRef);
+  }
+
+  listProviders(input: ProviderRequestOptions = {}): Promise<RuntimeProviderList> {
+    return this.get("providers", input.signal, parseRuntimeProviderList);
+  }
+
+  createProvider({ signal, ...input }: CreateProviderRequest & ProviderRequestOptions): Promise<void> {
+    return this.providerMutation("POST", "providers", signal, parseCreateProviderRequest(input));
+  }
+
+  updateProvider({ signal, ...input }: CustomProviderDefinition & ProviderRequestOptions): Promise<void> {
+    const body = parseCustomProviderDefinition(input);
+    return this.providerMutation("PUT", `providers/${body.id}`, signal, body);
+  }
+
+  deleteProvider({ id, signal }: ProviderIdRequest): Promise<void> {
+    return this.providerMutation("DELETE", `providers/${parseProviderId(id)}`, signal);
+  }
+
+  setProviderCredential({ id, apiKey, signal }: ProviderIdRequest & { apiKey: string }): Promise<void> {
+    return this.providerMutation("PUT", `providers/${parseProviderId(id)}/credential`, signal, { apiKey: parseProviderApiKey(apiKey) });
+  }
+
+  deleteProviderCredential({ id, signal }: ProviderIdRequest): Promise<void> {
+    return this.providerMutation("DELETE", `providers/${parseProviderId(id)}/credential`, signal);
+  }
+
+  discoverProviderModels({ signal, ...input }: DiscoverProviderModelsRequest & ProviderRequestOptions): Promise<{ models: string[] }> {
+    return this.post("providers/discover-models", parseDiscoverProviderModelsRequest(input), signal, parseDiscoveredProviderModels);
+  }
+
+  private providerMutation(method: "PUT" | "POST" | "DELETE", path: string, signal?: AbortSignal, body?: unknown): Promise<void> {
+    const init: RequestInit = { method };
+    if (signal) init.signal = signal;
+    if (body !== undefined) {
+      init.headers = { "content-type": "application/json" };
+      init.body = JSON.stringify(body);
+    }
+    return this.request(path, init, () => { throw new TypeError("Expected an empty provider mutation response"); }, true);
   }
 
   listModels(input: ListModelsRequest = {}): Promise<RuntimeModelDescriptor[]> {

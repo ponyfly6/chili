@@ -1,3 +1,4 @@
+import type { RuntimeProviderControl } from "@chili/protocol";
 import { restoreOpenAIModelSelection } from "@chili/providers";
 import { isRetiredModel, requireActiveModel } from "@chili/protocol";
 import type {
@@ -115,6 +116,7 @@ export type RuntimeModelCatalogProvider = () =>
   | readonly RuntimeModelDescriptor[];
 
 export interface RuntimeServiceOptions {
+  providers?: RuntimeProviderControl;
   runtime: AgentRunner;
   store: EventStore;
   cwd: string;
@@ -710,6 +712,8 @@ export class RuntimeService {
       });
     })();
   }
+
+  get providers(): RuntimeProviderControl | undefined { return this.options.providers; }
 
   async listModels(input: { provider?: string } = {}): Promise<RuntimeModelDescriptor[]> {
     const models = await this.resolveModelCatalog();

@@ -245,7 +245,7 @@ function messageCredentialWord(value: string): string {
   return [...value].join(MESSAGE_CREDENTIAL_CONTROL_GAP_PATTERN_SOURCE);
 }
 
-function isCredentialQueryKey(value: string): boolean {
+export function isCredentialQueryKey(value: string): boolean {
   const canonical = sanitizePersistedErrorControls(value).replace(/[\t\n]/gu, "");
   return CREDENTIAL_QUERY_KEY_PATTERN.test(canonical);
 }

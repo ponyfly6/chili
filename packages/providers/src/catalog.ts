@@ -1,4 +1,6 @@
 import { BUILTIN_PROVIDERS } from "./provider-definition.js";
+import type { CustomProviderDefinition } from "@chili/protocol";
+import { catalogModels } from "./custom-providers.js";
 import type { AuthStatus, FileAuthStorage } from "./auth/storage.js";
 import {
   findConfiguredEnvironmentNames,
@@ -8,7 +10,6 @@ import {
 } from "./env.js";
 import {
   CODEX_API_PROVIDER_ID,
-  listKnownModels,
   OPENAI_CODEX_BASE_URL,
   OPENAI_CODEX_PROVIDER_ID,
 } from "./models.js";
@@ -39,6 +40,7 @@ export type ModelCatalogEntry = ModelDescriptor & {
 };
 
 export interface ProviderCatalogOptions {
+  customProviders?: readonly CustomProviderDefinition[];
   env?: EnvironmentSource;
   authStatus?: AuthStatus;
   displayName?: string;
@@ -50,7 +52,8 @@ export const BUILTIN_PROVIDER_DISPLAY_NAMES: Record<string, string> = Object.fro
 );
 
 export function getProviderDisplayName(provider: string, overrides: Record<string, string> = {}): string {
-  return overrides[provider] ?? BUILTIN_PROVIDER_DISPLAY_NAMES[provider] ?? provider;
+  if (Object.hasOwn(overrides, provider)) return overrides[provider]!;
+  return Object.hasOwn(BUILTIN_PROVIDERS, provider) ? BUILTIN_PROVIDER_DISPLAY_NAMES[provider]! : provider;
 }
 
 export function getProviderCatalogStatus(
@@ -67,8 +70,8 @@ export function getProviderCatalogStatus(
   const storedAuthConfigured = provider === OPENAI_CODEX_PROVIDER_ID
     ? authStatus?.configured === true && authStatus.type === "oauth"
     : provider === CODEX_API_PROVIDER_ID
-      ? false
-      : authStatus?.configured === true;
+      ? authStatus?.type === "api_key" && authStatus.configured && isAbsoluteHttpUrl(environment.baseUrl)
+      : authStatus?.configured === true && authStatus.type === "api_key";
   const configured = environmentConfigured || storedAuthConfigured;
   const status: ProviderCatalogStatus = {
     provider,
@@ -104,12 +107,13 @@ export async function getProviderCatalogStatusFromStorage(
 
 export function listModelCatalog(provider?: string, options: ProviderCatalogOptions = {}): readonly ModelCatalogEntry[] {
   const statusByProvider = new Map<string, ProviderCatalogStatus>();
-  return listKnownModels(provider).map((model) => {
+  const { models, names } = catalogModels(provider, options.customProviders);
+  return models.map((model) => {
     const authStatus =
       statusByProvider.get(model.provider) ??
       getProviderCatalogStatus(model.provider, {
         ...options,
-        displayName: options.displayName ?? getProviderDisplayName(model.provider),
+        displayName: options.displayName ?? getProviderDisplayName(model.provider, names),
         ...(model.baseUrl ? { endpoint: model.baseUrl } : {}),
       });
     statusByProvider.set(model.provider, authStatus);
@@ -130,11 +134,12 @@ export async function listModelCatalogFromStorage(
   options: Omit<ProviderCatalogOptions, "authStatus"> = {},
 ): Promise<readonly ModelCatalogEntry[]> {
   const statuses = new Map<string, ProviderCatalogStatus>();
-  const models = listKnownModels(provider);
+  const { models, names } = catalogModels(provider, options.customProviders);
   for (const model of models) {
     if (!statuses.has(model.provider)) {
       statuses.set(model.provider, await getProviderCatalogStatusFromStorage(model.provider, storage, {
         ...options,
+        displayName: options.displayName ?? getProviderDisplayName(model.provider, names),
         ...(model.baseUrl ? { endpoint: model.baseUrl } : {}),
       }));
     }

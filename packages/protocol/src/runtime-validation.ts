@@ -1570,7 +1570,7 @@ function optionalEventNonNegativeInteger(value: unknown, path: string): void {
   if (value !== undefined) parseRuntimeNonNegativeInteger(value, path);
 }
 
-function parseRuntimeEndpoint(value: unknown, path: string): string {
+export function parseRuntimeEndpoint(value: unknown, path: string): string {
   const endpoint = parseRuntimeString(value, path, { maxChars: 8_192 });
   if (CONTROL_CHARACTERS.test(endpoint)) {
     throw new RuntimeValidationError(path, "must be a credential-free absolute HTTP(S) URL without control characters");

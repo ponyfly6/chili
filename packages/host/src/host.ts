@@ -77,7 +77,7 @@ import {
   type SkillResourceListing,
   type SkillRegistry,
 } from "@chili/skills";
-import { defaultAuthPath, FileAuthStorage, restoreOpenAIModelSelection } from "@chili/providers";
+import { customProviderConfigPath, ProviderSettings, defaultAuthPath, FileAuthStorage, restoreOpenAIModelSelection } from "@chili/providers";
 import { resolveHostExecutionIdentity } from "./identity.js";
 import { createFilesystemPromptCommandControl, type PromptCommandControl } from "@chili/commands";
 import {
@@ -313,8 +313,11 @@ export async function createChiliHost(options: ChiliHostOptions): Promise<ChiliH
       modelInput.provider = persistedUserModelSelection.provider;
       modelInput.model = persistedUserModelSelection.model;
     }
-    const providerModel = options.modelRouter ?? await createHostModel(modelInput, { authStorage: new FileAuthStorage(identity.authPath ?? defaultAuthPath(chiliHome)), profileId: identity.profileId });
-    const runtimeModelSelection = explicitModelSelection ? resolveHostRuntimeModelSelection(hostModelInput) : undefined;
+    const providers = new ProviderSettings(new FileAuthStorage(identity.authPath ?? defaultAuthPath(chiliHome)), customProviderConfigPath(chiliHome));
+    const providerModel = options.modelRouter ?? await createHostModel(modelInput, {
+      authStorage: providers.authStorage, configPath: providers.configPath, profileId: identity.profileId,
+    });
+    const runtimeModelSelection = explicitModelSelection ? resolveHostRuntimeModelSelection(hostModelInput, providers.configPath) : undefined;
     const serviceDefaultModelSelection = runtimeModelSelection ?? persistedUserModelSelection;
     const skillRegistryForCwd = async (requestedCwd: string): Promise<SkillRegistry> => {
       const canonicalCwd = await canonicalSkillWorkspace(requestedCwd);
@@ -545,8 +548,8 @@ export async function createChiliHost(options: ChiliHostOptions): Promise<ChiliH
       toolRegistry: registry,
       toolExecutor,
       toolExposure: createHostToolExposure(eventStore, {
-        defaultModel: options.modelRouter ? serviceDefaultModelSelection : resolveHostRuntimeModelSelection(modelInput),
-        ...(options.modelRouter ? { modelRouter: options.modelRouter } : {}),
+        defaultModel: options.modelRouter ? serviceDefaultModelSelection : resolveHostRuntimeModelSelection(modelInput, providers.configPath),
+        modelRouter: providerModel,
         delegationEnabled: async (sessionId): Promise<boolean> => (await service.getDelegationConfig(sessionId)).policy !== "off",
       }),
       toolPolicyResolver: rootToolPolicyResolver,
@@ -563,6 +566,7 @@ export async function createChiliHost(options: ChiliHostOptions): Promise<ChiliH
       maxConcurrentToolCalls: DEV_MAX_CONCURRENT_TOOL_CALLS,
     });
     const service = new RuntimeService({
+      providers,
       runtime,
       executionContext: (operation) => withProcessOwner(owner.token, operation),
       executionIdentityResolver: executionIdentityForCwd,
@@ -787,7 +791,7 @@ async function readPersistedUserModelSelection(chiliHome: string): Promise<Model
   const selection = await readUserModelSelection({ chiliHome });
   if (!selection) return undefined;
   try {
-    return resolveHostRuntimeModelSelection(restoreOpenAIModelSelection(selection));
+    return resolveHostRuntimeModelSelection(restoreOpenAIModelSelection(selection), customProviderConfigPath(chiliHome));
   } catch {
     return undefined;
   }

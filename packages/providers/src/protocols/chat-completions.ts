@@ -494,10 +494,15 @@ function normalizeReasoningEffort(
 }
 
 export function resolveChatCompletionsUrl(baseUrl: string): string {
-  const clean = baseUrl.replace(/\/+$/, "");
-  if (clean.endsWith("/chat/completions")) return clean;
-  if (clean.endsWith("/v1") || clean.endsWith("/v3") || clean.endsWith("/v4")) return `${clean}/chat/completions`;
-  return `${clean}/v1/chat/completions`;
+  const url = new URL(baseUrl);
+  const path = url.pathname.replace(/\/+$/, "");
+  if (!path.endsWith("/chat/completions")) {
+    const suffix = /\/v[134]$/.test(path) ? "/chat/completions" : "/v1/chat/completions";
+    url.pathname = path + suffix;
+  } else {
+    url.pathname = path;
+  }
+  return url.href;
 }
 
 function toOpenAIMessages(

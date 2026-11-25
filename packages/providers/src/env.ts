@@ -60,7 +60,7 @@ const PROVIDER_ENVIRONMENT: Record<string, ProviderEnvironmentSpec> = {
 
 /** Capture only this provider's inputs, preserving legacy-vs-explicit credential provenance. */
 export function snapshotProviderEnvironment(provider: string, env: EnvironmentSource = currentEnvironment()): EnvironmentSource {
-  const spec = PROVIDER_ENVIRONMENT[provider];
+  const spec = Object.hasOwn(PROVIDER_ENVIRONMENT, provider) ? PROVIDER_ENVIRONMENT[provider] : undefined;
   if (!spec) return {};
   const specs = provider === CODEX_API_PROVIDER_ID ? [spec, LEGACY_CODEX_API_ENVIRONMENT] : [spec];
   const snapshot: EnvironmentSource = {};
@@ -76,7 +76,7 @@ export function readProviderEnvironment(
   provider: string,
   env: EnvironmentSource = currentEnvironment(),
 ): ProviderEnvironment {
-  const spec = PROVIDER_ENVIRONMENT[provider];
+  const spec = Object.hasOwn(PROVIDER_ENVIRONMENT, provider) ? PROVIDER_ENVIRONMENT[provider] : undefined;
   if (!spec) return {};
   if (provider === CODEX_API_PROVIDER_ID) return readCodexApiEnvironment(env);
   return readEnvironmentSpec(spec, env);
@@ -128,7 +128,7 @@ export function findConfiguredEnvironmentNames(
   provider: string,
   env: EnvironmentSource = currentEnvironment(),
 ): readonly string[] {
-  const spec = PROVIDER_ENVIRONMENT[provider];
+  const spec = Object.hasOwn(PROVIDER_ENVIRONMENT, provider) ? PROVIDER_ENVIRONMENT[provider] : undefined;
   if (!spec) return [];
   if (provider === CODEX_API_PROVIDER_ID) {
     const activeSpec = hasConfiguredEnvironment(CODEX_API_ENVIRONMENT, env)

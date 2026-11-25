@@ -5,12 +5,14 @@ import type {
   ModelStreamEvent,
   ModelStreamInput,
 } from "@chili/core";
-import type { ModelSelection, RuntimeModelDescriptor, ServiceTier } from "@chili/protocol";
+import type { CustomProviderModel, ModelSelection, RuntimeModelDescriptor, ServiceTier } from "@chili/protocol";
 import {
   BUILTIN_PROVIDERS,
   assertProviderConnectionOptions,
   canonicalizeProviderModel,
   createRegisteredProviderModel,
+  createCustomProviderModel,
+  readCustomProvidersLeniently,
   FileAuthStorage,
   findKnownModel,
   getModelSelectionAvailableReasoningLevels,
@@ -43,30 +45,36 @@ export interface HostModelSelection {
   serviceTier?: ServiceTier;
 }
 
-type HostModelOptions = ProviderModelOptions & HostModelSelection & { profileId?: string };
+type HostModelOptions = ProviderModelOptions & HostModelSelection & { profileId?: string; configPath?: string };
+const DEFAULT_CUSTOM_MAX_TOKENS = 4096;
 const DEFAULT_PROVIDER: HostProviderName = "minimax";
 
 export async function createHostModel(selection?: HostModelName | HostModelSelection, options: HostModelOptions = {}): Promise<ModelRouter> {
   const config = normalizeCreateHostModelInput(selection, options);
-  const defaultSelection = resolveHostModelSelection(config.provider, config.model);
+  const defaultSelection = resolveHostModelSelection(config.provider, config.model, config.configPath);
   const baseOptions = providerBaseOptions(config);
 
   if (defaultSelection.kind === "fake") return new FakeModelRouter();
-  assertProviderConnectionOptions(defaultSelection.provider, baseOptions);
+  if (defaultSelection.kind === "provider") assertProviderConnectionOptions(defaultSelection.provider, baseOptions);
 
   const routerOptions: HostProviderRouterOptions = {
     defaultSelection,
+    ...(config.configPath ? { configPath: config.configPath } : {}),
     baseOptions,
     ...(config.profileId !== undefined ? { profileId: config.profileId } : {}),
   };
-  if (config.reasoningLevel !== undefined) routerOptions.defaultReasoningLevel = config.reasoningLevel;
+  const literalCustomId = defaultSelection.kind === "custom"
+    && (config.model === defaultSelection.model || config.model === defaultSelection.provider + "/" + defaultSelection.model);
+  const reasoning = config.reasoningLevel ?? (!literalCustomId && config.model ? splitReasoningSuffix(config.model).reasoningLevel : undefined);
+  if (reasoning !== undefined) routerOptions.defaultReasoningLevel = reasoning;
   if (config.serviceTier !== undefined) routerOptions.defaultServiceTier = config.serviceTier;
   return new HostProviderRouter(routerOptions);
 }
 
-export function resolveHostRuntimeModelSelection(selection: HostModelSelection): ModelSelection | undefined {
-  const resolved = resolveHostModelSelection(selection.provider, selection.model);
+export function resolveHostRuntimeModelSelection(selection: HostModelSelection, configPath?: string): ModelSelection | undefined {
+  const resolved = resolveHostModelSelection(selection.provider, selection.model, configPath);
   if (resolved.kind === "fake") return undefined;
+  if (resolved.kind === "custom") return { provider: resolved.provider, model: resolved.model };
   const providerOptions = resolveProviderModelOptions(resolved.provider, resolved.model ? { model: resolved.model } : {});
   const model = providerOptions.model;
   if (!model) return undefined;
@@ -77,24 +85,9 @@ function normalizeCreateHostModelInput(
   selection: HostModelName | HostModelSelection | undefined,
   options: HostModelOptions,
 ): HostModelOptions {
-  const merged: HostModelOptions = { ...options };
-  if (typeof selection === "string") {
-    const parsed = splitReasoningSuffix(selection);
-    merged.model = parsed.model;
-    if (parsed.reasoningLevel && merged.reasoningLevel === undefined) merged.reasoningLevel = parsed.reasoningLevel;
-    return merged;
-  }
-  if (selection) {
-    if (selection.provider !== undefined) merged.provider = selection.provider;
-    if (selection.model !== undefined) {
-      const parsed = splitReasoningSuffix(selection.model);
-      merged.model = parsed.model;
-      if (parsed.reasoningLevel && merged.reasoningLevel === undefined) merged.reasoningLevel = parsed.reasoningLevel;
-    }
-    if (selection.reasoningLevel !== undefined) merged.reasoningLevel = selection.reasoningLevel;
-    if (selection.serviceTier !== undefined) merged.serviceTier = selection.serviceTier;
-  }
-  return merged;
+  return typeof selection === "string"
+    ? { ...options, model: selection }
+    : { ...options, ...selection };
 }
 
 function providerBaseOptions(input: HostModelOptions): ProviderModelOptions {
@@ -114,10 +107,26 @@ function providerBaseOptions(input: HostModelOptions): ProviderModelOptions {
 }
 
 type ResolvedHostModelSelection =
+  | { kind: "custom"; provider: string; model: string; descriptor: CustomProviderModel }
   | { kind: "fake"; model?: string }
   | { kind: "provider"; provider: HostProviderName; model?: string };
 
-function resolveHostModelSelection(providerInput: string | undefined, modelInput: string | undefined): ResolvedHostModelSelection {
+function resolveHostModelSelection(providerInput: string | undefined, modelInput: string | undefined, configPath?: string): ResolvedHostModelSelection {
+  const reference = modelInput?.trim() ?? "";
+  const slash = reference.indexOf("/");
+  const candidate = providerInput?.trim() || (slash > 0 ? reference.slice(0, slash) : undefined);
+  if (candidate && !resolveBuiltinProviderId(candidate)) {
+    const definition = readCustomProvidersLeniently(configPath).find((def) => def.id === candidate);
+    if (definition) {
+      const qualified = reference.startsWith(candidate + "/") ? reference.slice(candidate.length + 1) : reference;
+      const descriptor = reference
+        ? definition.models.find((model) => model.id === reference || model.id === qualified)
+          ?? definition.models.find((model) => model.id === splitReasoningSuffix(qualified).model)
+        : definition.models[0];
+      if (!descriptor) throw new Error(`Unknown model for custom provider ${candidate}`);
+      return { kind: "custom", provider: candidate, model: descriptor.id, descriptor };
+    }
+  }
   const provider = normalizeProviderName(providerInput);
   let model = modelInput?.trim();
   if (model) {
@@ -205,7 +214,8 @@ function isReasoningLevel(value: string): value is HostReasoningLevel {
 }
 
 interface HostProviderRouterOptions {
-  defaultSelection: Extract<ResolvedHostModelSelection, { kind: "provider" }>;
+  defaultSelection: Exclude<ResolvedHostModelSelection, { kind: "fake" }>;
+  configPath?: string;
   defaultReasoningLevel?: HostReasoningLevel;
   defaultServiceTier?: ServiceTier;
   baseOptions: ProviderModelOptions;
@@ -216,12 +226,14 @@ class HostProviderRouter implements ModelRouter {
   constructor(private readonly options: HostProviderRouterOptions) {}
 
   async listModels(): Promise<readonly RuntimeModelDescriptor[]> {
+    const customProviders = readCustomProvidersLeniently(this.options.configPath);
     const catalog = await listModelCatalogFromStorage(
       undefined,
       this.options.baseOptions.authStorage ?? new FileAuthStorage(),
-      this.options.baseOptions.env ? { env: this.options.baseOptions.env } : {},
+      { customProviders, ...(this.options.baseOptions.env ? { env: this.options.baseOptions.env } : {}) },
     );
-    return catalog.filter((model) => isBuiltinProviderId(model.provider)).map((model) => {
+    const supported = new Set([...Object.keys(BUILTIN_PROVIDERS), ...customProviders.map((def) => def.id)]);
+    return catalog.filter((model) => supported.has(model.provider)).map((model) => {
       const endpoint = safeEndpointOrigin(model.endpoint);
       const connectionLabel = isBuiltinProviderId(model.provider) ? BUILTIN_PROVIDERS[model.provider].connectionLabel : undefined;
       return {
@@ -252,6 +264,18 @@ class HostProviderRouter implements ModelRouter {
       return;
     }
     const reasoningLevel = reasoningLevelForInput(extended, this.options.defaultReasoningLevel);
+    if (selection.kind === "custom") {
+      const base = this.options.baseOptions;
+      const storage = base.authStorage ?? new FileAuthStorage();
+      const model = await createCustomProviderModel(selection.provider, selection.model, storage, {
+        maxTokens: base.maxTokens ?? DEFAULT_CUSTOM_MAX_TOKENS,
+        ...(base.fetch ? { fetch: base.fetch } : {}),
+        ...(base.temperature !== undefined ? { temperature: base.temperature } : {}),
+        ...(reasoningLevel ? { reasoningEffort: reasoningLevel } : {}),
+      }, this.options.configPath);
+      yield* new ProviderModelRouterAdapter(model, this.options.profileId).stream(input);
+      return;
+    }
     const serviceTier = serviceTierForInput(extended, this.options.defaultServiceTier);
     const providerOptions = this.optionsForProvider(selection, reasoningLevel, serviceTier);
     if (BUILTIN_PROVIDERS[selection.provider].auth === "api_key"
@@ -269,6 +293,12 @@ class HostProviderRouter implements ModelRouter {
     const extended = input as ExtendedModelStreamInput;
     const selection = this.selectionForInput(extended);
     if (selection.kind === "fake") return undefined;
+    if (selection.kind === "custom") {
+      return {
+        ...(selection.descriptor.contextWindowTokens ? { contextWindowTokens: selection.descriptor.contextWindowTokens } : {}),
+        requestMaxOutputTokens: this.options.baseOptions.maxTokens ?? DEFAULT_CUSTOM_MAX_TOKENS,
+      };
+    }
     const reasoningLevel = reasoningLevelForInput(extended, this.options.defaultReasoningLevel);
     const serviceTier = serviceTierForInput(extended, this.options.defaultServiceTier);
     return requestLimitsForProvider(
@@ -279,8 +309,10 @@ class HostProviderRouter implements ModelRouter {
 
   private selectionForInput(input: ExtendedModelStreamInput): ResolvedHostModelSelection {
     const override = modelSelectionForInput(input);
-    if (!override) return this.options.defaultSelection;
-    return resolveHostModelSelection(override.provider, override.model);
+    const fallback = this.options.defaultSelection;
+    if (!override && fallback.kind !== "custom") return fallback;
+    const selected = override ?? fallback;
+    return resolveHostModelSelection(selected.provider, selected.model, this.options.configPath);
   }
 
   private optionsForProvider(

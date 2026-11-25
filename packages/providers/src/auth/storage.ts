@@ -1,9 +1,11 @@
 import { randomUUID } from "node:crypto";
-import { Database } from "bun:sqlite";
-import { chmodSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import type { Database } from "bun:sqlite";
+import { chmodSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
+import { parseProviderApiKey, parseProviderId } from "@chili/protocol";
+import { withFileLock } from "../file-lock.js";
 
 export interface ApiKeyCredential {
   type: "api_key";
@@ -58,6 +60,7 @@ export class FileAuthStorage {
       return parsed as AuthStorageData;
     } catch (error) {
       if (errorCode(error) === "ENOENT") return {};
+      if (error instanceof SyntaxError) throw new Error("auth.json contains invalid JSON");
       throw error instanceof Error ? error : new Error(String(error));
     }
   }
@@ -72,7 +75,8 @@ export class FileAuthStorage {
   }
 
   async get(provider: string): Promise<AuthCredential | undefined> {
-    return (await this.read())[provider];
+    const data = await this.read();
+    return Object.hasOwn(data, provider) ? data[provider] : undefined;
   }
 
   async getOAuthCredentials(provider: string): Promise<OAuthCredential | undefined> {
@@ -81,12 +85,14 @@ export class FileAuthStorage {
   }
 
   async set(provider: string, credential: AuthCredential): Promise<void> {
-    await this.transaction((db) => {
-      const data = this.readSync();
-      data[provider] = { ...credential, revision: randomUUID() };
-      this.persist(data);
-      db.query("DELETE FROM oauth_refresh WHERE provider = ?").run(provider);
-    });
+    await this.changeCredential(provider, credential, credential.type === "api_key");
+  }
+
+  /** Settings may only mutate API keys. Check the credential under the OAuth writer's lock. */
+  async updateApiKey(provider: string, key: string | undefined): Promise<void> {
+    parseProviderId(provider);
+    const credential: ApiKeyCredential | undefined = key === undefined ? undefined : { type: "api_key", key: parseProviderApiKey(key) };
+    await this.changeCredential(provider, credential, true);
   }
 
   async setOAuthCredentials(provider: string, credentials: OAuthCredentials): Promise<void> {
@@ -94,13 +100,21 @@ export class FileAuthStorage {
   }
 
   async remove(provider: string): Promise<boolean> {
+    return this.changeCredential(provider, undefined, false);
+  }
+
+  private changeCredential(provider: string, credential: AuthCredential | undefined, apiKeyOnly: boolean): Promise<boolean> {
     return this.transaction((db) => {
       const data = this.readSync();
-      const existed = data[provider] !== undefined;
-      delete data[provider];
-      this.persist(data);
+      const current = Object.hasOwn(data, provider) ? data[provider] : undefined;
+      if (apiKeyOnly && current && current.type !== "api_key") {
+        throw new TypeError("API key changes cannot modify a stored OAuth credential");
+      }
+      if (credential) data[provider] = { ...credential, revision: randomUUID() };
+      else delete data[provider];
+      if (credential || current) this.persist(data);
       db.query("DELETE FROM oauth_refresh WHERE provider = ?").run(provider);
-      return existed;
+      return current !== undefined;
     });
   }
 
@@ -141,6 +155,7 @@ export class FileAuthStorage {
       return parsed as AuthStorageData;
     } catch (error) {
       if (errorCode(error) === "ENOENT") return {};
+      if (error instanceof SyntaxError) throw new Error("auth.json contains invalid JSON");
       throw error;
     }
   }
@@ -157,34 +172,17 @@ export class FileAuthStorage {
   }
 
   private async transaction<T>(operation: (db: Database) => T, signal?: AbortSignal): Promise<T> {
-    mkdirSync(dirname(this.authPath), { recursive: true, mode: 0o700 });
-    const coordinationPath = `${this.authPath}.coord.sqlite`;
-    const lockDeadline = Date.now() + 5_000;
-    while (true) {
-      signal?.throwIfAborted();
-      const db = new Database(coordinationPath, { create: true });
-      try {
-        chmodSync(coordinationPath, 0o600);
-        // A busy_timeout would block the JS event loop, including Stop/deadline.
-        // Only the short read/modify/write transaction is synchronous.
-        db.exec("PRAGMA busy_timeout = 0");
-        db.exec("CREATE TABLE IF NOT EXISTS oauth_refresh(provider TEXT PRIMARY KEY, owner TEXT NOT NULL, pid INTEGER NOT NULL, expires_at INTEGER NOT NULL)");
-        return db.transaction(() => { signal?.throwIfAborted(); return operation(db); }).immediate();
-      } catch (error) {
-        const code = errorCode(error);
-        if ((code !== "SQLITE_BUSY" && code !== "SQLITE_LOCKED") || Date.now() >= lockDeadline) throw error;
-      } finally {
-        db.close();
-      }
-      await waitForAuthLock(signal);
-    }
+    return withFileLock(this.authPath + ".coord.sqlite", (db) => {
+      db.exec("CREATE TABLE IF NOT EXISTS oauth_refresh(provider TEXT PRIMARY KEY, owner TEXT NOT NULL, pid INTEGER NOT NULL, expires_at INTEGER NOT NULL)");
+      return operation(db);
+    }, signal);
   }
 
   async status(provider: string, now: number = Date.now()): Promise<AuthStatus> {
     const credential = await this.get(provider);
     if (!credential) return { configured: false, authPath: this.authPath };
     if (credential.type === "api_key") {
-      return { configured: true, authPath: this.authPath, type: "api_key" };
+      return { configured: Boolean(credential.key?.trim()), authPath: this.authPath, type: "api_key" };
     }
     return {
       configured: true,
@@ -208,15 +206,6 @@ export function sameOAuthCredential(value: AuthCredential | undefined, expected:
 
 function processAlive(pid: number): boolean {
   try { process.kill(pid, 0); return true; } catch (error) { return errorCode(error) !== "ESRCH"; }
-}
-
-function waitForAuthLock(signal?: AbortSignal): Promise<void> {
-  return new Promise((resolve, reject) => {
-    const onAbort = (): void => { clearTimeout(timer); reject(signal?.reason ?? new DOMException("Auth storage wait aborted", "AbortError")); };
-    const timer = setTimeout(() => { signal?.removeEventListener("abort", onAbort); resolve(); }, 10);
-    if (signal?.aborted) onAbort();
-    else signal?.addEventListener("abort", onAbort, { once: true });
-  });
 }
 
 function errorCode(error: unknown): string | undefined {

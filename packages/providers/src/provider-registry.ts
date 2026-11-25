@@ -119,7 +119,7 @@ export function createRegisteredProviderModel(provider: BuiltinProviderId, optio
 /** Connection secrets and endpoint headers belong only to their selected provider. */
 export function scopeProviderModelOptions(
   input: ProviderModelOptions,
-  source: BuiltinProviderId,
+  source: string,
   target: BuiltinProviderId,
 ): ProviderModelOptions {
   const { apiKey, baseUrl, headers, authStorage, model: _model, env, ...shared } = input;
