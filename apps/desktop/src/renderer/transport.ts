@@ -49,6 +49,8 @@ export interface ControlTransport {
   openSession(sessionId: string): Promise<RuntimeSnapshot>;
   resumeSession(sessionId: string): Promise<RuntimeSnapshot>;
   renameSession(sessionId: string, title: string): Promise<DesktopResponseMap["session.rename"]>;
+  /** A new, independent conversation that starts from this one's history. */
+  forkSession?(sessionId: string): Promise<DesktopResponseMap["session.fork"]>;
   archiveSession(sessionId: string): Promise<DesktopResponseMap["session.archive"]>;
   deleteSession(sessionId: string): Promise<DesktopResponseMap["session.delete"]>;
   sessionConfig(sessionId: string): Promise<DesktopResponseMap["session.config.get"]>;

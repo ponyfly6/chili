@@ -123,6 +123,7 @@ export class DesktopProjectManager {
         await this.serializeSelection(() => this.updatePins(id!, (pins) => pins.map((pin) => pin.id === sessionId ? { id: sessionId, title: title.slice(0, 160) } : pin)));
       }
     }
+    if (request.type === "session.fork") this.scheduleTasks(id!);
     if (request.type === "session.archive" || request.type === "session.delete") {
       const entry = this.entries.get(id!);
       if (entry?.saved.pinned?.some((pin) => pin.id === request.sessionId)) {

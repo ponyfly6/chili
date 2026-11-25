@@ -215,6 +215,7 @@ type DesktopOperation =
   | { type: "session.open"; sessionId: string }
   | { type: "session.resume"; sessionId: string }
   | { type: "session.rename"; sessionId: string; title: string }
+  | { type: "session.fork"; sessionId: string }
   | { type: "session.archive"; sessionId: string }
   | { type: "session.delete"; sessionId: string }
   | { type: "session.config.get"; sessionId: string }
@@ -268,6 +269,7 @@ export interface DesktopResponseMap {
   "session.open": RuntimeSnapshot;
   "session.resume": RuntimeSnapshot;
   "session.rename": RuntimeSessionSummary;
+  "session.fork": RuntimeSessionSummary;
   "session.archive": { archived: boolean };
   "session.delete": { deleted: boolean };
   "session.config.get": DesktopSessionConfig;
@@ -411,6 +413,7 @@ function parseDesktopOperation(value: unknown): DesktopOperation {
   ) {
     return { type, sessionId: requireIdentifier(record.sessionId, "sessionId") };
   }
+  if (type === "session.fork") return { type, sessionId: requireIdentifier(record.sessionId, "sessionId") };
   if (type === "session.rename") {
     return {
       type,
@@ -714,7 +717,7 @@ export function parseDesktopResponse<Request extends DesktopRequest>(
     response = parseHistoryToolPage(value);
   } else if (request.type === "session.snapshot" || request.type === "session.history" || request.type === "session.open" || request.type === "session.resume") {
     response = parseRuntimeSnapshot(value);
-  } else if (request.type === "session.rename") {
+  } else if (request.type === "session.rename" || request.type === "session.fork") {
     response = parseSessionSummary(value);
   } else if (request.type === "session.archive") {
     const record = requireRecord(value, "archive response");
@@ -1285,6 +1288,7 @@ function requestKeys(type: string): readonly string[] {
     || type === "session.delegation.get"
   ) return ["type", "sessionId"];
   if (type === "session.rename") return ["type", "sessionId", "title"];
+  if (type === "session.fork") return ["type", "sessionId"];
   if (type === "session.model.set") return ["type", "sessionId", "modelSelection"];
   if (type === "session.reasoning.set") return ["type", "sessionId", "reasoningLevel"];
   if (type === "session.service-tier.set") return ["type", "sessionId", "serviceTier"];

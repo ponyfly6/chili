@@ -946,6 +946,14 @@ export function App({ transport: hostTransport }: { transport: ControlTransport 
     setDesktop(await transport.pinSession(projectId, sessionId, title, pinned));
   });
 
+  /** Branch a conversation and open the branch, so the original stays as it was. */
+  const forkSession = (session: RuntimeSessionSummary) => runAction(async () => {
+    if (!transport.forkSession) return;
+    const forked = await transport.forkSession(String(session.id));
+    await refreshSessions(String(forked.id));
+    await openSession(String(forked.id));
+  });
+
   const copyText = (text: string) => { void navigator.clipboard?.writeText(text).catch(() => undefined); };
 
   /** Forget a folder in the sidebar; an active folder hands over to another one first. */
@@ -966,6 +974,7 @@ export function App({ transport: hostTransport }: { transport: ControlTransport 
       ...(!readOnly && desktop.projectId && transport.pinSession ? [{ id: "pin", label: pinned ? "取消置顶" : "置顶会话", icon: "pin", shortcut: "P",
         onSelect: () => void setPinned(desktop.projectId!, id, title, !pinned) } as const] : []),
       ...(!readOnly ? [{ id: "rename", label: "重命名", icon: "pencil", shortcut: "R", onSelect: () => { returnFocus(); setRenameTarget(session); } } as const] : []),
+      ...(!readOnly && transport.forkSession ? [{ id: "fork", label: "分叉会话", icon: "fork", shortcut: "F", onSelect: () => void forkSession(session) } as const] : []),
       "separator",
       { id: "copy-id", label: "复制会话 ID", icon: "copy", onSelect: () => copyText(id) },
       "separator",

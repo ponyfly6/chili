@@ -18,7 +18,7 @@ import { assertTimelineFollowStream, TIMELINE_FOLLOW_PROMPT, TimelineFollowFixtu
 import { assertTimelineNavigation } from "./timeline-navigation.js";
 import { assertHistoryPagination } from "./history-pagination.js";
 import { assertDesktopResults, isExpectedResultPreviewDiagnostic } from "./results-preview.js";
-import { assertConversationDeletion, assertDeletedConversationsStayRemoved, DELETED_CONVERSATION_TITLES } from "./session-lifecycle.js";
+import { assertConversationDeletion, assertPinAndFork, assertDeletedConversationsStayRemoved, DELETED_CONVERSATION_TITLES } from "./session-lifecycle.js";
 import {
   _electron as electron,
   type ElectronApplication,
@@ -217,6 +217,7 @@ try {
     await resolveUserInputThroughUi(currentLaunch.page);
     await renameSearchAndArchiveThroughUi(currentLaunch.page);
     await assertConversationDeletion(currentLaunch.page, workspace, artifacts);
+    await assertPinAndFork(currentLaunch.page, artifacts);
     await assertDelegatedConversation(currentLaunch.page, workspace, artifacts);
     await closeDesktop(currentLaunch);
     currentLaunch = undefined;

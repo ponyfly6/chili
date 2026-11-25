@@ -648,6 +648,15 @@ export class DesktopControlService {
         return renamed;
       });
     }
+    if (request.type === "session.fork") {
+      const lease = this.captureClientLease();
+      return this.withSessionActor(request.sessionId, async () => {
+        if (await this.isBusy(request.sessionId, lease)) throw new Error("会话正在处理，停止后才能分叉");
+        const forked = await lease.client.forkSession({ sessionId: request.sessionId as SessionId, signal: lease.signal });
+        this.assertClientLease(lease);
+        return forked;
+      });
+    }
     if (request.type === "session.archive") {
       const lease = this.captureClientLease();
       return this.withSessionActor(request.sessionId, async () => {

@@ -100,3 +100,56 @@ export async function assertDeletedConversationsStayRemoved(page: Page, workspac
   assert.equal(await readFile(join(workspace, OUTPUT_PATH), "utf8"), OUTPUT_CONTENT,
     "Conversation deletion never removes workspace output, including after restart");
 }
+
+const BRANCHED_TITLE = "Branch source E2E";
+
+/** Pin and unpin through the menus, then fork with its letter shortcut and confirm the branch carries the history. */
+export async function assertPinAndFork(page: Page, artifacts: string): Promise<void> {
+  await closeSessionSearch(page);
+  const taskDialog = await openAdvancedTaskDialog(page);
+  await taskDialog.getByLabel("Task title", { exact: true }).fill(BRANCHED_TITLE);
+  await taskDialog.getByLabel("What should Chili accomplish?", { exact: true }).fill(
+    `desktop delivery fixture: ${JSON.stringify({ filePath: OUTPUT_PATH, title: "Branched conversation output" })}`,
+  );
+  await taskDialog.getByRole("button", { name: "Create & run", exact: true }).click();
+  await taskDialog.waitFor({ state: "hidden" });
+  await page.getByRole("heading", { name: BRANCHED_TITLE, exact: true }).waitFor();
+  const delivery = page.getByRole("button", { name: "打开交付文件：Branched conversation output", exact: true });
+  await delivery.waitFor();
+  await waitForConversationIdle(page);
+
+  const actions = page.getByRole("button", { name: `Task actions for ${BRANCHED_TITLE}`, exact: true });
+  const row = page.locator(".project-active .session-row").filter({ has: page.getByText(BRANCHED_TITLE, { exact: true }) });
+  const pinned = page.getByRole("region", { name: "置顶会话", exact: true });
+  await actions.click();
+  await page.waitForFunction(() => document.activeElement?.closest('[role="menu"]') !== null);
+  await page.keyboard.press("p");
+  await pinned.getByRole("button", { name: new RegExp(`^${BRANCHED_TITLE}`, "u") }).waitFor();
+  await row.waitFor({ state: "hidden" });
+  await page.screenshot({ path: join(artifacts, "sidebar-pinned.png") });
+  await pinned.getByRole("button", { name: new RegExp(`^${BRANCHED_TITLE}`, "u") }).click({ button: "right" });
+  await page.getByRole("menu", { name: `${BRANCHED_TITLE} 的操作`, exact: true }).getByRole("menuitem", { name: "取消置顶", exact: true }).click();
+  await pinned.waitFor({ state: "detached" });
+  await row.waitFor();
+
+  await row.click({ button: "right" });
+  const menu = page.getByRole("menu", { name: `Task actions for ${BRANCHED_TITLE}`, exact: true });
+  await menu.getByRole("menuitem", { name: "分叉会话", exact: true }).waitFor();
+  await page.waitForFunction(() => document.activeElement?.closest('[role="menu"]') !== null);
+  await page.keyboard.press("f");
+  const branchTitle = `${BRANCHED_TITLE} · 分支`;
+  await page.getByRole("heading", { name: branchTitle, exact: true }).waitFor();
+  await delivery.waitFor();
+  assert.equal(await row.count(), 1, "Forking keeps the original conversation");
+
+  for (const title of [branchTitle, BRANCHED_TITLE]) {
+    await page.locator(".project-active .session-row").filter({ has: page.getByText(title, { exact: true }) }).click();
+    await page.getByRole("heading", { name: title, exact: true }).waitFor();
+    await page.getByRole("button", { name: `Task actions for ${title}`, exact: true }).click();
+    await page.getByRole("menu", { name: `Task actions for ${title}`, exact: true }).getByRole("menuitem", { name: "删除会话", exact: true }).click();
+    const deleteDialog = page.getByRole("dialog", { name: "删除会话？", exact: true });
+    await deleteDialog.getByRole("button", { name: "删除会话", exact: true }).click();
+    await deleteDialog.waitFor({ state: "hidden" });
+    await page.getByRole("heading", { name: title, exact: true }).waitFor({ state: "hidden" });
+  }
+}

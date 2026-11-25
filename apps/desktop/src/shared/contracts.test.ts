@@ -96,6 +96,8 @@ describe("desktop IPC contracts", () => {
     expect(parseDesktopRequest({ type: "project.pin", id: "project-a", sessionId: "session-1", title: "Task A", pinned: true }))
       .toEqual({ type: "project.pin", id: "project-a", sessionId: "session-1", title: "Task A", pinned: true });
     expect(parseDesktopRequest({ type: "project.open", id: "project-a", app: "cursor" })).toEqual({ type: "project.open", id: "project-a", app: "cursor" });
+    expect(parseDesktopRequest({ type: "session.fork", sessionId: "session-1" })).toEqual({ type: "session.fork", sessionId: "session-1" });
+    expect(() => parseDesktopRequest({ type: "session.fork", sessionId: "session-1", title: "x" })).toThrow();
     // Only known apps; a renderer can never name an arbitrary executable or path.
     expect(() => parseDesktopRequest({ type: "project.open", id: "project-a", app: "/bin/sh" })).toThrow();
     expect(() => parseDesktopRequest({ type: "project.reveal", id: "project-a", path: "/etc" })).toThrow();

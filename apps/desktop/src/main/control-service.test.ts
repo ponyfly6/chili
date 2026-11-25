@@ -578,6 +578,23 @@ describe("desktop task controls", () => {
     expect(order).toEqual(["archive"]);
   });
 
+  test("forks an idle conversation and refuses one that is still running", async () => {
+    const forked: string[] = [];
+    let status = "idle";
+    const client = {
+      sessionEvents: async () => [{ id: `status_${status}`, type: "session.status_changed", time: 1, sessionId: "session_source",
+        payload: { sessionId: "session_source", status } }],
+      forkSession: async ({ sessionId }: { sessionId: string }) => {
+        forked.push(sessionId);
+        return sessionSummary("session_branch");
+      },
+    } as unknown as RuntimeClient;
+    expect(await serviceFor(client).invoke({ type: "session.fork", sessionId: "session_source" })).toMatchObject({ id: "session_branch" });
+    status = "running";
+    await expect(serviceFor(client).invoke({ type: "session.fork", sessionId: "session_source" })).rejects.toThrow("停止后才能分叉");
+    expect(forked).toEqual(["session_source"]);
+  });
+
   test("rejects archiving while a run is busy", async () => {
     let archives = 0;
     const client = {
