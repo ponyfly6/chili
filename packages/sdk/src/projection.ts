@@ -1,5 +1,7 @@
 import type {
   RuntimePermissionProfileId,
+  ApprovalCard,
+  ApprovalClosureReason,
   ApprovalId,
   ApprovalDecisionAction,
   ApprovalScope,
@@ -153,12 +155,22 @@ export interface RuntimeApprovalView {
   maxApprovalScope?: ApprovalScope;
   status: "pending" | "resolved";
   createdAt: number;
+  /** Issuing session (root or sub-agent). */
   sessionId?: SessionId;
   callId?: ToolCallId;
   metadata?: Record<string, unknown>;
   decision?: ApprovalDecisionAction;
   feedback?: string;
   resolvedAt?: number;
+  /** Current CAS revision; echo it when resolving. Absent for historical approvals. */
+  revision?: number;
+  /** Decidable human approval card (design §6.1). */
+  card?: ApprovalCard;
+  /** Conversation that shows and decides this approval. */
+  rootSessionId?: SessionId;
+  actorSessionId?: SessionId;
+  /** Set when the approval closed without a human decision. */
+  closure?: ApprovalClosureReason;
 }
 
 export interface RuntimePartStreamGap {
@@ -278,6 +290,11 @@ export interface ChatApprovalRow {
   maxApprovalScope?: ApprovalScope;
   status: RuntimeApprovalView["status"];
   createdAt: number;
+  revision?: number;
+  card?: ApprovalCard;
+  rootSessionId?: SessionId;
+  actorSessionId?: SessionId;
+  closure?: ApprovalClosureReason;
   sessionId?: SessionId;
   callId?: ToolCallId;
   toolName?: string;
@@ -707,6 +724,12 @@ export function applyRuntimeEvent(view: ChiliRuntimeView, inputEvent: EventEnvel
       assignOptional(approval, "callId", event.payload.callId);
       assignOptional(approval, "maxApprovalScope", event.payload.maxApprovalScope);
       assignOptional(approval, "metadata", event.payload.metadata);
+      assignOptional(approval, "revision", event.payload.revision);
+      if (event.payload.card) {
+        approval.card = event.payload.card;
+        approval.rootSessionId = event.payload.card.rootSessionId;
+        approval.actorSessionId = event.payload.card.actorSessionId;
+      }
       view.approvals[approval.id] = approval;
       assignTranscriptOrder(view, "approval", approval.id);
       linkApprovalToSession(view, approval, event.time, event.id);
@@ -719,7 +742,10 @@ export function applyRuntimeEvent(view: ChiliRuntimeView, inputEvent: EventEnvel
       approval.decision = event.payload.decision;
       approval.resolvedAt = event.time;
       assignOptional(approval, "feedback", event.payload.feedback);
+      assignOptional(approval, "closure", event.payload.closure);
+      if (event.payload.revision !== undefined) approval.revision = event.payload.revision + 1;
       if (approval.sessionId) touchSession(view, approval.sessionId, event.time);
+      if (approval.rootSessionId && approval.rootSessionId !== approval.sessionId) touchSession(view, approval.rootSessionId, event.time);
       break;
     }
   }
@@ -896,10 +922,11 @@ export function sessionMessages(view: ChiliRuntimeView, sessionId: SessionId): R
   });
 }
 
+/** Pending approvals raised in `sessionId` or decided by it as their root conversation. */
 export function pendingApprovals(view: ChiliRuntimeView, sessionId?: SessionId): RuntimeApprovalView[] {
   return Object.values(view.approvals).filter((approval) => {
     if (approval.status !== "pending") return false;
-    return sessionId ? approval.sessionId === sessionId : true;
+    return sessionId ? approval.sessionId === sessionId || approval.rootSessionId === sessionId : true;
   });
 }
 
@@ -1278,6 +1305,11 @@ function chatApprovalRow(view: ChiliRuntimeView, approval: RuntimeApprovalView):
   assignOptional(row, "sessionId", approval.sessionId);
   assignOptional(row, "callId", approval.callId);
   assignOptional(row, "maxApprovalScope", approval.maxApprovalScope);
+  assignOptional(row, "revision", approval.revision);
+  assignOptional(row, "card", approval.card);
+  assignOptional(row, "rootSessionId", approval.rootSessionId);
+  assignOptional(row, "actorSessionId", approval.actorSessionId);
+  assignOptional(row, "closure", approval.closure);
   assignOptional(row, "toolName", toolName);
   assignOptional(row, "toolInput", toolCall?.input);
   assignOptional(row, "toolStatus", toolStatus);
@@ -1310,7 +1342,8 @@ function chatToolDisplayStatus(
 ): ChatToolDisplayStatus {
   if (reviewDenialReason !== undefined) return "rejected";
   if (approval?.status === "pending") return "waiting_permission";
-  if (approval?.decision === "deny" && (status === "waiting_for_approval" || status === "cancelled" || status === "failed")) {
+  if ((approval?.decision === "deny" || approval?.decision === "deny_with_feedback") && !approval.closure
+    && (status === "waiting_for_approval" || status === "cancelled" || status === "failed")) {
     return "rejected";
   }
   if (status === "pending") return "queued";
@@ -1664,14 +1697,21 @@ function linkApprovalToSession(
   time: number,
   eventId?: string,
 ): void {
-  if (!approval.sessionId) return;
-  const session = upsertSession(view, approval.sessionId, time);
-  if (!session.approvalIds.includes(approval.id)) session.approvalIds.push(approval.id);
-  if (!session.hasExplicitStatus) {
-    setSessionStatus(session, "waiting_for_approval");
-    assignOptional(session, "statusEventId", eventId);
+  if (approval.sessionId) {
+    const session = upsertSession(view, approval.sessionId, time);
+    if (!session.approvalIds.includes(approval.id)) session.approvalIds.push(approval.id);
+    if (!session.hasExplicitStatus) {
+      setSessionStatus(session, "waiting_for_approval");
+      assignOptional(session, "statusEventId", eventId);
+    }
+    session.updatedAt = time;
   }
-  session.updatedAt = time;
+  // A sub-agent's card is shown and decided in its root conversation.
+  if (approval.rootSessionId && approval.rootSessionId !== approval.sessionId) {
+    const root = upsertSession(view, approval.rootSessionId, time);
+    if (!root.approvalIds.includes(approval.id)) root.approvalIds.push(approval.id);
+    root.updatedAt = time;
+  }
 }
 
 function clearSessionRetry(view: ChiliRuntimeView, sessionId: SessionId, turnId?: TurnId): void {

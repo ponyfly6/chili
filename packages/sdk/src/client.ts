@@ -19,7 +19,9 @@ import type {
   MessageImageContent,
   PendingUserInputRequest as ProtocolPendingUserInputRequest,
   ApprovalCard,
+  ApprovalDecisionAction,
   ApprovalScope,
+  RuntimeApprovalResolveResult,
   DelegationPolicy,
   RuntimeInterruptResult,
   RuntimeDelegationConfig,
@@ -65,6 +67,8 @@ import {
   parseChiliEvent,
   parseChiliEventArray,
   parsePendingUserInputRequestArray,
+  parseApprovalCard,
+  parseRuntimeApprovalResolveResult,
   parseRuntimeArray,
   parseRuntimeBoolean,
   parseRuntimeDelegationConfig,
@@ -160,6 +164,10 @@ export interface RuntimeClient {
   interruptSession(input: InterruptSessionRequest): Promise<RuntimeInterruptResult>;
   listPendingApprovals?(input?: ListPendingApprovalsRequest): Promise<RuntimePendingApprovalRequest[]>;
   pendingApprovalWindow?(input?: ListPendingApprovalsRequest): Promise<RuntimePendingApprovalWindow>;
+  /** Decide one human approval of a root conversation (CAS on `approvalId + revision`). */
+  resolveApproval?(input: ResolveApprovalRequest): Promise<RuntimeApprovalResolveResult>;
+  /** Hold an interactive approval presence for a root conversation until the signal aborts. */
+  attachApprovalClient?(input: AttachApprovalClientRequest): Promise<void>;
   listUserInputs(input?: ListUserInputsRequest): Promise<RuntimeUserInputRequest[]>;
   pendingUserInputs(input?: ListUserInputsRequest): Promise<RuntimeUserInputRequest[]>;
   resolveUserInput(input: ResolveUserInputRequest): Promise<RuntimeUserInputResolveResult>;
@@ -411,6 +419,30 @@ export interface RuntimePendingApprovalRequest {
   rootSessionId?: SessionId;
   actorSessionId?: SessionId;
   card?: ApprovalCard;
+}
+
+export interface ResolveApprovalRequest {
+  /** Root conversation that decides; sub-agent approvals are resolved through their root. */
+  rootSessionId: SessionId;
+  approvalId: string;
+  /** Revision of the rendered card. */
+  revision: number;
+  action: ApprovalDecisionAction;
+  /** Required for `deny_with_feedback`. */
+  feedback?: string;
+  /** Reuse the key when retrying the same click; generated when omitted. */
+  idempotencyKey?: string;
+  signal?: AbortSignal;
+}
+
+export interface AttachApprovalClientRequest {
+  rootSessionId: SessionId;
+  /** Diagnostic client kind, e.g. "tui". */
+  kind?: string;
+  /** Detaches when aborted; the returned promise then resolves. */
+  signal: AbortSignal;
+  /** Called once the host has registered this client. */
+  onAttached?: () => void;
 }
 
 export interface RuntimePendingApprovalWindow {
@@ -804,6 +836,52 @@ export class HttpRuntimeClient implements RuntimeClient {
     return this.listUserInputs(input);
   }
 
+  resolveApproval(input: ResolveApprovalRequest): Promise<RuntimeApprovalResolveResult> {
+    const path = `sessions/${encodeURIComponent(input.rootSessionId)}/approvals/${encodeURIComponent(input.approvalId)}/resolve`;
+    return this.post(path, {
+      action: input.action,
+      revision: input.revision,
+      ...(input.feedback === undefined ? {} : { feedback: input.feedback }),
+      idempotencyKey: input.idempotencyKey ?? `approval_click_${crypto.randomUUID()}`,
+    }, input.signal, parseRuntimeApprovalResolveResult);
+  }
+
+  async attachApprovalClient(input: AttachApprovalClientRequest): Promise<void> {
+    const url = this.url(`sessions/${encodeURIComponent(input.rootSessionId)}/approvals/attach`);
+    if (input.kind) url.searchParams.set("kind", input.kind);
+    const headers: Record<string, string> = { accept: "text/event-stream" };
+    if (this.#authorization) headers.authorization = this.#authorization;
+    let response: Response;
+    try {
+      response = await this.fetchImpl(url, { headers, signal: input.signal });
+    } catch (error) {
+      if (input.signal.aborted) return;
+      throw error;
+    }
+    if (!response.ok || !response.body) throw await responseError(response, this.#authorization);
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = "";
+    let attached = false;
+    try {
+      while (true) {
+        const chunk = await reader.read();
+        if (chunk.done) return;
+        buffer = (buffer + decoder.decode(chunk.value, { stream: true })).slice(-4_096);
+        if (!attached && /(?:^|\n)event: attached\n/u.test(buffer)) {
+          attached = true;
+          input.onAttached?.();
+        }
+      }
+    } catch (error) {
+      if (input.signal.aborted) return;
+      throw error;
+    } finally {
+      try { await reader.cancel(); } catch { /* already closed */ }
+      reader.releaseLock();
+    }
+  }
+
   resolveUserInput(input: ResolveUserInputRequest): Promise<RuntimeUserInputResolveResult> {
     return this.post(`user-inputs/${encodeURIComponent(input.inputId)}/resolve`, {
       answers: input.answers,
@@ -1095,6 +1173,10 @@ function parsePendingApproval(value: unknown, path = "approval"): RuntimePending
     parseRuntimeEnum(record.maxApprovalScope, ["once", "session", "persistent"] as const, `${path}.maxApprovalScope`);
   }
   if (record.metadata !== undefined) parseRuntimeRecord(record.metadata, `${path}.metadata`);
+  if (record.revision !== undefined) parseRuntimeNonNegativeInteger(record.revision, `${path}.revision`);
+  optionalIdentifier(record.rootSessionId, `${path}.rootSessionId`);
+  optionalIdentifier(record.actorSessionId, `${path}.actorSessionId`);
+  if (record.card !== undefined) parseApprovalCard(record.card, `${path}.card`);
   return record as unknown as RuntimePendingApprovalRequest;
 }
 
