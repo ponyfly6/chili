@@ -72,6 +72,13 @@ import { PROMPT_INPUT_HEIGHT, PROMPT_PLACEHOLDER, PromptComposer, promptComposer
 import { publicStatusReason, publicSyntheticAssistantText } from "./chat/public-error.js";
 import { StatusFooter, statusFooterHeight, type StatusFooterOptions } from "./chat/StatusFooter.js";
 import { ActivityStatus, activityInProgress } from "./chat/ActivityStatus.js";
+import {
+  ApprovalDock,
+  approvalDockActionForKey,
+  approvalDockHeight,
+  decidableApprovals,
+  type ApprovalFeedbackDraft,
+} from "./chat/ApprovalDock.js";
 import { buildReadableTranscriptText } from "./chat/readable-transcript.js";
 import { TranscriptView, transcriptViewLineCount } from "./chat/TranscriptView.js";
 import type { LocalTranscriptItem, PromptPart } from "./chat/types.js";
@@ -301,6 +308,7 @@ export function ChatShellSurface(props: {
   const [transcriptScrollOffset, setTranscriptScrollOffset] = useState(0);
   const messageScrollBoxRef = useRef<ScrollBoxRenderable | null>(null);
   const [authManualPrompt, setAuthManualPromptState] = useState<AuthManualPrompt | undefined>(undefined);
+  const [approvalFeedback, setApprovalFeedback] = useState<ApprovalFeedbackDraft | undefined>(undefined);
   const [showToolDetails, setShowToolDetails] = useState(false);
   const interruptedPromptCandidateRef = useRef<InterruptedPromptCandidate | undefined>(undefined);
   const [pendingInterrupt, setPendingInterrupt] = useState<PendingInterruptRequest | undefined>(undefined);
@@ -1175,6 +1183,17 @@ export function ChatShellSurface(props: {
     ? filteredResumeSessions(resumePicker.sessions, resumePicker.query, cwd, resumePicker.showAll)
     : [];
   const selectorOpen = Boolean(modelPicker || reasoningPicker || permissionsPicker || resumePicker || renamePrompt);
+  const activeApproval = decidableApprovals(props.runtime.chatView.pendingApprovals)[0];
+  const activeApprovalId = activeApproval?.id;
+  useEffect(() => {
+    setApprovalFeedback((current) => current && current.approvalId !== activeApprovalId ? undefined : current);
+  }, [activeApprovalId]);
+  const approvalShortcutsEnabled = view === "chat" && Boolean(activeApproval) && !authManualPrompt && !selectorOpen
+    && !themePicker && !paletteOpen && !commandConfirmation;
+  // Never offer approval of an action the terminal is too small to show in full.
+  const approvalReviewBlocked = Boolean(activeApproval)
+    && approvalDockHeight(props.runtime.chatView.pendingApprovals, Math.max(24, dimensions.width - 8), theme, approvalFeedback)
+      > Math.max(6, dimensions.height - 10);
   const disabledReason = authManualPrompt
     ? undefined
     : modelPicker
@@ -1187,6 +1206,8 @@ export function ChatShellSurface(props: {
     ? "Choose a saved chat"
     : renamePrompt
     ? "Rename the current chat"
+    : view === "chat" && activeApproval
+    ? "Resolve the approval above to continue"
     : view === "transcript"
     ? "Thinking details · Ctrl+T/Esc back"
     : view === "mcp"
@@ -1380,6 +1401,56 @@ export function ChatShellSurface(props: {
       key.stopPropagation();
       requestActiveSessionInterrupt();
       return;
+    }
+    if (approvalShortcutsEnabled && activeApproval && approvalFeedback?.approvalId === activeApproval.id) {
+      key.preventDefault();
+      if (isEscape(key)) {
+        setApprovalFeedback(undefined);
+        return;
+      }
+      if (approvalFeedback.submitting) return;
+      if (isEnter(key)) {
+        const feedback = approvalFeedback.value.trim();
+        if (!feedback) {
+          appendLocalItem("error", "说明不能为空。");
+          return;
+        }
+        setApprovalFeedback({ ...approvalFeedback, submitting: true });
+        void (props.runtime.resolveApproval?.(activeApproval, "deny_with_feedback", feedback) ?? Promise.resolve(false)).then((resolved) => {
+          setApprovalFeedback((current) => current?.approvalId !== activeApproval.id ? current : resolved ? undefined : { ...current, submitting: false });
+        });
+        return;
+      }
+      if (isBackspace(key)) {
+        setApprovalFeedback((current) => current ? { ...current, value: current.value.slice(0, -1) } : current);
+        return;
+      }
+      if (isPasteShortcut(key)) {
+        void clipboard.readText().then((value) => {
+          const pasted = cleanClipboardText(value ?? "") ?? "";
+          if (pasted) setApprovalFeedback((current) => current ? { ...current, value: `${current.value}${pasted}`.slice(0, 8_000) } : current);
+        });
+        return;
+      }
+      const printable = printableKey(key);
+      if (printable) setApprovalFeedback((current) => current ? { ...current, value: `${current.value}${printable}`.slice(0, 8_000) } : current);
+      return;
+    }
+    if (approvalShortcutsEnabled && activeApproval && !key.ctrl && !key.meta) {
+      const action = approvalDockActionForKey(activeApproval, key);
+      if (action) {
+        key.preventDefault();
+        if (action === "deny_with_feedback") {
+          setApprovalFeedback({ approvalId: activeApproval.id, value: "", submitting: false });
+          return;
+        }
+        if (approvalReviewBlocked && action !== "deny") {
+          appendLocalItem("error", "Resize the terminal to review the full action before approving. Deny remains available.");
+          return;
+        }
+        void props.runtime.resolveApproval?.(activeApproval, action);
+        return;
+      }
     }
     if (commandConfirmation) {
       if (isEscape(key) || (!key.ctrl && key.name === "n")) {
@@ -1901,6 +1972,8 @@ export function ChatShellSurface(props: {
           permissionsPicker={permissionsPickerModel}
           resumePicker={resumePickerModel}
           renamePrompt={renamePromptModel}
+          approvalFeedback={approvalFeedback}
+          approvalReviewBlocked={approvalReviewBlocked}
         />
       )}
     </box>
@@ -2060,10 +2133,19 @@ function SessionScreen(props: {
   permissionsPicker?: PermissionsPickerModel | undefined;
   resumePicker?: ResumePickerModel | undefined;
   renamePrompt?: RenamePromptNavigation | undefined;
+  approvalFeedback?: ApprovalFeedbackDraft | undefined;
+  approvalReviewBlocked?: boolean;
 }) {
   const promptWidth = Math.min(96, Math.max(42, props.width - 8));
   const messageWidth = Math.max(24, props.width - 8);
   const feedback = currentFeedback(props.runtime);
+  const approvalHeight = approvalDockHeight(
+    props.runtime.chatView.pendingApprovals,
+    messageWidth,
+    props.theme,
+    props.approvalFeedback,
+    props.approvalReviewBlocked ?? false,
+  );
   const activityHeight = props.themePicker || props.modelPicker || props.reasoningPicker || props.permissionsPicker || props.resumePicker || props.renamePrompt ? 0 : 1;
   const footerHeight = statusFooterHeight(props.width);
   const themePickerHeight = props.themePicker ? pickerHeight(props.themePicker.items.length) : 0;
@@ -2080,7 +2162,7 @@ function SessionScreen(props: {
   );
   const selectorHeight = selectorPickerHeight(modelPicker, props.reasoningPicker, props.permissionsPicker, props.resumePicker, props.renamePrompt);
   const maxCommandItems = promptMenuItemLimit({
-    height: props.height - activityHeight,
+    height: props.height - activityHeight - approvalHeight,
     footerHeight,
     themePickerHeight,
     selectorHeight,
@@ -2099,9 +2181,9 @@ function SessionScreen(props: {
     prompt: props.prompt.startsWith("!") ? props.prompt.slice(1) : props.prompt,
     width: promptWidth,
   });
-  const messagePaneHeight = Math.max(1, props.height - themePickerHeight - selectorHeight - promptHeight - footerHeight - activityHeight);
+  const messagePaneHeight = Math.max(1, props.height - approvalHeight - themePickerHeight - selectorHeight - promptHeight - footerHeight - activityHeight);
   const transcriptChrome = props.height < 16 ? 6 : 3;
-  const transcriptVisibleLimit = Math.max(1, props.height - themePickerHeight - selectorHeight - promptHeight - footerHeight - activityHeight - transcriptChrome);
+  const transcriptVisibleLimit = Math.max(1, props.height - approvalHeight - themePickerHeight - selectorHeight - promptHeight - footerHeight - activityHeight - transcriptChrome);
   return (
     <box
       width="100%"
@@ -2150,6 +2232,13 @@ function SessionScreen(props: {
         ) : null}
       </box>
       {activityHeight > 0 ? <ActivityStatus runtime={props.runtime} theme={props.theme} width={props.width} detailsOpen={props.view === "transcript"} /> : null}
+      <ApprovalDock
+        approvals={props.runtime.chatView.pendingApprovals}
+        width={messageWidth}
+        feedback={props.approvalFeedback}
+        reviewBlocked={props.approvalReviewBlocked ?? false}
+        theme={props.theme}
+      />
       <box width="100%" alignItems="center" flexDirection="column">
         {props.themePicker ? <ThemePicker model={props.themePicker} theme={props.theme} /> : null}
         {modelPicker ? <ModelPicker model={modelPicker} theme={props.theme} /> : null}

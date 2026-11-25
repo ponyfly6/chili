@@ -4592,6 +4592,7 @@ function fakeChatClient(
     commandCatalog?: RuntimeCommandCatalog;
     sessions?: readonly RuntimeSessionSummary[];
     sessionLists?: readonly (readonly RuntimeSessionSummary[])[];
+    approvals?: { resolve: Array<Record<string, unknown>>; attach: Array<Record<string, unknown>> };
   } = {},
 ): HttpRuntimeClient {
   let currentModelSelection = options.modelSelection;
@@ -4703,7 +4704,16 @@ function fakeChatClient(
       }
       await waitForAbort(input.signal);
     },
-
+    ...(options.approvals ? {
+      resolveApproval: async (input: Record<string, unknown>) => {
+        options.approvals!.resolve.push(input);
+        return { approvalId: input.approvalId, status: "resolved", decision: input.action, revision: Number(input.revision) + 1 };
+      },
+      attachApprovalClient: async (input: { signal: AbortSignal } & Record<string, unknown>) => {
+        options.approvals!.attach.push(input);
+        await waitForAbort(input.signal);
+      },
+    } : {}),
   };
   return client as unknown as HttpRuntimeClient;
 }
@@ -4838,3 +4848,144 @@ function agentMetadata(): SessionAgentMetadata {
     policy: {},
   };
 }
+
+function approvalCardRow(overrides: Partial<import("@chili/protocol").ApprovalCard> = {}): import("@chili/sdk").ChatApprovalRow {
+  const card: import("@chili/protocol").ApprovalCard = {
+    rootSessionId: "session_root" as SessionId,
+    rootTurnId: "turn_root" as TurnId,
+    actorSessionId: "session_root" as SessionId,
+    toolName: "bash",
+    action: "curl -sf http://localhost:3000/health",
+    cwd: "/repo/chili",
+    background: false,
+    justification: "集成测试需要本机服务",
+    grants: [{ kind: "loopback", label: "可连接 localhost:3000/tcp" }],
+    options: ["allow_once", "allow_session", "deny", "deny_with_feedback"],
+    planDigest: "plan_1",
+    ...overrides,
+  };
+  return {
+    id: "approval_card" as import("@chili/protocol").ApprovalId, kind: "approval", permission: "bash", patterns: [], status: "pending",
+    createdAt: 1, revision: 1, card, rootSessionId: card.rootSessionId, actorSessionId: card.actorSessionId, toolName: "bash",
+    inputSummary: { title: "bash", command: card.action },
+  };
+}
+
+function waitingChatView(rows: import("@chili/sdk").ChatApprovalRow[]): ChatRuntimeState["chatView"] {
+  return { sessionId: "session_root" as SessionId, status: "waiting_for_approval", items: [], pendingApprovals: rows, activeTools: [], generatedAt: "1970-01-01T00:00:00.000Z" };
+}
+
+test("approval dock shows the card and number keys decide it without typing into the composer", async () => {
+  const decisions: Array<{ id: string; action: string; feedback?: string }> = [];
+  const app = await mountShell(runtimeFixture(), {
+    runtime: {
+      canSubmit: false,
+      chatView: waitingChatView([approvalCardRow()]),
+      resolveApproval: async (approval, action, feedback) => {
+        decisions.push({ id: approval.id, action, ...(feedback ? { feedback } : {}) });
+        return true;
+      },
+    },
+  });
+  try {
+    const frame = app.captureCharFrame();
+    for (const fact of ["需要批准：bash", "发起者：根 Agent", "> curl -sf http://localhost:3000/health", "目录：/repo/chili",
+      "运行方式：前台", "目的：集成测试需要本机服务", "新增权限：可连接 localhost:3000/tcp", "有效期：仅限这次调用及其子进程",
+      "1 仅本次 · 2 本会话内同一命令、同一权限不再询问 · 3 拒绝 · 4 拒绝并说明怎么改"]) {
+      expect(frame).toContain(fact);
+    }
+    await press(app, () => app.mockInput.pressKey("1"));
+    await press(app, () => app.mockInput.pressKey("2"));
+    await press(app, () => app.mockInput.pressKey("3"));
+    expect(decisions).toEqual([
+      { id: "approval_card", action: "allow_once" },
+      { id: "approval_card", action: "allow_session" },
+      { id: "approval_card", action: "deny" },
+    ]);
+    expect(app.captureCharFrame()).not.toContain("> 1");
+  } finally {
+    app.renderer.destroy();
+  }
+});
+
+test("deny with feedback collects a non-empty explanation before submitting", async () => {
+  const decisions: Array<{ action: string; feedback?: string }> = [];
+  const app = await mountShell(runtimeFixture(), {
+    runtime: {
+      canSubmit: false,
+      chatView: waitingChatView([approvalCardRow()]),
+      resolveApproval: async (_approval, action, feedback) => {
+        decisions.push({ action, ...(feedback ? { feedback } : {}) });
+        return true;
+      },
+    },
+  });
+  try {
+    await press(app, () => app.mockInput.pressKey("4"));
+    expect(app.captureCharFrame()).toContain("说明怎么改：");
+    await press(app, () => app.mockInput.pressEnter());
+    expect(decisions).toEqual([]);
+    await typeText(app, "use port 4000");
+    expect(app.captureCharFrame()).toContain("说明怎么改：use port 4000");
+    await press(app, () => app.mockInput.pressEnter());
+    expect(decisions).toEqual([{ action: "deny_with_feedback", feedback: "use port 4000" }]);
+
+    await press(app, () => app.mockInput.pressKey("4"));
+    await typeText(app, "abc");
+    await press(app, () => app.mockInput.pressEscape());
+    expect(app.captureCharFrame()).toContain("1 仅本次");
+    expect(decisions).toHaveLength(1);
+  } finally {
+    app.renderer.destroy();
+  }
+});
+
+test("sub-agent cards name the agent and a too-small terminal only allows denial", async () => {
+  const decisions: string[] = [];
+  const long = `curl ${"x".repeat(900)}`;
+  const app = await mountShell(runtimeFixture(), {
+    height: 18,
+    runtime: {
+      canSubmit: false,
+      chatView: waitingChatView([approvalCardRow({ actorSessionId: "session_child" as SessionId, actorLabel: "tester (/root/tester)", action: long })]),
+      resolveApproval: async (_approval, action) => { decisions.push(action); return true; },
+    },
+  });
+  try {
+    const frame = app.captureCharFrame();
+    expect(frame).toContain("需要批准：bash（子 Agent tester (/root/tester)）");
+    expect(frame).toContain("终端太小，无法显示完整动作");
+    await press(app, () => app.mockInput.pressKey("1"));
+    expect(decisions).toEqual([]);
+    await press(app, () => app.mockInput.pressKey("3"));
+    expect(decisions).toEqual(["deny"]);
+  } finally {
+    app.renderer.destroy();
+  }
+});
+
+test("the chat runtime attaches as the approval client and resolves with the card revision", async () => {
+  const sessionId = "session_root" as SessionId;
+  const card = approvalCardRow().card!;
+  const events: ChiliEvent[] = [
+    { id: "ev_created", type: "session.created", time: 1 as TimestampMs, sessionId, payload: { sessionId, cwd: "/repo/chili" } },
+    { id: "ev_running", type: "session.status_changed", time: 2 as TimestampMs, sessionId, payload: { sessionId, status: "running" } },
+    { id: "ev_approval", type: "approval.requested", time: 3 as TimestampMs, sessionId,
+      payload: { approvalId: "approval_card" as import("@chili/protocol").ApprovalId, callId: "call_card" as ToolCallId, permission: "bash", patterns: [], revision: 1, card } },
+  ];
+  const approvals = { resolve: [] as Array<Record<string, unknown>>, attach: [] as Array<Record<string, unknown>> };
+  const app = await mountChatApp(fakeChatClient(chatClientRecords(), events, { approvals }), { sessionId });
+  try {
+    await waitForFrameText(app, "需要批准：bash");
+    expect(approvals.attach).toEqual([expect.objectContaining({ rootSessionId: sessionId, kind: "tui" })]);
+    await press(app, () => app.mockInput.pressKey("2"));
+    await Bun.sleep(30);
+    expect(approvals.resolve).toEqual([expect.objectContaining({
+      rootSessionId: sessionId, approvalId: "approval_card", revision: 1, action: "allow_session",
+      idempotencyKey: "tui_approval_card_1_allow_session",
+    })]);
+  } finally {
+    app.renderer.destroy();
+  }
+});
+
