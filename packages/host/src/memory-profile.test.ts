@@ -143,7 +143,9 @@ test("Memory paths do not expand ordinary file access or a child Agent's write s
       const results = (await host.store.messages(session.sessionId)).flatMap((message) => message.parts)
         .filter((part) => part.type === "tool_result");
       expect(results).toHaveLength(1);
-      expect(results[0]!.error).toContain("inside the workspace");
+      // Reads may cover the whole disk (design §3.2); writes outside the workspace still need an approved increment.
+      if (operation === "read") expect(results[0]!.output).toBe("original preference");
+      else expect(results[0]!.error).toContain("inside the workspace");
       expect(await readFile(personalFile, "utf8")).toBe("original preference");
     }
     directFileAttempt = undefined;

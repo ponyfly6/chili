@@ -1,10 +1,10 @@
 import { assertReadableFileResources, readableFileResources, isToolOutputPath } from "../file-resource-access.js";
 import { withFileOperationLocks } from "../file-operation-lock.js";
 import { stat } from "node:fs/promises";
-import { relative, resolve } from "node:path";
+import { resolve } from "node:path";
 import type { ChiliToolDefinition, ValidationResult } from "../types.js";
-import { runProcess } from "../process.js";
-import { assertExistingPathInsideWorkspace, resolveWorkspacePath, type WorkspacePath } from "../workspace-path.js";
+import { helperLauncher, type HelperProcessLauncher } from "../helper-launcher.js";
+import { displayToolPath, resolveReadablePath, type ReadableToolPath } from "../workspace-path.js";
 
 export type GrepOutputMode = "content" | "files_with_matches" | "count";
 
@@ -25,7 +25,12 @@ export interface GrepInput {
   maxOutputBytes?: number;
 }
 
-export function createGrepTool(): ChiliToolDefinition<GrepInput> {
+export interface GrepToolOptions {
+  /** Default helper launcher; a call's `context.launchHelperProcess` takes precedence. */
+  launchHelperProcess?: HelperProcessLauncher;
+}
+
+export function createGrepTool(options: GrepToolOptions = {}): ChiliToolDefinition<GrepInput> {
   return {
     name: "grep",
     codeMode: true,
@@ -41,7 +46,7 @@ export function createGrepTool(): ChiliToolDefinition<GrepInput> {
     },
     aliases: ["grep_search"],
     searchHint: "Search file contents with ripgrep, optional path/paths, glob/type filters, context lines, counts, or file names.",
-    description: "Search workspace file contents using ripgrep. Use paths for multiple search roots.",
+    description: "Search file contents using ripgrep under the workspace or absolute paths the current user can read. Use paths for multiple search roots.",
     risk: "read",
     resourcePolicy: "filesystem",
     isReadOnly: true,
@@ -165,6 +170,7 @@ export function createGrepTool(): ChiliToolDefinition<GrepInput> {
     },
     async execute(input, context) {
       const workspace = resolve(context.cwd);
+      const launch = helperLauncher(context, options.launchHelperProcess);
       const searchPaths = await resolveSearchPaths(workspace, input);
       await context.assertCurrentAuthorization?.();
       // Enumerate names without consulting ignore/config files (which can themselves
@@ -173,11 +179,11 @@ export function createGrepTool(): ChiliToolDefinition<GrepInput> {
       if (input.glob) listArgs.push("--glob", input.glob);
       listArgs.push("--glob", "!/.chili/tool-results/**");
       if (input.type) listArgs.push("--type", input.type);
-      listArgs.push("--", ...searchPaths.map((path) => path.relativePath));
-      const listed = await runProcess("rg", listArgs, {
+      listArgs.push("--", ...searchPaths.map((path) => path.displayPath));
+      const listed = await launch({ purpose: "rg-files", command: "rg", args: listArgs, options: {
         cwd: workspace, signal: context.signal, timeoutMs: 15_000, maxOutputBytes: 2_000_000,
         beforeSpawn: async () => { await context.assertCurrentAuthorization?.(); },
-      });
+      } });
       if (listed.timedOut || (listed.exitCode !== 0 && listed.exitCode !== 1) || listed.stdoutTruncated || listed.stderrTruncated) {
         throw new Error("Cannot safely enumerate this search. Narrow its paths or file filters.");
       }
@@ -198,12 +204,12 @@ export function createGrepTool(): ChiliToolDefinition<GrepInput> {
         const remaining = Math.max(0, outputLimitBytes - Buffer.byteLength(stdout, "utf8"));
         if (remaining === 0) { stdoutTruncated = true; break; }
         const batch = await withFileOperationLocks(paths, context.signal, async () => {
-          const relativePaths = paths.map((path) => relative(workspace, path));
-          const args = buildRipgrepArgs(input, relativePaths);
-          const result = await runProcess("rg", args, {
+          const displayPaths = paths.map((path) => displayToolPath(workspace, path));
+          const args = buildRipgrepArgs(input, displayPaths);
+          const result = await launch({ purpose: "rg-search", command: "rg", args, options: {
             cwd: workspace, signal: context.signal, timeoutMs: 15_000, maxOutputBytes: remaining,
             beforeSpawn: () => assertReadableFileResources(context, paths),
-          });
+          } });
           // Stderr may name resources; do not expose an unverified process error.
           if (result.timedOut || (result.exitCode !== 0 && result.exitCode !== 1)) {
             throw new Error("The authorized file search could not complete.");
@@ -241,6 +247,7 @@ export function createGrepTool(): ChiliToolDefinition<GrepInput> {
           truncated,
           durationMs: result.durationMs,
           outputLimitBytes: result.outputLimitBytes,
+          outsideWorkspace: searchPaths.some((path) => path.outsideWorkspace),
         },
       };
     },
@@ -264,13 +271,11 @@ function buildRipgrepArgs(input: GrepInput, searchPaths: string[]): string[] {
   return args;
 }
 
-async function resolveSearchPaths(workspace: string, input: GrepInput): Promise<WorkspacePath[]> {
+async function resolveSearchPaths(workspace: string, input: GrepInput): Promise<ReadableToolPath[]> {
   const rawPaths = input.paths ?? await normalizePathString(workspace, input.path);
-  const searchPaths: WorkspacePath[] = [];
+  const searchPaths: ReadableToolPath[] = [];
   for (const path of rawPaths) {
-    const target = resolveWorkspacePath(workspace, path, { allowWorkspaceRoot: true });
-    await assertExistingPathInsideWorkspace(workspace, target, path);
-    searchPaths.push(target);
+    searchPaths.push(await resolveReadablePath(workspace, path, { allowWorkspaceRoot: true }));
   }
   return searchPaths;
 }

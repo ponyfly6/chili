@@ -14,6 +14,7 @@ import type {
 import type { BuiltinToolCatalog } from "./executor.js";
 import type { DirectWriteAuthority } from "./direct-write-targets.js";
 import type { FileReadStateStore } from "./file-read-state.js";
+import type { HelperProcessLauncher } from "./helper-launcher.js";
 import type { ToolDispatchScope, ToolReviewFailureGuard } from "./dispatch-scope.js";
 
 export type ValidationResult<Input> =
@@ -81,6 +82,8 @@ export interface ChiliToolExecutionContext extends ToolExecutionContext {
   assertFileResourceAccess?: (paths: readonly string[], access: "read" | "write") => Promise<void>;
   /** Host-compiled direct-write authority (approved Δ.write, full access); absent means workspace-only writes. */
   directWriteAuthority?: DirectWriteAuthority;
+  /** Starts fixed `rg`/Git helpers for this call; restricted plans inject their SandboxBackend launcher. */
+  launchHelperProcess?: HelperProcessLauncher;
   fileReads?: FileReadStateStore;
   visibleTools?: () => Promise<ChiliToolDefinition[]> | ChiliToolDefinition[];
   /** Discovery records model exposure, never grants execution authority. */
@@ -299,6 +302,8 @@ export interface ToolPolicyContext {
 export interface ToolAccessPolicy {
   allowedTools?: readonly string[];
   deniedTools?: readonly string[];
+  /** Delegated read upper bound (design §2.1): absent inherits the parent's, an empty list grants no file reads. */
+  read?: readonly string[];
   writeScope?: readonly string[];
   executeScope?: readonly string[];
   metadata?: Record<string, unknown>;

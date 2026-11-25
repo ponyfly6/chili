@@ -94,8 +94,9 @@ test("a workspace read alias qualifies, while outside symlinks and same-name rep
     const executor = new ToolExecutor({ registry, builtinTools, gate: review.gate, events: { publish: async () => {} } });
     const read = (filePath: string) => executor.execute({ ...workspaceRead, cwd, toolName: "read_file", input: { filePath } });
     expect(await read("local")).toMatchObject({ status: "completed", result: { output: "local content" } });
-    expect(await read("link")).toMatchObject({ status: "failed", error: { message: expect.stringContaining("inside the workspace") } });
-    expect(review.modelCalls).toBe(0);
+    // The outside target is readable by the tool, but it never inherits the workspace-read policy permit.
+    expect(await read("link")).toMatchObject({ status: "failed", error: { message: expect.stringContaining("Model reviewed") } });
+    expect(review.modelCalls).toBe(1);
 
     const original = registry.get("read")!;
     const replacement = { ...original };
@@ -106,7 +107,7 @@ test("a workspace read alias qualifies, while outside symlinks and same-name rep
     registry.unregister("read");
     registry.replaceContextualSource("mcp", () => [{ ...replacement, inputSchemaSource: "external", isReadOnly: true }]);
     expect(await read("local")).toMatchObject({ status: "failed", error: { message: expect.stringContaining("Model reviewed") } });
-    expect(review.modelCalls).toBe(3);
+    expect(review.modelCalls).toBe(4);
   } finally { await rm(root, { recursive: true, force: true }); }
 });
 
