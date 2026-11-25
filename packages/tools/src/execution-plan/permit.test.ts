@@ -84,3 +84,12 @@ test("action keys match only the exact action: command bytes, cwd, env, mode, in
   // A different Host secret produces unrelated keys.
   expect(new ActionKeyer(new Uint8Array(32).fill(8)).keyFor(createExecutionPlan(planInput({ targets: loopback })))).not.toBe(base);
 });
+
+test("session memory keys bind write increments to object identity, not just the path", async () => {
+  const keyer = new ActionKeyer(new Uint8Array(32).fill(3));
+  const plan = createExecutionPlan(planInput());
+  const target = (ino: number) => ({ network: [], write: [{ path: "/outside/a.txt", kind: "file" as const,
+    identity: { state: "existing" as const, dev: 1, ino, nlink: 1, type: "file" as const } }] });
+  expect(keyer.keyFor(plan, target(10))).toBe(keyer.keyFor(plan, target(10)));
+  expect(keyer.keyFor(plan, target(10))).not.toBe(keyer.keyFor(plan, target(11)));
+});

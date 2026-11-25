@@ -14,10 +14,12 @@ const escalated = (command: string) => ({ command, sandbox_permissions: "require
   permission_targets: { network: [{ kind: "loopback", protocol: "tcp", port: 3000, operation: "connect" }] } });
 
 function fixture(options: { profile?: RuntimePermissionProfileId; decisions?: HumanApprovalDecision[]; reviewer?: Array<"allow" | "deny">;
-  extensions?: HostModule[]; actor?: { label: string }; onCard?: (card: HumanApprovalRequest) => void | Promise<void> } = {}) {
+  extensions?: HostModule[]; actor?: { label: string }; onCard?: (card: HumanApprovalRequest) => void | Promise<void>;
+  block?: (command: string) => Promise<void> | undefined; maxConcurrentCalls?: number } = {}) {
   let settings: ReviewSettings = { profile: options.profile ?? "request-approval", reviewInstructions: DEFAULT_REVIEW_INSTRUCTIONS, revision: 1, globalRevision: 1 };
   const cards: HumanApprovalRequest[] = [];
   let reviews = 0;
+  const reviewInputs: string[] = [];
   const broker: HumanApprovalBroker = { async request(card) {
     cards.push(card);
     await options.onCard?.(card);
@@ -27,8 +29,9 @@ function fixture(options: { profile?: RuntimePermissionProfileId; decisions?: Hu
   const coordinator = new PermissionCoordinator({ broker, capabilities: async () => AVAILABLE_TEST_CAPABILITIES,
     hardDeny: { homeDirectory: "/Users/me", username: "me" } });
   const module = createExecutionReviewModule({ coordinator, settings: () => settings, contextForRequest: async () => ({ evidence: {} }),
-    model: { async *stream() {
+    model: { async *stream(input) {
       reviews++;
+      reviewInputs.push(JSON.stringify(input.messages));
       const decision = options.reviewer?.shift() ?? "allow";
       yield { type: "text_delta", text: JSON.stringify({ decision, reason: `model ${decision}` }) };
       yield { type: "finish", reason: "stop" };
@@ -37,6 +40,7 @@ function fixture(options: { profile?: RuntimePermissionProfileId; decisions?: Hu
   const gate = createModuleExecutionGate({ modules, settings: () => settings, coordinator });
   const runs: string[] = [];
   const runner: BashRunner = { async run(request) {
+    await options.block?.(request.command);
     const grant = coordinator.permits.consume(request.permit, { shell: { command: request.command, cwd: request.cwd, background: false } });
     runs.push(`${request.command} [${grant.source}] ${grant.approved.network.map((target) => target.kind === "loopback" ? target.port : "").join(",")}`);
     return { exitCode: 0, signal: null, stdout: "", stderr: "", stdoutTruncated: false, stderrTruncated: false, stdoutBytes: 0, stderrBytes: 0,
@@ -50,10 +54,10 @@ function fixture(options: { profile?: RuntimePermissionProfileId; decisions?: Hu
       delegationChain: sessionId === "session_root" ? [sessionId] : ["session_root" as SessionId, sessionId],
       ...(options.actor && sessionId !== "session_root" ? { actorLabel: options.actor.label } : {}), ...(turnId ? {} : {}) }) });
   const guard = new ToolReviewFailureGuard();
-  const scope = new ToolDispatchScope({ reviewFailures: guard });
+  const scope = new ToolDispatchScope({ reviewFailures: guard, ...(options.maxConcurrentCalls ? { maxConcurrentCalls: options.maxConcurrentCalls } : {}) });
   const run = (input: unknown, sessionId = "session_root") => executor.execute({ sessionId: sessionId as SessionId, turnId: "turn_actor" as TurnId,
     cwd: process.cwd(), toolName: "bash", input, dispatchScope: scope });
-  return { run, cards, runs, guard, coordinator, get reviews() { return reviews; }, setSettings(next: Partial<ReviewSettings>) { settings = { ...settings, ...next }; } };
+  return { run, cards, runs, guard, coordinator, gate, reviewInputs, get reviews() { return reviews; }, setSettings(next: Partial<ReviewSettings>) { settings = { ...settings, ...next }; } };
 }
 
 test("request-approval: in-sandbox calls run without a card; an approved escalation runs with exactly its increments", async () => {
@@ -116,4 +120,94 @@ test("Full Access runs escalations without review or cards", async () => {
   expect(await state.run(escalated("curl localhost:3000"))).toMatchObject({ status: "completed" });
   expect(state.reviews + state.cards.length).toBe(0);
   expect(state.runs).toEqual(["curl localhost:3000 [policy] "]);
+});
+
+test("deny_with_feedback stops the root turn at once: a call queued for the busy slot never starts", async () => {
+  let releaseCard!: () => void;
+  const cardDecided = new Promise<void>((resolve) => { releaseCard = resolve; });
+  let releaseBusy!: () => void;
+  const busy = new Promise<void>((resolve) => { releaseBusy = resolve; });
+  let cardShown!: () => void;
+  const shown = new Promise<void>((resolve) => { cardShown = resolve; });
+  const state = fixture({ decisions: [{ action: "deny_with_feedback", feedback: "Stop and use the fixture" }], maxConcurrentCalls: 1,
+    onCard: async () => { cardShown(); await cardDecided; },
+    block: (command) => command === "busy" ? busy : undefined });
+  const asked = state.run(escalated("curl localhost:3000"));
+  await shown;
+  const holder = state.run({ command: "busy" });
+  while (!state.coordinator) await Bun.sleep(1);
+  await Bun.sleep(20);
+  const queued = state.run({ command: "queued sibling" });
+  await Bun.sleep(20);
+  releaseCard();
+  // The denied call returns without waiting for the busy slot.
+  expect(await asked).toMatchObject({ status: "failed", error: { message: expect.stringContaining("Stop and use the fixture") } });
+  expect(state.guard.signal.aborted).toBe(true);
+  releaseBusy();
+  // The busy call had not reached spawn either: its unused permit was revoked.
+  expect(await holder).toMatchObject({ status: "failed", error: { message: expect.stringContaining("revoked") } });
+  expect(await queued).toMatchObject({ status: "failed" });
+  expect(state.runs).toEqual([]);
+});
+
+test("a plan prepared under one mode is never reviewed or launched under another", async () => {
+  for (const [from, to] of [["request-approval", "full-access"], ["auto-review", "full-access"], ["full-access", "request-approval"]] as const) {
+    let prepared!: unknown;
+    const state = fixture({ profile: from, extensions: [{ id: "fixture.switch", tools: { review: () => ({ decision: "allow" }) } }] });
+    const gate = state.gate;
+    const original = gate.preauthorize!.bind(gate);
+    gate.preauthorize = async (...args) => {
+      const result = await original(...args);
+      if (result.decision === "continue") prepared = result.token;
+      // The user switches modes after the call was prepared and before its review.
+      state.setSettings({ profile: to, revision: 2 });
+      return result;
+    };
+    const result = await state.run({ command: "touch outside-the-old-boundary" });
+    expect({ from, to, result }).toMatchObject({ from, to, result: { status: "failed", error: { message: expect.stringContaining("settings changed after this call was prepared") } } });
+    expect(prepared).toBeDefined();
+    expect(state.runs).toEqual([]);
+  }
+});
+
+test("a direct-write target replaced while the human decides invalidates the approval", async () => {
+  const { createExecutionPlan, shellEnvDigest: _digest } = await import("@chili/tools");
+  const { mkdtemp: makeTemp, realpath: real, rename, rm: remove, writeFile: write } = await import("node:fs/promises");
+  const { tmpdir: temp } = await import("node:os");
+  const { join: joinPath } = await import("node:path");
+  const outside = await real(await makeTemp(joinPath(temp(), "chili-direct-identity-")));
+  try {
+    const target = joinPath(outside, "notes.txt");
+    await write(target, "original");
+    const state = fixture({ decisions: [{ action: "allow_once" }], onCard: async () => {
+      await write(joinPath(outside, "impostor"), "other");
+      await rename(joinPath(outside, "impostor"), target);
+    } });
+    const plan = createExecutionPlan({
+      identity: { rootSessionId: "session_root" as SessionId, rootTurnId: "turn_root" as TurnId, actorSessionId: "session_root" as SessionId,
+        delegationChain: ["session_root" as SessionId], turnId: "turn" as TurnId, callId: "call_write" as never, attemptId: "attempt_write" },
+      action: { toolName: "write", builtin: true, invocation: "direct", input: { filePath: target, content: "x" }, cwd: process.cwd(), workspaceRoot: process.cwd() },
+      authority: { sandbox: "not_applicable", delegation: {} },
+    });
+    const request = { sessionId: "session_root" as SessionId, turnId: "turn" as TurnId, callId: "call_write" as never, toolName: "write",
+      toolDescription: "write", risk: "write" as const, input: { filePath: target, content: "x" }, cwd: process.cwd(),
+      builtin: { staticallyReadOnly: false, resourcePolicy: "filesystem" as const }, resources: { permission: "write", patterns: [target], metadata: {} }, plan };
+    const pre = await state.gate.preauthorize!(request, undefined, { approvalWait: async () => async () => undefined });
+    expect(pre.decision).toBe("continue");
+    expect(state.cards).toHaveLength(1);
+    await expect(state.gate.review(request, undefined, undefined, pre.decision === "continue" ? pre.token : undefined)).rejects.toThrow("changed while this call waited");
+  } finally { await remove(outside, { recursive: true, force: true }); }
+});
+
+test("cards and model reviews show env override keys with credential-like values masked", async () => {
+  const card = fixture({ decisions: [{ action: "deny" }] });
+  await card.run({ ...escalated("deploy"), env: { PATH: "/opt/tool/bin", DEPLOY_TOKEN: "super-secret-value" } });
+  expect(card.cards[0]!.action).toBe("[env] DEPLOY_TOKEN=[redacted]\n[env] PATH=/opt/tool/bin\ndeploy");
+  const review = fixture({ profile: "auto-review", reviewer: ["deny"] });
+  // The model reviewer sees the masked value only.
+  const result = await review.run({ ...escalated("deploy"), env: { DEPLOY_TOKEN: "super-secret-value" } });
+  expect(result.status).toBe("failed");
+  expect(review.reviewInputs).toHaveLength(1);
+  expect(review.reviewInputs[0]).not.toContain("super-secret-value");
+  expect(review.reviewInputs[0]).toContain("[redacted]");
 });

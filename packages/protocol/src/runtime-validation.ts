@@ -849,7 +849,7 @@ export function parseRuntimeExecutionIdentity(value: unknown, path = "identity")
 /** Invalid stored constraints must fail closed instead of being dropped. */
 export function parsePersistedToolPolicy(value: unknown, path = "policy"): PersistedToolPolicy {
   const policy = parseSessionAgentRecord(value, path);
-  const fields = ["allowedTools", "deniedTools", "writeScope", "executeScope"] as const;
+  const fields = ["allowedTools", "deniedTools", "writeScope", "executeScope", "read", "network", "extraWrite"] as const;
   rejectRuntimeUnknownFields(policy, fields, path);
   const parsed: PersistedToolPolicy = {};
   for (const field of fields) {

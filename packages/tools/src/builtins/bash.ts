@@ -4,6 +4,7 @@ import type { BashDenial, PermissionTargets, SandboxGrantSummary, SandboxPolicy 
 import { EMPTY_PERMISSION_TARGETS } from "../sandbox/contract.js";
 import type { ExecutionPermit } from "../execution-plan/permit.js";
 import { normalizePermissionTargets, parseBashPermissionRequest } from "../execution-plan/targets.js";
+import { withObjectIdentities } from "../execution-plan/identity.js";
 import { canonicalAbsoluteResourcePath } from "../resource-policy.js";
 import { ToolResourceError } from "../errors.js";
 import { requireGitBash } from "../windows-shell.js";
@@ -269,7 +270,7 @@ export function createBashTool(options: BashToolOptions = {}): ChiliToolDefiniti
       const network = await Promise.all(input.permission_targets.network.map(async (target) => target.kind === "unix_socket"
         ? { ...target, path: await realpath(target.path).catch(() => target.path) }
         : target));
-      const normalized = normalizePermissionTargets({ network, write });
+      const normalized = normalizePermissionTargets({ network, write: await withObjectIdentities(write) });
       if (!normalized.ok) throw new ToolResourceError(normalized.message);
       return { ...input, permission_targets: structuredClone(normalized.value) as PermissionTargets };
     },

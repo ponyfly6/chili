@@ -46,14 +46,37 @@ function scanCommand(command: string, context: HardDenyContext, depth: number): 
     const match = scanCommand(nested, context, depth + 1);
     if (match) return match;
   }
+  // Protected targets named anywhere on the line feed `… | xargs rm -r` (a fallback, not exhaustive).
+  const lineTargets = commands.some((words) => words.some((word) => /^(?:\S*\/)?xargs$/.test(word.text)))
+    ? commands.flatMap((words) => words.map((word) => ({ ...word, text: expandHomeMarkers(word.text, context) })))
+      .flatMap((word) => classifyOperand(word, context) ? [word.text] : [])
+    : [];
+  // `cd ~ && rm -rf .` deletes the home too: track the effective directory across simple commands.
+  let current: HardDenyContext = context;
   for (const words of commands) {
-    const match = scanSimpleCommand(words, context, depth);
+    const match = scanSimpleCommand(words, current, depth, lineTargets);
     if (match) return match;
+    current = afterCd(words, current);
   }
   return undefined;
 }
 
-function scanSimpleCommand(input: readonly Word[], context: HardDenyContext, depth: number): HardDenyMatch | undefined {
+function afterCd(input: readonly Word[], context: HardDenyContext): HardDenyContext {
+  const words = input.map((word) => ({ ...word, text: expandHomeMarkers(word.text, context) }));
+  const program = words[0]?.text;
+  if (program !== "cd" && program !== "pushd") return context;
+  const operands = words.slice(1).filter((word) => !word.text.startsWith("-") || word.text === "-");
+  const target = operands[0]?.text;
+  if (target === undefined) return { ...context, cwd: context.homeDirectory };
+  if (target === "-" || target.includes("\u0000")) {
+    const { cwd: _unknown, ...rest } = context;
+    return rest;
+  }
+  if (target.startsWith("/")) return { ...context, cwd: posix.normalize(target) };
+  return context.cwd ? { ...context, cwd: posix.join(context.cwd, target) } : context;
+}
+
+function scanSimpleCommand(input: readonly Word[], context: HardDenyContext, depth: number, lineTargets: readonly string[] = []): HardDenyMatch | undefined {
   let words = input.map((word) => ({ ...word, text: expandHomeMarkers(word.text, context) }));
   // Leading assignments (`FOO=bar rm …`) and transparent wrappers.
   while (words.length > 0) {
@@ -78,6 +101,18 @@ function scanSimpleCommand(input: readonly Word[], context: HardDenyContext, dep
     return undefined;
   }
   if (program === "eval") return scanCommand(argv.slice(1).join(" "), context, depth + 1);
+  if (program === "find") return scanFind(words, context);
+  if (program === "xargs") {
+    const payload = skipXargsOptions(words.slice(1));
+    const name = payload[0] ? posix.basename(payload[0].text) : undefined;
+    if ((name === "rm" || name === "sudo" || name === "env" || name === "command") && lineTargets.length
+      && payload.some((word, index) => index > 0 && /^-[a-zA-Z]*[rR]|^--recursive$/.test(word.text))) {
+      const operand = lineTargets[0]!;
+      const target = operand === "/" || posix.normalize(operand) === "/" ? "root" : "home";
+      return { argv, target, operand, reason: `Refusing to run a recursive deletion fed by xargs from ${operand}.` };
+    }
+    return payload.length ? scanSimpleCommand(payload, context, depth, lineTargets) : undefined;
+  }
   if (program !== "rm") return undefined;
 
   let recursive = false;
@@ -111,6 +146,39 @@ function scanSimpleCommand(input: readonly Word[], context: HardDenyContext, dep
     }
   }
   return undefined;
+}
+
+/** `find <start…> … -delete` or `-exec rm …` on the root or the whole home. */
+function scanFind(words: readonly Word[], context: HardDenyContext): HardDenyMatch | undefined {
+  const rest = words.slice(1);
+  const firstExpression = rest.findIndex((word) => /^[-(!,]/.test(word.text));
+  const starts = firstExpression < 0 ? rest : rest.slice(0, firstExpression);
+  const expression = firstExpression < 0 ? [] : rest.slice(firstExpression).map((word) => word.text);
+  const deletes = expression.includes("-delete") || expression.some((value, index) =>
+    /^-(?:exec|execdir|ok|okdir)$/.test(value) && posix.basename(expression[index + 1] ?? "") === "rm");
+  if (!deletes) return undefined;
+  for (const start of starts.length ? starts : [{ text: ".", globbable: false, assignment: false }]) {
+    const target = classifyOperand(start, context);
+    if (target) {
+      return { argv: words.map((word) => word.text), target, operand: start.text,
+        reason: target === "root" ? `Refusing to run a find deletion over the filesystem root (${start.text}).`
+          : `Refusing to run a find deletion over the entire home directory (${start.text}).` };
+    }
+  }
+  return undefined;
+}
+
+const XARGS_OPTIONS_WITH_ARGUMENT = new Set(["-n", "-I", "-i", "-L", "-l", "-P", "-d", "-E", "-e", "-s", "-a", "-R", "-S", "-J"]);
+
+function skipXargsOptions(words: readonly Word[]): Word[] {
+  let index = 0;
+  while (index < words.length) {
+    const value = words[index]!.text;
+    if (value === "--") { index++; break; }
+    if (!value.startsWith("-") || value === "-") break;
+    index += XARGS_OPTIONS_WITH_ARGUMENT.has(value) ? 2 : 1;
+  }
+  return words.slice(index);
 }
 
 function skipWrapperOptions(name: string, words: Word[]): Word[] {

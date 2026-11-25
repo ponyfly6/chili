@@ -32,6 +32,8 @@ import { authorizeToolByPolicy, filterToolsByPolicy, executionPolicyFor, toolPol
 import { createExecutionPlan, intersectToolAccessPolicies, shellEnvDigest, type ExecutionDelegation, type ExecutionPlan } from "./execution-plan/plan.js";
 import type { ExecutionPermit, ToolReviewSource } from "./execution-plan/permit.js";
 import { EMPTY_PERMISSION_TARGETS } from "./sandbox/contract.js";
+import type { HelperProcessLauncher } from "./helper-launcher.js";
+import { redactToolInputEnv } from "./execution-plan/env.js";
 import {
   persistToolOutput,
   describePersistedOutput,
@@ -160,7 +162,8 @@ export class ToolExecutor {
   private async recordNonExecutionOwned(input: ExecuteToolInput, outcome: ToolNonExecutionOutcome): Promise<void> {
     const callId = input.callId === undefined ? this.id<ToolCallId>("toolcall") : normalizeToolCallId(input.callId);
     const startedAt = this.now();
-    const attemptedInput = boundToolEventValue(input.input, "tool input");
+    // Credential-like env override values never reach events or observers.
+    const attemptedInput = boundToolEventValue(redactToolInputEnv(input.input), "tool input");
     const lifecycle: ToolLifecycleState = {
       context: Object.freeze({
         sessionId: input.sessionId, turnId: input.turnId, callId,
@@ -200,7 +203,8 @@ export class ToolExecutor {
     const outputArtifactId = `tooloutput_${randomUUID()}` as ToolCallId;
     const activeCallKey = [input.cwd, input.sessionId, input.turnId, callId].join("\0");
     const startedAt = this.now();
-    const attemptedInput = boundToolEventValue(input.input, "tool input");
+    // Credential-like env override values never reach events or observers.
+    const attemptedInput = boundToolEventValue(redactToolInputEnv(input.input), "tool input");
     const lifecycle: ToolLifecycleState = {
       context: Object.freeze({
         sessionId: input.sessionId, turnId: input.turnId, callId,
@@ -251,7 +255,7 @@ export class ToolExecutor {
         const validated = prepared.validatedInput;
         lifecycle.context = Object.freeze({
           ...lifecycle.context, toolName: tool.name, toolDescription: tool.description,
-          risk: tool.risk, input: validated, prepared: true,
+          risk: tool.risk, input: freezePreparedValue(redactToolInputEnv(validated)), prepared: true,
           ...(spec === false ? {} : { resources: freezePreparedValue(spec) as ToolResourceSpecWithDefaults }),
         });
         lifecycle.phase = "authorizing";
@@ -338,9 +342,11 @@ export class ToolExecutor {
           context.directWriteAuthority = grant.profile === "full-access"
             ? { unrestricted: true }
             : { approvedWrites: grant.approved.write.map((target) => ({ ...target })) };
-          // Restricted plans start their rg/Git helpers through the sandbox backend too.
-          const launcher = grant.profile === "full-access" ? undefined : this.options.helperLauncher?.(grant);
-          if (launcher) context.launchHelperProcess = launcher;
+          // Restricted plans start their rg/Git helpers through the sandbox backend too, and
+          // never on the host: without a backend launcher the helper is refused.
+          if (grant.profile !== "full-access") {
+            context.launchHelperProcess = this.options.helperLauncher?.(grant) ?? refuseHelperLaunch;
+          }
         }
         // No lifecycle event or policy preparation may await after this final check.
         lifecycle.phase = "authorizing";
@@ -537,7 +543,7 @@ export class ToolExecutor {
     const executionPolicy = await executionPolicyFor(input.cwd, policies);
     if (policies.length === 0) return { delegation };
     const callerToolPolicy: ToolAccessPolicy = { ...executionPolicy };
-    for (const key of ["network", "extraWrite"] as const) {
+    for (const key of ["read", "network", "extraWrite"] as const) {
       if (delegation[key] !== undefined) callerToolPolicy[key] = [...delegation[key]!];
     }
     if (policies.some((policy) => policy.allowedTools !== undefined)) {
@@ -606,16 +612,18 @@ export class ToolExecutor {
     const gate = this.options.gate;
     if (!gate.preauthorize) return { decision: "continue", waited: false };
     let waited = false;
-    const approvalWait = async (): Promise<() => Promise<void>> => {
+    const approvalWait = async (): Promise<(options?: { reacquire?: boolean }) => Promise<void>> => {
       waited = true;
       await this.publish("tool.call_updated", input, { callId: request.callId, status: "waiting_for_approval" });
       const resumeBudget = input.onApprovalWait?.();
       slot.release();
       let resumed = false;
-      return async () => {
+      return async (options = {}) => {
         if (resumed) return;
         resumed = true;
         resumeBudget?.();
+        // A denied call ends without queueing for the slot again.
+        if (options.reacquire === false) return;
         await slot.reacquire();
         await this.update(input, request.callId, "validating");
       };
@@ -1891,6 +1899,11 @@ function withRegisteredOutput(
     },
   };
 }
+
+/** Restricted modes without a sandbox backend: fixed helpers are unavailable, never run on the host. */
+const refuseHelperLaunch: HelperProcessLauncher = async (request) => {
+  throw new ToolResourceError(`backend_unavailable: the ${request.command} helper cannot start because no shell sandbox is available on this machine. The user can switch this session to Full Access.`);
+};
 
 function isReviewSource(value: unknown): value is ToolReviewSource {
   return value === "policy" || value === "model" || value === "extension" || value === "user" || value === "classifier";

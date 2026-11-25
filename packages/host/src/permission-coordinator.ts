@@ -16,11 +16,16 @@ import {
   type HumanApprovalRequest,
   type SandboxCapabilities,
   type SandboxWriteTarget,
+  type PermissionTargets,
+  envCardLines,
+  redactToolInputEnv,
+  withObjectIdentities,
   type ToolPreauthorizationHooks,
   type ToolReviewFailureGuard,
   type ToolReviewRequest,
 } from "@chili/tools";
 import { APPROVAL_LIMITS, type RuntimePermissionProfileId } from "@chili/protocol";
+import { delegatedAgentInput, hostOwnedPorts as registeredHostOwnedPorts } from "@chili/core";
 
 /** Codex guardian thresholds (`circuit_breaker.rs:3-7`). */
 export const AUTO_REVIEW_MAX_CONSECUTIVE_DENIALS = 3;
@@ -28,6 +33,9 @@ export const AUTO_REVIEW_MAX_RECENT_DENIALS = 10;
 export const AUTO_REVIEW_DENIAL_WINDOW = 50;
 
 const LOOPBACK_GRANT_TTL_MS = 6 * 60 * 60_000;
+const MAX_DELEGATED_TURNS = 4_096;
+/** Recent root turns kept per root session; interleaved decisions of older turns still count correctly. */
+const TURNS_PER_ROOT = 16;
 const HUMAN_OPTIONS: readonly HumanApprovalAction[] = Object.freeze(["allow_once", "allow_session", "deny", "deny_with_feedback"]);
 
 /** The MCP runtime's approval surface (design §7.1, `packages/mcp/README.md`). */
@@ -79,6 +87,8 @@ export class PermissionCoordinator {
   private readonly turns = new RootTurnGuards();
   private readonly memory = new Map<SessionId, Map<string, RememberedAction>>();
   private readonly pendingInterruptions = new Map<string, Error>();
+  private readonly delegatedTurns = new Map<string, TurnId>();
+  private readonly launches = new Set<{ rootSessionId: SessionId; profile: RuntimePermissionProfileId; controller: AbortController; settled: Promise<void> }>();
   private readonly loopbackGrants = new Map<number, number>();
   private readonly hardDeny: HardDenyContext;
 
@@ -112,8 +122,14 @@ export class PermissionCoordinator {
 
   async assess(request: ToolReviewRequest, profile: RuntimePermissionProfileId): Promise<ExecutionAssessment> {
     const capabilities = profile === "full-access" || request.toolName !== "bash" ? undefined : await this.options.capabilities?.();
-    const hostOwnedPorts = new Set(this.options.hostOwnedPorts?.() ?? []);
+    // Every in-process Chili listener registers itself; embedders add external ones (remote control, egress).
+    const hostOwnedPorts = new Set([...registeredHostOwnedPorts(), ...(this.options.hostOwnedPorts?.() ?? [])]);
     let assessment = assessExecution(request, { profile, hardDeny: this.hardDeny, hostOwnedPorts, ...(capabilities ? { capabilities } : {}) });
+    if (assessment.kind === "escalation" && !request.plan?.action.shell && assessment.requested.write.length) {
+      // Direct-tool Δ.write: bind each target to its current object identity.
+      const write = await withObjectIdentities(assessment.requested.write);
+      assessment = { ...assessment, requested: { ...assessment.requested, write } };
+    }
     if (assessment.kind === "escalation" && request.plan?.action.shell && capabilities) {
       // Before any card: the backend must accept these exact write roots (for example its hard-link scan limit).
       const scoped = await this.options.capabilities?.({ writeRoots: [
@@ -129,6 +145,27 @@ export class PermissionCoordinator {
       rootSessionId: request.plan.identity.rootSessionId, identity: assessment.mcp.identity, tool: assessment.mcp.tool,
     })) return { kind: "sandboxed", reason: "The user allowed this MCP tool for this session." };
     return assessment;
+  }
+
+  /**
+   * Remember the root turn of an admitted `agent_spawn` / `agent_send`, keyed by
+   * the child input it creates, so the child inherits it explicitly (design §6.3).
+   */
+  recordDelegation(plan: ExecutionPlan): void {
+    const { toolName, input } = plan.action;
+    const { actorSessionId, callId, rootTurnId } = plan.identity;
+    let child: { sessionId: SessionId; submissionId: string } | undefined;
+    if (toolName === "agent_spawn") child = delegatedAgentInput("spawn", actorSessionId, callId);
+    else if (toolName === "agent_send" && input && typeof input === "object" && typeof (input as { agentId?: unknown }).agentId === "string") {
+      child = delegatedAgentInput("send", actorSessionId, callId, (input as { agentId: string }).agentId as SessionId);
+    }
+    if (!child) return;
+    this.delegatedTurns.set(`${child.sessionId}\0${child.submissionId}`, rootTurnId);
+    if (this.delegatedTurns.size > MAX_DELEGATED_TURNS) this.delegatedTurns.delete(this.delegatedTurns.keys().next().value!);
+  }
+
+  inheritedRootTurn(sessionId: SessionId, submissionId: string): TurnId | undefined {
+    return this.delegatedTurns.get(`${sessionId}\0${submissionId}`);
   }
 
   /** Registers the prompt guard under its root turn; returns the interruption if that turn already ended. */
@@ -157,20 +194,51 @@ export class PermissionCoordinator {
     this.interruptRootTurn(plan.identity.rootSessionId, plan.identity.rootTurnId, error);
   }
 
-  recall(plan: ExecutionPlan, settings: { revision: number; globalRevision?: number }): boolean {
-    const entry = this.memory.get(plan.identity.rootSessionId)?.get(this.actionKeys.keyFor(plan));
+  recall(plan: ExecutionPlan, settings: { revision: number; globalRevision?: number }, increments?: PermissionTargets): boolean {
+    const entry = this.memory.get(plan.identity.rootSessionId)?.get(this.actionKeys.keyFor(plan, increments));
     return entry !== undefined && entry.actorSessionId === plan.identity.actorSessionId
       && entry.revision === settings.revision && entry.globalRevision === settings.globalRevision;
   }
 
-  remember(plan: ExecutionPlan, settings: { revision: number; globalRevision?: number }): void {
+  remember(plan: ExecutionPlan, settings: { revision: number; globalRevision?: number }, increments?: PermissionTargets): void {
     const root = plan.identity.rootSessionId;
     const entries = this.memory.get(root) ?? new Map<string, RememberedAction>();
-    entries.set(this.actionKeys.keyFor(plan), {
+    entries.set(this.actionKeys.keyFor(plan, increments), {
       actorSessionId: plan.identity.actorSessionId, revision: settings.revision,
       ...(settings.globalRevision === undefined ? {} : { globalRevision: settings.globalRevision }),
     });
     this.memory.set(root, entries);
+  }
+
+  /**
+   * Registers a running command so a later tightening can end it (design §2.2
+   * step 5). The returned signal aborts the launch; call `end` when it settles.
+   */
+  beginLaunch(input: { rootSessionId: SessionId; profile: RuntimePermissionProfileId }): { signal: AbortSignal; end(): void } {
+    const controller = new AbortController();
+    let settle!: () => void;
+    const settled = new Promise<void>((resolve) => { settle = resolve; });
+    const launch = { ...input, controller, settled };
+    this.launches.add(launch);
+    return { signal: controller.signal, end: () => { this.launches.delete(launch); settle(); } };
+  }
+
+  /**
+   * After a root's mode change is durable: unused permits of the old version are
+   * revoked (they would also fail their revision check at spawn), and when Full
+   * Access is left every process tree launched under it in that root is ended.
+   * Resolves only after those launches have settled.
+   */
+  async permissionModeChanged(change: { rootSessionId: SessionId; previous: RuntimePermissionProfileId; next: RuntimePermissionProfileId }): Promise<void> {
+    this.permits.revokeRoot(change.rootSessionId, "the permission mode changed");
+    if (change.next === "full-access") return;
+    const reason = new Error(`Stopped: this conversation left Full Access, so commands started without the sandbox were ended.`);
+    const ending = [...this.launches].filter((launch) => launch.rootSessionId === change.rootSessionId && launch.profile === "full-access");
+    for (const launch of ending) launch.controller.abort(reason);
+    await Promise.race([
+      Promise.all(ending.map((launch) => launch.settled)),
+      new Promise<void>((_resolve, reject) => setTimeout(() => reject(new Error("Commands started in Full Access did not stop within 15 s; the mode change is recorded but cleanup is unconfirmed.")), 15_000).unref?.()),
+    ]);
   }
 
   /** Session end, archive or deletion clears its approvals and unused permits. */
@@ -191,12 +259,16 @@ export class PermissionCoordinator {
     if (!plan) return { kind: "denied", reason: "This action needs the user's approval but has no execution plan; it was not run." };
     const mcp = assessment.mcp ? this.options.mcp?.() : undefined;
     if (assessment.mcp && !mcp) return { kind: "denied", reason: "The MCP runtime is not available to record this approval; the call was not run." };
-    if (!mcp && this.recall(plan, settings)) return { kind: "approved", scope: "memory" };
+    if (!mcp && this.recall(plan, settings, assessment.requested)) return { kind: "approved", scope: "memory" };
     const broker = this.options.broker;
     if (!broker) {
       return { kind: "denied", reason: "This action needs the user's approval, but no interactive client is connected; it was not run." };
     }
-    const action = plan.action.shell?.command ?? canonicalJson({ tool: plan.action.toolName, input: plan.action.input });
+    // The card shows every env override (values of credential-like names masked), then the exact command.
+    const shellEnv = plan.action.shell?.envKeys.length ? (plan.action.input as { env?: Record<string, string> }).env : undefined;
+    const action = plan.action.shell
+      ? [...envCardLines(shellEnv), plan.action.shell.command].join("\n")
+      : canonicalJson({ tool: plan.action.toolName, input: redactToolInputEnv(plan.action.input) });
     if (action.length > APPROVAL_LIMITS.actionChars) {
       // A card the user cannot read in full must not be offered (design §2.1 "无法授权").
       return { kind: "denied", reason: `This action is too large to show on an approval card (${action.length} characters; limit ${APPROVAL_LIMITS.actionChars}). Split it into smaller calls.` };
@@ -220,6 +292,13 @@ export class PermissionCoordinator {
     };
     signal?.throwIfAborted();
     const resume = await hooks?.approvalWait?.();
+    let resumed = false;
+    // Approval re-queues for the dispatch slot; a denial never waits for one.
+    const finish = async (reacquire: boolean): Promise<void> => {
+      if (resumed) return;
+      resumed = true;
+      await resume?.({ reacquire });
+    };
     let outcome: Awaited<ReturnType<HumanApprovalBroker["request"]>>;
     try {
       const waitSignal = signal ?? new AbortController().signal;
@@ -228,14 +307,35 @@ export class PermissionCoordinator {
         ? await mcp.requestToolApproval(broker, card, { server: assessment.mcp.server, tool: assessment.mcp.tool, identity: assessment.mcp.identity }, waitSignal)
         : await broker.request(card, waitSignal);
     } catch (error) {
+      await finish(false);
       if (error instanceof HumanApprovalClosedError && !signal?.aborted) {
         return { kind: "denied", reason: `${error.message} The action was not run.` };
       }
       throw error;
-    } finally {
-      await resume?.();
     }
+    const resolution = this.resolveHuman(plan, assessment.requested, outcome, settings, approvalId, mcp !== undefined);
+    if (resolution.kind === "denied") {
+      await finish(false);
+      // The interruption above aborts this call's own wait signal; the feedback is still delivered.
+      if ("feedback" in resolution) {
+        try {
+          await this.options.onDenyWithFeedback?.({
+            rootSessionId: plan.identity.rootSessionId, rootTurnId: plan.identity.rootTurnId, callId: plan.identity.callId, feedback: resolution.feedback,
+          });
+        } catch { /* The turn is already interrupted; feedback delivery failure cannot authorize anything. */ }
+      }
+      return { kind: "denied", reason: resolution.reason };
+    }
+    await finish(!signal?.aborted);
     signal?.throwIfAborted();
+    return resolution;
+  }
+
+  /** Synchronous: a deny-with-feedback ends the root turn before anything else is scheduled. */
+  private resolveHuman(
+    plan: ExecutionPlan, increments: PermissionTargets, outcome: Awaited<ReturnType<HumanApprovalBroker["request"]>>,
+    settings: { revision: number; globalRevision?: number }, approvalId: string, mcp: boolean,
+  ): HumanResolution | { kind: "denied"; reason: string; feedback: string } {
     if (!outcome || typeof outcome !== "object") return { kind: "denied", reason: "The approval client returned an invalid outcome; the action was not run." };
     if (outcome.status === "unavailable") {
       return { kind: "denied", reason: `This action needs the user's approval, but no interactive client can decide (${String(outcome.reason).slice(0, 500)}); it was not run.` };
@@ -245,7 +345,7 @@ export class PermissionCoordinator {
       case "allow_once":
         return { kind: "approved", scope: "once", approvalId };
       case "allow_session":
-        if (!mcp) this.remember(plan, settings);
+        if (!mcp) this.remember(plan, settings, increments);
         return { kind: "approved", scope: "session", approvalId };
       case "allow_always":
         // Only MCP cards offer it; the MCP runtime has already persisted the user's choice.
@@ -255,16 +355,11 @@ export class PermissionCoordinator {
         const feedback = typeof outcome.decision.feedback === "string" ? outcome.decision.feedback.trim() : "";
         if (!feedback) return { kind: "denied", reason: "The user denied this action." };
         const error = new Error(`The user denied ${plan.action.toolName} and asked for a different approach: ${feedback.slice(0, 4_000)}`);
-        // End the root turn now: revoke unused permits, stop unstarted nested calls,
-        // then deliver the feedback as the next input.
+        // End the root turn now, before this call re-queues for anything: revoke
+        // unused permits and stop every nested call that has not started.
         this.permits.revokeRoot(plan.identity.rootSessionId, "the user denied an action with feedback");
         this.interruptRootTurn(plan.identity.rootSessionId, plan.identity.rootTurnId, error);
-        try {
-          await this.options.onDenyWithFeedback?.({
-            rootSessionId: plan.identity.rootSessionId, rootTurnId: plan.identity.rootTurnId, callId: plan.identity.callId, feedback,
-          });
-        } catch { /* The turn is already interrupted; feedback delivery failure cannot authorize anything. */ }
-        return { kind: "denied", reason: `${error.message} This turn was stopped.` };
+        return { kind: "denied", reason: `${error.message} This turn was stopped.`, feedback };
       }
       case "deny":
         return { kind: "denied", reason: "The user denied this action." };
@@ -277,13 +372,16 @@ export class PermissionCoordinator {
 
 /** Per `(rootSessionId, rootTurnId)` count of the review model's explicit decisions (design §6.3). */
 export class ReviewDenialBreaker {
-  private readonly turns = new Map<SessionId, { turnId: TurnId; consecutive: number; recent: boolean[]; triggered: boolean; seen: Set<string> }>();
+  private readonly turns = new Map<string, { consecutive: number; recent: boolean[]; triggered: boolean; seen: Set<string> }>();
 
+  /** Atomic per `(rootSessionId, rootTurnId)`; a decision id is counted once. */
   record(rootSessionId: SessionId, rootTurnId: TurnId, decisionId: string, denied: boolean): { trip: boolean; consecutive: number; recentDenials: number } {
-    let state = this.turns.get(rootSessionId);
-    if (!state || state.turnId !== rootTurnId) {
-      state = { turnId: rootTurnId, consecutive: 0, recent: [], triggered: false, seen: new Set() };
-      this.turns.set(rootSessionId, state);
+    const key = turnKey(rootSessionId, rootTurnId);
+    let state = this.turns.get(key);
+    if (!state) {
+      state = { consecutive: 0, recent: [], triggered: false, seen: new Set() };
+      this.turns.set(key, state);
+      pruneTurns(this.turns, rootSessionId);
     }
     if (state.seen.has(decisionId)) return { trip: false, consecutive: state.consecutive, recentDenials: state.recent.filter(Boolean).length };
     state.seen.add(decisionId);
@@ -299,28 +397,38 @@ export class ReviewDenialBreaker {
 }
 
 class RootTurnGuards {
-  private readonly roots = new Map<SessionId, { turnId: TurnId; guards: Set<ToolReviewFailureGuard>; interrupted?: Error }>();
+  private readonly turns = new Map<string, { guards: Set<ToolReviewFailureGuard>; interrupted?: Error }>();
 
   track(rootSessionId: SessionId, rootTurnId: TurnId, guard: ToolReviewFailureGuard): Error | undefined {
-    let state = this.roots.get(rootSessionId);
-    if (!state || state.turnId !== rootTurnId) {
-      state = { turnId: rootTurnId, guards: new Set() };
-      this.roots.set(rootSessionId, state);
-    }
+    const state = this.state(rootSessionId, rootTurnId);
     state.guards.add(guard);
     if (state.interrupted) guard.interrupt(state.interrupted);
     return state.interrupted;
   }
 
   interrupt(rootSessionId: SessionId, rootTurnId: TurnId, error: Error): void {
-    let state = this.roots.get(rootSessionId);
-    if (!state || state.turnId !== rootTurnId) {
-      state = { turnId: rootTurnId, guards: new Set() };
-      this.roots.set(rootSessionId, state);
-    }
+    const state = this.state(rootSessionId, rootTurnId);
     state.interrupted ??= error;
     for (const guard of state.guards) guard.interrupt(state.interrupted);
   }
+
+  private state(rootSessionId: SessionId, rootTurnId: TurnId) {
+    const key = turnKey(rootSessionId, rootTurnId);
+    let state = this.turns.get(key);
+    if (!state) {
+      state = { guards: new Set() };
+      this.turns.set(key, state);
+      pruneTurns(this.turns, rootSessionId);
+    }
+    return state;
+  }
+}
+
+/** Keep only the most recent turns of one root (insertion order is creation order). */
+function pruneTurns(turns: Map<string, unknown>, rootSessionId: SessionId): void {
+  const prefix = `${rootSessionId}\0`;
+  const keys = [...turns.keys()].filter((key) => key.startsWith(prefix));
+  for (const key of keys.slice(0, Math.max(0, keys.length - TURNS_PER_ROOT))) turns.delete(key);
 }
 
 /** The home directory as the Host determines it; a call's HOME override is never trusted. */

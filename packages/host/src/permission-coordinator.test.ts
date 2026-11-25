@@ -156,3 +156,54 @@ test("recent loopback grants are exposed so egress never allocates a proxy on th
     approved: { network: [{ kind: "loopback", protocol: "tcp", port: 4000, operation: "connect" }], write: [] } });
   expect(coordinator.activeLoopbackPorts()).toEqual([4000]);
 });
+
+test("loopback increments to any Host-owned port are not authorizable and never reach a card", async () => {
+  const { reserveHostOwnedPort } = await import("@chili/core");
+  const { AVAILABLE_TEST_CAPABILITIES } = await import("./permission-testing.js");
+  const release = reserveHostOwnedPort(45_321);
+  try {
+    const coordinator = new PermissionCoordinator({ capabilities: async () => AVAILABLE_TEST_CAPABILITIES, hostOwnedPorts: () => [45_322] });
+    for (const port of [45_321, 45_322]) {
+      const call = request(`curl localhost:${port}`);
+      const plan = createExecutionPlan({ ...call.plan!, identity: call.plan!.identity, action: call.plan!.action,
+        authority: { ...call.plan!.authority, requested: { network: [{ kind: "loopback", protocol: "tcp", port, operation: "connect" }], write: [] } } });
+      const assessment = await coordinator.assess({ ...call, builtin: { staticallyReadOnly: false, resourcePolicy: "process" }, plan }, "request-approval");
+      expect(assessment).toMatchObject({ kind: "refused", refusal: "not_authorizable", reason: expect.stringContaining("belongs to Chili") });
+    }
+  } finally { release(); }
+});
+
+test("breaker counts are per (root, turn): interleaved decisions of another turn never reset them", () => {
+  const breaker = new ReviewDenialBreaker();
+  const other = "turn_other" as TurnId;
+  expect(breaker.record(root, turn, "a1", true).trip).toBe(false);
+  expect(breaker.record(root, other, "b1", false).trip).toBe(false);
+  expect(breaker.record(root, turn, "a2", true).trip).toBe(false);
+  expect(breaker.record(root, other, "b2", false).trip).toBe(false);
+  expect(breaker.record(root, turn, "a3", true)).toMatchObject({ trip: true, consecutive: 3 });
+});
+
+test("an admitted agent_spawn / agent_send lets the child inherit the caller's root turn", async () => {
+  const { delegatedAgentInput } = await import("@chili/core");
+  const coordinator = new PermissionCoordinator();
+  const spawn = request("unused");
+  const spawnPlan = createExecutionPlan({ identity: spawn.plan!.identity, action: { ...spawn.plan!.action, toolName: "agent_spawn", input: { name: "reader", prompt: "go" } }, authority: spawn.plan!.authority });
+  coordinator.recordDelegation(spawnPlan);
+  const child = delegatedAgentInput("spawn", root, spawnPlan.identity.callId);
+  expect(coordinator.inheritedRootTurn(child.sessionId, child.submissionId)).toBe(turn);
+  const sendPlan = createExecutionPlan({ identity: { ...spawn.plan!.identity, callId: "call_send" as ToolCallId }, action: { ...spawn.plan!.action, toolName: "agent_send", input: { agentId: child.sessionId, text: "more" } }, authority: spawn.plan!.authority });
+  coordinator.recordDelegation(sendPlan);
+  const sent = delegatedAgentInput("send", root, "call_send", child.sessionId);
+  expect(coordinator.inheritedRootTurn(sent.sessionId, sent.submissionId)).toBe(turn);
+});
+
+test("feedback is delivered even though the interruption aborts the call's own wait signal", async () => {
+  const feedback: string[] = [];
+  const fake = broker([{ status: "decided", decision: { action: "deny_with_feedback", feedback: "Try the fixture" } }]);
+  const coordinator = new PermissionCoordinator({ broker: fake.value, onDenyWithFeedback: (input) => { feedback.push(input.feedback); } });
+  const guard = new ToolReviewFailureGuard();
+  const call = request("blocked");
+  coordinator.track(call, guard);
+  expect(await coordinator.requestHuman(call, escalation, settings, guard.signal)).toMatchObject({ kind: "denied" });
+  expect(feedback).toEqual(["Try the fixture"]);
+});

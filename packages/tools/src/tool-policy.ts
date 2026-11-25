@@ -1,4 +1,5 @@
 import { relative, resolve } from "node:path";
+import { programResolutionOverride } from "./execution-plan/env.js";
 import { ToolDeniedError } from "./errors.js";
 import { canonicalResourcePattern } from "./resource-policy.js";
 import type {
@@ -80,6 +81,12 @@ export async function authorizeToolByPolicy<Input>(input: {
     const executeScope = normalizedList(policy.executeScope);
     if (executeScope.length === 0) {
       throw new ToolDeniedError(input.tool.name, "This worker does not have execute scope.");
+    }
+    // The same command text can run a different program under another PATH, loader or startup file.
+    const env = input.validatedInput && typeof input.validatedInput === "object" ? (input.validatedInput as { env?: unknown }).env : undefined;
+    const override = !executeScope.includes("*") && env && typeof env === "object" ? programResolutionOverride(env as Record<string, unknown>) : undefined;
+    if (override) {
+      throw new ToolDeniedError(input.tool.name, `The ${override} environment override changes which program runs, so it is outside this worker's execute scope.`);
     }
     const denied = input.resourceSpec.patterns.find((pattern) => !commandWithinScopes(pattern, executeScope));
     if (denied) {

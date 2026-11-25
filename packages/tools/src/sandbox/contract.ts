@@ -25,7 +25,17 @@ export interface SandboxWriteTarget {
    * Omitted means a shared root (workspace, Git work data).
    */
   origin?: "workspace" | "git" | "grant";
+  /**
+   * Object identity the approval is bound to (design §2.1): an existing object's
+   * device and inode, or a pending object's nearest real parent plus the
+   * remaining names. A replaced or recreated object no longer matches.
+   */
+  identity?: SandboxObjectIdentity;
 }
+
+export type SandboxObjectIdentity =
+  | { state: "existing"; dev: number; ino: number; nlink: number; type: "file" | "directory" | "symlink" | "other" }
+  | { state: "pending"; parent: { path: string; dev: number; ino: number }; remaining: string[] };
 
 export interface PermissionTargets {
   network: readonly SandboxNetworkTarget[];

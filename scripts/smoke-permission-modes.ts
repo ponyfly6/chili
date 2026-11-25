@@ -249,6 +249,15 @@ try {
     assert.equal(siblingHits, 0, `port ${siblingPort} stayed blocked`);
   });
 
+  await step("request-approval: a loopback grant to Chili's own control port is refused without a card", async () => {
+    const controlPort = Number(new URL(server!.url).port);
+    const before = approvals.length;
+    const { results } = await run([{ command: `/usr/bin/curl -sS --max-time 3 http://127.0.0.1:${controlPort}/`, sandbox_permissions: "require_escalated",
+      justification: "Reach the local service", permission_targets: { network: [connect(controlPort)] } }]);
+    assert.match(results[0]?.error ?? "", /belongs to Chili/);
+    assert.equal(approvals.length, before, "no card for a Host-owned port");
+  });
+
   await step("request-approval: deny never runs the command", async () => {
     humanDecisions.push({ action: "deny" });
     const { results } = await run([escalatedCurl()]);
