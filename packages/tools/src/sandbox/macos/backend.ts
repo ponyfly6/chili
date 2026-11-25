@@ -20,7 +20,11 @@ export interface MacOsSeatbeltBackendOptions {
   /**
    * Seatbelt can scope a listen grant to a port but not to the loopback
    * interface: `localhost:P` also permits binding 0.0.0.0:P and accepting LAN
-   * peers (measured in backend.test.ts). `refuse` (default) rejects listen
+   * peers. Filtering by peer does not help: network-inbound is checked at
+   * listen() with no peer, so a required `(remote ip "localhost:*")` makes
+   * listen() fail and an OR-ed one never applies (both measured in
+   * backend.test.ts; real non-loopback peers checked with an OrbStack
+   * container). `refuse` (default) rejects listen
    * grants as `unsupported_target`; `port-scoped` allows them and says so in
    * the grant label. Choosing `port-scoped` changes design §5 behaviour.
    */
