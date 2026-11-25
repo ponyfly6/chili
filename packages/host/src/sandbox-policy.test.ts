@@ -35,6 +35,20 @@ test("the compiled policy combines the workspace, verified Git working data, gra
   } finally { await rm(root, { recursive: true, force: true }); }
 });
 
+test("approved write targets keep their object identity in the compiled policy", async () => {
+  const { root, workspace } = await repository();
+  try {
+    const identity = { state: "pending" as const, parent: { path: root, dev: 1, ino: 2 }, remaining: ["new.txt"] };
+    const policy = await compileSandboxPolicy({
+      workspaceRoot: workspace,
+      approved: { network: [], write: [{ path: join(root, "new.txt"), kind: "file", identity }] },
+    });
+    expect(policy.filesystem.writeRoots).toContainEqual({ path: join(root, "new.txt"), kind: "file", origin: "grant", identity });
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test("read-only, narrowly scoped and explicitly denied launches lose the shared write roots", async () => {
   const { root, workspace } = await repository();
   try {
