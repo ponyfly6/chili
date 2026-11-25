@@ -18,6 +18,7 @@ import type {
   Message,
   MessageImageContent,
   PendingUserInputRequest as ProtocolPendingUserInputRequest,
+  ApprovalCard,
   ApprovalScope,
   DelegationPolicy,
   RuntimeInterruptResult,
@@ -373,7 +374,11 @@ export interface ListPendingApprovalsRequest {
   signal?: AbortSignal;
 }
 
-/** Historical pending requests are read-only; manual approval is no longer supported. */
+/**
+ * A pending approval. Rows with `card` and `revision` are decidable human
+ * approvals (design §6.1); rows without them are historical and read-only.
+ * `sessionId` is the issuing session; `rootSessionId` the deciding conversation.
+ */
 export interface RuntimePendingApprovalRequest {
   id: string;
   sessionId?: SessionId;
@@ -383,6 +388,10 @@ export interface RuntimePendingApprovalRequest {
   maxApprovalScope?: ApprovalScope;
   metadata?: Record<string, unknown>;
   createdAt: number;
+  revision?: number;
+  rootSessionId?: SessionId;
+  actorSessionId?: SessionId;
+  card?: ApprovalCard;
 }
 
 export interface RuntimePendingApprovalWindow {

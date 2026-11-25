@@ -44,7 +44,7 @@ export const APPROVAL_CLOSURE_REASONS = [
 export type ApprovalClosureReason = typeof APPROVAL_CLOSURE_REASONS[number];
 
 export const APPROVAL_LIMITS = {
-  actionChars: 200_000,
+  actionChars: 100_000,
   labelChars: 2_000,
   cwdChars: 8_192,
   justificationChars: 8_000,
