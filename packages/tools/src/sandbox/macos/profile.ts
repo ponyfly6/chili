@@ -120,6 +120,18 @@ export function compileSeatbeltProfile(input: SeatbeltProfileInput): CompiledSea
   if (linkIsolated.length) {
     denies.push(`; Per-command roots must not gain names inside shared roots.\n(deny file-link ${linkIsolated.join(" ")})`);
   }
+  // A single-file grant authorizes one object by path. The sandbox may write
+  // or delete it (approved deletions, e.g. Memory "forget"), but cannot make
+  // the name refer to any other object: no link, no flags/owner/setugid, and
+  // only a regular file may be created. Swaps made outside the sandbox are
+  // checked before launch and watched during the run (grant-identity.ts).
+  const singleFiles = input.writeRoots.filter((root) => root.kind === "file"
+    && !input.writeRoots.some((other) => other.kind === "tree" && isInside(other.path, root.path)));
+  for (const root of singleFiles) {
+    const p = param("SINGLE_FILE", root.path);
+    denies.push(`(deny file-link file-write-flags file-write-owner file-write-setugid (literal ${p}))`);
+    denies.push(`(deny file-write-create (require-all (literal ${p}) (require-not (vnode-type REGULAR-FILE))))`);
+  }
   // Ancestors of everything protected, inside write roots, plus the roots themselves.
   const protectedPaths = [...denyRead, ...input.protectedExisting.map((o) => o.path), ...input.protectedAbsent];
   const writeTrees = [...input.writeRoots.filter((r) => r.kind === "tree").map((r) => r.path), ...(input.privateTmp ? [input.privateTmp] : [])];

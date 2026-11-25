@@ -9,6 +9,8 @@ import {
 import { HardlinkScanError, scanWriteRootHardlinks, type HardlinkScanLimits } from "../hardlinks.js";
 import { createMemoryProbeCache, type SandboxProbeCache } from "../probe-cache.js";
 import { MACOS_SANDBOX_EXEC } from "./constants.js";
+import { identityMismatch, watchGrants } from "./grant-identity.js";
+import { isInside } from "../hardlinks.js";
 import { canonicalizeLoosely, exists, normalizeWriteRoot, pathSpellings, topmostMissing } from "./paths.js";
 import { compileSeatbeltProfile, type SeatbeltProfileInput } from "./profile.js";
 import { probeMacOsSeatbelt } from "./probe.js";
@@ -87,6 +89,15 @@ async function prepareLaunch(request: SandboxLaunchRequest, options: MacOsSeatbe
       GIT_SSH_COMMAND: `ssh -o ProxyCommand='/usr/bin/nc -X 5 -x 127.0.0.1:${proxyPort} %h %p'`,
     });
   }
+  // Approval is bound to the object, not the name (design §2.1). Checked last, closest to spawn.
+  for (const root of request.policy.filesystem.writeRoots) {
+    if (!root.identity) continue;
+    const reason = identityMismatch(normalizeWriteRoot(root.path), root.identity);
+    if (reason) throw new SandboxLaunchRefusedError("not_authorizable", `The approved object changed after approval: ${reason}.`);
+  }
+  const singleFiles = input.writeRoots.filter((root) => root.kind === "file"
+    && !input.writeRoots.some((other) => other.kind === "tree" && isInside(other.path, root.path)));
+  const watches = new Set<() => void>();
   if (request.signal?.aborted) throw abortError();
   return {
     backend: "macos-seatbelt",
@@ -101,8 +112,15 @@ async function prepareLaunch(request: SandboxLaunchRequest, options: MacOsSeatbe
     env: { PATH: "/usr/bin:/bin" },
     cwd: request.cwd,
     grants: compiled.grants,
-    // Profiles are inline and the reaper ends the tree; nothing to release.
-    cleanup: async () => undefined,
+    // Profiles are inline and the reaper ends the tree; only watches to stop.
+    cleanup: async () => { for (const stop of watches) stop(); watches.clear(); },
+    ...(singleFiles.length ? {
+      watchGrantedObjects: (onViolation: Parameters<NonNullable<PreparedSandboxLaunch["watchGrantedObjects"]>>[0]) => {
+        const stop = watchGrants(singleFiles, onViolation);
+        watches.add(stop);
+        return () => { stop(); watches.delete(stop); };
+      },
+    } : {}),
   };
 }
 

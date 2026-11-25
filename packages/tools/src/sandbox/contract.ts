@@ -156,6 +156,18 @@ export interface PreparedSandboxLaunch {
   grants: readonly SandboxGrantSummary[];
   /** Release backend resources (temp profiles, bridges, ACLs) after the whole process tree ends. */
   cleanup(): Promise<void>;
+  /**
+   * Present when the backend authorizes some objects by path only (macOS
+   * Seatbelt single-file grants). Starts watching at once; reports the first
+   * object replaced outside the sandbox, after which the Host must end the
+   * whole tree (design §2.1). Returns a stop function. Call before spawning.
+   */
+  watchGrantedObjects?(onViolation: (violation: SandboxGrantViolation) => void): () => void;
+}
+
+export interface SandboxGrantViolation {
+  path: string;
+  reason: string;
 }
 
 export interface SandboxBackend {
