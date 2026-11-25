@@ -14,7 +14,11 @@ test("default Chili base prompt covers core prompt behavior without growing too 
   expect(DEFAULT_CHILI_BASE_PROMPT).toContain("Protect user changes");
   expect(DEFAULT_CHILI_BASE_PROMPT).toContain("destructive git commands");
   expect(DEFAULT_CHILI_BASE_PROMPT).toContain("Inspect, edit, and test");
-  expect(DEFAULT_CHILI_BASE_PROMPT).not.toContain("require_escalated");
+  // Sandbox-first Bash: when and how to request increments (design §3.1).
+  expect(DEFAULT_CHILI_BASE_PROMPT).toContain("require_escalated");
+  expect(DEFAULT_CHILI_BASE_PROMPT).toContain("permission_targets");
+  expect(DEFAULT_CHILI_BASE_PROMPT).toContain("any public address");
+  expect(DEFAULT_CHILI_BASE_PROMPT).not.toContain("unsandboxed by default");
   expect(DEFAULT_CHILI_BASE_PROMPT).not.toContain("task_batch");
   expect(DEFAULT_CHILI_BASE_PROMPT).toContain("what changed, what you ran");
   expect(DEFAULT_CHILI_BASE_PROMPT).toContain("not loaded automatically");
@@ -25,7 +29,7 @@ test("default Chili base prompt covers core prompt behavior without growing too 
   expect(DEFAULT_CHILI_BASE_PROMPT).toContain("These paths do not grant access");
   expect(DEFAULT_CHILI_BASE_PROMPT).not.toContain("discover memory");
   expect(DEFAULT_CHILI_BASE_PROMPT).not.toContain("IDs and revisions");
-  expect(DEFAULT_CHILI_BASE_PROMPT.length).toBeLessThan(3_300);
+  expect(DEFAULT_CHILI_BASE_PROMPT.length).toBeLessThan(3_900);
 });
 
 test("chiliBasePromptFragment wraps the core base prompt", () => {
