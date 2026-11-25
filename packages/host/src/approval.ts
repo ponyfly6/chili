@@ -1,4 +1,4 @@
-import { ClassifierScoreExpiredError, redactEnv, redactToolInputEnv, type ExecutionAssessment, type ExecutionPlan } from "@chili/tools";
+import { ClassifierScoreExpiredError, redactEnv, redactReviewEvidence, redactToolInputEnv, type ExecutionAssessment, type ExecutionPlan } from "@chili/tools";
 import { classifierEligibility, readClassifierSettings, revalidateScore, reviewWithClassifier, type ClassifierMetadata, type ReviewerMetadata } from "./classifier/index.js";
 import { eligibilityFor, type HostClassifier } from "./classifier/host-classifier.js";
 import { PermissionCoordinator } from "./permission-coordinator.js";
@@ -234,10 +234,12 @@ async function runFullReview(options: HostExecutionGateOptions, request: ToolRev
       // null means the issuing task used the shared router's own default.
       const taskSelection = request.modelSelection === undefined ? sessionSelection : request.modelSelection;
       const selection = settings.reviewerModel ?? taskSelection;
-      // Credential-like env values are masked for the reviewer; the plan's digest still covers them.
+      // Credentials (env values, credential-named arguments, header/token shapes in any text) are masked
+      // for the reviewer by the same rule as classifier evidence; the plan's digest still covers them.
       const { plan, fullReviewOnly: _route, ...unmasked } = request;
-      const action = { ...unmasked, input: redactToolInputEnv(unmasked.input) };
-      const payload = JSON.stringify({ action, permissionRequest: permissionRequestSummary(plan, assessment), evidence: context.evidence });
+      const action = redactReviewEvidence({ ...unmasked, input: redactToolInputEnv(unmasked.input) });
+      const payload = JSON.stringify({ action, permissionRequest: redactReviewEvidence(permissionRequestSummary(plan, assessment)),
+        evidence: redactReviewEvidence(context.evidence) });
       const inputBytes = Buffer.byteLength(payload) + Buffer.byteLength(settings.reviewInstructions) + Buffer.byteLength(REVIEWER_SYSTEM_INSTRUCTIONS);
       if (inputBytes > (options.maxInputBytes ?? 200_000)) {
         throw new ToolReviewError(`Automatic review input is too large (${inputBytes} bytes); the complete action cannot be reviewed. Split this operation into smaller calls.`);

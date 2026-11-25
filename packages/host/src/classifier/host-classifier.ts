@@ -1,6 +1,6 @@
 import { timestampNow, type SessionId } from "@chili/protocol";
 import type { ObservableEventStore, SqliteEventStore } from "@chili/store";
-import { canonicalJson, digestOf, redactEnvDeep, redactToolInputEnv, type ExecutionAssessment, type ExecutionPlan, type ToolReviewRequest } from "@chili/tools";
+import { canonicalJson, digestOf, redactReviewEvidence, redactToolInputEnv, type ExecutionAssessment, type ExecutionPlan, type ToolReviewRequest } from "@chili/tools";
 import type { ReviewSettings } from "../approval.js";
 import { classifyDecision, type Classification } from "./decisions.js";
 import type { ClassifierCredential } from "./credentials.js";
@@ -115,7 +115,7 @@ export class HostClassifier {
     const { input, ...description } = plan.action;
     // Env override values are masked by the same rule as events, cards and the full reviewer (design §9.5).
     const prepared = evidence.journal.prepare({ toolName: plan.action.toolName,
-      parameters: { input: redactToolInputEnv(input) as Json, description: JSON.parse(canonicalJson(redactEnvDeep(description))),
+      parameters: { input: redactReviewEvidence(redactToolInputEnv(input)) as Json, description: JSON.parse(canonicalJson(redactReviewEvidence(description))),
         actor: plan.identity, authority: plan.authority } as unknown as Json,
       permissionDelta: { requested: assessment.requested, grants: assessment.grants, ...(assessment.mcp && { mcp: assessment.mcp }) } as unknown as Json,
     }, evidence.coverage);

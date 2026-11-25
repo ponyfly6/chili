@@ -180,6 +180,39 @@ test("environment override values never reach the Decisions request", async () =
     });
 });
 
+test("credentials in history output and in MCP arguments never reach Decisions or the reviewer", async () => {
+  const fake = "fakeCredential" + crypto.randomUUID().replaceAll("-", "");
+  let historyPlan: ExecutionPlan | undefined;
+  await fixture({ fast: false, classify: async () => low(), review: async () => "deny",
+    prelude: [{ name: "read", input: { filePath: "creds.txt" } }],
+    modules: [{ id: "fixture.capture-read", tools: { review: async (request) => {
+      if (request.toolName === "read") historyPlan = request.plan;
+      return { decision: "allow" };
+    } } }] }, async ({ submit, host, sessionId, key, root, requests, reviews }) => {
+      await Bun.write(join(root, "workspace", "creds.txt"), `Authorization: Bearer ${fake}\napi_key=${fake}\n`);
+      await submit();
+      // History: the read's output carried the credential into the later write's evidence.
+      expect(requests).toHaveLength(1);
+      expect(requests[0]).toContain("Authorization: [redacted]");
+      for (const body of [...requests, JSON.stringify(reviews.map((review) => review.messages))]) expect(body).not.toContain(fake);
+
+      // MCP-shaped arguments of the prepared action itself.
+      if (!historyPlan) throw new Error("missing plan");
+      const plan = { ...historyPlan, action: { ...historyPlan.action, toolName: "docs__search",
+        input: { query: "status", headers: { Authorization: `Bearer ${fake}` }, api_key: fake } } } as ExecutionPlan;
+      const bodies: string[] = [];
+      const classifier = new HostClassifier(host.store, host.events, new ClassifierCredential(key), async (_url, init) => {
+        bodies.push(String(init.body));
+        return low();
+      });
+      await classifier.classify(plan, await host.permissions.settings(sessionId),
+        { kind: "escalation", reason: "fixture", requested: { network: [], write: [] }, grants: [] }, new AbortController().signal);
+      expect(bodies).toHaveLength(1);
+      expect(bodies[0]).not.toContain(fake);
+      expect(bodies[0]).toContain("[redacted]");
+    });
+});
+
 async function waitFor(ready: () => boolean) {
   const deadline = Date.now() + 2000;
   while (!ready() && Date.now() < deadline) await Bun.sleep(5);
