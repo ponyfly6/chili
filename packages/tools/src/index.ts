@@ -25,6 +25,7 @@ export * from "./builtins/code-mode.js";
 export * from "./file-read-state.js";
 export * from "./macos-seatbelt.js";
 export * from "./sandbox/contract.js";
+export * from "./sandbox/windows/index.js";
 export * from "./approval-broker.js";
 export * from "./managed-process.js";
 export * from "./process.js";
@@ -34,5 +35,6 @@ export * from "./snapshot.js";
 export * from "./tool-policy.js";
 export * from "./types.js";
 export * from "./user-input.js";
+export * from "./windows-shell.js";
 
 export { validateExternalInputSchema } from "./input-schema.js";
