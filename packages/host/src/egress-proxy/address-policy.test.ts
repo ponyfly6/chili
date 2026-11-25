@@ -1,6 +1,10 @@
 import { describe, expect, test } from "bun:test";
 import { classifyAddress, formatIpAddress, isPublicAddress, parseIpLiteral, type AddressRange } from "./address-policy.js";
-import { admitEgressTarget, normalizeTargetHost, type EgressResolver } from "./admission.js";
+import { admitEgressTarget, createDnsLookupSlots, normalizeTargetHost, sanitizeTargetHost, type EgressResolver } from "./admission.js";
+import { internetPolicy } from "./destination-policy.js";
+import { localNetworkSnapshot } from "./local-networks.js";
+
+const noLocalNetworks = () => localNetworkSnapshot({});
 
 describe("isPublicAddress", () => {
   const nonPublic: ReadonlyArray<readonly [string, AddressRange]> = [
@@ -114,8 +118,9 @@ describe("isPublicAddress", () => {
 describe("admitEgressTarget", () => {
   const baseDeps = (resolver: EgressResolver) => ({
     resolver,
-    isPublicAddress,
+    policy: internetPolicy({ isPublicAddress, localNetworks: noLocalNetworks }),
     dnsTimeoutMs: 1_000,
+    dnsSlots: createDnsLookupSlots(100),
     signal: new AbortController().signal,
   });
 
@@ -177,7 +182,7 @@ describe("admitEgressTarget", () => {
     const resolver: EgressResolver = async () => ["198.51.100.7", "fe80::1%en0"];
     const admission = await admitEgressTarget({ host: "simulated.test", port: 80 }, {
       ...baseDeps(resolver),
-      isPublicAddress: () => true,
+      policy: internetPolicy({ isPublicAddress: () => true, localNetworks: noLocalNetworks }),
     });
     expect(admission.allowed && admission.addresses).toEqual([{ address: "198.51.100.7", family: 4 }]);
   });
@@ -195,6 +200,42 @@ describe("admitEgressTarget", () => {
     expect(seen).toEqual(["2130706433", "0x7f000001", "127.1", "0177.0.0.1"]);
   });
 
+  test("DNS lookups hold a global slot until they really settle, not until the connection times out", async () => {
+    const slots = createDnsLookupSlots(2);
+    const hung: Array<() => void> = [];
+    // Ignores the abort signal, like getaddrinfo: the lookup keeps running after the timeout.
+    const stubborn: EgressResolver = () => new Promise((resolve) => hung.push(() => resolve(["8.8.8.8"])));
+    const deps = { ...baseDeps(stubborn), dnsSlots: slots, dnsTimeoutMs: 20 };
+    const first = await Promise.all([
+      admitEgressTarget({ host: "a.test", port: 80 }, deps),
+      admitEgressTarget({ host: "b.test", port: 80 }, deps),
+    ]);
+    expect(first.map((admission) => !admission.allowed && admission.reason)).toEqual(["dns_timeout", "dns_timeout"]);
+    expect(slots.inFlight()).toBe(2);
+    expect(await admitEgressTarget({ host: "c.test", port: 80 }, deps)).toMatchObject({ allowed: false, reason: "dns_overloaded" });
+    // Literals never need a slot.
+    expect(await admitEgressTarget({ host: "8.8.4.4", port: 80 }, deps)).toMatchObject({ allowed: true });
+    hung.shift()!();
+    await waitForMicrotasks();
+    expect(slots.inFlight()).toBe(1);
+    const fast: EgressResolver = async () => ["1.1.1.1"];
+    expect(await admitEgressTarget({ host: "d.test", port: 80 }, { ...deps, resolver: fast })).toMatchObject({ allowed: true });
+    expect(slots.inFlight()).toBe(1);
+    hung.shift()!();
+    await waitForMicrotasks();
+    expect(slots.inFlight()).toBe(0);
+  });
+
+  test("refused targets carry a sanitized host, including invalid ports", async () => {
+    const resolver: EgressResolver = async () => ["8.8.8.8"];
+    const badPort = await admitEgressTarget({ host: "Example.COM", port: 0 }, baseDeps(resolver));
+    expect(badPort).toMatchObject({ allowed: false, reason: "invalid_port", target: { host: "example.com", port: 0 } });
+    const urlish = await admitEgressTarget({ host: "https://user:pw@evil.test/path?token=secret#frag", port: 0 }, baseDeps(resolver));
+    expect(urlish).toMatchObject({ allowed: false, reason: "invalid_target", target: { host: "evil.test", port: 0 } });
+    expect(sanitizeTargetHost("evil.test/collect?k=v")).toBe("evil.test");
+    expect(sanitizeTargetHost("a\r\nb\u0000c")).toBe("a??b?c");
+  });
+
   test("normalizeTargetHost", () => {
     expect(normalizeTargetHost("Example.COM.")).toBe("example.com");
     expect(normalizeTargetHost("[2001:db8::1]")).toBe("2001:db8::1");
@@ -204,3 +245,7 @@ describe("admitEgressTarget", () => {
     expect(normalizeTargetHost("x".repeat(64))).toBeUndefined();
   });
 });
+
+async function waitForMicrotasks(): Promise<void> {
+  await new Promise((resolve) => setTimeout(resolve, 0));
+}

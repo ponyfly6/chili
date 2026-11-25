@@ -1,8 +1,11 @@
 import type { Socket } from "node:net";
 import type { Duplex } from "node:stream";
 import {
+  admissionCandidate,
   admitEgressTarget,
-  type EgressAddressPredicate,
+  sanitizeTargetHost,
+  type DestinationPolicy,
+  type DnsLookupSlots,
   type EgressDenyReason,
   type EgressResolver,
   type EgressTarget,
@@ -13,9 +16,11 @@ import {
   buildForwardRequestHead,
   connectEstablishedResponse,
   findHeadEnd,
+  HttpFramingError,
   parseProxyRequestHead,
   proxyErrorResponse,
-  ResponseHeadRewriter,
+  RequestBodyLimiter,
+  ResponseForwarder,
   type ParsedProxyRequest,
 } from "./http-proxy.js";
 import {
@@ -35,13 +40,15 @@ export interface EgressProxyLimits {
   /** Time a client has to deliver a complete proxy request after connecting. */
   handshakeTimeoutMs: number;
   dnsTimeoutMs: number;
+  /** DNS lookups in flight across the whole manager; a lookup holds its slot until it really ends. */
+  maxConcurrentDnsLookups: number;
   /** Per upstream address attempt. */
   connectTimeoutMs: number;
   /** An established tunnel with no bytes in either direction for this long is closed. */
   idleTimeoutMs: number;
   /** Largest HTTP request/response head the proxy will buffer. */
   maxHeaderBytes: number;
-  /** Resolved public addresses tried per connection. */
+  /** Resolved addresses tried per connection. */
   maxConnectAttempts: number;
 }
 
@@ -49,6 +56,7 @@ export const DEFAULT_EGRESS_PROXY_LIMITS: EgressProxyLimits = Object.freeze({
   maxConnectionsPerGrant: 128,
   handshakeTimeoutMs: 10_000,
   dnsTimeoutMs: 5_000,
+  maxConcurrentDnsLookups: 32,
   connectTimeoutMs: 10_000,
   idleTimeoutMs: 300_000,
   maxHeaderBytes: 32 * 1024,
@@ -70,12 +78,20 @@ export type EgressRefusal =
 export type EgressFailure =
   | "dns_failed"
   | "dns_timeout"
+  | "dns_overloaded"
   | EgressConnectFailure
   | "handshake_timeout"
   | "client_closed"
   | "grant_closed";
 
-export type EgressCloseReason = "client_closed" | "upstream_closed" | "idle_timeout" | "grant_closed" | "error";
+export type EgressCloseReason =
+  | "client_closed"
+  | "upstream_closed"
+  | "response_complete"
+  | "protocol_error"
+  | "idle_timeout"
+  | "grant_closed"
+  | "error";
 
 /**
  * One diagnostic record per client connection, emitted when it ends.
@@ -85,7 +101,7 @@ export interface EgressConnectionRecord {
   leaseId: string;
   connectionId: number;
   protocol: EgressProtocol;
-  /** Requested host and port (domain or IP literal). */
+  /** Requested host and port: normalized when valid, otherwise a sanitized host-only form. */
   target?: EgressTarget;
   /** The IP that was actually dialed. */
   address?: string;
@@ -105,7 +121,8 @@ export interface ConnectionContext {
   leaseId: string;
   limits: EgressProxyLimits;
   resolver: EgressResolver;
-  isPublicAddress: EgressAddressPredicate;
+  policy: DestinationPolicy;
+  dnsSlots: DnsLookupSlots;
   connect: EgressUpstreamConnector;
   /** Called exactly once per client connection, when it is gone. */
   onClosed(record: EgressConnectionRecord, connection?: ProxyConnection): void;
@@ -120,8 +137,10 @@ const HTTP_STATUS: Record<EgressRefusal | EgressFailure, number> = {
   invalid_target: 400,
   invalid_port: 400,
   non_public_address: 403,
+  not_approved_target: 403,
   dns_failed: 502,
   dns_timeout: 504,
+  dns_overloaded: 503,
   connection_limit: 503,
   bad_request: 400,
   header_too_large: 431,
@@ -142,6 +161,7 @@ const SOCKS_REPLY: Partial<Record<EgressRefusal | EgressFailure, Socks5ReplyCode
   invalid_target: Socks5Reply.hostUnreachable,
   invalid_port: Socks5Reply.notAllowedByRuleset,
   non_public_address: Socks5Reply.notAllowedByRuleset,
+  not_approved_target: Socks5Reply.notAllowedByRuleset,
   dns_failed: Socks5Reply.hostUnreachable,
   dns_timeout: Socks5Reply.hostUnreachable,
   connect_refused: Socks5Reply.connectionRefused,
@@ -153,10 +173,13 @@ const SOCKS_REPLY: Partial<Record<EgressRefusal | EgressFailure, Socks5ReplyCode
 
 const MESSAGES: Partial<Record<EgressRefusal | EgressFailure, string>> = {
   non_public_address:
-    "the destination is not a public internet address (loopback, private, link-local, CGNAT, multicast, or reserved). "
-    + "The internet grant only reaches public addresses; local services and LAN targets need their own approval.",
+    "the destination is not a public internet address (loopback, private, link-local, CGNAT, multicast, reserved, "
+    + "or a network this machine is attached to). The internet grant only reaches public addresses; "
+    + "local services and LAN targets need their own approval.",
+  not_approved_target: "this grant only reaches the approved address:port pairs",
   dns_failed: "the destination host name could not be resolved",
   dns_timeout: "resolving the destination host name timed out",
+  dns_overloaded: "too many host name lookups are in progress; retry later",
   connection_limit: "too many concurrent connections for this grant",
   header_too_large: "request head too large",
   connect_refused: "the destination refused the connection",
@@ -164,7 +187,7 @@ const MESSAGES: Partial<Record<EgressRefusal | EgressFailure, string>> = {
   connect_unreachable: "the destination network is unreachable",
   connect_failed: "connecting to the destination failed",
   handshake_timeout: "the proxy request was not completed in time",
-  grant_closed: "the internet grant has ended",
+  grant_closed: "the grant has ended",
 };
 
 /** One accepted client socket: protocol sniffing, admission, dialing, and the byte tunnel. */
@@ -180,7 +203,12 @@ export class ProxyConnection {
   #pendingBytes = 0;
   #upstream: Duplex | undefined;
   #upstreamEnded = false;
-  #rewriter: ResponseHeadRewriter | undefined;
+  /** Forward mode: the one request's body still to send; undefined for CONNECT/SOCKS. */
+  #request: RequestBodyLimiter | undefined;
+  #response: ResponseForwarder | undefined;
+  /** Forward mode after `101 Switching Protocols`: both directions are raw. */
+  #upgraded = false;
+  #finishing = false;
   #handshakeTimer: ReturnType<typeof setTimeout> | undefined;
   #idleTimer: ReturnType<typeof setTimeout> | undefined;
   #flushTimer: ReturnType<typeof setTimeout> | undefined;
@@ -225,7 +253,7 @@ export class ProxyConnection {
   }
 
   /** Tears down both sides immediately. Idempotent. */
-  close(reason: EgressCloseReason | "grant_closed" | "client_closed"): void {
+  close(reason: EgressCloseReason): void {
     if (this.#phase === "closed") return;
     const wasTunnel = this.#phase === "tunnel";
     const wasClosing = this.#phase === "closing";
@@ -247,9 +275,7 @@ export class ProxyConnection {
   #onClientData(chunk: Buffer): void {
     switch (this.#phase) {
       case "tunnel":
-        this.#record.bytesToUpstream += chunk.length;
-        this.#lastActivity = Date.now();
-        if (this.#upstream && !this.#upstream.write(chunk)) this.#client.pause();
+        this.#relayClientBytes(chunk);
         return;
       case "dialing":
         this.#pending.push(chunk);
@@ -263,6 +289,31 @@ export class ProxyConnection {
         this.#buffer = this.#buffer.length ? Buffer.concat([this.#buffer, chunk]) : chunk;
         this.#advanceHandshake();
     }
+  }
+
+  /**
+   * Client → upstream. CONNECT/SOCKS (and upgraded forward connections) are raw.
+   * A forward connection only passes the framed body of its single request;
+   * anything after it (a pipelined request for any host) is dropped.
+   */
+  #relayClientBytes(chunk: Buffer): void {
+    let bytes = chunk;
+    if (this.#request && !this.#upgraded) {
+      if (this.#request.done) return;
+      try {
+        bytes = this.#request.take(chunk);
+      } catch (error) {
+        if (error instanceof HttpFramingError) {
+          this.#record.closeReason = "protocol_error";
+          this.close("protocol_error");
+          return;
+        }
+        throw error;
+      }
+      if (!bytes.length) return;
+    }
+    this.#lastActivity = Date.now();
+    this.#writeUpstream(bytes);
   }
 
   #onClientEnd(): void {
@@ -309,7 +360,8 @@ export class ProxyConnection {
             const reason = request.reply === Socks5Reply.addressTypeNotSupported ? "unsupported_address_type" : "bad_request";
             return this.#refuseRaw(reason, socks5Reply(request.reply));
           }
-          this.#record.target = { host: displayHost(request.target.host), port: request.target.port };
+          // The domain field is raw client bytes: record a sanitized, host-only form.
+          this.#record.target = { host: sanitizeTargetHost(request.target.host), port: request.target.port };
           if (request.command !== Socks5Command.connect) {
             return this.#refuseRaw("unsupported_command", socks5Reply(Socks5Reply.commandNotSupported));
           }
@@ -361,24 +413,32 @@ export class ProxyConnection {
       this.#pending.push(rest);
       this.#pendingBytes += rest.length;
     }
-    const { limits } = this.#context;
+    const { limits, policy } = this.#context;
     const admission = await admitEgressTarget(target, {
       resolver: this.#context.resolver,
-      isPublicAddress: this.#context.isPublicAddress,
+      policy,
       dnsTimeoutMs: limits.dnsTimeoutMs,
+      dnsSlots: this.#context.dnsSlots,
       signal: this.#controller.signal,
     });
     if (this.#phase !== "dialing") return;
-    if (admission.allowed || admission.reason !== "invalid_target") this.#record.target = admission.target;
+    this.#record.target = admission.target;
     if (admission.rejected.length) this.#record.rejectedAddresses = admission.rejected.slice(0, 16);
     if (!admission.allowed) {
-      return admission.reason === "dns_failed" || admission.reason === "dns_timeout"
+      return admission.reason === "dns_failed" || admission.reason === "dns_timeout" || admission.reason === "dns_overloaded"
         ? this.#fail(admission.reason)
         : this.#refuse(admission.reason);
     }
     let upstream: Duplex | undefined;
-    let failure: EgressConnectFailure = "connect_failed";
+    let failure: EgressConnectFailure | undefined;
     for (const candidate of admission.addresses.slice(0, limits.maxConnectAttempts)) {
+      // Judge again right before dialing: interfaces (local networks) may have changed.
+      const current = admissionCandidate(candidate.address, admission.target.port);
+      const refusal = current ? policy.judge(current) : "invalid";
+      if (refusal !== undefined) {
+        this.#record.rejectedAddresses = [...(this.#record.rejectedAddresses ?? []), { address: candidate.address, range: refusal }].slice(0, 16);
+        continue;
+      }
       try {
         upstream = await this.#context.connect({
           address: candidate.address,
@@ -399,26 +459,24 @@ export class ProxyConnection {
       upstream?.destroy();
       return;
     }
-    if (!upstream) return this.#fail(failure);
+    if (!upstream) return failure ? this.#fail(failure) : this.#refuse(policy.refusal);
     this.#open(upstream, http);
   }
 
   #open(upstream: Duplex, http: ParsedProxyRequest | undefined): void {
     this.#upstream = upstream;
     this.#record.decision = "allowed";
-    upstream.on("data", (chunk: Buffer) => {
-      this.#record.bytesFromUpstream += chunk.length;
-      this.#lastActivity = Date.now();
-      const out = this.#rewriter ? this.#rewriter.push(chunk) : chunk;
-      if (out.length && !this.#client.write(out)) upstream.pause();
-    });
+    upstream.on("data", (chunk: Buffer) => this.#relayUpstreamBytes(chunk));
     upstream.on("drain", () => this.#client.resume());
     upstream.on("end", () => {
       this.#upstreamEnded = true;
-      if (this.#phase === "tunnel") this.#client.end();
+      if (this.#phase === "tunnel" && !this.#finishing) this.#client.end();
     });
-    upstream.on("error", () => this.close("error"));
+    upstream.on("error", () => {
+      if (!this.#finishing) this.close("error");
+    });
     upstream.on("close", () => {
+      if (this.#finishing) return;
       // After an orderly FIN the client may still be draining buffered bytes; its own
       // close (or the idle timer) finishes the connection. Anything else tears down now.
       if (this.#upstreamEnded && this.#phase === "tunnel" && !this.#client.destroyed) {
@@ -427,21 +485,53 @@ export class ProxyConnection {
       }
       this.close("upstream_closed");
     });
+    this.#phase = "tunnel";
     if (http?.kind === "connect") {
       this.#client.write(connectEstablishedResponse());
     } else if (http?.kind === "forward") {
-      this.#rewriter = new ResponseHeadRewriter(this.#context.limits.maxHeaderBytes);
+      this.#request = new RequestBodyLimiter(http.body);
+      this.#response = new ResponseForwarder(this.#context.limits.maxHeaderBytes, http.method);
       this.#writeUpstream(buildForwardRequestHead(http));
     } else {
       this.#client.write(socks5Reply(Socks5Reply.succeeded));
     }
-    for (const chunk of this.#pending) this.#writeUpstream(chunk);
+    const pending = this.#pending;
     this.#pending = [];
     this.#pendingBytes = 0;
-    this.#phase = "tunnel";
+    for (const chunk of pending) {
+      if (this.#phase !== "tunnel") return;
+      this.#relayClientBytes(chunk);
+    }
+    if (this.#phase !== "tunnel") return;
     this.#lastActivity = Date.now();
     this.#armIdleTimer(this.#context.limits.idleTimeoutMs);
     this.#client.resume();
+  }
+
+  #relayUpstreamBytes(chunk: Buffer): void {
+    if (this.#finishing || this.#phase !== "tunnel") return;
+    this.#record.bytesFromUpstream += chunk.length;
+    this.#lastActivity = Date.now();
+    let out = chunk;
+    let done = false;
+    if (this.#response) {
+      const pushed = this.#response.push(chunk);
+      out = pushed.out;
+      done = pushed.done;
+      if (pushed.upgraded) this.#upgraded = true;
+    }
+    if (out.length && !this.#client.write(out)) this.#upstream?.pause();
+    if (done) this.#finishResponse();
+  }
+
+  /** The single forwarded response is complete: flush it to the client and end both sides. */
+  #finishResponse(): void {
+    this.#finishing = true;
+    this.#record.closeReason = "response_complete";
+    this.#upstream?.destroy();
+    this.#client.end();
+    this.#client.resume(); // see #refuseRaw: read to EOF so the close is prompt
+    this.#flushTimer = unref(setTimeout(() => this.close("response_complete"), DENIAL_FLUSH_MS));
   }
 
   #writeUpstream(chunk: Buffer): void {
@@ -460,7 +550,6 @@ export class ProxyConnection {
   }
 
   #onHandshakeTimeout(): void {
-    if (this.#phase === "sniff" && this.#buffer.length === 0) return this.#refuseRaw("handshake_timeout", undefined, "failed");
     if (this.#phase === "http") return this.#refuse("handshake_timeout", undefined, "failed");
     if (this.#phase === "socks-greeting" || this.#phase === "socks-request" || this.#phase === "sniff") {
       return this.#refuseRaw("handshake_timeout", undefined, "failed");
@@ -492,6 +581,9 @@ export class ProxyConnection {
     this.#upstream?.destroy();
     if (response) this.#client.end(response);
     else this.#client.end();
+    // The client may be paused (dialing); keep reading so its EOF arrives and the
+    // socket closes promptly. Anything it still sends is discarded in this phase.
+    this.#client.resume();
     // Give the client a moment to read the refusal, then make sure the socket is gone.
     this.#flushTimer = unref(setTimeout(() => this.close("client_closed"), DENIAL_FLUSH_MS));
   }
@@ -508,11 +600,6 @@ export class ProxyConnection {
     this.#idleTimer = undefined;
     this.#flushTimer = undefined;
   }
-}
-
-/** Client-supplied names go into diagnostics; keep them printable and bounded. */
-function displayHost(host: string): string {
-  return host.replace(/[^\x21-\x7e]/g, "?").slice(0, 255);
 }
 
 function unref<T extends ReturnType<typeof setTimeout>>(timer: T): T {
