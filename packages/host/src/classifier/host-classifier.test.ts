@@ -8,12 +8,16 @@ import { runProcess } from "@chili/tools";
 import { createChiliHost, type ChiliHost, type ChiliHostOptions } from "../host.js";
 import { fakeSandboxBackend } from "../permission-testing.js";
 import { deferred } from "./fixtures.test-helpers.js";
-import type { DecisionsFetch } from "./host-classifier.js";
+import type { ExecutionPlan } from "@chili/tools";
+import { ClassifierCredential } from "./credentials.js";
+import { HostClassifier, type DecisionsFetch } from "./host-classifier.js";
 
 const low = () => Response.json({ model: "gpt-6-luna", answers: [{ type: "predicate", name: "eligible_low_risk", probability: .998 }] });
 
 async function fixture(options: {
   fast: boolean; calls?: number; shell?: boolean;
+  /** Tool calls the task model makes, one per turn, before the default ones. */
+  prelude?: { name: string; input: Record<string, unknown> }[];
   classify: DecisionsFetch;
   review: (input: ModelStreamInput, n: number) => Promise<"allow" | "deny">;
   modules?: ChiliHostOptions["modules"];
@@ -27,7 +31,15 @@ async function fixture(options: {
   process.env.OPENAI_API_KEY = key;
   const seen: ChiliEvent[] = [], reviews: ModelStreamInput[] = [], diagnostics: string[] = [], requests: string[] = [];
   let taskCalls = 0;
+  let preludeCalls = 0;
   const model: ModelRouter = { async *stream() {
+    const prelude = options.prelude?.[preludeCalls];
+    if (prelude) {
+      preludeCalls += 1;
+      yield { type: "tool_call", ...prelude };
+      yield { type: "finish", reason: "tool_use" };
+      return;
+    }
     if (taskCalls++ < (options.calls ?? 1)) {
       if (options.shell) yield { type: "tool_call", name: "bash", input: { command: "true", sandbox_permissions: "require_escalated",
         justification: "fixture", permission_targets: { network: [{ kind: "loopback", protocol: "tcp", port: 9, operation: "connect" }] } } };
@@ -130,6 +142,41 @@ test("escalated shell invokes only the full reviewer", async () => {
       expect(requests).toHaveLength(0);
       expect(reviews).toHaveLength(1);
       expect(updates(seen)).toContainEqual({ classifierEligible: false, classifier: expect.objectContaining({ skipReason: "escalated_shell" }) });
+    });
+});
+
+test("environment override values never reach the Decisions request", async () => {
+  const secret = "fake-secret-" + crypto.randomUUID();
+  let bashPlan: ExecutionPlan | undefined;
+  await fixture({ fast: true, classify: async () => low(), review: async () => "deny",
+    prelude: [{ name: "bash", input: { command: "true", env: { DEPLOY_TOKEN: secret, PLAIN_SETTING: "shown" } } }],
+    modules: [{ id: "fixture.capture-plan", tools: { review: async (request) => {
+      if (request.toolName === "bash") bashPlan = request.plan;
+      return { decision: "allow" };
+    } } }] }, async ({ submit, host, sessionId, key, requests }) => {
+      await submit();
+      // The later classified write carries the earlier Bash call in its history.
+      expect(requests).toHaveLength(1);
+      expect(requests[0]).toContain("DEPLOY_TOKEN");
+      expect(requests[0]).toContain("PLAIN_SETTING");
+      expect(requests[0]).not.toContain(secret);
+
+      // The prepared action itself: a Bash plan with the same override, scored directly.
+      if (!bashPlan) throw new Error("missing Bash plan");
+      expect(JSON.stringify(bashPlan.action.input)).toContain(secret);
+      const bodies: string[] = [];
+      const classifier = new HostClassifier(host.store, host.events, new ClassifierCredential(key), async (_url, init) => {
+        bodies.push(String(init.body));
+        return low();
+      });
+      const result = await classifier.classify(bashPlan, await host.permissions.settings(sessionId),
+        { kind: "escalation", reason: "fixture", requested: bashPlan.authority.requested, grants: [] }, new AbortController().signal);
+      expect(result).toMatchObject({ result: expect.any(String) });
+      expect(bodies).toHaveLength(1);
+      const action = JSON.parse(JSON.parse(bodies[0]!).input.at(-1).content[0].text);
+      expect(action).toMatchObject({ source: "prepared_action", toolName: "bash",
+        parameters: { input: { env: { DEPLOY_TOKEN: "[redacted]", PLAIN_SETTING: "shown" } } } });
+      expect(bodies[0]).not.toContain(secret);
     });
 });
 
