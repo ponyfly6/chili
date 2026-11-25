@@ -20,7 +20,8 @@ test("plans name the root session, its latest human turn and the delegation chai
     await event("session_root", "message.created", { messageId: "message_3" as MessageId, role: "user", turnId: "turn_2" as TurnId });
     const resolve = createPlanIdentityResolver(store);
     expect(await resolve({ sessionId: "session_child" as SessionId, turnId: "turn_child" as TurnId })).toEqual({
-      rootSessionId: "session_root", rootTurnId: "turn_2", delegationChain: ["session_root", "session_child"], actorLabel: "reader (/root/reader)",
+      rootSessionId: "session_root" as SessionId, rootTurnId: "turn_2" as TurnId,
+      delegationChain: ["session_root" as SessionId, "session_child" as SessionId], actorLabel: "reader (/root/reader)",
     });
     expect(await resolve({ sessionId: "session_root" as SessionId, turnId: "turn_x" as TurnId })).toMatchObject({ rootTurnId: "turn_2", delegationChain: ["session_root"] });
   } finally { store.close(); await rm(root, { recursive: true, force: true }); }

@@ -29,9 +29,11 @@ function shell(command: string, options: { targets?: PermissionTargets; delegati
     risk: "execute", input: { command }, cwd: "/repo", builtin: { staticallyReadOnly: false, resourcePolicy: "process" }, plan };
 }
 
-const context = (profile: RuntimePermissionProfileId = "request-approval", extra: Partial<ExecutionAssessmentContext> = {}): ExecutionAssessmentContext => ({
-  profile, capabilities, hardDeny: { homeDirectory: "/Users/me", username: "me" }, ...extra,
-});
+const context = (profile: RuntimePermissionProfileId = "request-approval", extra: { [K in keyof ExecutionAssessmentContext]?: ExecutionAssessmentContext[K] | undefined } = {}): ExecutionAssessmentContext => {
+  const merged = { profile, capabilities, hardDeny: { homeDirectory: "/Users/me", username: "me" }, ...extra };
+  if (merged.capabilities === undefined) delete merged.capabilities;
+  return merged as ExecutionAssessmentContext;
+};
 const loopback = (port: number, extra: Record<string, unknown> = {}) => ({ network: [{ kind: "loopback", protocol: "tcp", port, operation: "connect", ...extra }], write: [] }) as PermissionTargets;
 
 test("restricted Bash: use_default is sandboxed, require_escalated is an escalation with exact grants", () => {
