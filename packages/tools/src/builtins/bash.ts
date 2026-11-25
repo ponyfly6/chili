@@ -1,4 +1,4 @@
-import { normalizePersistedError } from "@chili/protocol";
+import { type SessionId, normalizePersistedError } from "@chili/protocol";
 import type { ChiliToolDefinition, ChiliToolExecutionContext, ToolAccessPolicy, ToolResourceDenials, ValidationResult } from "../types.js";
 import { stat } from "node:fs/promises";
 import { resolve } from "node:path";
@@ -25,6 +25,7 @@ export interface BashInput {
 export type BashSandboxPermissions = "use_default" | "require_escalated";
 
 export interface BashRunRequest {
+  sessionId?: SessionId;
   /** Trusted tool classification: enforcing backends must forbid workspace writes. */
   readOnly?: boolean;
   executionPolicy?: ToolAccessPolicy;
@@ -244,6 +245,7 @@ export function createBashTool(options: BashToolOptions = {}): ChiliToolDefiniti
           runner,
           request: {
             ...authority,
+            sessionId: context.sessionId,
             ...(context.executionPolicy ? { executionPolicy: context.executionPolicy } : {}),
             command: input.command,
             workspaceRoot: resolve(context.cwd),
@@ -298,6 +300,7 @@ export function createBashTool(options: BashToolOptions = {}): ChiliToolDefiniti
           : {}),
       });
       const runRequest: BashRunRequest = {
+        sessionId: context.sessionId,
         ...authority,
         readOnly: isReadOnlyBashInput(input),
         ...(context.executionPolicy ? { executionPolicy: context.executionPolicy } : {}),

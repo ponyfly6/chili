@@ -26,3 +26,5 @@ export * from "./vendors/openai/provider.js";
 export { customProviderConfigPath, readCustomProviders, readCustomProvidersLeniently } from "./custom-providers.js";
 export { ProviderSettings } from "./provider-settings.js";
 export { createCustomProviderModel } from "./custom-model.js";
+
+export { withFileLock } from "./file-lock.js";

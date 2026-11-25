@@ -1,5 +1,8 @@
 import {
   DELEGATION_POLICIES,
+  parseRuntimeEnum,
+  parsePermissionWriteCondition,
+  type PermissionWriteCondition,
   parseCreateProviderRequest,
   parseCustomProviderDefinition,
   parseDiscoverProviderModelsRequest,
@@ -65,7 +68,7 @@ export interface RuntimeHttpService {
     sessionId: SessionId,
     fn: (operation: RuntimeHttpSessionOperation) => Promise<T> | T,
   ): Promise<T>;
-  createSession(input?: { sessionId?: SessionId; cwd?: string }): Promise<RuntimeSessionRef>;
+  createSession(input?: { sessionId?: SessionId; cwd?: string; permissionProfile?: RuntimePermissionProfileId }): Promise<RuntimeSessionRef>;
   acquireSession?(sessionId: SessionId): Promise<void>;
   listModels?(input?: { provider?: string }): Promise<RuntimeModelDescriptor[]>;
   getModelConfig?(sessionId: SessionId): Promise<RuntimeModelConfig>;
@@ -134,8 +137,11 @@ export interface UserInputController {
 }
 
 export interface PermissionProfileControl {
+  getSession?(rootSessionId: SessionId): Promise<RuntimePermissionConfig>;
+  setSession?(rootSessionId: SessionId, profile: RuntimePermissionProfileId, condition: PermissionWriteCondition): Promise<RuntimePermissionConfig>;
+  consumeMigrationNotice?(): Promise<boolean>;
   get(): RuntimePermissionConfig | Promise<RuntimePermissionConfig>;
-  set(profile: RuntimePermissionProfileId, options?: RuntimePermissionUpdateOptions): RuntimePermissionConfig | Promise<RuntimePermissionConfig>;
+  setDefaults?(profile: RuntimePermissionProfileId | undefined, options: RuntimePermissionUpdateOptions, condition: PermissionWriteCondition): RuntimePermissionConfig | Promise<RuntimePermissionConfig>;
 }
 
 export interface StartRuntimeHttpServerOptions extends RuntimeHttpHandlerOptions {
@@ -199,12 +205,39 @@ export function createRuntimeHttpHandler(options: RuntimeHttpHandlerOptions): (r
         return json(await options.permissions.get());
       }
 
-      if (route.name === "setPermissions") {
-        if (!options.permissions) return jsonError(501, "No permission profile controller is configured");
-        const body = await readJson<PermissionsBody>(request, ["profile", "reviewInstructions", "reviewerModel"]);
-        if (!isRuntimePermissionProfileId(body.profile)) throw badRequest("profile must be full-access or auto-review");
-        const { profile, ...settings } = body;
-        return json(await options.permissions.set(profile, parseRuntimePermissionUpdateOptions(settings, "body")));
+      if (route.name === "legacyPermissionWrite") return jsonError(409, "Upgrade your client and select personal defaults or a root session.");
+      if (route.name === "consumeMigrationNotice") {
+        await readJson(request, []);
+        if (!options.permissions?.consumeMigrationNotice) return jsonError(501, "Permission migration is unavailable");
+        return json(await options.permissions.consumeMigrationNotice());
+      }
+      if (route.name === "sessionPermissions" || route.name === "patchPermissions") {
+        const control = options.permissions;
+        if (!control) return jsonError(501, "No permission controller is configured");
+        if (route.sessionId) {
+          await options.service.assertSessionReadAllowed(route.sessionId);
+          const session = await requireSession(options.store, route.sessionId);
+          if (session.agent) return jsonError(403, "Permissions belong to the root session");
+          if (route.name === "sessionPermissions") {
+            if (!control.getSession) return jsonError(501, "Session permissions unavailable");
+            return json(await control.getSession(route.sessionId));
+          }
+          await options.service.assertSessionTurnAllowed(route.sessionId);
+        }
+        const fields = ["profile", "expectedRevision", "idempotencyKey"];
+        const body = await readJson<Record<string, unknown>>(request, route.sessionId ? fields : [...fields, "classifier", "reviewInstructions", "reviewerModel"]);
+        const { profile, expectedRevision, idempotencyKey, ...settings } = body;
+        const condition = parsePermissionWriteCondition({ expectedRevision, idempotencyKey }, "body");
+        if (route.sessionId) {
+          if (!control.setSession) return jsonError(501, "Session permissions unavailable");
+          const mode = parseRuntimeEnum(profile, RUNTIME_PERMISSION_PROFILE_IDS, "body.profile");
+          return json(await control.setSession(route.sessionId, mode, condition));
+        }
+        const mode = profile === undefined ? undefined : parseRuntimeEnum(profile, RUNTIME_PERMISSION_PROFILE_IDS, "body.profile");
+        const patch = parseRuntimePermissionUpdateOptions(settings);
+        if (mode === undefined && !Object.keys(patch).length) throw badRequest("Permission update is empty");
+        if (!control.setDefaults) return jsonError(501, "Versioned permission defaults unavailable");
+        return json(await control.setDefaults(mode, patch, condition));
       }
 
       if (route.name === "commands") {
@@ -352,8 +385,9 @@ export function createRuntimeHttpHandler(options: RuntimeHttpHandlerOptions): (r
       }
 
       if (route.name === "createSession") {
-        const body = await readJson<CreateSessionBody>(request, ["sessionId", "cwd"]);
-        const input: { sessionId?: SessionId; cwd?: string } = {};
+        const body = await readJson<CreateSessionBody>(request, ["sessionId", "cwd", "permissionProfile"]);
+        const input: { sessionId?: SessionId; cwd?: string; permissionProfile?: RuntimePermissionProfileId } = {};
+        if (body.permissionProfile !== undefined) input.permissionProfile = parseRuntimeEnum(body.permissionProfile, RUNTIME_PERMISSION_PROFILE_IDS, "body.permissionProfile");
         if (body.sessionId !== undefined) input.sessionId = requestSessionId(body.sessionId);
         if (body.cwd !== undefined) input.cwd = await requestWorkspaceCwd(body.cwd);
         return json(await options.service.createSession(input), 201);
@@ -981,7 +1015,9 @@ type Route =
   | { name: "listSessions" }
   | { name: "models" }
   | { name: "permissionsConfig" }
-  | { name: "setPermissions" }
+  | { name: "legacyPermissionWrite" | "consumeMigrationNotice" }
+  | { name: "sessionPermissions"; sessionId: SessionId }
+  | { name: "patchPermissions"; sessionId?: SessionId }
   | { name: "commands"; sessionId?: SessionId }
   | { name: "commandsReload"; sessionId?: SessionId }
   | { name: "mcpList" }
@@ -1028,6 +1064,7 @@ type Route =
   | { name: "notFound" };
 
 interface CreateSessionBody {
+  permissionProfile?: unknown;
   sessionId?: unknown;
   cwd?: unknown;
 }
@@ -1077,12 +1114,6 @@ interface ServiceTierBody {
 
 interface DelegationBody {
   policy?: unknown;
-}
-
-interface PermissionsBody {
-  profile?: unknown;
-  reviewInstructions?: unknown;
-  reviewerModel?: unknown;
 }
 
 interface ResolveUserInputBody {
@@ -1225,9 +1256,11 @@ function routeRequest(method: string, pathname: string): Route {
     return { name: "resolveUserInput", inputId: decodeURIComponent(userInputRoute[1] ?? "") };
   }
 
-  if (path === "/permissions") {
+  if (path === "/permissions/default" && method === "PATCH") return { name: "patchPermissions" };
+  if (path === "/permissions/migration-notice/consume" && method === "POST") return { name: "consumeMigrationNotice" };
+  if (path === "/permissions" || path === "/permissions/default") {
     if (method === "GET") return { name: "permissionsConfig" };
-    if (method === "POST") return { name: "setPermissions" };
+    if (method === "POST" || method === "PATCH") return { name: "legacyPermissionWrite" };
     return { name: "notFound" };
   }
 
@@ -1260,6 +1293,8 @@ function routeRequest(method: string, pathname: string): Route {
 
   const sessionId = requestSessionId(decodeURIComponent(sessionRoute[1] ?? ""));
   const action = sessionRoute[2];
+  if (method === "GET" && action === "permissions") return { name: "sessionPermissions", sessionId };
+  if (method === "PATCH" && action === "permissions") return { name: "patchPermissions", sessionId };
   if (method === "GET" && action === "messages") return { name: "messages", sessionId };
   if (method === "GET" && action === "stats") return { name: "sessionStats", sessionId };
   if (method === "GET" && action === "history") return { name: "conversationHistory", sessionId };
@@ -2251,7 +2286,7 @@ function toHttpError(error: unknown): HttpError {
   if (err.name === "AbortError") {
     return { status: 499, message: err.message };
   }
-  if (err.name === "RuntimeBusyError" || err.name === "RuntimeForeignOwnerError" || err.name === "SessionInputConflictError" || err.name === "HostSessionOwnerConflictError") {
+  if (err.name === "PermissionRevisionConflict" || err.name === "RuntimeBusyError" || err.name === "RuntimeForeignOwnerError" || err.name === "SessionInputConflictError" || err.name === "HostSessionOwnerConflictError") {
     return { status: 409, message: err.message };
   }
   if (err.name === "RuntimeSessionAccessError" || err.name === "SessionAccessError") {
@@ -2388,9 +2423,6 @@ function isServiceTier(value: unknown): value is ServiceTier {
   return value === "standard" || value === "fast";
 }
 
-function isRuntimePermissionProfileId(value: unknown): value is RuntimePermissionProfileId {
-  return typeof value === "string" && RUNTIME_PERMISSION_PROFILE_IDS.includes(value as RuntimePermissionProfileId);
-}
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null;

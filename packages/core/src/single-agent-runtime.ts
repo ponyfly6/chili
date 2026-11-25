@@ -1,4 +1,6 @@
 import type {
+  RuntimePermissionProfileId,
+  RuntimePermissionSnapshot,
   AssistantMessagePhase,
   RuntimeEvent,
   EventEnvelope,
@@ -65,6 +67,7 @@ import type { AgentRunner, AppendUserMessageInput, CreateSessionInput, PromptExe
 export type { AppendUserMessageInput, CreateSessionInput, RunTurnInput, RunTurnResult } from "./runner.js";
 
 export interface SingleAgentRuntimeOptions {
+  permissionDefaults?: (profile?: RuntimePermissionProfileId) => RuntimePermissionSnapshot;
   store: EventStore;
   model: ModelRouter;
   toolRegistry: ToolRegistry;
@@ -191,11 +194,20 @@ export class SingleAgentRuntime implements AgentRunner {
 
   async createSession(input: CreateSessionInput): Promise<SessionId> {
     const sessionId = input.sessionId ?? this.id<SessionId>("session");
-    await this.append(
+    const created = this.event(
       { sessionId },
       "session.created",
       { sessionId, cwd: input.cwd, ...(input.identity ? { identity: input.identity } : {}) },
     );
+    const permissions = this.options.permissionDefaults?.(input.permissionProfile);
+    if (permissions) {
+      await this.options.store.appendMany([created, this.event({ sessionId }, "session.permission_mode_changed", {
+        sessionId, sessionOnly: true, mode: permissions.profile, source: "default",
+        expectedRevision: 0, revision: 1, snapshot: permissions,
+      })]);
+    } else {
+      await this.options.store.append(created);
+    }
     return sessionId;
   }
 

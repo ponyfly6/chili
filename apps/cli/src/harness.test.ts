@@ -25,6 +25,7 @@ import {
 } from "./harness.js";
 import { formatPromptDebugJson, formatPromptDebugText, type CliPromptDebugOutput } from "./prompt-debug.js";
 import { createCliMcpRuntime } from "./mcp-control.js";
+import { resolveRunSession } from "./session.js";
 import { runPrompt, runSessionPrompt } from "./runner.js";
 import { readUserModelSelection, writeUserModelSelection } from "./user-model-state.js";
 
@@ -35,18 +36,21 @@ test("CLI defaults to Auto-review and --yes overrides a saved profile with Full 
   let harness: CliHarness | undefined;
   try {
     await mkdir(cwd, { recursive: true });
-    harness = await createCliHarness({ cwd, chiliHome, model: "fake", quiet: true, mcpConnectMode: "manual" });
-    expect(harness.permissions.get().profile).toBe("auto-review");
-    expect(harness.permissions.get().profiles.map((profile) => profile.id)).toEqual(["full-access", "auto-review"]);
-    expect(harness.permissions.get().profiles.every((profile) => !profile.disabledReason)).toBe(true);
+    const fixture = { cwd, chiliHome, model: "fake" as const, quiet: true, mcpConnectMode: "manual" as const,
+      mcpRuntimeFactory: (options: Parameters<typeof createCliMcpRuntime>[0], commands: Parameters<typeof createCliMcpRuntime>[1]) =>
+        createCliMcpRuntime({ ...options, createClient: () => { throw new Error("No MCP servers configured"); } }, commands) };
+    harness = await createCliHarness(fixture);
+    expect(harness.permissions.get().profiles.map((profile) => profile.id)).toEqual(["request-approval", "auto-review", "full-access"]);
+    await harness.permissions.set("request-approval", { reviewInstructions: "Keep changes within the task." });
+    const first = await resolveRunSession(harness, {});
+    const second = await resolveRunSession(harness, { yes: true });
+    expect((await harness.permissions.getSession(first.sessionId)).profile).toBe("request-approval");
+    expect((await harness.permissions.getSession(second.sessionId)).profile).toBe("full-access");
     await harness.close();
-    harness = undefined;
-    await mkdir(chiliHome, { recursive: true });
-    await writeFile(join(chiliHome, "review-settings.json"), JSON.stringify({
-      profile: "auto-review", reviewInstructions: "Keep changes within the task.",
-    }));
-    harness = await createCliHarness({ cwd, chiliHome, model: "fake", quiet: true, yes: true, mcpConnectMode: "manual" });
-    expect(harness.permissions.get().profile).toBe("full-access");
+    harness = await createCliHarness(fixture);
+    await resolveRunSession(harness, { resume: first.sessionId, yes: true });
+    expect((await harness.permissions.getSession(first.sessionId)).profile).toBe("full-access");
+    expect(harness.permissions.get().profile).toBe("request-approval");
     expect(harness.permissions.get().reviewInstructions).toBe("Keep changes within the task.");
   } finally {
     await harness?.close();
@@ -66,7 +70,7 @@ test("CLI harness close interrupts and settles an active root prompt before clos
     harness = await createCliHarness({
       cwd: repo,
       quiet: true,
-      yes: true,
+      permissionProfile: "full-access",
       modelRouter: model,
       mcpConnectMode: "manual",
       staleTurnRecoveryIntervalMs: false,
@@ -113,7 +117,7 @@ test("CLI harness close interrupts and settles an active root prompt before clos
       cwd: repo,
       model: "fake",
       quiet: true,
-      yes: true,
+      permissionProfile: "full-access",
       mcpConnectMode: "manual",
       staleTurnRecoveryIntervalMs: false,
     });
@@ -139,7 +143,7 @@ test("CLI harness publishes one close promise before an abort listener synchrono
     harness = await createCliHarness({
       cwd: repo,
       quiet: true,
-      yes: true,
+      permissionProfile: "full-access",
       modelRouter: model,
       mcpConnectMode: "manual",
       staleTurnRecoveryIntervalMs: false,
@@ -201,7 +205,7 @@ test("CLI harness close observes rejected MCP and synchronous SQLite cleanup fai
     harness = await createCliHarness({
       cwd: repo,
       quiet: true,
-      yes: true,
+      permissionProfile: "full-access",
       mcpConnectMode: "manual",
       staleTurnRecoveryIntervalMs: false,
       async mcpRuntimeFactory(options, baseCommands) {
@@ -311,7 +315,7 @@ test("CLI harness reconciles an owned stale session after its legacy run claim l
       cwd: repo,
       model: "fake",
       quiet: true,
-      yes: true,
+      permissionProfile: "full-access",
       mcpConnectMode: "manual",
       staleTurnRecoveryMs: 0,
       staleTurnRecoveryIntervalMs: 10,
@@ -364,7 +368,7 @@ test("CLI harness isolates a stale-recovery reporter that throws", async () => {
       cwd: repo,
       model: "fake",
       quiet: true,
-      yes: true,
+      permissionProfile: "full-access",
       mcpConnectMode: "manual",
       staleTurnRecoveryMs: 0,
       staleTurnRecoveryIntervalMs: 5,
@@ -398,7 +402,7 @@ test("CLI harness exposes one shared request_user_input tool only when a queue i
       cwd: plainRepo,
       model: "fake",
       quiet: true,
-      yes: true,
+      permissionProfile: "full-access",
       mcpConnectMode: "manual",
     });
     const plain = harnessToolRegistries(plainHarness);
@@ -409,7 +413,7 @@ test("CLI harness exposes one shared request_user_input tool only when a queue i
       cwd: controlledRepo,
       model: "fake",
       quiet: true,
-      yes: true,
+      permissionProfile: "full-access",
       mcpConnectMode: "manual",
       userInputQueue: new DeferredUserInputQueue(),
     });
@@ -475,7 +479,7 @@ test("CLI harness promptFragments provider includes chili.base", async () => {
   try {
     await mkdir(repo, { recursive: true });
     harness = await createCliHarness({
-      cwd: repo, chiliHome: join(root, "profile"), model: "fake", quiet: true, yes: true,
+      cwd: repo, chiliHome: join(root, "profile"), model: "fake", quiet: true, permissionProfile: "full-access",
       // Base prompt assembly does not need live servers from the user's config.
       mcpConnectMode: "manual",
     });
@@ -524,7 +528,7 @@ test("CLI harness scopes skill catalogs, mentions, and activation to each sessio
       chiliHome: join(root, "profile"),
       model: "fake",
       quiet: true,
-      yes: true,
+      permissionProfile: "full-access",
       mcpConnectMode: "manual",
     });
     const service = harness.service as unknown as {
@@ -605,7 +609,7 @@ test("CLI agents share Bash availability while scoped execution fails closed on 
       cwd: repo,
       model: "fake",
       quiet: true,
-      yes: true,
+      permissionProfile: "full-access",
       mcpConnectMode: "manual",
       bashRunner: injectedRunner,
     });
@@ -674,7 +678,7 @@ test("CLI harness keeps failed MCP status out of root and child prompt fragments
       chiliHome: home,
       model: "fake",
       quiet: true,
-      yes: true,
+      permissionProfile: "full-access",
       mcpConnectMode: "eager",
     });
     expect((await harness.mcp.status?.())?.servers[0]).toMatchObject({
@@ -737,7 +741,7 @@ test.each([
       cwd: repo,
       chiliHome: home,
       quiet: true,
-      yes: true,
+      permissionProfile: "full-access",
       mcpConnectMode: "manual",
       mcpRuntimeFactory: (options, commands) => createCliMcpRuntime({
         ...options, createClient: () => { throw new Error("No MCP servers in this fixture"); },
@@ -769,7 +773,7 @@ test("CLI harness applies default reasoning and service tier", async () => {
       reasoningLevel: "xhigh",
       serviceTier: "fast",
       quiet: true,
-      yes: true,
+      permissionProfile: "full-access",
       mcpConnectMode: "manual",
     });
     const session = await harness.service.createSession({
@@ -807,7 +811,7 @@ test("CLI harness prefers workspace model history over user last model", async (
       cwd: repo,
       chiliHome: home,
       quiet: true,
-      yes: true,
+      permissionProfile: "full-access",
       mcpConnectMode: "manual",
     });
     const session = await harness.service.createSession({
@@ -834,7 +838,7 @@ test("CLI harness persists setModel to the user last model state", async () => {
       chiliHome: home,
       model: "fake",
       quiet: true,
-      yes: true,
+      permissionProfile: "full-access",
       mcpConnectMode: "manual",
     });
     const session = await harness.service.createSession({

@@ -35,6 +35,8 @@ import {
   type RuntimeProviderList,
   parseRuntimePermissionConfig as parseProtocolPermissionConfig,
   parseRuntimeReviewInstructions,
+  parseRuntimeClassifierSettings,
+  RUNTIME_PERMISSION_PROFILE_IDS,
   type ChiliEvent,
   type DelegationPolicy,
   type ModelSelection,
@@ -157,10 +159,7 @@ export interface UserInputRequest {
   createdAt: number;
 }
 
-/**
- * All values needed to create and launch a top-level desktop task. Permission
- * profiles are runtime-global; the renderer must label them accordingly.
- */
+/** Initial options for one new root session. */
 export interface DesktopCreateSessionOptions {
   title?: string;
   prompt?: string;
@@ -237,8 +236,9 @@ type DesktopOperation =
   | { type: "session.model.set"; sessionId: string; modelSelection: ModelSelection }
   | { type: "session.reasoning.set"; sessionId: string; reasoningLevel: ReasoningLevel }
   | { type: "session.service-tier.set"; sessionId: string; serviceTier: ServiceTier }
+  | { type: "permissions.notice.consume" }
   | { type: "permissions.get" }
-  | ({ type: "permissions.set"; profile: RuntimePermissionProfileId } & RuntimePermissionUpdateOptions)
+  | ({ type: "permissions.set"; sessionId?: string; expectedRevision?: number; idempotencyKey?: string; profile: RuntimePermissionProfileId } & RuntimePermissionUpdateOptions)
   | { type: "session.delegation.get"; sessionId: string }
   | { type: "session.delegation.set"; sessionId: string; policy: DelegationPolicy }
   | { type: "mcp.status"; sessionId?: string }
@@ -303,6 +303,7 @@ export interface DesktopResponseMap {
   "session.model.set": RuntimeModelConfig;
   "session.reasoning.set": RuntimeModelConfig;
   "session.service-tier.set": RuntimeModelConfig;
+  "permissions.notice.consume": boolean;
   "permissions.get": RuntimePermissionConfig;
   "permissions.set": RuntimePermissionConfig;
   "session.delegation.get": RuntimeDelegationConfig;
@@ -391,7 +392,7 @@ function parseDesktopOperation(value: unknown): DesktopOperation {
     if (!Object.keys(patch).length) throw new TypeError("Appearance update must include a preference");
     return { type, ...patch };
   }
-  if (type === "app.state" || type === "workspace.select" || type === "permissions.get") {
+  if (type === "app.state" || type === "workspace.select" || type === "permissions.notice.consume" || type === "permissions.get") {
     return { type };
   }
   if (type === "sessions.list") {
@@ -479,6 +480,10 @@ function parseDesktopOperation(value: unknown): DesktopOperation {
     return {
       type,
       profile: requirePermissionProfile(record.profile, "profile"),
+      ...(record.sessionId !== undefined ? { sessionId: requireIdentifier(record.sessionId, "sessionId") } : {}),
+      ...(record.expectedRevision !== undefined ? { expectedRevision: requireNonNegativeInteger(record.expectedRevision, "expectedRevision") } : {}),
+      ...(record.idempotencyKey !== undefined ? { idempotencyKey: requireIdentifier(record.idempotencyKey, "idempotencyKey") } : {}),
+      ...(record.classifier !== undefined ? { classifier: parseRuntimeClassifierSettings(record.classifier) } : {}),
       ...(record.reviewInstructions !== undefined
         ? { reviewInstructions: parseRuntimeReviewInstructions(record.reviewInstructions, "reviewInstructions") }
         : {}),
@@ -634,7 +639,7 @@ function requireDelegationPolicy(value: unknown, field: string): DelegationPolic
 }
 
 function requirePermissionProfile(value: unknown, field: string): RuntimePermissionProfileId {
-  return requireEnum(value, ["auto-review", "full-access"], field) as RuntimePermissionProfileId;
+  return requireEnum(value, RUNTIME_PERMISSION_PROFILE_IDS, field) as RuntimePermissionProfileId;
 }
 
 export function parseDesktopEvent(value: unknown): DesktopEvent {
@@ -773,6 +778,8 @@ export function parseDesktopResponse<Request extends DesktopRequest>(
     || request.type === "session.service-tier.set"
   ) {
     response = parseRuntimeModelConfig(value, "model config");
+  } else if (request.type === "permissions.notice.consume") {
+    response = requireBoolean(value, "migration notice");
   } else if (request.type === "permissions.get" || request.type === "permissions.set") {
     response = parseRuntimePermissionConfig(value, "permission config");
   } else if (request.type === "session.delegation.get" || request.type === "session.delegation.set") {
@@ -1052,7 +1059,7 @@ function parseRuntimeEvent(value: unknown): ChiliEvent {
   const payload = requireRecord(event.payload, "event.payload");
   if (event.sessionId !== undefined) requireIdentifier(event.sessionId, "event.sessionId");
   assertJsonValue(payload, "event.payload", 0);
-  if (type === "session.created" || type === "session.input_queue_changed" || type === "session.tools_loaded" || type === "session.tool_order_changed") {
+  if (type === "session.created" || type === "session.permission_mode_changed" || type === "session.input_queue_changed" || type === "session.tools_loaded" || type === "session.tool_order_changed") {
     const parsed = parseChiliEvent(value);
     assertRuntimePayloadIdentifiers(type, payload);
     if (parsed.type === "session.created" && parsed.payload.agent) {
@@ -1313,7 +1320,7 @@ function requestKeys(type: string): readonly string[] {
   if (type === "result.read") return ["type", "path"];
   if (type === "appearance.get") return ["type"];
   if (type === "appearance.set") return ["type", "theme", "palette", "font", "textSize"];
-  if (type === "app.state" || type === "workspace.select" || type === "permissions.get") return ["type"];
+  if (type === "app.state" || type === "workspace.select" || type === "permissions.notice.consume" || type === "permissions.get") return ["type"];
   if (type === "sessions.list") return ["type", "query", "status"];
   if (type === "sessions.create") {
     return [
@@ -1353,7 +1360,7 @@ function requestKeys(type: string): readonly string[] {
   if (type === "session.model.set") return ["type", "sessionId", "modelSelection"];
   if (type === "session.reasoning.set") return ["type", "sessionId", "reasoningLevel"];
   if (type === "session.service-tier.set") return ["type", "sessionId", "serviceTier"];
-  if (type === "permissions.set") return ["type", "profile", "reviewInstructions", "reviewerModel"];
+  if (type === "permissions.set") return ["type", "profile", "reviewInstructions", "reviewerModel", "sessionId", "expectedRevision", "idempotencyKey", "classifier"];
   if (type === "session.delegation.set") return ["type", "sessionId", "policy"];
   if (type === "mcp.status" || type === "mcp.reload") return ["type", "sessionId"];
   if (type === "mcp.connect" || type === "mcp.disconnect") return ["type", "server", "sessionId"];
@@ -1884,6 +1891,7 @@ const RUNTIME_EVENT_ID_FIELDS: Readonly<Record<string, readonly string[]>> = {
   "session.tools_loaded": ["sessionId", "turnId", "callId"],
   "session.renamed": ["sessionId"],
   "session.status_changed": ["sessionId", "turnId"],
+  "session.permission_mode_changed": ["sessionId"],
   "session.model_changed": ["sessionId"],
   "session.reasoning_changed": ["sessionId"],
   "session.service_tier_changed": ["sessionId"],

@@ -319,7 +319,11 @@ export class SqliteEventStore
     }
   }
 
-  private rootSessionId(sessionId: SessionId, allowMissing = false): SessionId {
+  hasSession(sessionId: SessionId): boolean {
+    return this.db.query<{ one: number }, [string]>("select 1 as one from sessions where id = ?").get(sessionId) !== null;
+  }
+
+  rootSessionId(sessionId: SessionId, allowMissing = false): SessionId {
     const seen = new Set<SessionId>();
     let current = sessionId;
     for (;;) {
@@ -525,6 +529,15 @@ export class SqliteEventStore
     const envelope = () => ({ id: crypto.randomUUID(), sessionId, time });
     const identity = latest("session.created")?.identity;
     write({ ...envelope(), type: "session.created", payload: { sessionId, cwd: source.cwd, ...(identity ? { identity } : {}) } });
+
+    const permission = latest("session.permission_mode_changed");
+    if (permission) {
+      // TODO(core): grants, loopback leases and pending approvals must stay with the source.
+      write({ ...envelope(), type: "session.permission_mode_changed", payload: {
+        sessionId, sessionOnly: true, source: "fork", mode: permission.mode,
+        snapshot: permission.snapshot, expectedRevision: 0, revision: 1,
+      } });
+    }
 
     const history = this.db.prepare<StoredEventRow, string[]>(`select * from events where session_id = ?
       and type in (${FORK_HISTORY_TYPES.map(() => "?").join(",")}) order by seq`);
@@ -1177,7 +1190,10 @@ export class SqliteEventStore
     this.assertCreationClaimFence(creationClaim, fenceEvents);
     for (const event of fenceEvents) {
       if (event.sessionId) {
-        this.acquireSessionOwnershipInTransaction(event.sessionId, event.type === "session.created",
+        // The initial snapshot can share a creation transaction with a root row
+        // that is not visible until projection below.
+        const initializing = event.type === "session.permission_mode_changed" && event.payload.source === "default";
+        this.acquireSessionOwnershipInTransaction(event.sessionId, event.type === "session.created" || initializing,
           event.type === "session.created" ? event.payload.agent?.parentSessionId : undefined);
       }
       validateScopedEventSessionIdentity(event);
@@ -1187,11 +1203,31 @@ export class SqliteEventStore
     }
     const committed: RuntimeEvent[] = [];
     for (const event of events) {
+      if (event.type === "session.permission_mode_changed") {
+        const root = this.readSession(event.sessionId);
+        if (!root || root.agent || (root.status !== "active" && event.payload.source !== "migrated-default")) throw new SessionAccessError(event.sessionId);
+        if (event.payload.idempotencyKey && this.permissionEvent(event.sessionId, event.payload.idempotencyKey)) {
+          throw new SessionInputConflictError("Permission idempotency key already used");
+        }
+        const current = this.permissionEvent(event.sessionId);
+        if ((current?.revision ?? 0) !== event.payload.expectedRevision || event.payload.revision !== event.payload.expectedRevision + 1) {
+          throw new SessionInputConflictError("Session permission revision changed");
+        }
+      }
       const eventSeq = this.insertEvent(event);
       this.applyProjection(event, eventSeq);
       committed.push(event);
     }
     return committed;
+  }
+
+  permissionEvent(sessionId: SessionId, key?: string): Extract<RuntimeEvent, { type: "session.permission_mode_changed" }>["payload"] | undefined {
+    const query = "select * from events where type = 'session.permission_mode_changed' and session_id = ?";
+    const row = key === undefined
+      ? this.db.query<StoredEventRow, [string]>(query + " order by seq desc limit 1").get(sessionId)
+      : this.db.query<StoredEventRow, [string, string]>(query + " and json_extract(payload_json, '$.idempotencyKey') = ? limit 1").get(sessionId, key);
+    if (row) return (this.eventFromRow(row) as Extract<RuntimeEvent, { type: "session.permission_mode_changed" }>).payload;
+    return undefined;
   }
 
   private sessionWasDeleted(sessionId: SessionId): boolean {

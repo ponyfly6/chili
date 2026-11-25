@@ -60,7 +60,7 @@ separate observation surface and are not automatically published to SSE or
 conversation history. See [Host modules and Hooks](hooks.md) for the full API,
 deadline, cancellation, and completion contracts.
 
-Host supports exactly two execution modes. `full-access` executes tools directly.
+Host persists three permission profiles. In the settings rollout, `request-approval` follows the automated review path pending the human approval workflow. `full-access` executes tools directly.
 `auto-review` (the default) asks an independent model to allow or deny each exact
 prepared call. The host triggers review automatically; the task model has no
 approval tool. A denial returns its explanation to the task model. Review errors,
@@ -75,13 +75,14 @@ Human intent is timestamped, and newer instructions, settings changes and
 cancellation invalidate pending permits before effects. Every invocation is
 reviewed independently; there are no session grants or remembered tool approvals.
 
-`permissions.set(profile, { reviewInstructions, reviewerModel })` asynchronously
-saves `review-settings.json` in the user profile. `reviewerModel: null` returns to
-the current task model. Instructions default to broad task autonomy with checks
-for major unintended destructive actions and private-data exposure; restore the
-returned `defaultReviewInstructions` to reset them. Settings affect the current
-Host after a successful save; other running Hosts retain their loaded settings
-until restarted or changed. Project configuration cannot replace review settings.
+`permissions.setDefaults` updates the versioned personal defaults in
+`review-settings.json`. New roots copy the profile, review instructions,
+reviewer model and classifier settings. Use `permissions.getSession(rootId)`
+and `permissions.setSession(rootId, profile, { expectedRevision, idempotencyKey })`
+to change one conversation. Child Agents use their root’s snapshot. A root mode
+change invalidates permits for that root. Changes to global review criteria
+invalidate outstanding permits across roots. Setting `reviewerModel` to
+`null` makes future roots use the task model for review.
 Legacy `[permissions]` tables are ignored. `reviewerModelRouter` and
 `reviewTimeoutMs` support isolated fake-model tests. The built-in fake model also
 provides deterministic review decisions without network calls.
