@@ -973,15 +973,6 @@ async function repl(input: {
   shutdownSignal: AbortSignal;
 }): Promise<void> {
   const rl = createInterface({ input: process.stdin, output: process.stdout });
-  // Only a human at a terminal can answer cards; piped REPLs report unavailable.
-  const approvals = isInteractiveCliTerminal(process.stdin, process.stdout)
-    ? attachCliApprovalPrompter({
-      approvals: input.harness.approvals,
-      rootSessionId: input.sessionId,
-      readline: rl,
-      write: (text) => { process.stdout.write(text); },
-    })
-    : undefined;
   const persistedSession = (await input.harness.store.sessions()).find((session) => session.id === input.sessionId);
   if (!persistedSession) throw new Error(`Session not found: ${input.sessionId}`);
   const sessionCwd = persistedSession.cwd;
@@ -1059,6 +1050,15 @@ async function repl(input: {
       }
     },
   };
+  // Only a human at a terminal can answer cards; piped REPLs report unavailable.
+  const approvals = isInteractiveCliTerminal(process.stdin, process.stdout)
+    ? attachCliApprovalPrompter({
+      approvals: input.harness.approvals,
+      rootSessionId: input.sessionId,
+      readline: rl,
+      write: (text) => { process.stdout.write(text); },
+    })
+    : undefined;
   console.log("Type /help for commands, /app exit to quit.");
   try {
     while (true) {
