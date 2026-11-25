@@ -10,4 +10,8 @@ for (const target of ["darwin-arm64", "linux-arm64", "linux-x64"]) {
   if (asset?.url !== expected || !/^[a-f0-9]{64}$/.test(asset.sha256) || !/^[a-f0-9]{64}$/.test(asset.binarySha256)) {
     throw new Error(`Invalid release manifest for ${target}`);
   }
+  // Linux archives must carry the static sandbox helper the installer verifies.
+  if (target.startsWith("linux-") && !/^[a-f0-9]{64}$/.test(asset.helperSha256 || "")) {
+    throw new Error(`Release manifest for ${target} lacks the Linux sandbox helper checksum`);
+  }
 }

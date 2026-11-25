@@ -12,7 +12,11 @@ function selectAsset(manifest, platform = process.platform, arch = process.arch)
   return asset;
 }
 
-function unpack(buffer, expectedHash) {
+// Linux releases carry the static sandbox helper beside the CLI; the CLI looks
+// for it next to its own executable (bin/chili-native -> bin/chili-linux-sandbox).
+const LINUX_HELPER = "chili-linux-sandbox";
+
+function unpack(buffer, expectedHash, entry = "chili") {
   const actual = createHash("sha256").update(buffer).digest("hex");
   if (!/^[a-f0-9]{64}$/.test(expectedHash) || actual !== expectedHash) throw new Error("Chili download checksum mismatch.");
   const tar = gunzipSync(buffer, { maxOutputLength: 512 * 1024 * 1024 });
@@ -25,14 +29,28 @@ function unpack(buffer, expectedHash) {
     const size = Number.parseInt(sizeText, 8);
     const start = offset + 512;
     if (start + size > tar.length) throw new Error("Truncated Chili archive.");
-    if (name === "chili" || name === "./chili") {
-      if (![0, 48].includes(header[156]) || size === 0) throw new Error("Chili archive entry must be a regular executable file.");
+    if (name === entry || name === `./${entry}`) {
+      if (![0, 48].includes(header[156]) || size === 0) throw new Error(`Chili archive entry ${entry} must be a regular executable file.`);
       return tar.subarray(start, start + size);
     }
     offset = start + Math.ceil(size / 512) * 512;
   }
-  throw new Error("Chili executable missing from archive.");
+  throw new Error(entry === "chili" ? "Chili executable missing from archive." : `Chili archive is missing ${entry}.`);
 }
+
+/** Write `data` as an executable, check it runs, then atomically rename it into place. */
+async function placeExecutable(destination, data, check) {
+  const temporary = `${destination}.${process.pid}.tmp`;
+  try {
+    await writeFile(temporary, data, { mode: 0o755, flag: "wx" });
+    check(execFileSync(temporary, ["--version"], { encoding: "utf8", timeout: 15_000 }).trim());
+    await rename(temporary, destination);
+  } finally {
+    await rm(temporary, { force: true });
+  }
+}
+
+const sha256 = (data) => createHash("sha256").update(data).digest("hex");
 
 async function download(url, remaining = 5) {
   if (new URL(url).protocol !== "https:") throw new Error("Chili downloads require HTTPS.");
@@ -54,23 +72,31 @@ async function download(url, remaining = 5) {
   return Buffer.concat(chunks);
 }
 
-async function install(directory = __dirname) {
-  const manifest = JSON.parse(await readFile(resolve(directory, "manifest.json"), "utf8"));
-  const asset = selectAsset(manifest);
-  const binary = unpack(await download(asset.url), asset.sha256);
-  if (createHash("sha256").update(binary).digest("hex") !== asset.binarySha256) throw new Error("Chili executable checksum mismatch.");
-  const destination = resolve(directory, "bin/chili-native");
+/** Install from an already downloaded archive (verified against the pinned manifest). */
+async function installArchive(directory, manifest, asset, archive, platform = process.platform) {
+  const binary = unpack(archive, asset.sha256);
+  if (sha256(binary) !== asset.binarySha256) throw new Error("Chili executable checksum mismatch.");
   await mkdir(resolve(directory, "bin"), { recursive: true });
-  const temporary = `${destination}.${process.pid}.tmp`;
-  try {
-    await writeFile(temporary, binary, { mode: 0o755, flag: "wx" });
-    const actual = execFileSync(temporary, ["--version"], { encoding: "utf8", timeout: 15_000 }).trim();
-    if (actual !== `chili ${manifest.version}`) throw new Error("Chili release version mismatch.");
-    await rename(temporary, destination);
-  } finally {
-    await rm(temporary, { force: true });
+  if (platform === "linux") {
+    // Without it the restricted permission modes cannot run shell commands on Linux.
+    if (!/^[a-f0-9]{64}$/.test(asset.helperSha256 || "")) throw new Error("This Chili release has no Linux sandbox helper.");
+    const helper = unpack(archive, asset.sha256, LINUX_HELPER);
+    if (sha256(helper) !== asset.helperSha256) throw new Error("Chili sandbox helper checksum mismatch.");
+    await placeExecutable(resolve(directory, "bin", LINUX_HELPER), helper, (output) => {
+      if (!output.startsWith(`${LINUX_HELPER} `)) throw new Error("The Chili sandbox helper cannot run on this machine.");
+    });
   }
+  const destination = resolve(directory, "bin/chili-native");
+  await placeExecutable(destination, binary, (output) => {
+    if (output !== `chili ${manifest.version}`) throw new Error("Chili release version mismatch.");
+  });
   return destination;
 }
 
-module.exports = { selectAsset, unpack, download, install };
+async function install(directory = __dirname) {
+  const manifest = JSON.parse(await readFile(resolve(directory, "manifest.json"), "utf8"));
+  const asset = selectAsset(manifest);
+  return installArchive(directory, manifest, asset, await download(asset.url));
+}
+
+module.exports = { selectAsset, unpack, download, install, installArchive, LINUX_HELPER };
