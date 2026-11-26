@@ -61,18 +61,24 @@ test("session loopback opens local TCP except Chili's ports, keeps IP and Unix s
   const { profile, grants } = compileSeatbeltProfile(input);
   const lines = profile.split("\n").filter((line) => line.includes("network-outbound"));
   // Order matters (measured on macOS): unfiltered allow, IP and socket denies, local TCP, Chili's ports, then grants.
-  expect(lines.slice(0, 6)).toEqual([
+  expect(lines.slice(0, 7)).toEqual([
     "(allow network-outbound)",
     '(deny network-outbound (remote ip "*:*"))',
     "(deny network-outbound (remote unix-socket))",
+    // Kernel controls (AF_SYSTEM) are the other outbound kind the unfiltered allow would admit.
+    '(deny network-outbound (control-name-prefix ""))',
     '(allow network-outbound (remote tcp "localhost:*"))',
     '(deny network-outbound (remote tcp "localhost:4777"))',
     '(deny network-outbound (remote tcp "localhost:47600"))',
   ]);
   // This launch's own proxy port, its single-port grant and its socket come after and stay reachable.
-  expect(lines.indexOf('(allow network-outbound (remote tcp "localhost:47600"))')).toBeGreaterThan(5);
-  expect(lines.findIndex((line) => line.includes("unix-socket (path-literal"))).toBeGreaterThan(5);
+  expect(lines.indexOf('(allow network-outbound (remote tcp "localhost:47600"))')).toBeGreaterThan(6);
+  expect(lines.findIndex((line) => line.includes("unix-socket (path-literal"))).toBeGreaterThan(6);
+  const label = String(grants[0]?.label);
   expect(grants[0]).toMatchObject({ kind: "loopback", label: expect.stringContaining("会话回环") });
+  // decisions.md §8: the switch covers connections only; listening is a separate per-command request.
+  expect(label).toContain("只放行连接本机服务；启动监听需另行申请");
+  expect(label).not.toContain("暂不包含");
   compiles(input);
 });
 
