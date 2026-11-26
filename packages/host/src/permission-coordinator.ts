@@ -76,7 +76,8 @@ export interface PermissionCoordinatorOptions {
    * Capabilities of the restricted shell backend. With `writeRoots`, the backend
    * also checks workspace-specific preconditions such as its hard-link scan limit.
    */
-  capabilities?: (options?: { writeRoots?: readonly SandboxWriteTarget[] }) => Promise<SandboxCapabilities | undefined>;
+  /** Backend probe; `workspaceRoot` runs it on that workspace's volume (second gate, tools sandbox/gate.ts). */
+  capabilities?: (options?: { writeRoots?: readonly SandboxWriteTarget[]; workspaceRoot?: string }) => Promise<SandboxCapabilities | undefined>;
   /** Loopback ports the Host itself listens on (egress proxies, runtime HTTP). */
   hostOwnedPorts?: () => Iterable<number>;
   /** A managed egress proxy can open leases for `internet` / `lan` increments. */
@@ -159,7 +160,9 @@ export class PermissionCoordinator {
   }
 
   async assess(request: ToolReviewRequest, profile: RuntimePermissionProfileId): Promise<ExecutionAssessment> {
-    const capabilities = profile === "full-access" || request.toolName !== "bash" ? undefined : await this.options.capabilities?.();
+    const workspaceRoot = request.plan?.action.workspaceRoot;
+    const capabilities = profile === "full-access" || request.toolName !== "bash" ? undefined
+      : await this.options.capabilities?.(workspaceRoot ? { workspaceRoot } : undefined);
     // Every in-process Chili listener registers itself; embedders add external ones (remote control, egress).
     const hostOwnedPorts = new Set([...registeredHostOwnedPorts(), ...(this.options.hostOwnedPorts?.() ?? [])]);
     const breadth = profile !== "full-access" && request.plan?.action.shell
@@ -187,7 +190,7 @@ export class PermissionCoordinator {
     }
     if (assessment.kind === "escalation" && request.plan?.action.shell && capabilities) {
       // Before any card: the backend must accept these exact write roots (for example its hard-link scan limit).
-      const scoped = await this.options.capabilities?.({ writeRoots: [
+      const scoped = await this.options.capabilities?.({ workspaceRoot: request.plan.action.workspaceRoot, writeRoots: [
         { path: request.plan.action.workspaceRoot, kind: "tree", origin: "workspace" },
         ...assessment.requested.write.map((target) => ({ ...target, origin: "grant" as const })),
       ] });

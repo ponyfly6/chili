@@ -1,13 +1,22 @@
 /**
  * Functional probe for the Linux backend (design §8.3 "探测", §11 "启用要过两道门").
  *
- * Runs the real helper twice against throwaway fixtures and local endpoints:
- * once with grants (write root, protected objects, one loopback connect port,
- * one listen port, one Unix socket) and once offline. Every feature is only
- * reported `supported` when its positive *and* negative case behaved, and the
- * host-side listeners confirm that denied endpoints received no connection.
+ * Runs the real helper against throwaway fixtures and local endpoints: once
+ * with grants (write root, protected objects, one loopback connect port, one
+ * listen port, one Unix socket), once offline, and once with descendants that
+ * leave the process group and the session. Every feature is only reported
+ * `supported` when its positive *and* negative case behaved, the host-side
+ * listeners confirm that denied endpoints received no connection, and the
+ * descendants are observed gone on the host after the launch (process tree).
+ *
+ * With `volumeBase` (a private directory on the workspace volume) the write
+ * root, the outside files and the hard links are created there, so the file
+ * cases are proven on the volume the commands really write (second gate,
+ * sandbox/gate.ts). Sockets, policy files and the private /tmp stay on the
+ * temp volume, as in real launches.
  */
-import { mkdir, mkdtemp, realpath, rm, writeFile, link, readFile } from "node:fs/promises";
+import { readFileSync, readdirSync } from "node:fs";
+import { mkdir, mkdtemp, realpath, rm, rmdir, writeFile, link, readFile } from "node:fs/promises";
 import { createConnection, createServer, type Server } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -140,15 +149,29 @@ export async function runLinuxProbe(options: {
   timeoutMs: number;
   signal?: AbortSignal;
   tempRoot?: string;
+  /** Directory on the workspace volume for the file fixtures (created if missing). */
+  volumeBase?: string;
   /** Re-checked before every helper run (the pinned identity). */
   beforeSpawn?: () => string | undefined;
 }): Promise<LinuxProbeOutcome> {
   const base = await realpath(await mkdtemp(join(options.tempRoot ?? tmpdir(), "chili-linux-probe-")));
-  const ws = join(base, "ws");
-  const outside = join(base, "outside");
+  let fsBase = base;
+  let createdVolumeBase: string | undefined;
+  const servers: CountingServer[] = [];
+  try {
+    if (options.volumeBase) {
+      // Only the directory this probe creates is removed again (a Host already keeps .chili there).
+      createdVolumeBase = await mkdir(options.volumeBase, { recursive: true });
+      fsBase = await realpath(await mkdtemp(join(options.volumeBase, "sandbox-probe-")));
+    }
+  } catch (error) {
+    await rm(base, { recursive: true, force: true }).catch(() => undefined);
+    throw error;
+  }
+  const ws = join(fsBase, "ws");
+  const outside = join(fsBase, "outside");
   const sockets = join(base, "s");
   const privateTmp = join(base, "ptmp");
-  const servers: CountingServer[] = [];
   try {
     await Promise.all([mkdir(join(ws, ".git"), { recursive: true }), mkdir(outside), mkdir(sockets), mkdir(privateTmp)]);
     await writeFile(join(ws, ".git", "config"), "[core]\n");
@@ -208,12 +231,12 @@ export async function runLinuxProbe(options: {
       "--unix", deniedSocket,
     ];
 
-    const run = async (runPolicy: SandboxPolicy, args: string[]) => {
+    const run = async (runPolicy: SandboxPolicy, args: string[], command: string[] = [LINUX_HELPER_VIEW, "probe-client"], runArgs: string[] = []) => {
       const policyFile = join(base, `policy-${Math.random().toString(36).slice(2)}.json`);
       await writeFile(policyFile, JSON.stringify(runPolicy), { mode: 0o600 });
       const result = await runHelper(options.helperPath, [
-        "run", "--policy-file", policyFile, "--cwd", ws, ...options.extraArgs, "--",
-        LINUX_HELPER_VIEW, "probe-client", ...args,
+        "run", "--policy-file", policyFile, "--cwd", ws, ...options.extraArgs, ...runArgs, "--",
+        ...command, ...args,
       ], { cwd: ws, timeoutMs: options.timeoutMs, ...(options.signal ? { signal: options.signal } : {}), ...(options.beforeSpawn ? { beforeSpawn: options.beforeSpawn } : {}) });
       let report: ProbeReport | undefined;
       try { report = JSON.parse(result.stdout.trim().split("\n").at(-1) ?? "") as ProbeReport; } catch { report = undefined; }
@@ -233,6 +256,26 @@ export async function runLinuxProbe(options: {
     const offline = await run(offlinePolicy, ["--tcp", String(allowedPort), "--unix", allowedSocket]);
     if (!offline.report || offline.result.code !== 0) {
       return { ok: false, stderr: offline.result.stderr, details: { stderr: offline.result.stderr }, features: unknownFeatures() };
+    }
+
+    // Process tree: a background child, one in a new process group and one in a new session must
+    // all be gone on the host once the launch has ended (observed, not inferred from namespaces).
+    const marker = `chili-probe-tree-${Math.random().toString(36).slice(2, 10)}`;
+    const treeScript = [
+      `(exec -a ${marker}-bg /bin/sleep 30) &`,
+      `set -m; (exec -a ${marker}-pgrp /bin/sleep 30) & set +m`,
+      `if command -v setsid >/dev/null 2>&1; then setsid -f /bin/bash -c 'exec -a ${marker}-setsid /bin/sleep 30'; fi`,
+      "sleep 0.3",
+      // Count them before leaving, so a reclaim check can never pass because nothing started.
+      `echo "started=$(grep -a -l '^${marker}' /proc/[0-9]*/cmdline 2>/dev/null | wc -l)"`,
+    ].join("\n");
+    const tree = await run(offlinePolicy, ["--noprofile", "--norc", "-c", treeScript], ["/bin/bash"], ["--tree-exit", "main", "--kill-grace-ms", "200"]);
+    const startedCount = Number(/started=\s*(\d+)/.exec(tree.result.stdout)?.[1] ?? 0);
+    const treeStarted = tree.result.code === 0 && startedCount >= 2;
+    let survivors = markerProcesses(marker);
+    for (let waited = 0; survivors.length > 0 && waited < 3_000; waited += 50) {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      survivors = markerProcesses(marker);
     }
 
     const g = granted.report;
@@ -261,6 +304,7 @@ export async function runLinuxProbe(options: {
       offlineTcpDenied: entry(o, "tcp", String(allowedPort))?.ok === false && tcpAllowed.accepted() === allowedBefore,
       offlineUnixDenied: failedWith(entry(o, "unix", allowedSocket), EPERM, EACCES) && unixAllowed.accepted() === unixBefore,
       offlineInetSocketDenied: o.inetSocket.ok === false,
+      treeDescendantsReclaimed: treeStarted && survivors.length === 0,
     };
     const all = (...keys: string[]): boolean => keys.every((key) => checks[key]);
     const features: SandboxCapabilities["features"] = {
@@ -272,16 +316,34 @@ export async function runLinuxProbe(options: {
       offlineByDefault: status(all("seccompActive", "privateNetwork", "offlineTcpDenied", "offlineUnixDenied", "offlineInetSocketDenied")),
       loopbackConnect: status(all("loopbackAllowed", "loopbackOtherPortDenied")),
       loopbackListen: status(all("loopbackListen")),
+      loopbackUdp: "unsupported",
       unixSocketPath: status(all("unixAllowed", "unixOtherDenied")),
       lan: "unsupported",
       internetViaProxy: status(all("loopbackAllowed", "loopbackOtherPortDenied")),
-      processTree: status(all("pidNamespace", "noCapabilities")),
+      processTree: status(all("pidNamespace", "noCapabilities", "treeDescendantsReclaimed")),
     };
     return { ok: true, stderr: granted.result.stderr + offline.result.stderr, details: { procMounted: (g.pid1 ?? "").includes("chili-linux-sandbox"), checks }, features };
   } finally {
     await Promise.all(servers.map((server) => server.close().catch(() => undefined)));
     await rm(base, { recursive: true, force: true }).catch(() => undefined);
+    if (fsBase !== base) await rm(fsBase, { recursive: true, force: true }).catch(() => undefined);
+    if (createdVolumeBase) await rmdir(createdVolumeBase).catch(() => undefined);
   }
+}
+
+/** Host processes whose argv[0] starts with `marker` (set with `exec -a` inside the sandbox). */
+function markerProcesses(marker: string): number[] {
+  const pids: number[] = [];
+  let entries: string[] = [];
+  try { entries = readdirSync("/proc"); } catch { return pids; }
+  for (const entry of entries) {
+    if (!/^\d+$/.test(entry)) continue;
+    try {
+      const argv0 = readFileSync(`/proc/${entry}/cmdline`, "utf8").split("\0")[0] ?? "";
+      if (argv0.startsWith(marker)) pids.push(Number(entry));
+    } catch { /* exited */ }
+  }
+  return pids;
 }
 
 function unknownFeatures(): SandboxCapabilities["features"] {
@@ -294,6 +356,7 @@ function unknownFeatures(): SandboxCapabilities["features"] {
     offlineByDefault: "unknown",
     loopbackConnect: "unknown",
     loopbackListen: "unknown",
+    loopbackUdp: "unsupported",
     unixSocketPath: "unknown",
     lan: "unsupported",
     internetViaProxy: "unknown",

@@ -45,6 +45,7 @@
     "test:e2e:remote": "bun run --cwd apps/desktop typecheck:e2e && bun run apps/desktop/e2e/remote-control.e2e.ts",
     "smoke:agents": "bun run scripts/smoke-agents.ts",
     "smoke:permission-modes": "bun run scripts/smoke-permission-modes.ts",
+    "conformance": "bun run tests/conformance/cli.ts",
     "release:build": "bun run scripts/release/build.ts",
     "release:smoke": "bun run scripts/release/smoke.ts",
     "release:npm": "bun run scripts/release/npm.ts"

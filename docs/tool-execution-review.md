@@ -483,13 +483,26 @@ Host 启动时探测后端，桌面输入框会显示「Bash 已停用：原因�
 后端不可用时，前两档停用 Bash 和依赖固定 helper 的工具，并提示可以切到完全访问。
 执行永远不会回落到无沙箱的宿主进程。
 
+**启用规则（第二道门，`packages/tools/src/sandbox/gate.ts`）。**
+
+- 探测用实际的启动器（macOS 的 `sandbox-exec` 加 reaper，Linux 的 helper）跑正例和反例。
+  写根、区外文件和硬链接夹具建在**工作区所在的卷**上（工作区 `.chili/` 下的私有目录，结束后删除）；
+  socket 和私有临时目录仍在系统临时卷上，与真实启动一致。结果按后端版本、系统版本和卷缓存。
+- 整个探测有时间上限（45 秒）。超时、`partial`、`unknown` 都按不可用处理。
+- **必需能力**：整盘读、写根、受保护对象、硬链接扫描、运行期硬链接阻止、默认断网、
+  回环 TCP connect、进程树回收。任一项不是 `supported`，前两档的 Bash 不可用。
+- **可选能力**：回环 listen、回环 UDP、按路径放行的 Unix socket、局域网、经代理访问公网。
+  某项是 `partial` 或 `unsupported` 时，只拒绝对应的目标（`unsupported_target`），在出卡片和送审之前，
+  其余功能照常可用。局域网的 `partial` 表示只能经出口代理做 TCP connect。
+
 **macOS（Seatbelt，`packages/tools/src/sandbox/macos/`）。**
 
 - 使用固定的 `/usr/bin/sandbox-exec`，规则为 `deny default` 加 `file-read*`。
   不存在的受保护对象用 regex deny 预先禁止。同时禁止 fcntl 64/80/110，拒绝含符号链接的写根。
-- 回环 connect 只支持 TCP，能力报告为 `partial`。
-- **listen 无法限定在回环上**：Seatbelt 的 bind 规则会监听所有网卡，局域网主机也能连进来。
-  因此 `loopback listen` 申请当前一律拒绝（`unsupported_target`），开发服务器不能在沙箱里监听端口。
+- 回环 TCP connect 报告为 `supported`；UDP 是单独的可选能力 `loopbackUdp`，报告为 `unsupported`。
+- **listen 无法限定在回环上**：Seatbelt 只能按端口放行监听，进程若绑定所有网卡，局域网设备也能连进来。
+  按 decisions §8，`loopback listen` 可以按单条命令申请，只放行获批端口，授权随该进程树结束而失效；
+  卡片要写明局域网也可能访问（执行门的卡片文案改动由 core 负责）。
 - **UDP 不支持**：发送 UDP 需要在所有网卡上绑定临时端口，所以一律拒绝。
 - **局域网只部分支持**：后端本身不放行局域网，只能经出口代理，限于认代理客户端的 TCP connect。
 - Unix socket 用 `path-literal` 只放行申请的那个路径，不放行它所在的目录。
@@ -504,7 +517,7 @@ Host 启动时探测后端，桌面输入框会显示「Bash 已停用：原因�
     目录授权只在启动前核对。
 - 进程树回收：沙箱内的启动器在结束时向同一沙箱内的所有进程发 `SIGKILL`。
   已知缺口：后代如果先杀掉启动器和监视进程，再用 `setsid` 脱离，就可能残留。
-- 可用的探测结果按系统版本缓存在进程内存中，没有 TTL；不可用的结果不缓存。
+- 可用的探测结果按系统版本和工作区所在卷缓存在进程内存中，没有 TTL；不可用的结果不缓存。
 
 **Linux（bwrap + seccomp，`packages/tools/src/sandbox/linux/`、`native/linux-sandbox/`）。**
 
@@ -535,7 +548,10 @@ Host 启动时探测后端，桌面输入框会显示「Bash 已停用：原因�
   - listen 在宿主的 `127.0.0.1` 上绑定，只开放回环，所以 Linux 支持 `loopback listen`。
   - Unix socket 由 seccomp user-notify 代理代为连接，只放行批准的路径。
     路径长度达到 108 字节就无法授权。
-  - UDP 不支持，局域网只能经出口代理。
+  - UDP 不支持（`loopbackUdp` 为 `unsupported`，在出卡片前拒绝），局域网只能经出口代理。
+  - seccomp user-notify 代理按调用线程所在的线程组取 socket，多线程客户端（例如 Bun 的 fetch）的 connect 也能用上授权。
+- 进程树回收在探测中实测：后台子进程、改了进程组的子进程和 `setsid` 的子进程先在沙箱里确认存活，
+  启动结束后在宿主上确认全部消失。
 - `chili --chili-sandbox-probe` 输出 JSON 探测结果。探测失败时 Bash 停用，不回落到 Landlock。
   不可用的结果缓存 60 秒。
 - 已知错误会给出修复提示。例如 Ubuntu 24.04 的 `kernel.apparmor_restrict_unprivileged_userns=1`

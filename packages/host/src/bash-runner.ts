@@ -93,13 +93,18 @@ export interface HostBashRunnerOptions {
  * set as host launches (`process.ts` normalizeEnv), then the call's overrides.
  * Host credentials such as provider API keys are never inherited.
  */
-export function sandboxCommandEnv(overrides: Readonly<Record<string, string>> | undefined): Record<string, string> {
+export function sandboxCommandEnv(overrides: Readonly<Record<string, string | undefined>> | undefined): Record<string, string> {
   const env: Record<string, string> = { GIT_TERMINAL_PROMPT: "0" };
   for (const key of ["PATH", "HOME", "SHELL", "LANG", "LC_ALL", "TERM"] as const) {
     const value = process.env[key];
     if (value !== undefined) env[key] = value;
   }
-  return { ...env, ...overrides };
+  // `undefined` means "unset" (the fixed Git helper clears GIT_DIR and friends); backends only take strings.
+  for (const [key, value] of Object.entries(overrides ?? {})) {
+    if (value === undefined) delete env[key];
+    else env[key] = value;
+  }
+  return env;
 }
 
 /** No backend on this machine: the restricted modes refuse fixed helpers instead of starting them on the host. */
@@ -117,7 +122,9 @@ export function createSandboxedHelperLauncher(options: {
   backend: SandboxBackend; grant: ExecutionGrant; tempRoot?: string; hostState?: () => readonly string[];
 }): HelperProcessLauncher {
   return async (helper) => {
-    const capabilities = await options.backend.probe(helper.options.signal ? { signal: helper.options.signal } : {});
+    // Second gate: probed on the volume of this workspace (cached per volume).
+    const capabilities = await options.backend.probe({ workspaceRoot: options.grant.plan.action.workspaceRoot,
+      ...(helper.options.signal ? { signal: helper.options.signal } : {}) });
     if (!capabilities.available) throw new Error(`The ${helper.command} helper is unavailable: no usable sandbox (${capabilities.disabledReason ?? "probe failed"}).`);
     const workspaceRoot = await realpath(options.grant.plan.action.workspaceRoot);
     const privateTmp = await realpath(await mkdtemp(join(options.tempRoot ?? tmpdir(), "chili-helper-")));
@@ -130,7 +137,7 @@ export function createSandboxedHelperLauncher(options: {
       });
       const prepared = await options.backend.prepareLaunch({
         argv: [helper.command, ...helper.args], cwd: helper.options.cwd, workspaceRoot,
-        env: sandboxCommandEnv(helper.options.env as Record<string, string> | undefined), policy,
+        env: sandboxCommandEnv(helper.options.env as Record<string, string | undefined> | undefined), policy,
         ...(helper.options.signal ? { signal: helper.options.signal } : {}),
       });
       try {
@@ -237,7 +244,7 @@ export function createHostBashRunner(options: HostBashRunnerOptions): BashRunner
       }
 
       const sandbox = backend();
-      const capabilities = sandbox ? await sandbox.probe({ signal: request.signal }) : undefined;
+      const capabilities = sandbox ? await sandbox.probe({ signal: request.signal, workspaceRoot: request.workspaceRoot }) : undefined;
       if (!sandbox || !capabilities?.available) {
         throw new Error(`Bash is unavailable: no usable shell sandbox on this machine${capabilities?.disabledReason ? ` (${capabilities.disabledReason})` : ""}. Switch this session to Full Access to run shell commands directly.`);
       }

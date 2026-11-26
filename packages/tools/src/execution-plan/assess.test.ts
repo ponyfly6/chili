@@ -55,6 +55,13 @@ test("refusals happen before any card: hard denials, missing backends, unsupport
   ] as PermissionTargets[]) {
     expect(assessExecution(shell("x", { targets }), context())).toMatchObject({ kind: "refused", refusal: "unsupported_target" });
   }
+  // UDP is its own optional feature: a backend that fully supports TCP connect (Linux) still cannot grant UDP.
+  const tcpOnly = { ...capabilities, features: { ...capabilities.features, loopbackConnect: "supported" as const } };
+  expect(assessExecution(shell("x", { targets: loopback(3000, { protocol: "udp" }) }), context("request-approval", { capabilities: tcpOnly })))
+    .toMatchObject({ kind: "refused", refusal: "unsupported_target", reason: expect.stringContaining("loopback:udp:3000") });
+  expect(assessExecution(shell("x", { targets: loopback(3000) }), context("request-approval", { capabilities: tcpOnly }))).toMatchObject({ kind: "escalation" });
+  expect(assessExecution(shell("x", { targets: loopback(3000, { protocol: "udp" }) }), context("request-approval",
+    { capabilities: { ...tcpOnly, features: { ...tcpOnly.features, loopbackUdp: "supported" } } }))).toMatchObject({ kind: "escalation" });
   expect(assessExecution(shell("curl localhost:4100", { targets: loopback(4100) }), context("request-approval", { hostOwnedPorts: new Set([4100]) })))
     .toMatchObject({ kind: "refused", refusal: "not_authorizable", reason: expect.stringContaining("belongs to Chili") });
   expect(assessExecution(shell("x", { targets: { network: [], write: [{ path: "/repo/.chili/state", kind: "file" }] } }), context()))

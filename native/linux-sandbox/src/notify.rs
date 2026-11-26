@@ -183,7 +183,7 @@ fn decide(listener: RawFd, req: &SeccompNotif, policy: &BrokerPolicy) -> Result<
     let raw = raw.map_err(|_| libc::EFAULT)?;
     let request = parse_sockaddr(&raw)?;
 
-    let pidfd = sys::pidfd_open(pid).map_err(|err| sys::errno_of(&err))?;
+    let pidfd = open_caller_pidfd(pid)?;
     if !id_valid(listener, req.id) {
         return Err(libc::EINTR);
     }
@@ -249,6 +249,34 @@ fn decide(listener: RawFd, req: &SeccompNotif, policy: &BrokerPolicy) -> Result<
         }
         Request::Other(errno) => Err(errno),
     }
+}
+
+/// The notification names the calling *thread*. Without `PIDFD_THREAD`
+/// (Linux 6.9+) `pidfd_open` only accepts a thread-group leader, so a connect
+/// from any other thread (Bun's fetch, Go, multi-threaded runtimes) failed with
+/// that error instead of reaching the granted port. Fall back to the group's
+/// leader: threads share the descriptor table, and the caller re-checks that
+/// the notification is still pending right after this.
+fn open_caller_pidfd(tid: libc::pid_t) -> Result<std::os::fd::OwnedFd, i32> {
+    match sys::pidfd_open(tid) {
+        Ok(pidfd) => Ok(pidfd),
+        Err(first) => {
+            let leader = thread_group_leader(tid).ok_or_else(|| sys::errno_of(&first))?;
+            if leader == tid {
+                return Err(sys::errno_of(&first));
+            }
+            sys::pidfd_open(leader).map_err(|err| sys::errno_of(&err))
+        }
+    }
+}
+
+fn thread_group_leader(tid: libc::pid_t) -> Option<libc::pid_t> {
+    let status = std::fs::read_to_string(format!("/proc/{tid}/status")).ok()?;
+    parse_tgid(&status)
+}
+
+fn parse_tgid(status: &str) -> Option<libc::pid_t> {
+    status.lines().find_map(|line| line.strip_prefix("Tgid:")).and_then(|value| value.trim().parse().ok())
 }
 
 /// Session loopback connect: only after the host port answered does the caller's socket get connected.
@@ -470,6 +498,12 @@ mod tests {
         assert_eq!(NOTIF_RECV, 0xC050_2100);
         assert_eq!(NOTIF_SEND, 0xC018_2101);
         assert_eq!(NOTIF_ID_VALID, 0x4008_2102);
+    }
+
+    #[test]
+    fn parses_the_thread_group_leader() {
+        assert_eq!(parse_tgid("Name:\tbun\nUmask:\t0022\nState:\tS (sleeping)\nTgid:\t4242\nNgid:\t0\nPid:\t4250\n"), Some(4242));
+        assert_eq!(parse_tgid("Name:\tx\n"), None);
     }
 
     #[test]

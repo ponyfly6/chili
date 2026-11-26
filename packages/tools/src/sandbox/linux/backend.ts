@@ -5,7 +5,7 @@
  * the Unix-socket broker. There is no Landlock fallback: when the probe fails
  * the backend reports `available: false` and restricted Bash stays disabled.
  */
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { chmod, lstat, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -20,6 +20,7 @@ import {
   type SandboxPolicy,
   type SandboxWriteTarget,
 } from "../contract.js";
+import { applySandboxEnablementRule, SANDBOX_PROBE_DEADLINE_MS, withSandboxProbeDeadline } from "../gate.js";
 import { classifyLinuxFailure, classifyProcVersion, PROC_MOUNT_FAILURE, type LinuxFailure, type LinuxHelperInfo } from "./diagnostics.js";
 import { readLinuxHelperInfo } from "./helper-process.js";
 import {
@@ -58,6 +59,8 @@ export interface LinuxBwrapBackendOptions {
   /** Directory for per-launch policy files. */
   tempRoot?: string;
   probeTimeoutMs?: number;
+  /** Whole-probe deadline (default `SANDBOX_PROBE_DEADLINE_MS`); a later result counts as unavailable. */
+  probeDeadlineMs?: number;
   /**
    * The Host's workspace. Always treated as writable by sandboxed commands, so
    * a helper inside it (e.g. a local npm install under `node_modules`) is never
@@ -167,6 +170,7 @@ function unavailable(version: string, disabledReason: string, details?: LinuxPro
       offlineByDefault: "unknown",
       loopbackConnect: "unknown",
       loopbackListen: "unknown",
+      loopbackUdp: "unsupported",
       unixSocketPath: "unknown",
       lan: "unsupported",
       internetViaProxy: "unknown",
@@ -180,11 +184,13 @@ export interface LinuxProbeOptions {
   signal?: AbortSignal;
   /** Workspace-specific check: the helper must not be writable through these roots. */
   writeRoots?: readonly SandboxWriteTarget[];
+  /** Run the file cases on the volume holding this workspace (cached per volume). */
+  workspaceRoot?: string;
   /** Probe again even if a result is cached. */
   refresh?: boolean;
 }
 
-export function createLinuxBwrapBackend(options: LinuxBwrapBackendOptions = {}): SandboxBackend & {
+export function createLinuxBwrapBackend(options: LinuxBwrapBackendOptions = {}): Omit<SandboxBackend, "probe"> & {
   probe(probeOptions?: LinuxProbeOptions): Promise<LinuxSandboxCapabilities>;
 } {
   const platform = options.platform ?? process.platform;
@@ -192,7 +198,8 @@ export function createLinuxBwrapBackend(options: LinuxBwrapBackendOptions = {}):
   const killGraceMs = options.killGraceMs ?? 1_000;
   const hardlinkPrescan = options.hardlinkPrescan ?? "helper";
   const unavailableTtlMs = options.unavailableProbeTtlMs ?? LINUX_UNAVAILABLE_PROBE_TTL_MS;
-  let cachedProbe: { result: Promise<LinuxSandboxCapabilities>; at: number } | undefined;
+  /** One probe per volume (`tmp` when no workspace is named). */
+  const cachedProbes = new Map<string, { result: Promise<LinuxSandboxCapabilities>; at: number }>();
   /** Set by the probe when this host cannot mount a fresh /proc (restricted containers). */
   let mountProc = true;
 
@@ -236,7 +243,7 @@ export function createLinuxBwrapBackend(options: LinuxBwrapBackendOptions = {}):
     } else if (!sameLinuxHelperIdentity(pinnedHelper, identity)) {
       // Never run a binary that changed since it was checked.
       helperChanged = `The Linux sandbox helper ${identity.path} changed after it was checked, so it is not run; restricted Bash stays unavailable until the sandbox is probed again explicitly.`;
-      cachedProbe = undefined;
+      cachedProbes.clear();
       return { problem: helperChanged };
     }
     return found;
@@ -265,7 +272,7 @@ export function createLinuxBwrapBackend(options: LinuxBwrapBackendOptions = {}):
   /** Paths sandboxed commands can write besides a launch's own roots. */
   const alwaysWritable = (): string[] => options.workspaceRoot ? [options.workspaceRoot] : [];
 
-  async function probeOnce(writable: readonly string[], signal?: AbortSignal): Promise<LinuxSandboxCapabilities> {
+  async function probeOnce(writable: readonly string[], signal?: AbortSignal, volumeBase?: string): Promise<LinuxSandboxCapabilities> {
     const refusal = environmentRefusal();
     if (refusal) return unavailable(`linux-bwrap/${platform}`, refusal);
     // Every static check (owner, modes, symlinks, workspace and write roots) before the helper runs at all.
@@ -292,6 +299,7 @@ export function createLinuxBwrapBackend(options: LinuxBwrapBackendOptions = {}):
       beforeSpawn,
       ...(signal ? { signal } : {}),
       ...(options.tempRoot ? { tempRoot: options.tempRoot } : {}),
+      ...(volumeBase ? { volumeBase } : {}),
     });
     let outcome = await attempt(true);
     if (!outcome.ok && outcome.stderr.includes(PROC_MOUNT_FAILURE)) {
@@ -303,15 +311,13 @@ export function createLinuxBwrapBackend(options: LinuxBwrapBackendOptions = {}):
       return unavailable(version, failure.hint, { ...outcome.details, failure });
     }
     mountProc = outcome.details.procMounted !== false;
-    const features = outcome.features;
-    const mandatory = (Object.keys(features) as Array<keyof typeof features>).filter((key) => key !== "lan");
-    const missing = mandatory.filter((key) => features[key] !== "supported");
+    // Required features must be supported; optional ones only refuse their own targets (sandbox/gate.ts).
     return {
-      backend: "linux-bwrap",
-      version,
-      available: missing.length === 0,
-      ...(missing.length ? { disabledReason: `Linux sandbox probe failed for: ${missing.join(", ")}` } : {}),
-      features,
+      ...applySandboxEnablementRule({ backend: "linux-bwrap", version, available: true, features: outcome.features,
+        featureNotes: {
+          loopbackUdp: "UDP loopback grants are refused by the helper.",
+          lan: "LAN targets are only reachable through Chili's managed egress proxy (TCP, proxy-aware clients).",
+        } }),
       linux: { ...outcome.details, info },
     };
   }
@@ -327,19 +333,35 @@ export function createLinuxBwrapBackend(options: LinuxBwrapBackendOptions = {}):
       }
       const refusal = environmentRefusal();
       if (refusal) return unavailable(`linux-bwrap/${platform}`, refusal);
-      const writable = [...alwaysWritable(), ...(probeOptions.writeRoots?.map((root) => root.path) ?? [])];
+      const writable = [...alwaysWritable(), ...(probeOptions.writeRoots?.map((root) => root.path) ?? []),
+        ...(probeOptions.workspaceRoot ? [probeOptions.workspaceRoot] : [])];
       // Static trust first: a helper this workspace (or these roots) could have written never runs.
       const { problem: untrusted } = helperFor(writable);
       if (untrusted) return unavailable("linux-bwrap/untrusted-helper", untrusted);
-      const stale = cachedProbe && !(await cachedProbe.result.then((result) => result.available, () => false))
-        && Date.now() - cachedProbe.at >= unavailableTtlMs;
-      if (!cachedProbe || probeOptions.refresh || stale) {
-        const entry = { result: probeOnce(writable, probeOptions.signal), at: Date.now() };
-        cachedProbe = entry;
-        // A failed or aborted probe must not stay cached at all.
-        entry.result.catch(() => { if (cachedProbe === entry) cachedProbe = undefined; });
+      // Second gate: the file cases run on the workspace's own volume, in a private directory under its .chili/.
+      let volume = "tmp";
+      let volumeBase: string | undefined;
+      if (probeOptions.workspaceRoot) {
+        try {
+          const root = realpathSync(probeOptions.workspaceRoot);
+          volume = `dev-${statSync(root).dev}`;
+          volumeBase = join(root, ".chili");
+        } catch (error) {
+          return unavailable("linux-bwrap/workspace", `The Linux sandbox probe cannot inspect the workspace ${probeOptions.workspaceRoot}: ${error instanceof Error ? error.message : String(error)}`);
+        }
       }
-      const base = await cachedProbe.result;
+      let cached = cachedProbes.get(volume);
+      const stale = cached && !(await cached.result.then((result) => result.available, () => false))
+        && Date.now() - cached.at >= unavailableTtlMs;
+      if (!cached || probeOptions.refresh || stale) {
+        const entry = { at: Date.now(), result: withSandboxProbeDeadline("linux-bwrap", "linux-bwrap/probe", options.probeDeadlineMs ?? SANDBOX_PROBE_DEADLINE_MS,
+          probeOptions.signal, (signal) => probeOnce(writable, signal, volumeBase)) as Promise<LinuxSandboxCapabilities> };
+        cached = entry;
+        cachedProbes.set(volume, entry);
+        // A failed or aborted probe must not stay cached at all.
+        entry.result.catch(() => { if (cachedProbes.get(volume) === entry) cachedProbes.delete(volume); });
+      }
+      const base = await cached.result;
       if (!base.available) return base;
       // Never cached: the helper must not be writable from this workspace and must still be the pinned binary.
       const { problem } = helperFor(writable);

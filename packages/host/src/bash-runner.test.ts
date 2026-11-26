@@ -8,7 +8,7 @@ import {
   type BashRunRequest, type BashRunResult, type BashRunner, type PermissionTargets, type SandboxBackend,
 } from "@chili/tools";
 import type { ProcessLeaseSummary } from "@chili/protocol";
-import { createHostBashRunner, createSandboxedHelperLauncher } from "./bash-runner.js";
+import { createHostBashRunner, createSandboxedHelperLauncher, sandboxCommandEnv } from "./bash-runner.js";
 import { ProcessLeaseRecords } from "./process-leases.js";
 import { fakeSandboxBackend, issueTestPermit, type TestPermitOptions } from "./permission-testing.js";
 
@@ -33,6 +33,14 @@ function fixture(options: { backend?: SandboxBackend | undefined; launcher?: Bas
   });
   return { permits, runner, run };
 }
+
+test("helper environments unset variables with undefined instead of passing undefined to the backend", () => {
+  const env = sandboxCommandEnv({ GIT_PAGER: "cat", GIT_DIR: undefined, GIT_TERMINAL_PROMPT: undefined });
+  expect(env.GIT_PAGER).toBe("cat");
+  expect("GIT_DIR" in env).toBe(false);
+  expect("GIT_TERMINAL_PROMPT" in env).toBe(false);
+  expect(Object.values(env).every((value) => typeof value === "string")).toBe(true);
+});
 
 test("Bash runs only with a genuine Host permit for exactly this launch, consumed once", async () => {
   let launches = 0;
