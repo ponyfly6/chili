@@ -26,6 +26,7 @@ import {
   type SandboxGrantSummary,
   type ToolResourceDenials,
 } from "@chili/tools";
+import { quarantineCreatedGitObjects, quarantineNotice, type QuarantinedGitObject } from "./git-pointer-quarantine.js";
 import { assertApprovedWriteTargetsCurrent, compileSandboxPolicy, dangerousGitConfig, gitConfigChanges, gitConfigWriteTargets } from "./sandbox-policy.js";
 import { applyEgressProxyEnv, stripInheritedProxyEnv } from "./egress-proxy/env.js";
 import type { ProcessLeaseRecords } from "./process-leases.js";
@@ -57,6 +58,8 @@ export interface EgressLeaseProvider {
 export interface HostBashRunnerOptions {
   /** The Host permit authority shared with the execution gate. */
   permits: ExecutionPermitIssuer;
+  /** Where Git pointer files created by a sandboxed tree are moved (`<CHILI_HOME>/run/quarantine`, defect D5). */
+  quarantineDirectory?: string;
   /** Restricted-mode backend; undefined means no backend, so restricted Bash is unavailable. */
   backend?: SandboxBackend | (() => SandboxBackend | undefined);
   /** Current root-session settings, rechecked immediately before spawn. */
@@ -313,6 +316,7 @@ export function createHostBashRunner(options: HostBashRunnerOptions): BashRunner
         const configBefore = configWrites.length ? await dangerousGitConfig(workspaceRoot).catch(() => undefined) : undefined;
         request.onLease?.(leaseSummary(grant, leaseId, prepared.backend, sessionLoopback !== undefined));
         let stopWatch: (() => void) | undefined;
+        let quarantined: QuarantinedGitObject[] = [];
         try {
           if (options.launcher) {
             await authorize();
@@ -341,8 +345,14 @@ export function createHostBashRunner(options: HostBashRunnerOptions): BashRunner
           // The tree has ended (the backend reaps it before the run settles): close forwarding, then the ACL.
           await closeForwarding();
           await prepared.cleanup();
+          // D5: pointer files the backend could not block are checked once the whole tree is gone.
+          if (prepared.watchAbsentAfterExit?.length) {
+            quarantined = await quarantineCreatedGitObjects(prepared.watchAbsentAfterExit, {
+              directory: options.quarantineDirectory ?? join(tmpdir(), "chili-quarantine"), workspaceRoot,
+            }).catch(() => []);
+          }
         }
-        const notices: string[] = [];
+        const notices: string[] = quarantined.map(quarantineNotice);
         if (configBefore) {
           const changed = gitConfigChanges(configBefore, await dangerousGitConfig(workspaceRoot).catch(() => new Map<string, string>()));
           if (changed.length) {

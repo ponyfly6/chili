@@ -560,7 +560,12 @@ Host 启动时探测后端，桌面输入框会显示「Bash 已停用：原因�
   沙箱内的规则：
   - `--ro-bind / /` 提供整盘读，写根用 `--bind`，受保护对象用只读挂载覆盖。
   - 受保护对象的祖先目录做成挂载点，对它们改名会返回 `EBUSY`。
-  - 不存在的受保护对象用 `/dev/null` 或只读空目录占位。
+  - 不存在的受保护对象用 `/dev/null` 或只读空目录占位，例如 `.chili`、`.agents`、`.codex`、hooks 目录和各种 `.lock`。
+    例外是 Git 一旦发现存在就会读取的文件：`commondir`、`gitdir`、普通仓库里的 `config.worktree`，以及尚不存在的
+    include 配置文件。占位会让 Git 读取失败而中止，所以这些路径不占位，改为启动时记下“不存在”，在进程树结束、
+    Host 回收时（前台和后台都算）检查。如果被沙箱进程新建了，Host 会把它移到 `<CHILI_HOME>/run/quarantine/`
+    （保留原内容），在工具结果里给出 `[host]` 警告，并让 Git 拓扑版本递增。代价是从文件被创建到进程树结束之间
+    有一个窗口：这段时间里，用户在宿主上自己运行的 Git 可能读到这个指针。
   - 隔离 user、pid、net、ipc 命名空间，`--die-with-parent`，丢弃全部 capability，
     设置 `no_new_privs`。
   - seccomp 禁止 ptrace、io_uring 和嵌套 user 命名空间。

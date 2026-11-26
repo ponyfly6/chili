@@ -5,6 +5,7 @@ export {
   LINUX_SANDBOX_HELPER_NAME,
   LINUX_UNAVAILABLE_PROBE_TTL_MS,
   LinuxSandboxRefusal,
+  readsWhenPresent,
   resolveLinuxSandboxHelper,
   summarizeLinuxGrants,
   unsupportedLinuxTarget,

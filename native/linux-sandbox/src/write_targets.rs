@@ -170,8 +170,29 @@ fn split_pending(path: &Path) -> Result<(PathBuf, Vec<String>)> {
     Ok((parent, remaining))
 }
 
-fn create_pending(target: &WriteTarget, path: PathBuf, created: &mut Vec<Created>) -> Result<ResolvedRoot> {
-    let (parent, remaining) = split_pending(&path)?;
+/// Check a write root that another tree root already makes writable: same
+/// kind and identity rules as `resolve`, but nothing is created or mounted,
+/// so programs keep their own create/rename semantics for it (Git writes
+/// `config` through `config.lock` and a rename).
+pub fn validate_covered(target: &WriteTarget) -> Result<PathBuf> {
+    let path = normalized_absolute(&target.path, "write root")?;
+    check_reserved(&path)?;
+    match std::fs::symlink_metadata(&path) {
+        Ok(meta) => resolve_existing(target, path, &meta).map(|root| root.path),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            if !target.is_grant() {
+                return Err(Error::policy(format!("write root {} does not exist", path.display())));
+            }
+            verify_pending_parent(target, &path)?;
+            Ok(path)
+        }
+        Err(err) => Err(Error::io(format!("stat {}", path.display()), err)),
+    }
+}
+
+/// The pending identity's parent still is the approved one; returns its fd and the names below it.
+fn verify_pending_parent(target: &WriteTarget, path: &Path) -> Result<(OwnedFd, PathBuf, Vec<String>)> {
+    let (parent, remaining) = split_pending(path)?;
     if let Some(identity) = &target.identity {
         match identity {
             ObjectIdentity::Pending { parent: approved, remaining: names } => {
@@ -196,7 +217,7 @@ fn create_pending(target: &WriteTarget, path: PathBuf, created: &mut Vec<Created
         return Err(Error::policy(format!("the parent of {} goes through a symlink; refusing to create it", path.display())));
     }
     let parent_c = cstr(parent.as_os_str().as_bytes())?;
-    let mut dirfd = open_dir_nofollow(libc::AT_FDCWD, &parent_c).map_err(|err| Error::io(format!("open {}", parent.display()), err))?;
+    let dirfd = open_dir_nofollow(libc::AT_FDCWD, &parent_c).map_err(|err| Error::io(format!("open {}", parent.display()), err))?;
     let st = fstat(dirfd.as_raw_fd()).map_err(|err| Error::io("fstat parent", err))?;
     if let Some(ObjectIdentity::Pending { parent: approved, .. }) = &target.identity {
         if (approved.dev, approved.ino) != (st.st_dev as u64, st.st_ino as u64) {
@@ -207,6 +228,11 @@ fn create_pending(target: &WriteTarget, path: PathBuf, created: &mut Vec<Created
             )));
         }
     }
+    Ok((dirfd, parent, remaining))
+}
+
+fn create_pending(target: &WriteTarget, path: PathBuf, created: &mut Vec<Created>) -> Result<ResolvedRoot> {
+    let (mut dirfd, parent, remaining) = verify_pending_parent(target, &path)?;
     let mut current = parent.clone();
     let last = remaining.len() - 1;
     for (index, name) in remaining.iter().enumerate() {

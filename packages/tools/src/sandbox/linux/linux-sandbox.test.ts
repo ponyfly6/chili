@@ -185,6 +185,7 @@ describe.skipIf(!helper)("Linux bwrap backend with real processes", () => {
         { path: join(fx.ws, ".chili"), kind: "tree", absent: true, reason: "agent-metadata" },
         { path: join(fx.ws, ".agents"), kind: "tree", absent: true, reason: "agent-metadata" },
         { path: join(fx.ws, ".git", "config.worktree"), kind: "file", absent: true, reason: "git-control" },
+        { path: join(fx.ws, ".git", "config.worktree.lock"), kind: "file", absent: true, reason: "git-control" },
         ...protectedObjects,
       ],
       protectedAncestors: [],
@@ -290,7 +291,8 @@ describe.skipIf(!helper)("Linux bwrap backend with real processes", () => {
       "mkdir .chili",
       "mkdir -p .agents/skills",
       "rm -rf .agents",
-      "echo pwn > .git/config.worktree",
+      "echo pwn > .git/config.worktree.lock", // the lock keeps its placeholder; the file itself is D5-watched
+
       "ln -s /tmp .chili-link && mv -T .chili-link .chili",
     ];
     const script = attempts.map((attempt, index) => `(${attempt}) 2>/dev/null && echo "ALLOWED ${index}" || echo "DENIED ${index}"`).join("; ");
@@ -305,6 +307,26 @@ describe.skipIf(!helper)("Linux bwrap backend with real processes", () => {
     expect(existsSync(join(fx.ws, ".chili"))).toBe(false);
     expect(existsSync(join(fx.ws, ".agents"))).toBe(false);
     expect(existsSync(join(fx.ws, ".git", "config.worktree"))).toBe(false);
+  }, 20_000);
+
+  test("D5: files Git reads as soon as they exist are not placeholdered; the launch lists them for the Host", async () => {
+    const commondir = join(fx.ws, ".git", "commondir");
+    const objects: SandboxProtectedObject[] = [
+      { path: commondir, kind: "file", absent: true, reason: "git-pointer" },
+      { path: `${commondir}.lock`, kind: "file", absent: true, reason: "git-pointer" },
+    ];
+    const launch = await backend.prepareLaunch({ argv: ["bash", "-c", [
+      "test -e .git/commondir && echo PLACEHOLDER || echo ABSENT",
+      "(echo x > .git/commondir.lock) 2>/dev/null && echo LOCK_WRITTEN || echo LOCK_DENIED",
+    ].join("; ")], cwd: fx.ws, env, policy: policy({}, objects) });
+    try {
+      expect(launch.watchAbsentAfterExit).toEqual(expect.arrayContaining([commondir, join(fx.ws, ".git", "config.worktree")]));
+      expect(launch.watchAbsentAfterExit).not.toContain(`${commondir}.lock`);
+      const output = spawnSync(launch.executable, [...launch.args], { cwd: launch.cwd, env: launch.env, encoding: "utf8" }).stdout;
+      // Git would read a placeholder and abort; the lock stays blocked.
+      expect(output).toContain("ABSENT");
+      expect(output).toContain("LOCK_DENIED");
+    } finally { await launch.cleanup(); }
   }, 20_000);
 
   test.skipIf(!hasTool("git"))("G1 sanity: add and commit work with protected config, without leaking writes", async () => {

@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { realpathSync } from "node:fs";
 import { opendir, readlink, realpath } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
@@ -56,6 +57,22 @@ const DEFAULT_LIMITS: GitTopologyLimits = {
 const MAX_POINTER_BYTES = 4_096;
 const MAX_GITMODULES_BYTES = 1024 * 1024;
 
+/** Per-workspace quarantine counter, mixed into every topology version (defect D5). */
+const quarantineEpochs = new Map<string, number>();
+
+/**
+ * A Host quarantined a Git pointer or config file that a sandboxed process
+ * created under this workspace. Bumps the workspace's Git topology version,
+ * so anything bound to the old version is invalidated.
+ */
+export function bumpGitTopologyEpoch(workspace: string): number {
+  let key = workspace;
+  try { key = realpathSync.native(workspace); } catch { /* keep the given path */ }
+  const next = (quarantineEpochs.get(key) ?? 0) + 1;
+  quarantineEpochs.set(key, next);
+  return next;
+}
+
 export interface ResolveGitTopologyOptions {
   workspace: string;
   /** Host-verified home directory (defaults to the OS account's home). */
@@ -112,6 +129,7 @@ class TopologyBuilder {
     const ok = !this.diagnostics.some((diagnostic) => diagnostic.severity === "fatal");
     const version = createHash("sha256").update(JSON.stringify({
       workspace: this.workspace,
+      quarantineEpoch: quarantineEpochs.get(this.workspace) ?? 0,
       parts: this.versionParts,
       protectedObjects,
       writeRoots,

@@ -320,7 +320,10 @@ function processNoticeText(entry: ManagedProcessEntry): string {
   const unread = output.preview.slice(entry.observedChars);
   const detail = output.truncated || Buffer.byteLength(unread) > 2048 ? "Read its output with process read."
     : unread ? `Unread output:\n${unread}` : entry.error?.slice(0, 512);
-  return (detail ? `${header}\n${detail}` : header).replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/gu, "");
+  // Host warnings (e.g. a quarantined Git pointer file) reach the model with the completion notice.
+  const hostNotices = (entry.result?.notices ?? []).slice(0, 4).map((notice) => `[host] ${notice.slice(0, 2_000)}`);
+  const body = [detail ? `${header}\n${detail}` : header, ...hostNotices].join("\n");
+  return body.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/gu, "");
 }
 
 function canonicalOwner(owner: ManagedProcessOwner): ManagedProcessOwner {
