@@ -46,11 +46,12 @@ child services share the list. Built-in modules run before extensions; the
 `next()` middleware, or callback that can replay an operation.
 
 The execution-review module is a registered `tools.review` capability, required
-by the host's gate adapter. Full Access skips all review capabilities. Auto-review
-requires the built-in review and every additional reviewer to allow the prepared
-operation; an extension cannot override a denial. The executor still calls the
-gate at the effect boundary and rechecks the returned permits. Lifecycle
-observers cannot grant authorization.
+by the host's gate adapter. Full Access skips all review capabilities. In the two
+restricted modes, the built-in review decides first and every additional reviewer
+must also allow the prepared operation; an extension cannot override a denial,
+including after a human approval. The executor still calls the gate at the effect
+boundary and rechecks the returned permits. Lifecycle observers cannot grant
+authorization.
 
 Observers are synchronous and failure-isolated. `onHookError` identifies the
 `moduleId`, capability `point`, and error; a failed observer disables only that
@@ -60,20 +61,31 @@ separate observation surface and are not automatically published to SSE or
 conversation history. See [Host modules and Hooks](hooks.md) for the full API,
 deadline, cancellation, and completion contracts.
 
-Host persists three permission profiles. In the settings rollout, `request-approval` follows the automated review path pending the human approval workflow. `full-access` executes tools directly.
-`auto-review` (the default) asks an independent model to allow or deny each exact
-prepared call. The host triggers review automatically; the task model has no
-approval tool. A denial returns its explanation to the task model. Review errors,
-invalid responses, oversized inputs and timeouts fail the tool without execution
-or a fallback human approval queue. Reviewers receive no tools in this version.
+Host persists three permission profiles. `request-approval` and `auto-review`
+share one OS sandbox: whole-disk reads, workspace and verified Git writes, no
+network. Calls inside it run without review (`source: "policy"`). Only calls that
+cross it (Bash `sandbox_permissions: "require_escalated"` with `permission_targets`,
+direct writes outside the workspace or to protected metadata, MCP tools that are
+not allowed directly, non-built-in tools) wait for a decision:
+- **Request Approval:** a person decides on an attached client. Cards wait
+  before the call takes a dispatch slot or lock, and outside module timeouts.
+  Without an attached client the call is refused.
+- **Auto-review** (the default): an independent model with no tools decides.
+  Review errors, invalid responses, oversized inputs and timeouts fail the tool
+  without execution. A model denial can be corrected once by the user; repeated
+  denials trip a per-turn circuit breaker.
+- **Full Access:** turns off Chili's sandbox, hard denials and all review.
 
-The reviewer receives the complete frozen action, selected conversation evidence
-with explicit provenance, the fixed reviewer role/output contract, and editable
-user review instructions. Authenticated human inputs and question answers are
-separated from agent messages, command expansion, tool output and repository text.
-Human intent is timestamped, and newer instructions, settings changes and
-cancellation invalidate pending permits before effects. Every invocation is
-reviewed independently; there are no session grants or remembered tool approvals.
+The reviewer receives the complete frozen action and the exact permission
+increments, selected conversation evidence with explicit provenance, the fixed
+reviewer role/output contract, and editable user review instructions.
+Authenticated human inputs and question answers are separated from agent
+messages, command expansion, tool output and repository text. Human intent is
+timestamped, and newer instructions, settings changes and cancellation
+invalidate pending permits before effects. A model approval covers one call. A
+human "allow for this session" remembers only that exact action, actor and
+increments within the root session. See
+[tool execution, sandbox and approval](../../docs/tool-execution-review.md).
 
 `permissions.setDefaults` updates the versioned personal defaults in
 `review-settings.json`. New roots copy the profile, review instructions,
@@ -189,10 +201,14 @@ session's `root`/`child` role and parent. Agent lifecycle observation spans one
 accepted input that starts running, including its model/tool continuations, and
 ends after settlement and lease release.
 
-Both modes execute approved ordinary shell calls through the normal host backend.
-Explicit delegated worker scopes remain enforced by the tool executor and process
-sandbox. A worker cannot widen its assigned filesystem, command or network scope
-by selecting Full Access. Unsupported scoped process isolation fails closed.
+The restricted modes launch Bash, and the fixed `rg`/Git helpers of the direct
+tools, only through the probed platform sandbox backend (Seatbelt on macOS,
+bwrap on Linux). Without a usable backend they are disabled with a hint to
+switch to Full Access, never run on the host. Explicit delegated worker scopes
+remain enforced by the tool executor and process sandbox. A worker cannot widen
+its assigned filesystem, command or network scope by selecting Full Access:
+general Bash is refused for an Agent with delegated read, write or network
+limits. Unsupported scoped process isolation fails closed.
 See [process isolation](../../docs/managed-processes.md).
 
 File tools share session/workspace/version observations and cooperative mutation
