@@ -139,3 +139,27 @@ test("compiled application uses its own transparent guardian entry for probe and
     await rm(root, { recursive: true, force: true });
   }
 }, 30_000);
+
+test("a revoke that could not confirm the group's end is not reused: the retry kills the group and confirms it (round 5 §4)", async () => {
+  const lifecycle: McpGuardianLifecycleEvent[] = [];
+  const owner = await McpStdioGuardianOwner.create((event) => { lifecycle.push(event); });
+  const wrapped = owner.wrap({ command: "/bin/sleep", args: ["60"], cwd: tmpdir() });
+  const outer = Bun.spawn([wrapped.parameters.command, ...(wrapped.parameters.args ?? [])], {
+    cwd: wrapped.parameters.cwd!, env: wrapped.parameters.env as Record<string, string>, stdin: "pipe", stdout: "pipe", stderr: "ignore" });
+  try {
+    for (let attempt = 0; attempt < 200 && !lifecycle.some((event) => event.type === "started"); attempt++) await Bun.sleep(25);
+    const started = lifecycle.find((event) => event.type === "started")!;
+    expect(started).toBeDefined();
+    // The guardian is frozen, so it can neither forward the stop nor kill its group: the first revoke times out.
+    process.kill(started.pid, "SIGSTOP");
+    await expect(wrapped.revoke()).rejects.toThrow("has not confirmed cleanup");
+    expect(() => process.kill(-started.pid, 0)).not.toThrow();
+    // The retry runs the cleanup again (escalating to SIGKILL) instead of returning the old rejection.
+    await wrapped.revoke();
+    expect(() => process.kill(-started.pid, 0)).toThrow();
+    expect(lifecycle.filter((event) => event.type === "finished")).toHaveLength(1);
+  } finally {
+    outer.kill("SIGKILL");
+    await owner.close().catch(() => undefined);
+  }
+}, 20_000);

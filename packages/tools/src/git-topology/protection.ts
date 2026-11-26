@@ -21,6 +21,8 @@ export function findProtectedMatch(topology: GitTopology, query: ProtectedPathQu
   for (const object of topology.protectedObjects) {
     for (const path of query.paths) {
       if (object.kind === "tree" ? isSameOrInside(object.path, path, caseInsensitive) : samePath(object.path, path, caseInsensitive)) {
+        // A tree's exceptions keep their own access (CHILI_HOME's memory/).
+        if (object.except?.some((kept) => isSameOrInside(kept, path, caseInsensitive))) continue;
         return { object, via: "path" };
       }
     }

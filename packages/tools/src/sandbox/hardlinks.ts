@@ -43,7 +43,7 @@ export interface HardlinkScanInput {
    * Regions the sandbox cannot write (protected objects, deny-read paths). They
    * are not walked, and names inside them never count as safe names.
    */
-  readOnly?: readonly { path: string; kind: "file" | "tree" }[];
+  readOnly?: readonly { path: string; kind: "file" | "tree"; except?: readonly string[] }[];
   limits?: Partial<HardlinkScanLimits>;
   signal?: AbortSignal;
 }
@@ -73,8 +73,13 @@ interface InodeNames {
 export async function scanWriteRootHardlinks(input: HardlinkScanInput): Promise<HardlinkScanResult> {
   const limits = { ...DEFAULT_HARDLINK_SCAN_LIMITS, ...input.limits };
   const deadline = Date.now() + limits.timeBudgetMs;
-  const readOnly = (input.readOnly ?? []).map((region) => ({ ...region, path: trimTrailingSeparator(region.path) }));
-  const isReadOnly = (path: string): boolean => readOnly.some((region) => region.kind === "tree" ? isInside(region.path, path) : region.path === path);
+  const readOnly = (input.readOnly ?? []).map((region) => ({ ...region, path: trimTrailingSeparator(region.path),
+    except: (region.except ?? []).map(trimTrailingSeparator) }));
+  // A tree's exceptions stay writable, so they are walked like any write root.
+  const isReadOnly = (path: string): boolean => readOnly.some((region) => region.kind === "tree"
+    ? isInside(region.path, path) && !region.except.some((kept) => isInside(kept, path)) : region.path === path);
+  /** A read-only directory on the way to one of its tree's exceptions: walked, its own files still skipped. */
+  const leadsToException = (path: string): boolean => readOnly.some((region) => region.except.some((kept) => kept !== path && isInside(path, kept)));
   const inodes = new Map<string, InodeNames>();
   const storeTrees = new Set<string>();
   const unverifiableTrees = new Set<string>();
@@ -111,7 +116,7 @@ export async function scanWriteRootHardlinks(input: HardlinkScanInput): Promise<
   for (const root of input.writeRoots) {
     const path = trimTrailingSeparator(root.path);
     if (!isAbsolute(path)) throw new Error(`Write root must be absolute: ${root.path}`);
-    if (isReadOnly(path)) continue;
+    if (isReadOnly(path) && !leadsToException(path)) continue;
     let info;
     try { info = await lstat(path); }
     catch (error) { if (isMissing(error)) continue; throw error; }
@@ -135,7 +140,10 @@ export async function scanWriteRootHardlinks(input: HardlinkScanInput): Promise<
     for (const entry of entries) {
       scannedEntries += 1;
       const path = join(directory, entry.name);
-      if (isReadOnly(path)) continue;
+      if (isReadOnly(path)) {
+        if (entry.isDirectory() && leadsToException(path)) children.push(path);
+        continue;
+      }
       if (entry.isDirectory()) {
         if (isPackageStoreLinkDirectory(path)) storeTrees.add(path);
         else children.push(path);

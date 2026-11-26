@@ -98,11 +98,11 @@ for (const profile of ["auto-review", "request-approval"] as const) {
     // Agent metadata is refused outright: no card, no model.
     const calls = review.modelCalls;
     const write = { ...workspaceRead, toolName: "write", risk: "write" as const, builtin: { staticallyReadOnly: false, resourcePolicy: "filesystem" as const } };
-    // Also a nested directory of the same name inside the workspace.
-    for (const patterns of [[".agents/skill.md"], ["nested/.codex/config"]]) {
-      expect(await review.gate.review({ ...write, resources: { permission: "write", patterns, metadata: {} } }))
-        .toMatchObject({ decision: "deny", source: "policy", reason: expect.stringContaining("agent metadata") });
-    }
+    expect(await review.gate.review({ ...write, resources: { permission: "write", patterns: [".agents/skill.md"], metadata: {} } }))
+      .toMatchObject({ decision: "deny", source: "policy", reason: expect.stringContaining("agent metadata") });
+    // A nested directory of the same name is ordinary workspace content: written in the sandbox directly, like Bash (round 5 §5).
+    expect(await review.gate.review({ ...write, resources: { permission: "write", patterns: ["packages/app/.codex/config"], metadata: {} } }))
+      .toMatchObject({ decision: "allow", source: "policy" });
     expect(review.modelCalls).toBe(calls);
   });
 }

@@ -22,6 +22,12 @@ export interface McpSandboxPlan {
   policy: SandboxPolicy;
   env?: Readonly<Record<string, string>>;
   release?: () => Promise<void>;
+  /**
+   * Cuts the plan's forwarding at once but keeps its resources (the lease port)
+   * reserved: used when the server's tree has not confirmed its end, so nothing
+   * it may still reach is handed to another lease. `release` follows once it has.
+   */
+  sever?: () => void;
 }
 
 export interface McpSandboxServices {
@@ -64,9 +70,10 @@ export async function prepareMcpStdioLaunch(
     for (const key of Object.keys(env)) if (PROXY_ENV_KEYS.has(key.toLowerCase())) delete env[key];
     Object.assign(env, plan.env);
     const prepared = await sandbox.backend.prepareLaunch({ argv: [server.command, ...server.args], cwd, env, policy: plan.policy, signal });
-    if (!plan.release) return prepared;
+    const sever = plan.sever ? { sever: plan.sever } : {};
+    if (!plan.release) return { ...prepared, ...sever };
     const release = plan.release;
-    return { ...prepared, cleanup: async () => { try { await prepared.cleanup(); } finally { await release(); } } };
+    return { ...prepared, ...sever, cleanup: async () => { try { await prepared.cleanup(); } finally { await release(); } } };
   } catch (error) {
     await plan.release?.().catch(() => undefined);
     throw error;

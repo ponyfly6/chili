@@ -47,6 +47,11 @@ export interface CompileSandboxPolicyInput {
    * when it lies inside a write root.
    */
   hostState?: readonly string[];
+  /**
+   * `CHILI_HOME` itself (preferred over `hostState`): its protection depends on the write roots.
+   * Inside one, the whole tree except `memory/` is protected (`chiliHomeProtectedObjects`).
+   */
+  chiliHome?: string;
   /** Session loopback (design §5, N4) for this launch, already scoped to the backend. */
   sessionLoopback?: { connect: boolean; listen: boolean; excludePorts: readonly number[] };
 }
@@ -117,9 +122,23 @@ export async function compileSandboxPolicy(input: CompileSandboxPolicyInput): Pr
   }
   // Chili's state: a grant root that covers it never removes its protection; the backend applies these
   // after every grant. (Agent metadata outside the workspace is ordinary: an approval may open it.)
-  for (const path of input.hostState ?? []) {
-    const canonical = await canonicalAbsoluteResourcePath("/", path);
-    protectedObjects.push({ path: canonical, kind: "tree", reason: "agent-metadata", ...(existsSync(canonical) ? {} : { absent: true }) });
+  const treeRoots = [...writeRoots, ...approved.write].filter((root) => root.kind === "tree").map((root) => root.path);
+  if (input.chiliHome) {
+    for (const object of chiliHomeProtectedObjects(input.chiliHome, { writeRoots: treeRoots })) {
+      protectedObjects.push(object);
+      // An exception (memory/) inside a write root is a write root of its own, so a backend that
+      // makes the whole tree read-only (Linux) mounts it writable again over that tree.
+      for (const kept of object.except ?? []) {
+        // Not when the workspace's own metadata (a whole protected tree) also covers it.
+        const whole = topology.protectedObjects.some((other) => other.kind === "tree" && inside(other.path, kept));
+        if (!whole && existsSync(kept) && treeRoots.some((root) => inside(root, kept))) writeRoots.push({ path: kept, kind: "tree", origin: "workspace" });
+      }
+    }
+  } else {
+    for (const path of input.hostState ?? []) {
+      const canonical = await canonicalAbsoluteResourcePath("/", path);
+      protectedObjects.push({ path: canonical, kind: "tree", reason: "agent-metadata", ...(existsSync(canonical) ? {} : { absent: true }) });
+    }
   }
   // Per-command increments outside the shared roots; the backend isolates their inodes.
   // The approval's object identity travels with the root so the backend can refuse a replaced object.
@@ -209,6 +228,7 @@ export async function compileMcpSandboxPolicy(
   const write = canonicalWrites;
   return compileSandboxPolicy({ approved: { network: parsed.value.network, write }, workspaceRoot,
     ...(options.hostState ? { hostState: options.hostState } : {}),
+    ...(options.chiliHome ? { chiliHome: options.chiliHome } : {}),
     ...(options.egressProxy ? { egressProxy: options.egressProxy } : {}),
     ...(isNarrowWriteDelegation(delegation) ? { executionPolicy: { writeScope: [...delegation!.writeScope!], executeScope: ["*"] } } : {}) });
 }
@@ -240,7 +260,9 @@ function dedupeObjects(objects: readonly SandboxProtectedObject[]): SandboxProte
   const map = new Map<string, SandboxProtectedObject>();
   for (const object of objects) {
     const existing = map.get(object.path);
-    if (!existing || object.kind === "tree") map.set(object.path, object);
+    // The stricter object wins: a tree over a file, and a tree without exceptions over one with them
+    // (the workspace's own `.chili` stays whole even when it is also CHILI_HOME).
+    if (!existing || (object.kind === "tree" && (existing.kind !== "tree" || !object.except?.length))) map.set(object.path, object);
   }
   return [...map.values()];
 }

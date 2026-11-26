@@ -92,6 +92,8 @@ export interface HostBashRunnerOptions {
   leases?: ProcessLeaseRecords;
   /** Chili's own state under `CHILI_HOME`, protected in every launch (read at each launch). */
   hostState?: () => readonly string[];
+  /** `CHILI_HOME`, whose protection the policy compiles from this launch's write roots (preferred over `hostState`). */
+  chiliHome?: string;
   resolveResourceDenials?: (request: BashRunRequest) => Promise<ToolResourceDenials | undefined> | ToolResourceDenials | undefined;
 }
 
@@ -126,7 +128,7 @@ export const unavailableHelperLauncher: HelperProcessLauncher = async (helper) =
  * workspace and Git working data like an in-sandbox Bash command.
  */
 export function createSandboxedHelperLauncher(options: {
-  backend: SandboxBackend; grant: ExecutionGrant; tempRoot?: string; hostState?: () => readonly string[];
+  backend: SandboxBackend; grant: ExecutionGrant; tempRoot?: string; hostState?: () => readonly string[]; chiliHome?: string;
 }): HelperProcessLauncher {
   return async (helper) => {
     // Second gate: probed on the volume of this workspace (cached per volume).
@@ -141,6 +143,7 @@ export function createSandboxedHelperLauncher(options: {
         approved: EMPTY_PERMISSION_TARGETS, workspaceRoot, privateTmp, readOnly: helper.purpose !== "git",
         ...(executionPolicy ? { executionPolicy } : {}),
         ...(options.hostState ? { hostState: options.hostState() } : {}),
+          ...(options.chiliHome ? { chiliHome: options.chiliHome } : {}),
       });
       const prepared = await options.backend.prepareLaunch({
         argv: [helper.command, ...helper.args], cwd: helper.options.cwd, workspaceRoot,
@@ -292,6 +295,7 @@ export function createHostBashRunner(options: HostBashRunnerOptions): BashRunner
           ...(lease ? { egressProxy: { port: lease.port, leaseId, mode: leaseMode(grant),
             lanTargets: grant.approved.network.flatMap((target) => target.kind === "lan" ? [`${target.address}:${target.port}`] : []) } } : {}),
           ...(options.hostState ? { hostState: options.hostState() } : {}),
+          ...(options.chiliHome ? { chiliHome: options.chiliHome } : {}),
           ...(sessionLoopback ? { sessionLoopback } : {}),
         });
         const commandEnv = lease ? applyEgressProxyEnv(sandboxCommandEnv(request.env), lease) : stripInheritedProxyEnv(sandboxCommandEnv(request.env));
@@ -335,6 +339,8 @@ export function createHostBashRunner(options: HostBashRunnerOptions): BashRunner
               maxOutputBytes: request.maxOutputBytes,
               ...(request.onOutput ? { onOutput: request.onOutput } : {}),
               ...(request.onRawOutput ? { onRawOutput: request.onRawOutput } : {}),
+              // A reclaim that has not confirmed the end kills the whole tree again on every retry.
+              onTreeHandle: (tree) => onForceClose(() => tree.kill()),
             }).catch((error: unknown) => {
               throw replaced ? new Error(`Stopped the sandboxed command: an approved object was replaced (${replaced.reason}).`) : error;
             });

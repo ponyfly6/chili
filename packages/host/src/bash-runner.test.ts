@@ -1,6 +1,6 @@
 import { afterAll, expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
-import { mkdir, mkdtemp, readFile, realpath, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, readFile, realpath, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -211,7 +211,7 @@ macOsTest("a tree grant covering CHILI_HOME and the workspace's agent metadata n
     await mkdir(join(root, "other", ".codex"), { recursive: true });
     await writeFile(join(chiliHome, "config.toml"), "original\n");
     const permits = new ExecutionPermitIssuer();
-    const runner = createHostBashRunner({ permits, backend: createMacOsSeatbeltBackend(), hostState: () => chiliStatePaths(chiliHome) });
+    const runner = createHostBashRunner({ permits, backend: createMacOsSeatbeltBackend(), hostState: () => chiliStatePaths(chiliHome), chiliHome });
     // A tree grant over the workspace's parent (covering CHILI_HOME and the workspace metadata), and one over
     // another directory with its own `.codex`.
     const approved: PermissionTargets = { network: [], write: [{ path: root, kind: "tree" }, { path: join(root, "other"), kind: "tree" }] };
@@ -231,6 +231,39 @@ macOsTest("a tree grant covering CHILI_HOME and the workspace's agent metadata n
     expect(await readFile(join(root, "other", "plain.txt"), "utf8")).toBe("ok");
     expect(await readFile(join(root, "other", ".codex", "config.toml"), "utf8")).toBe("ok");
     expect(await readFile(join(root, ".agents", "skills", "x.md"), "utf8")).toBe("ok");
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
+
+macOsTest("a CHILI_HOME inside the workspace is read-only as a whole except memory/: links, later temp files, nested metadata stays ordinary (round 5 §5, §6)", async () => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "chili-runner-home-in-ws-")));
+  try {
+    const workspace = join(root, "workspace");
+    const chiliHome = join(workspace, "profile");
+    await mkdir(join(chiliHome, "memory"), { recursive: true });
+    await mkdir(join(workspace, "packages", "app", ".codex"), { recursive: true });
+    await writeFile(join(root, "real-config.toml"), "original\n");
+    await symlink(join(root, "real-config.toml"), join(chiliHome, "config.toml"));
+    const permits = new ExecutionPermitIssuer();
+    const runner = createHostBashRunner({ permits, backend: createMacOsSeatbeltBackend(), chiliHome });
+    // A random settings temp name Chili may create after the launch, a name no list knows, a lock database.
+    const created = [`review-settings.json.${crypto.randomUUID()}.tmp`, "brand-new.json", "mcp.json.coord.sqlite"].map((name) => join(chiliHome, name));
+    const command = [
+      ...created.map((path) => `(printf forged > '${path}') 2>/dev/null`),
+      // Replace the link itself, and write through it (the target lies outside CHILI_HOME but inside the grant).
+      `(rm -f '${join(chiliHome, "config.toml")}' && ln -s /tmp/elsewhere '${join(chiliHome, "config.toml")}') 2>/dev/null`,
+      `(printf forged > '${join(chiliHome, "config.toml")}') 2>/dev/null`,
+      `printf ok > '${join(chiliHome, "memory", "notes.md")}'`,
+      // A nested same-named directory is ordinary workspace content.
+      `printf ok > '${join(workspace, "packages", "app", ".codex", "config.toml")}'`,
+    ].join("; ");
+    const approved: PermissionTargets = { network: [], write: [{ path: join(root, "real-config.toml"), kind: "file" }] };
+    const result = await runner.run({ ...request(workspace, command), permit: issueTestPermit(permits, { command, cwd: workspace, approved }) });
+    expect(result.exitCode).toBe(0);
+    for (const path of created) await expect(readFile(path, "utf8")).rejects.toThrow();
+    expect((await lstat(join(chiliHome, "config.toml"))).isSymbolicLink()).toBe(true);
+    expect(await readFile(join(chiliHome, "config.toml"), "utf8")).toBe("original\n");
+    expect(await readFile(join(chiliHome, "memory", "notes.md"), "utf8")).toBe("ok");
+    expect(await readFile(join(workspace, "packages", "app", ".codex", "config.toml"), "utf8")).toBe("ok");
   } finally { await rm(root, { recursive: true, force: true }); }
 });
 

@@ -52,6 +52,13 @@ export interface SandboxProtectedObject {
   kind: "file" | "tree";
   /** The object does not exist yet; the backend must refuse its creation. */
   absent?: boolean;
+  /**
+   * Trees only: paths inside the object that keep the access they would have
+   * without it (CHILI_HOME's `memory/`). Backends that cannot express this get
+   * the exception as its own write root as well (Linux mounts it over the
+   * read-only tree).
+   */
+  except?: readonly string[];
   /** Why it is protected; shown in diagnostics only. */
   reason: "git-control" | "git-hooks" | "git-pointer" | "agent-metadata" | "hardlink-alias" | "package-store-link" | "explicit-deny";
 }

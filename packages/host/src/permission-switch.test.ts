@@ -5,7 +5,7 @@ import { join } from "node:path";
 import type { ModelRouter } from "@chili/core";
 import type { SessionId } from "@chili/protocol";
 import { createChiliHost } from "./host.js";
-import { fakeSandboxBackend } from "./permission-testing.js";
+import { fakeSandboxBackend, issueTestPermit } from "./permission-testing.js";
 import { PermissionCoordinator, PermissionTighteningIncompleteError, runReclaimSteps } from "./permission-coordinator.js";
 
 test("leaving Full Access ends host processes started under it before the switch is reported", async () => {
@@ -90,6 +90,8 @@ test("reclaim steps never short-circuit: a failing MCP step still ends the Bash 
 test("a reclaim that times out cuts proxy leases and forwarding at once, records the tree, and a retry continues it (4th review §3)", async () => {
   const coordinator = new PermissionCoordinator({ reclaimTimeoutMs: 50 });
   const root = "root_timeout" as SessionId;
+  // A permit issued under the old version, unused: the change revokes it even though the reclaim stays incomplete.
+  const old = issueTestPermit(coordinator.permits, { command: "ls", cwd: "/repo", sessionId: root, profile: "auto-review" });
   const launch = coordinator.beginLaunch({ rootSessionId: root, profile: "auto-review" });
   launch.useSessionLoopback();
   const forced: string[] = [];
@@ -99,8 +101,10 @@ test("a reclaim that times out cuts proxy leases and forwarding at once, records
   await expect(coordinator.permissionModeChanged(change)).rejects.toThrow("did not stop within");
   expect(forced).toEqual(["lease severed"]);
   expect(coordinator.pendingCleanup(root)).toBe(1);
-  // A later tightening of the root, even an unrelated one, retries the recorded tree.
+  expect(() => coordinator.permits.inspect(old)).toThrow();
+  // A later tightening of the root, even an unrelated one, retries the recorded tree: kill and cut again, then wait.
   await expect(coordinator.permissionModeChanged({ rootSessionId: root, previous: "auto-review", next: "request-approval" })).rejects.toThrow("did not stop within");
+  expect(forced).toEqual(["lease severed", "lease severed", "lease severed"]);
   launch.end();
   await coordinator.permissionModeChanged({ rootSessionId: root, previous: "request-approval", next: "request-approval" });
   expect(coordinator.pendingCleanup(root)).toBe(0);
@@ -110,20 +114,28 @@ test("a tightening whose reclaim fails is marked incomplete; the retried request
   const root = await mkdtemp(join(tmpdir(), "chili-permission-incomplete-"));
   const cwd = join(root, "workspace");
   await mkdir(cwd, { recursive: true });
-  let calls = 0;
+  // Ignores SIGTERM: the reclaim cannot finish within the (shortened) timeout.
+  const queue: Record<string, unknown>[] = [{ command: "trap '' TERM; sleep 30", background: true }];
   const model: ModelRouter = { async *stream() {
-    if (calls++ === 0) {
-      // Ignores SIGTERM: the reclaim cannot finish within the (shortened) timeout.
-      yield { type: "tool_call", name: "bash", input: { command: "trap '' TERM; sleep 30", background: true } };
+    const next = queue.shift();
+    if (next) {
+      yield { type: "tool_call", name: "bash", input: next };
       yield { type: "finish", reason: "tool_use" };
       return;
     }
     yield { type: "finish", reason: "stop" };
   } };
   const settled: string[] = [];
+  const finished: { status: string; output: string }[] = [];
   const host = await createChiliHost({ cwd, chiliHome: join(root, "home"), modelRouter: model, permissionProfile: "full-access",
-    mcpConnectMode: "manual", staleTurnRecoveryIntervalMs: false, sandboxBackend: fakeSandboxBackend(), permissionReclaimTimeoutMs: 100,
-    modules: [{ id: "fixture.settled", runtime: { eventTypes: ["process.settled"], event: (event) => { settled.push(String((event.payload as { status?: string }).status)); } } }] });
+    mcpConnectMode: "manual", staleTurnRecoveryIntervalMs: false, permissionReclaimTimeoutMs: 100,
+    // Runs the command directly, so the new mode's launches can be observed end to end.
+    sandboxBackend: { ...fakeSandboxBackend(), prepareLaunch: async (launch) => ({ backend: "macos-seatbelt", executable: launch.argv[0]!,
+      args: launch.argv.slice(1), env: launch.env, cwd: launch.cwd, grants: [], cleanup: async () => {} }) },
+    modules: [{ id: "fixture.settled", runtime: { eventTypes: ["process.settled", "tool.call_finished"], event: (event) => {
+      if (event.type === "process.settled") settled.push(String((event.payload as { status?: string }).status));
+      else finished.push({ status: String((event.payload as { status?: string }).status), output: String((event.payload as { output?: string }).output ?? "") + String((event.payload as { error?: string }).error ?? "") });
+    } } }] });
   try {
     const sessionId = (await host.service.createSession()).sessionId as SessionId;
     await host.service.submitPrompt({ sessionId, text: "start" });
@@ -136,6 +148,10 @@ test("a tightening whose reclaim fails is marked incomplete; the retried request
     const marked = await host.permissions.getSession(sessionId);
     expect(marked.profile).toBe("auto-review");
     expect(marked.tighteningIncomplete).toContain("did not stop within");
+    // Meanwhile commands under the new (stricter) version run normally, in its sandbox.
+    queue.push({ command: "printf new-version" });
+    await host.service.submitPrompt({ sessionId, text: "run under the new mode" });
+    expect(finished.at(-1)).toMatchObject({ status: "completed", output: expect.stringContaining("new-version") });
     // Retrying the same request continues the reclaim; it succeeds once the tree has ended.
     for (let attempt = 0; attempt < 100 && !settled.length; attempt++) await Bun.sleep(100);
     expect(settled).toHaveLength(1);

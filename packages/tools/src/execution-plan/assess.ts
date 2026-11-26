@@ -52,7 +52,6 @@ export interface ExecutionAssessmentContext {
 
 export type WorkspaceBreadth = "home" | "home-ancestor" | "system-root" | "ordinary";
 
-const PROTECTED_WRITE_SEGMENTS = new Set([".git", ...AGENT_METADATA_DIRECTORIES]);
 
 /** Built-ins whose effects stay inside the sandbox boundary; listed explicitly (brief §2). */
 export const SANDBOXED_BUILTIN_TOOLS = {
@@ -142,7 +141,7 @@ export function assessExecution(request: ToolReviewRequest, context: ExecutionAs
     // a classifier score or a correction (design §4.1), for direct tools exactly as for Bash.
     const metadata = write.map((target) => metadataSegment(target.path, workspace)).find(Boolean);
     if (metadata) return { kind: "refused", refusal: "not_authorizable", reason: `Writes cannot open protected agent metadata (${metadata}).` };
-    // Nor Chili's state or nested workspace metadata (the coordinator checks the canonical paths again).
+    // Nor Chili's state (the coordinator checks the canonical paths again).
     const state = write.map((target) => protectedStateRefusal(target.path, { workspace, ...(context.chiliHome ? { chiliHome: context.chiliHome } : {}) })).find(Boolean);
     if (state) return { kind: "refused", refusal: "not_authorizable", reason: `Writes cannot open ${state}.` };
     // Direct writes beyond a delegated cap are as unauthorizable as Bash increments (design §2.1).
@@ -207,7 +206,7 @@ function assessShell(request: ToolReviewRequest, plan: ExecutionPlan | undefined
     if (segment) {
       return { kind: "refused", refusal: "not_authorizable", reason: `Write increments cannot open protected agent metadata (${segment}).` };
     }
-    // Chili's state and the workspace's metadata, also nested: a grant can cover them, never open them (design §4.1, §6.2).
+    // Chili's state: a grant can cover it, never open it (design §4.1, §6.2).
     const state = protectedStateRefusal(target.path, { workspace: plan?.action.workspaceRoot ?? request.cwd, ...(context.chiliHome ? { chiliHome: context.chiliHome } : {}) });
     if (state) return { kind: "refused", refusal: "not_authorizable", reason: `Write increments cannot open ${state}.` };
   }
@@ -329,8 +328,16 @@ function isWorkspaceRelative(path: string): boolean {
   return path.length > 0 && !posix.isAbsolute(path) && !win32.isAbsolute(path) && !path.split(/[\\/]/).includes("..");
 }
 
+/**
+ * Git control data anywhere (submodule pointers live deeper), but agent metadata only
+ * at the workspace root: nested `.chili`, `.agents` and `.codex` directories are
+ * ordinary workspace content, as in the sandbox (Git topology).
+ */
 function protectedSegment(path: string): string | undefined {
-  return path.split(/[\\/]/).find((segment) => PROTECTED_WRITE_SEGMENTS.has(segment));
+  const segments = path.split(/[\\/]/).filter((segment) => segment !== "" && segment !== ".");
+  if (segments.includes(".git")) return ".git";
+  const first = segments[0];
+  return first !== undefined && (AGENT_METADATA_DIRECTORIES as readonly string[]).includes(first) ? first : undefined;
 }
 
 function metadataSegment(path: string, workspace: string): string | undefined {

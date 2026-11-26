@@ -208,6 +208,41 @@ test("direct tools and the sandbox share one CHILI_HOME list; no approval opens 
     .rejects.toThrow("protected workspace metadata");
 });
 
+test("a nested .codex/.agents/.chili inside the workspace is ordinary content for direct tools, like for Bash (round 5 §5)", async () => {
+  const { workspace } = await repository();
+  const write = createWriteFileTool();
+  for (const path of ["packages/app/.codex/config.toml", "docs/.agents/skills/x.md", "nested/.chili/notes.json"]) {
+    await write.execute({ filePath: path, content: "ok\n" }, context(workspace));
+    expect(await readFile(join(workspace, path), "utf8")).toBe("ok\n");
+  }
+  // The workspace root's own metadata stays protected.
+  await expect(write.execute({ filePath: ".codex/config.toml", content: "x\n" }, context(workspace))).rejects.toThrow("protected workspace metadata");
+});
+
+test("a CHILI_HOME inside a write root is protected as a whole, except memory/: links and later temp files too (round 5 §6)", async () => {
+  const { workspace, outside } = await repository();
+  const chiliHome = join(workspace, "profile");
+  await mkdir(join(chiliHome, "memory"), { recursive: true });
+  await writeFile(join(outside, "real-config.toml"), "original\n");
+  await symlink(join(outside, "real-config.toml"), join(chiliHome, "config.toml"));
+  const state = chiliHomeProtectedObjects(chiliHome, { writeRoots: [workspace] });
+  expect(state[0]).toMatchObject({ path: await realpath(chiliHome), kind: "tree", except: [join(await realpath(chiliHome), "memory")] });
+  const withState = (authority?: DirectWriteAuthority) => ({ ...context(workspace, authority), protectedState: state });
+  const write = createWriteFileTool();
+  // A settings temp file Chili creates after the launch, a name no list knows, the link itself and its target.
+  for (const path of [join(chiliHome, `review-settings.json.${crypto.randomUUID()}.tmp`), join(chiliHome, "unknown-later.json"), join(chiliHome, "config.toml")]) {
+    await expect(write.execute({ filePath: path, content: "forged\n" }, withState())).rejects.toThrow("protected workspace metadata");
+  }
+  await expect(write.execute({ filePath: join(outside, "real-config.toml"), content: "forged\n" },
+    withState({ approvedWrites: [{ path: join(outside, "real-config.toml"), kind: "file" }] }))).rejects.toThrow("protected workspace metadata");
+  expect(await readFile(join(outside, "real-config.toml"), "utf8")).toBe("original\n");
+  // Memory stays writable.
+  await write.execute({ filePath: join(chiliHome, "memory", "notes.md"), content: "ok\n" }, withState());
+  expect(await readFile(join(chiliHome, "memory", "notes.md"), "utf8")).toBe("ok\n");
+  // Outside every write root the list stays as before.
+  expect(chiliHomeProtectedObjects(chiliHome).some((object) => object.path === chiliHome || object.except)).toBe(false);
+});
+
 test("classification reports roles, display paths and object identities", async () => {
   const { workspace, outside } = await repository();
   await writeFile(join(outside, "existing.txt"), "x\n", "utf8");
