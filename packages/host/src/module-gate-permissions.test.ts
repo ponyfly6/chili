@@ -233,6 +233,23 @@ test("a delegated Agent cannot reach outside extraWrite through a direct write, 
     expect(await review(joinPath(elsewhere, "a.txt"), [])).toMatchObject({ decision: "deny", source: "policy", refusal: "not_authorizable" });
     expect(await review(joinPath(allowed, "link", "a.txt"), [allowed])).toMatchObject({ decision: "deny", refusal: "not_authorizable" });
     expect(await review(joinPath(allowed, "a.txt"), [allowed])).toMatchObject({ decision: "allow" });
+    // A symlink inside the workspace that points into agent metadata is refused too.
+    const workspace = joinPath(root, "ws");
+    const { mkdir: makeDir } = await import("node:fs/promises");
+    await makeDir(joinPath(workspace, ".chili"), { recursive: true });
+    await symlink(joinPath(workspace, ".chili"), joinPath(workspace, "alias"));
+    const target = joinPath(workspace, "alias", "state.json");
+    const plan = createExecutionPlan({
+      identity: { rootSessionId: "session_root" as SessionId, rootTurnId: "turn_root" as TurnId, actorSessionId: "session_root" as SessionId,
+        delegationChain: ["session_root" as SessionId], turnId: "turn" as TurnId, callId: "call_alias" as never, attemptId: "attempt_alias" },
+      action: { toolName: "write", builtin: true, invocation: "direct", input: { filePath: target, content: "x" }, cwd: workspace, workspaceRoot: workspace },
+      authority: { sandbox: "not_applicable", delegation: {} },
+    });
+    const aliasRequest = { sessionId: "session_root" as SessionId, turnId: "turn" as TurnId, callId: "call_alias" as never, toolName: "write",
+      toolDescription: "write", risk: "write" as const, input: { filePath: target, content: "x" }, cwd: workspace,
+      builtin: { staticallyReadOnly: false, resourcePolicy: "filesystem" as const }, resources: { permission: "write", patterns: [target], metadata: {} }, plan };
+    expect(await state.gate.preauthorize!(aliasRequest, undefined, { approvalWait: async () => async () => undefined }))
+      .toMatchObject({ decision: "deny", refusal: "not_authorizable", reason: expect.stringContaining("agent metadata") });
     // Refused before any review, so no model decision exists that a correction could reverse.
     expect(state.reviewInputs).toHaveLength(1);
   } finally { await remove(root, { recursive: true, force: true }); }

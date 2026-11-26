@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { realpathSync } from "node:fs";
 import { userInfo } from "node:os";
+import { relative, sep } from "node:path";
 import type { SessionId, ToolCallId, TurnId } from "@chili/protocol";
 import type { DenialCorrectionRow } from "@chili/store";
 import {
@@ -19,6 +20,7 @@ import {
   type SandboxCapabilities,
   type SandboxWriteTarget,
   type PermissionTargets,
+  AGENT_METADATA_DIRECTORIES,
   canonicalAbsoluteResourcePath,
   delegatedTargetsRefusal,
   envCardLines,
@@ -174,6 +176,10 @@ export class PermissionCoordinator {
           path: await canonicalAbsoluteResourcePath(workspace, target.path) })));
         const refusal = delegatedTargetsRefusal({ network: [], write: canonical }, request.plan.authority.delegation, workspace);
         if (refusal) return { kind: "refused", refusal: "not_authorizable", reason: refusal };
+        // A symlink cannot reach agent metadata either.
+        const metadata = canonical.map((target) => relative(workspace, target.path).split(sep)[0]).find((first) =>
+          first !== undefined && (AGENT_METADATA_DIRECTORIES as readonly string[]).includes(first));
+        if (metadata) return { kind: "refused", refusal: "not_authorizable", reason: `Writes cannot open protected agent metadata (${metadata}).` };
       }
       // Bind each target to its current object identity.
       const write = await withObjectIdentities(assessment.requested.write);
