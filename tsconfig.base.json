@@ -31,6 +31,15 @@
       "@chili/host/testing": [
         "packages/host/src/testing.ts"
       ],
+      "@chili/host/host-owned-ports": [
+        "packages/host/src/host-owned-ports.ts"
+      ],
+      "@chili/core/host-owned-ports": [
+        "packages/core/src/host-owned-ports.ts"
+      ],
+      "@chili/tools/reserved-ports": [
+        "packages/tools/src/execution-plan/reserved-ports.ts"
+      ],
       "@chili/mcp": [
         "packages/mcp/src/index.ts"
       ],
