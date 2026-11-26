@@ -86,6 +86,7 @@ import type {
 } from "@chili/tools";
 import type { PromptCommandControl, PromptCommandRunResult } from "@chili/commands";
 import { elicitMcpInput, type McpElicitationContext } from "./mcp-elicitation.js";
+import { quarantineCreatedGitObjects, quarantineNotice } from "./git-pointer-quarantine.js";
 import { chiliStatePaths, mcpPermissionLimitsRefusal } from "./sandbox-policy.js";
 
 export interface HostMcpRuntimeOptions {
@@ -921,12 +922,15 @@ class HostMcpRuntimeImpl implements HostMcpRuntime, RuntimeMcpControlService, Mc
       // Every step runs even when an earlier one fails: the client, the guardian's process tree,
       // and the launch (its egress lease and sandbox state). A failed step makes the close
       // retryable; a retry runs only the steps that have not succeeded yet.
+      const quarantine = () => this.quarantineGitPointers(launch, scope, server);
       const steps: { done: boolean; run: () => Promise<void> }[] = [
         { done: false, run: () => close() },
         { done: false, run: () => wrapped.revoke() },
         { done: false, run: () => launch.cleanup() },
+        // D5 (Linux): Git pointer files the sandbox could not block are checked once the tree has ended.
+        { done: false, run: quarantine },
       ];
-      const [, treeEnded, release] = steps as [unknown, { done: boolean }, { done: boolean }];
+      const [, treeEnded, release, checked] = steps as [unknown, { done: boolean }, { done: boolean }, { done: boolean }];
       const sever = (launch as { sever?: () => void }).sever;
       const closeAll = async (): Promise<void> => {
         stopWatch?.();
@@ -935,6 +939,7 @@ class HostMcpRuntimeImpl implements HostMcpRuntime, RuntimeMcpControlService, Mc
           if (step.done) continue;
           // Until the tree has confirmed its end, its egress lease is cut but keeps its port (like Bash):
           // releasing it now could hand the port to another lease the old tree may still reach.
+          if (step === checked && !treeEnded.done) continue;
           if (step === release && !treeEnded.done) {
             try { sever?.(); } catch (error) { errors.push(error); }
             continue;
@@ -962,7 +967,21 @@ class HostMcpRuntimeImpl implements HostMcpRuntime, RuntimeMcpControlService, Mc
     } catch (error) {
       await revoke?.();
       await launch.cleanup();
+      await this.quarantineGitPointers(launch, scope, server).catch(() => undefined);
       throw error;
+    }
+  }
+
+  /** Moves Git pointer files created by the server's tree aside and tells the user (defect D5). */
+  private async quarantineGitPointers(launch: object, scope: { cwd?: string; diagnostics: McpDiagnostic[] },
+    server: { name: string; source: McpDiagnostic["source"] }): Promise<void> {
+    const watched = (launch as { watchAbsentAfterExit?: readonly string[] }).watchAbsentAfterExit;
+    if (!watched?.length || !scope.cwd) return;
+    const moved = await quarantineCreatedGitObjects(watched, { directory: join(this.options.chiliHome, "run", "quarantine"), workspaceRoot: scope.cwd });
+    for (const object of moved) {
+      const diagnostic: McpDiagnostic = { severity: "warning", code: "mcp_git_pointer_quarantined", path: `servers.${server.name}`, source: server.source, message: quarantineNotice(object) };
+      scope.diagnostics = appendMcpDiagnostic(scope.diagnostics, diagnostic);
+      this.publishDiagnostic(diagnostic);
     }
   }
 

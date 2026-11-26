@@ -567,9 +567,13 @@ Host 启动时探测后端，桌面输入框会显示「Bash 已停用：原因�
   - 不存在的受保护对象用 `/dev/null` 或只读空目录占位，例如 `.chili`、`.agents`、`.codex`、hooks 目录和各种 `.lock`。
     例外是 Git 一旦发现存在就会读取的文件：`commondir`、`gitdir`、普通仓库里的 `config.worktree`，以及尚不存在的
     include 配置文件。占位会让 Git 读取失败而中止，所以这些路径不占位，改为启动时记下“不存在”，在进程树结束、
-    Host 回收时（前台和后台都算）检查。如果被沙箱进程新建了，Host 会把它移到 `<CHILI_HOME>/run/quarantine/`
-    （保留原内容），在工具结果里给出 `[host]` 警告，并让 Git 拓扑版本递增。代价是从文件被创建到进程树结束之间
-    有一个窗口：这段时间里，用户在宿主上自己运行的 Git 可能读到这个指针。
+    Host 回收时检查。Bash（前台和后台）和 MCP stdio 服务的进程树都适用。如果被沙箱进程新建了，Host 会把它移到
+    `<CHILI_HOME>/run/quarantine/`（保留原内容），并让 Git 拓扑版本递增。Bash 在工具结果里给出 `[host]` 警告；
+    MCP 服务给出 `mcp_git_pointer_quarantined` 诊断。代价是从文件被创建到进程树结束之间有一个窗口：这段时间里，
+    用户在宿主上自己运行的 Git 可能读到这个指针。对 MCP 服务来说，这个窗口就是服务运行的全部时间。
+  - helper 自己再做一道检查：写根落在任一受保护对象内部（或与之相同）时拒绝启动（退出码 126，`error[policy]`）。
+    只有两种例外：受保护树声明的例外目录（`CHILI_HOME` 的 `memory/`），以及与 Git 控制对象完全相同的精确授权
+    （`origin: "grant"`），后者只打开这一个对象。
   - 隔离 user、pid、net、ipc 命名空间，`--die-with-parent`，丢弃全部 capability，
     设置 `no_new_privs`。
   - seccomp 禁止 ptrace、io_uring 和嵌套 user 命名空间。
@@ -619,8 +623,9 @@ Host 启动时探测后端，桌面输入框会显示「Bash 已停用：原因�
 
 **Linux（bwrap）**
 - Git 指针和配置文件（`commondir`、`gitdir`、`config.worktree`、include 文件）不能预先占位，
-  只能在进程树结束后隔离到 `<CHILI_HOME>/run/quarantine/`。从被创建到被隔离之间，用户在宿主上运行的 Git
-  仍可能读到它；Host 崩溃或清理失败时会遗留（`packages/host/src/git-pointer-quarantine.ts`）。
+  只能在进程树结束后隔离到 `<CHILI_HOME>/run/quarantine/`（Bash 和 MCP stdio 服务都适用）。从被创建到被隔离之间，
+  用户在宿主上运行的 Git 仍可能读到它；MCP 服务的这个窗口是它的整个运行期。Host 崩溃或清理失败时会遗留
+  （`packages/host/src/git-pointer-quarantine.ts`）。
 
 **Windows**
 - 本轮未验收。前两档 Bash 停用，提示可以切换到完全访问；本地 MCP stdio 不可用
