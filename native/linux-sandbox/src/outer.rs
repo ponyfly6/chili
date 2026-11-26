@@ -96,7 +96,9 @@ fn run_outer(options: RunOptions) -> Result<i32> {
     }
 
     let (ctl_host, ctl_sandbox) = sys::socketpair().map_err(|err| Error::io("socketpair", err))?;
-    let factory = if network.listen_ports.is_empty() { None } else { Some(sys::socketpair().map_err(|err| Error::io("socketpair", err))?) };
+    // In-namespace sockets for reverse ingress and session-loopback bridges.
+    let needs_factory = network.listening() || network.session_connect;
+    let factory = if needs_factory { Some(sys::socketpair().map_err(|err| Error::io("socketpair", err))?) } else { None };
     let (info_read, info_write) = sys::pipe().map_err(|err| Error::io("pipe", err))?;
 
     // The command's environment crosses into the sandbox in a sealed memfd,
@@ -112,7 +114,7 @@ fn run_outer(options: RunOptions) -> Result<i32> {
         factory_fd: factory.as_ref().map(|(_, sandbox)| sandbox.as_raw_fd()),
         connect_ports: network.connect_ports.iter().copied().collect(),
         inet: network.inet_allowed(),
-        listen: !network.listen_ports.is_empty(),
+        listen: network.listening(),
         brokered: !network.is_offline(),
         tree_exit: options.tree_exit,
         kill_grace_ms: options.kill_grace_ms,
@@ -191,6 +193,7 @@ fn run_outer(options: RunOptions) -> Result<i32> {
             for (listener, v6, port) in handoff.bridges {
                 let _ = bridge::spawn_connect_bridge(listener, v6, port, Arc::clone(&limits), Arc::clone(&stopping));
             }
+            let mut session = None;
             if let Some(factory_host) = factory_host {
                 let factory = bridge::Factory::new(factory_host);
                 for (port, listeners) in ingress {
@@ -198,12 +201,16 @@ fn run_outer(options: RunOptions) -> Result<i32> {
                         let _ = bridge::spawn_ingress(listener, v6, port, Arc::clone(&factory), Arc::clone(&limits), Arc::clone(&stopping));
                     }
                 }
+                if network.session_connect {
+                    session = Some(bridge::SessionPorts::new(Arc::clone(&factory), Arc::clone(&limits), Arc::clone(&stopping), network.excluded_ports.clone()));
+                }
             }
             if let Some(listener) = handoff.notify {
                 let broker = BrokerPolicy {
                     unix_sockets: network.unix_sockets.clone(),
                     connect_ports: network.connect_ports.clone(),
                     listen_ports: network.listen_ports.clone(),
+                    session,
                 };
                 let _ = notify::spawn(listener, Arc::new(broker));
             }

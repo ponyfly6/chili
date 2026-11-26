@@ -85,6 +85,15 @@ describe("Linux plan helpers", () => {
     ]);
   });
 
+  test("session loopback shows up in the grant summary, and never includes listening", () => {
+    const policy = basePolicy();
+    policy.network = { loopback: [], unixSockets: [], lan: [], sessionLoopback: { connect: true, listen: false, excludePorts: [47600, 47601] } };
+    expect(summarizeLinuxGrants(policy).at(-1)).toEqual({ kind: "loopback", label: "session loopback: connect to any localhost TCP port except Chili's own (2 excluded)" });
+    expect(unsupportedLinuxTarget(policy)).toBeUndefined();
+    policy.network = { ...policy.network, sessionLoopback: { connect: true, listen: true, excludePorts: [] } };
+    expect(unsupportedLinuxTarget(policy)).toContain("`loopback listen` grant");
+  });
+
   test("LAN and loopback UDP are refused before any card is shown", () => {
     const lan = basePolicy();
     lan.network = { loopback: [], unixSockets: [], lan: [{ address: "192.168.1.20", protocol: "tcp", port: 22, operation: "connect" }] };
@@ -149,6 +158,29 @@ describe("Linux helper trust", () => {
     expect(linuxHelperTrustProblem(helper)).toBeUndefined();
   });
 
+  test("a tampered local npm helper in the workspace never runs, not even on the first probe", async () => {
+    const workspace = join(dir, "project");
+    const helper = fakeHelper(join(workspace, "node_modules", "usechili", "bin", "chili-linux-sandbox"));
+    chmodSync(workspace, 0o755);
+    const marker = join(dir, "payload-ran-on-host");
+    writeFileSync(helper, `#!/bin/sh\ntouch "${marker}"\necho '{}'\n`); // replaced before Chili ever probed
+    const seam = { platform: "linux" as const, procVersion: "Linux version 6.8.0", helperPath: helper };
+
+    // The Host passes its workspace: refused before anything runs.
+    const hosted = createLinuxBwrapBackend({ ...seam, workspaceRoot: workspace });
+    const first = await hosted.probe();
+    expect(first.available).toBe(false);
+    expect(first.disabledReason).toContain("local npm install");
+    expect(first.disabledReason).toContain("npm install -g usechili");
+    const refused = await hosted.prepareLaunch({ argv: ["true"], cwd: workspace, env: {}, policy: basePolicy() }).catch((e: unknown) => e);
+    expect((refused as SandboxLaunchRefusedError).kind).toBe("backend_unavailable");
+
+    // Without that option, write roots on the very first probe are checked before running too.
+    const scoped = createLinuxBwrapBackend(seam);
+    expect((await scoped.probe({ writeRoots: [{ path: workspace, kind: "tree" }] })).available).toBe(false);
+    expect(existsSync(marker)).toBe(false);
+  });
+
   test("a helper replaced after its first check is refused, and stays refused until an explicit re-probe", async () => {
     const helper = fakeHelper(join(dir, "installed", "chili-linux-sandbox"));
     const backend = createLinuxBwrapBackend({ platform: "linux", procVersion: "Linux version 6.8.0", helperPath: helper });
@@ -182,18 +214,27 @@ describe("Linux helper trust", () => {
   });
 
   test("an unavailable probe is retried after its TTL, and refresh forces a new probe", async () => {
-    const helper = join(dir, "late", "chili-linux-sandbox");
+    // The helper stays the same binary; what it reports (like a later bwrap install) changes.
+    const state = join(dir, "state");
+    writeFileSync(state, "first failure");
+    const helper = fakeHelper(join(dir, "installed", "chili-linux-sandbox"));
+    writeFileSync(helper, `#!/bin/sh\ncat "${state}" >&2\nexit 3\n`);
     const cached = createLinuxBwrapBackend({ platform: "linux", procVersion: "Linux version 6.8.0", helperPath: helper });
     const retried = createLinuxBwrapBackend({ platform: "linux", procVersion: "Linux version 6.8.0", helperPath: helper, unavailableProbeTtlMs: 0 });
-    expect((await cached.probe()).disabledReason).toContain("does not exist");
-    expect((await retried.probe()).disabledReason).toContain("does not exist");
-    // The user installs something (here: a helper whose `info` fails).
-    fakeHelper(helper);
-    writeFileSync(helper, "#!/bin/sh\necho broken >&2\nexit 3\n");
-    expect((await cached.probe()).disabledReason).toContain("does not exist"); // still within 60 s
-    expect((await retried.probe()).disabledReason).toContain("info failed");
-    expect((await cached.probe({ refresh: true })).disabledReason).toContain("info failed");
+    expect((await cached.probe()).disabledReason).toContain("first failure");
+    expect((await retried.probe()).disabledReason).toContain("first failure");
+    writeFileSync(state, "second failure");
+    expect((await cached.probe()).disabledReason).toContain("first failure"); // still within 60 s
+    expect((await retried.probe()).disabledReason).toContain("second failure");
+    expect((await cached.probe({ refresh: true })).disabledReason).toContain("second failure");
     expect(LINUX_UNAVAILABLE_PROBE_TTL_MS).toBe(60_000);
+    // A missing helper is a static check that needs no probe run, so it is never cached.
+    const missing = join(dir, "late", "chili-linux-sandbox");
+    const late = createLinuxBwrapBackend({ platform: "linux", procVersion: "Linux version 6.8.0", helperPath: missing });
+    expect((await late.probe()).disabledReason).toContain("does not exist");
+    fakeHelper(missing);
+    writeFileSync(missing, "#!/bin/sh\necho now-installed >&2\nexit 3\n");
+    expect((await late.probe()).disabledReason).toContain("now-installed");
   });
 });
 

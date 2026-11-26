@@ -88,6 +88,18 @@ impl Factory {
         Arc::new(Self { channel: Mutex::new(channel) })
     }
 
+    /// A loopback listener on `port` inside the sandbox namespace, or the bind errno.
+    fn namespace_listener(&self, v6: bool, port: u16) -> Result<OwnedFd, i32> {
+        let channel = self.channel.lock().map_err(|_| libc::EIO)?;
+        let tag = format!("{}:{port}", if v6 { "L6" } else { "L4" });
+        sys::send_tagged(channel.as_raw_fd(), tag.as_bytes(), None).map_err(|err| sys::errno_of(&err))?;
+        match sys::recv_tagged(channel.as_raw_fd()) {
+            Ok(Some((tag, Some(fd)))) if tag == b"OK" => Ok(fd),
+            Ok(Some((tag, _))) => Err(std::str::from_utf8(&tag).ok().and_then(|t| t.strip_prefix("E:")).and_then(|e| e.parse().ok()).unwrap_or(libc::EIO)),
+            _ => Err(libc::EIO),
+        }
+    }
+
     /// A new, unconnected TCP socket created inside the sandbox namespace.
     fn namespace_socket(&self, v6: bool) -> io::Result<OwnedFd> {
         let channel = self.channel.lock().map_err(|_| io::Error::other("factory poisoned"))?;
@@ -195,4 +207,100 @@ fn copy_half(mut from: TcpStream, mut to: TcpStream) {
         }
     }
     let _ = to.shutdown(Shutdown::Write);
+}
+
+/// Session loopback (design §5 N4, decisions §8): connect to any loopback TCP
+/// port outside the excluded set, opened per connection instead of per grant.
+/// Listening is not part of it; that stays a per-command `loopback listen`.
+///
+/// The broker first dials the host port itself. Only if that works
+/// does the namespace get a listener on the same port (created on demand by
+/// the inner stage, then reused), so a closed host port still looks closed
+/// (`ECONNREFUSED`) to the caller. The caller's own socket is then connected
+/// in place to that listener, and the accepted connection is paired with the
+/// upstream socket dialled for it.
+///
+/// Everything lives in the supervisor and closes with it when the process tree ends.
+pub struct SessionPorts {
+    factory: Arc<Factory>,
+    limits: Arc<Limits>,
+    stopping: Arc<AtomicBool>,
+    pub excluded: std::collections::BTreeSet<u16>,
+    bridges: Mutex<std::collections::HashMap<(bool, u16), DynamicBridge>>,
+}
+
+struct DynamicBridge {
+    pending: Arc<Mutex<std::collections::VecDeque<TcpStream>>>,
+}
+
+fn upstream(v6: bool, port: u16) -> io::Result<TcpStream> {
+    let primary: SocketAddr = if v6 { (Ipv6Addr::LOCALHOST, port).into() } else { (Ipv4Addr::LOCALHOST, port).into() };
+    let fallback: SocketAddr = if v6 { (Ipv4Addr::LOCALHOST, port).into() } else { (Ipv6Addr::LOCALHOST, port).into() };
+    TcpStream::connect_timeout(&primary, Duration::from_secs(5)).or_else(|first| TcpStream::connect_timeout(&fallback, Duration::from_secs(5)).map_err(|_| first))
+}
+
+impl SessionPorts {
+    pub fn new(factory: Arc<Factory>, limits: Arc<Limits>, stopping: Arc<AtomicBool>, excluded: std::collections::BTreeSet<u16>) -> Arc<Self> {
+        Arc::new(Self { factory, limits, stopping, excluded, bridges: Mutex::new(Default::default()) })
+    }
+
+    pub fn allows(&self, port: u16) -> bool {
+        port != 0 && !self.excluded.contains(&port)
+    }
+
+    /// Make `127.0.0.1:port` (or `[::1]:port`) inside the namespace lead to the
+    /// host port. Returns the host's errno when the host port cannot be reached.
+    pub fn prepare_connect(&self, v6: bool, port: u16) -> Result<(), i32> {
+        let stream = upstream(v6, port).map_err(|err| sys::errno_of(&err))?;
+        let mut bridges = self.bridges.lock().map_err(|_| libc::EIO)?;
+        if !bridges.contains_key(&(v6, port)) {
+            match self.factory.namespace_listener(v6, port) {
+                Ok(fd) => {
+                    let pending: Arc<Mutex<std::collections::VecDeque<TcpStream>>> = Arc::new(Mutex::new(Default::default()));
+                    self.spawn_dynamic_bridge(TcpListener::from(fd), v6, port, Arc::clone(&pending)).map_err(|err| sys::errno_of(&err))?;
+                    bridges.insert((v6, port), DynamicBridge { pending });
+                }
+                // A server of this command (explicit listen grant) already holds it: connect to that.
+                Err(libc::EADDRINUSE) => return Ok(()),
+                Err(errno) => return Err(errno),
+            }
+        }
+        if let Some(bridge) = bridges.get(&(v6, port)) {
+            bridge.pending.lock().map_err(|_| libc::EIO)?.push_back(stream);
+        }
+        Ok(())
+    }
+
+    /// The in-place connect after `prepare_connect` failed: drop its upstream socket.
+    pub fn abandon_connect(&self, v6: bool, port: u16) {
+        if let Ok(bridges) = self.bridges.lock() {
+            if let Some(bridge) = bridges.get(&(v6, port)) {
+                if let Ok(mut pending) = bridge.pending.lock() {
+                    pending.pop_back();
+                }
+            }
+        }
+    }
+
+    fn spawn_dynamic_bridge(&self, listener: TcpListener, v6: bool, port: u16, pending: Arc<Mutex<std::collections::VecDeque<TcpStream>>>) -> io::Result<()> {
+        let limits = Arc::clone(&self.limits);
+        let stopping = Arc::clone(&self.stopping);
+        std::thread::Builder::new().name(format!("chili-session-{port}")).spawn(move || {
+            for client in listener.incoming() {
+                if stopping.load(Ordering::SeqCst) {
+                    return;
+                }
+                let Ok(client) = client else { return };
+                let Some(permit) = limits.try_acquire() else { continue };
+                let dialled = pending.lock().ok().and_then(|mut queue| queue.pop_front());
+                let _ = std::thread::Builder::new().spawn(move || {
+                    let _permit = permit;
+                    if let Some(remote) = dialled.map(Ok).unwrap_or_else(|| upstream(v6, port)).ok() {
+                        pump(client, remote);
+                    }
+                });
+            }
+        })?;
+        Ok(())
+    }
 }

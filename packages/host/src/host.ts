@@ -438,7 +438,8 @@ export async function createChiliHost(options: ChiliHostOptions): Promise<ChiliH
     const sandboxBackend = options.sandboxBackend === null ? undefined
       : options.sandboxBackend ?? (process.platform === "darwin" ? createMacOsSeatbeltBackend()
         // Probe-gated: an unavailable helper, kernel or AppArmor policy disables restricted Bash.
-        : process.platform === "linux" ? createLinuxBwrapBackend() : undefined);
+        // The workspace is never a trusted helper location, not even for the first probe.
+        : process.platform === "linux" ? createLinuxBwrapBackend({ workspaceRoot: cwd }) : undefined);
     const classifier = new HostClassifier(sqliteStore, eventStore,
       resolveClassifierApiKey({ env: process.env, chiliHome }), options.classifierFetch);
     // Clients show why restricted Bash is off. Probe with the workspace write root that launches use,

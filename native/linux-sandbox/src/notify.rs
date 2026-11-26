@@ -72,7 +72,7 @@ const NOTIF_ID_VALID: u64 = ioc(IOC_WRITE, 2, mem::size_of::<u64>());
 
 const MAX_IN_FLIGHT: usize = 64;
 
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct BrokerPolicy {
     /// Approved socket paths in the host view.
     pub unix_sockets: Vec<PathBuf>,
@@ -80,6 +80,8 @@ pub struct BrokerPolicy {
     pub connect_ports: BTreeSet<u16>,
     /// Ports the command may bind (and therefore connect to from inside).
     pub listen_ports: BTreeSet<u16>,
+    /// Session loopback (connect only): any loopback TCP port outside the excluded set.
+    pub session: Option<Arc<crate::bridge::SessionPorts>>,
 }
 
 pub fn spawn(listener: OwnedFd, policy: Arc<BrokerPolicy>) -> io::Result<std::thread::JoinHandle<()>> {
@@ -187,6 +189,7 @@ fn decide(listener: RawFd, req: &SeccompNotif, policy: &BrokerPolicy) -> Result<
     }
 
     if is_bind {
+        // Only explicit `loopback listen` grants bind; the session switch never does (decisions §8).
         return match request {
             Request::Inet4(ip, port) if (ip.is_loopback() || ip.is_unspecified()) && bind_port_allowed(policy, port) => {
                 let socket = sys::pidfd_getfd(&pidfd, target_fd).map_err(|err| sys::errno_of(&err))?;
@@ -212,11 +215,14 @@ fn decide(listener: RawFd, req: &SeccompNotif, policy: &BrokerPolicy) -> Result<
             if !ip.is_loopback() {
                 return Err(libc::ENETUNREACH);
             }
-            if ip != Ipv4Addr::LOCALHOST || !connect_port_allowed(policy, port) {
+            if ip != Ipv4Addr::LOCALHOST {
                 return Err(libc::ECONNREFUSED);
             }
-            let socket = sys::pidfd_getfd(&pidfd, target_fd).map_err(|err| sys::errno_of(&err))?;
-            connect_inet4(&socket, ip, port)
+            if connect_port_allowed(policy, port) {
+                let socket = sys::pidfd_getfd(&pidfd, target_fd).map_err(|err| sys::errno_of(&err))?;
+                return connect_inet4(&socket, ip, port);
+            }
+            session_connect(policy, &pidfd, target_fd, false, port, |socket| connect_inet4(socket, ip, port))
         }
         Request::Inet6(ip, port) => {
             let mapped = ip.to_ipv4_mapped();
@@ -225,11 +231,15 @@ fn decide(listener: RawFd, req: &SeccompNotif, policy: &BrokerPolicy) -> Result<
                 return Err(libc::ENETUNREACH);
             }
             let exact = ip == Ipv6Addr::LOCALHOST || mapped == Some(Ipv4Addr::LOCALHOST);
-            if !exact || !connect_port_allowed(policy, port) {
+            if !exact {
                 return Err(libc::ECONNREFUSED);
             }
-            let socket = sys::pidfd_getfd(&pidfd, target_fd).map_err(|err| sys::errno_of(&err))?;
-            connect_inet6(&socket, ip, port)
+            if connect_port_allowed(policy, port) {
+                let socket = sys::pidfd_getfd(&pidfd, target_fd).map_err(|err| sys::errno_of(&err))?;
+                return connect_inet6(&socket, ip, port);
+            }
+            // A v4-mapped destination reaches the IPv4 listener inside the namespace.
+            session_connect(policy, &pidfd, target_fd, mapped.is_none(), port, |socket| connect_inet6(socket, ip, port))
         }
         Request::Unspec => {
             // connect(AF_UNSPEC) dissolves an association; harmless.
@@ -239,6 +249,27 @@ fn decide(listener: RawFd, req: &SeccompNotif, policy: &BrokerPolicy) -> Result<
         }
         Request::Other(errno) => Err(errno),
     }
+}
+
+/// Session loopback connect: only after the host port answered does the caller's socket get connected.
+fn session_connect(
+    policy: &BrokerPolicy,
+    pidfd: &OwnedFd,
+    target_fd: RawFd,
+    v6: bool,
+    port: u16,
+    connect: impl FnOnce(&OwnedFd) -> Result<(), i32>,
+) -> Result<(), i32> {
+    let Some(session) = policy.session.as_ref().filter(|session| session.allows(port)) else {
+        return Err(libc::ECONNREFUSED);
+    };
+    session.prepare_connect(v6, port)?;
+    let socket = sys::pidfd_getfd(pidfd, target_fd).map_err(|err| sys::errno_of(&err))?;
+    let result = connect(&socket);
+    if matches!(result, Err(errno) if errno != libc::EINPROGRESS) {
+        session.abandon_connect(v6, port);
+    }
+    result
 }
 
 fn connect_port_allowed(policy: &BrokerPolicy, port: u16) -> bool {

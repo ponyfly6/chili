@@ -6,7 +6,7 @@
  */
 import { spawn, spawnSync } from "node:child_process";
 import { existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
-import { createServer, type Server } from "node:net";
+import { connect, createServer, type Server } from "node:net";
 import { createSocket } from "node:dgram";
 import { networkInterfaces, tmpdir } from "node:os";
 import { join } from "node:path";
@@ -253,20 +253,71 @@ suite("N2 (macOS): only the granted endpoint opens", () => {
     expect(result.grants).toContainEqual({ kind: "unix_socket", label: `允许本命令及其子进程连接 Unix socket ${allowed}` });
   }, 30_000);
 
-  test("targets Seatbelt cannot express are refused before launch", async () => {
-    const refusal = (p: SandboxPolicy) => backend.prepareLaunch({ argv: ["/usr/bin/true"], cwd: "/", env: {}, policy: p }).catch((error: unknown) => error);
-    for (const network of [
-      { lan: [{ address: "192.168.1.20", protocol: "tcp" as const, port: 80, operation: "connect" as const }] },
-      { loopback: [{ protocol: "udp" as const, port: 5353, operation: "connect" as const }] },
-      { loopback: [{ protocol: "tcp" as const, port: 3000, operation: "listen" as const }] },
-    ]) {
-      const error = await refusal(policy({ network }));
+  test("targets Seatbelt cannot express are refused before launch; TCP listen only in refuse mode", async () => {
+    const refusal = (p: SandboxPolicy, b = backend) => b.prepareLaunch({ argv: ["/usr/bin/true"], cwd: "/", env: {}, policy: p }).catch((error: unknown) => error);
+    const tcpListen = { loopback: [{ protocol: "tcp" as const, port: 3000, operation: "listen" as const }] };
+    for (const [network, b] of [
+      [{ lan: [{ address: "192.168.1.20", protocol: "tcp" as const, port: 80, operation: "connect" as const }] }, backend],
+      [{ loopback: [{ protocol: "udp" as const, port: 5353, operation: "connect" as const }] }, backend],
+      [{ loopback: [{ protocol: "udp" as const, port: 5353, operation: "listen" as const }] }, backend],
+      [tcpListen, createMacOsSeatbeltBackend({ listen: "refuse" })],
+    ] as const) {
+      const error = await refusal(policy({ network }), b);
       expect(error).toBeInstanceOf(SandboxLaunchRefusedError);
       expect((error as SandboxLaunchRefusedError).kind).toBe("unsupported_target");
     }
+    const prepared = await backend.prepareLaunch({ argv: ["/usr/bin/true"], cwd: "/", env: {}, policy: policy({ network: tcpListen }) });
+    expect(prepared.grants).toContainEqual({ kind: "loopback", label: "启动开发服务器并监听 3000 端口；如果服务绑定所有网卡，局域网设备也可能访问" });
+    await prepared.cleanup();
   });
 
-  test("measurement: a port-scoped listen grant cannot be held to loopback (why listen is refused)", async () => {
+  test("listen grant (decisions.md §8): the approved port listens and is reachable from the host, its neighbour does not, and nothing outlives the tree", async () => {
+    const reserve = async (): Promise<number> => {
+      for (let attempt = 0; attempt < 20; attempt += 1) {
+        const port = await new Promise<number>((resolve) => { const s = createServer(); s.listen(0, "127.0.0.1", () => { const p = (s.address() as { port: number }).port; s.close(() => resolve(p)); }); });
+        const neighbourFree = await new Promise<boolean>((resolve) => { const s = createServer(); s.once("error", () => resolve(false)); s.listen(port + 1, "127.0.0.1", () => s.close(() => resolve(true))); });
+        if (neighbourFree) return port;
+      }
+      throw new Error("no adjacent free ports");
+    };
+    const port = await reserve();
+    const server = (p: number, lifetimeMs: number) => `const n=require("node:net");const s=n.createServer((c)=>c.end("hello\\n"));s.on("error",(e)=>console.log("LISTEN_${p}_"+e.code));s.listen(${p},"127.0.0.1",()=>console.log("LISTENING_${p}"));setTimeout(()=>process.exit(0),${lifetimeMs});`;
+    const granted = policy({ network: { loopback: [{ protocol: "tcp", port, operation: "listen" }] } });
+    const script = [
+      `"${process.execPath}" -e '${server(port, 2_500)}' &`,
+      `"${process.execPath}" -e '${server(port + 1, 500)}'`,
+      "wait",
+    ].join("\n");
+    const running = run(granted, script, { env: { PATH: "/usr/bin:/bin" } });
+    const greeting = await new Promise<string>((resolve) => {
+      const deadline = Date.now() + 5_000;
+      const attempt = (): void => {
+        const socket = connect({ host: "127.0.0.1", port });
+        let data = "";
+        socket.on("data", (chunk: Buffer) => { data += chunk.toString(); });
+        socket.on("end", () => resolve(data));
+        socket.on("error", () => { if (Date.now() > deadline) resolve("unreachable"); else setTimeout(attempt, 50); });
+      };
+      attempt();
+    });
+    const result = await running;
+    expect(greeting).toBe("hello\n");
+    expect(result.stdout).toContain(`LISTENING_${port}`);
+    expect(result.stdout).toContain(`LISTEN_${port + 1}_EPERM`);
+    expect(result.grants).toContainEqual({ kind: "loopback", label: `启动开发服务器并监听 ${port} 端口；如果服务绑定所有网卡，局域网设备也可能访问` });
+    // The tree has ended: nothing listens there any more, and a new command without the grant cannot listen.
+    const stillListening = await new Promise<boolean>((resolve) => {
+      const socket = connect({ host: "127.0.0.1", port });
+      socket.once("connect", () => { socket.destroy(); resolve(true); });
+      socket.once("error", () => resolve(false));
+    });
+    expect(stillListening).toBe(false);
+    const later = await run(policy(), `"${process.execPath}" -e '${server(port, 300)}'`, { env: { PATH: "/usr/bin:/bin" } });
+    expect(later.stdout).toContain(`LISTEN_${port}_EPERM`);
+    expect(later.stdout).not.toContain(`LISTENING_${port}`);
+  }, 30_000);
+
+  test("measurement: a port-scoped listen grant cannot be held to loopback (why the card mentions LAN devices)", async () => {
     const lan = Object.values(networkInterfaces()).flat().find((address) => address && address.family === "IPv4" && !address.internal)?.address;
     if (!lan) return;
     const port = await new Promise<number>((resolve) => { const s = createServer(); s.listen(0, "127.0.0.1", () => { const p = (s.address() as { port: number }).port; s.close(() => resolve(p)); }); });
@@ -276,7 +327,7 @@ suite("N2 (macOS): only the granted endpoint opens", () => {
       cwd: "/", env: { PATH: "/usr/bin:/bin" },
       policy: policy({ network: { loopback: [{ protocol: "tcp", port, operation: "listen" }] } }),
     });
-    expect(prepared.grants[0]?.label).toContain("局域网主机也可能连入");
+    expect(prepared.grants[0]?.label).toContain("局域网设备也可能访问");
     const child = spawn(prepared.executable, [...prepared.args], { env: prepared.env, stdio: ["ignore", "pipe", "pipe"] });
     let out = "";
     child.stdout.on("data", (chunk: Buffer) => { out += chunk.toString(); });
@@ -481,6 +532,33 @@ suite("single-file grants stay bound to the approved object", () => {
     }
   }, 30_000);
 
+  test("case 2c: an older file renamed onto the approved name during the run is detected and ends the whole tree", async () => {
+    const f = grantFixture();
+    const prepared = await backend.prepareLaunch({
+      argv: ["/bin/bash", "-c", `for i in $(seq 1 60); do echo W$i >> "${f.approved}" 2>/dev/null; sleep 0.1; done; echo finished`],
+      cwd: f.ws, env: { PATH: "/usr/bin:/bin" }, policy: f.grantPolicy,
+    });
+    const replacement = new AbortController();
+    const violations: SandboxGrantViolation[] = [];
+    const stop = prepared.watchGrantedObjects!((violation) => { violations.push(violation); replacement.abort(); });
+    const started = Date.now();
+    const outcome = runProcess(prepared.executable, prepared.args, { cwd: prepared.cwd, env: prepared.env, timeoutMs: 20_000, maxOutputBytes: 65_536, signal: replacement.signal })
+      .then((result) => result, (error: unknown) => error);
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    // Single-link regular file, same type and link count: only dev+ino and its birthtime give it away.
+    const victim = join(f.outside, "victim.txt");
+    renameSync(f.other, victim);
+    renameSync(victim, f.approved);
+    const settled = await outcome;
+    stop();
+    await prepared.cleanup();
+    expect(violations).toHaveLength(1);
+    expect(violations[0]!.reason).toContain("created before the command started");
+    expect(Date.now() - started).toBeLessThan(3_000);
+    expect(JSON.stringify(settled)).not.toContain("finished");
+    expect(readFileSync(f.approved, "utf8").split("\n").filter((line) => line.startsWith("W")).length).toBeLessThan(5);
+  }, 30_000);
+
   test("case 2b: a swap outside the sandbox during the run is detected and ends the whole tree", async () => {
     const f = grantFixture();
     const prepared = await backend.prepareLaunch({
@@ -558,11 +636,11 @@ suite("probe", () => {
       available: true,
       features: {
         readAll: "supported", writeRoots: "supported", protectedObjects: "supported", hardlinkPrescan: "supported",
-        runtimeHardlinkBlock: "supported", offlineByDefault: "supported", loopbackConnect: "partial", loopbackListen: "unsupported",
+        runtimeHardlinkBlock: "supported", offlineByDefault: "supported", loopbackConnect: "partial", loopbackListen: "supported",
         unixSocketPath: "supported", lan: "unsupported", internetViaProxy: "supported", processTree: "supported",
       },
     });
-    expect(capabilities.version).toContain("macos-seatbelt/1");
+    expect(capabilities.version).toContain("macos-seatbelt/2");
     expect(cache.get(capabilities.version)).toEqual(capabilities);
     const started = Date.now();
     expect(await probed.probe()).toEqual(capabilities);
