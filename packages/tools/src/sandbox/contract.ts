@@ -98,6 +98,19 @@ export interface SandboxNetworkPolicy {
   unixSockets: readonly string[];
   lan: readonly SandboxLanGrant[];
   egressProxy?: SandboxEgressProxyGrant;
+  /**
+   * Session loopback (design §5, N4): TCP to any loopback port except
+   * `excludePorts` (Chili's own listeners and the egress proxy pool); `listen`
+   * also binds loopback ports. Never public internet, LAN or Unix sockets.
+   * A backend that cannot honor `listen` must refuse the launch.
+   */
+  sessionLoopback?: SandboxSessionLoopback;
+}
+
+export interface SandboxSessionLoopback {
+  connect: boolean;
+  listen: boolean;
+  excludePorts: readonly number[];
 }
 
 export interface SandboxPolicy {

@@ -27,12 +27,15 @@ import {
 } from "@chili/tools";
 import { assertApprovedWriteTargetsCurrent, compileSandboxPolicy, dangerousGitConfig, gitConfigChanges, gitConfigWriteTargets } from "./sandbox-policy.js";
 import { applyEgressProxyEnv, stripInheritedProxyEnv } from "./egress-proxy/env.js";
+import { egressProxyPoolPorts } from "./egress-proxy/manager.js";
 import type { ProcessLeaseRecords } from "./process-leases.js";
 
 export interface ShellPermissionSettings {
   profile: RuntimePermissionProfileId;
   revision: number;
   globalRevision?: number;
+  /** Session loopback of the root conversation (design §5, N4). */
+  allowSessionLoopback?: boolean;
 }
 
 /** The slice of the egress proxy manager the runner uses. */
@@ -71,7 +74,13 @@ export interface HostBashRunnerOptions {
    */
   egress?: EgressLeaseProvider;
   /** Running-launch registry; a tightening mode change ends launches beyond the new boundary. */
-  launches?: { beginLaunch(input: { rootSessionId: SessionId; profile: RuntimePermissionProfileId; rootTurnId?: TurnId; permitId?: string }): { signal: AbortSignal; end(): void } };
+  launches?: { beginLaunch(input: { rootSessionId: SessionId; profile: RuntimePermissionProfileId; rootTurnId?: TurnId; permitId?: string }): {
+    signal: AbortSignal; end(): void;
+    /** Marks the launch as depending on session loopback: turning it off reclaims this tree. */
+    useSessionLoopback?(): void;
+  } };
+  /** Ports session loopback never opens: Chili's own listeners, read at each launch. */
+  hostOwnedPorts?: () => Iterable<number>;
   /** Durable lease records, so a restarted Host can release what a crashed one left (design §5.2). */
   leases?: ProcessLeaseRecords;
   /** Chili's own state under `CHILI_HOME`, protected in every launch (read at each launch). */
@@ -160,14 +169,34 @@ export function createHostBashRunner(options: HostBashRunnerOptions): BashRunner
       const launch = options.launches?.beginLaunch({ rootSessionId: registered.plan.identity.rootSessionId, profile: registered.profile,
         rootTurnId: registered.plan.identity.rootTurnId, permitId: registered.permitId });
       try {
-        return await runPermitted(launch ? { ...input, signal: AbortSignal.any([input.signal, launch.signal]) } : input);
+        return await runPermitted(launch ? { ...input, signal: AbortSignal.any([input.signal, launch.signal]) } : input,
+          () => launch?.useSessionLoopback?.());
+      } catch (error) {
+        // The Host reclaimed this tree (a tightened mode or session loopback turned off): a stop, with its reason.
+        if (launch?.signal.aborted && !input.signal.aborted) {
+          const reclaimed = new Error(launch.signal.reason instanceof Error ? launch.signal.reason.message : "Stopped by the Host.");
+          reclaimed.name = "ProcessReclaimedError";
+          throw reclaimed;
+        }
+        throw error;
       } finally {
         launch?.end();
       }
     },
   };
 
-  async function runPermitted(request: BashRunRequest): Promise<BashRunResult> {
+  async function sessionLoopbackFor(grant: ExecutionGrant, request: BashRunRequest, backendId: string) {
+    if (grant.profile === "full-access" || !options.settings || !request.sessionId) return undefined;
+    if (!(await options.settings(request.sessionId)).allowSessionLoopback) return undefined;
+    const network = grant.plan.authority.delegation.network;
+    if (network !== undefined && !network.includes("*") && !network.includes("loopback")) return undefined;
+    const listen = backendId === "linux-bwrap";
+    if (backendId !== "macos-seatbelt" && !listen) return undefined;
+    const excludePorts = [...new Set([...(options.hostOwnedPorts?.() ?? []), ...egressProxyPoolPorts()])].sort((left, right) => left - right);
+    return { connect: true, listen, excludePorts };
+  }
+
+  async function runPermitted(request: BashRunRequest, markSessionLoopback: () => void = () => undefined): Promise<BashRunResult> {
       const permit = request.permit;
       if (!permit) throw new Error("Bash requires a Host execution permit; this call was not admitted by the Host execution gate.");
       const binding: ExecutionPermitBinding = {
@@ -220,6 +249,9 @@ export function createHostBashRunner(options: HostBashRunnerOptions): BashRunner
         throw new Error(`Bash is unavailable: no usable shell sandbox on this machine${capabilities?.disabledReason ? ` (${capabilities.disabledReason})` : ""}. Switch this session to Full Access to run shell commands directly.`);
       }
       const workspaceRoot = await realpath(resolve(request.workspaceRoot));
+      // Session loopback (design §5, N4): root setting, restricted mode, the actor's own network cap and the backend's scope.
+      const sessionLoopback = await sessionLoopbackFor(grant, request, capabilities.backend);
+      if (sessionLoopback) markSessionLoopback();
       const privateTmp = await realpath(await mkdtemp(join(options.tempRoot ?? tmpdir(), "chili-sandbox-")));
       const leaseId = request.leaseId ?? `lease_${grant.permitId.replace(/^permit_/, "")}`;
       const tmpStat = await lstat(privateTmp);
@@ -248,6 +280,7 @@ export function createHostBashRunner(options: HostBashRunnerOptions): BashRunner
           ...(lease ? { egressProxy: { port: lease.port, leaseId, mode: leaseMode(grant),
             lanTargets: grant.approved.network.flatMap((target) => target.kind === "lan" ? [`${target.address}:${target.port}`] : []) } } : {}),
           ...(options.hostState ? { hostState: options.hostState() } : {}),
+          ...(sessionLoopback ? { sessionLoopback } : {}),
         });
         const commandEnv = lease ? applyEgressProxyEnv(sandboxCommandEnv(request.env), lease) : stripInheritedProxyEnv(sandboxCommandEnv(request.env));
         let prepared: Awaited<ReturnType<SandboxBackend["prepareLaunch"]>>;
@@ -269,7 +302,7 @@ export function createHostBashRunner(options: HostBashRunnerOptions): BashRunner
         // A Git config increment may move hooks or include files: compare the dangerous keys around the tree.
         const configWrites = await gitConfigWriteTargets(workspaceRoot, grant.approved.write).catch(() => []);
         const configBefore = configWrites.length ? await dangerousGitConfig(workspaceRoot).catch(() => undefined) : undefined;
-        request.onLease?.(leaseSummary(grant, leaseId, prepared.backend));
+        request.onLease?.(leaseSummary(grant, leaseId, prepared.backend, sessionLoopback !== undefined));
         let stopWatch: (() => void) | undefined;
         try {
           if (options.launcher) {
@@ -332,8 +365,8 @@ export function createHostBashRunner(options: HostBashRunnerOptions): BashRunner
 }
 
 /** The process-list view of a launch's authority (design §5.2). */
-function leaseSummary(grant: ExecutionGrant, leaseId: string, backend: string): ProcessLeaseSummary {
-  const grants = shortGrantLabels(grant.approved).slice(0, 32);
+function leaseSummary(grant: ExecutionGrant, leaseId: string, backend: string, sessionLoopback = false): ProcessLeaseSummary {
+  const grants = [...(sessionLoopback ? ["会话回环"] : []), ...shortGrantLabels(grant.approved)].slice(0, 32);
   const scope = grant.source === "user" && grant.humanScope ? (grant.humanScope === "once" ? "once" : "session") : undefined;
   const authority = grant.profile === "full-access" ? "完全访问（无沙箱）"
     : scope === "once" ? "本次" : scope === "session" ? "本会话"
@@ -343,7 +376,7 @@ function leaseSummary(grant: ExecutionGrant, leaseId: string, backend: string): 
     ? grant.source : "policy";
   return { leaseId, rootSessionId: grant.plan.identity.rootSessionId, actorSessionId: grant.plan.identity.actorSessionId,
     profile: grant.profile, source, ...(scope ? { scope } : {}), backend: backend.slice(0, 64), grants,
-    label: [authority, ...grants].join(" · ").slice(0, 2_048) };
+    label: [authority, ...grants].join(" · ").slice(0, 2_048), ...(sessionLoopback ? { sessionLoopback: true as const } : {}) };
 }
 
 function leaseMode(grant: ExecutionGrant): "internet" | "lan" {

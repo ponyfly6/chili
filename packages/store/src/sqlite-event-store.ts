@@ -535,10 +535,11 @@ export class SqliteEventStore
 
     const permission = latest("session.permission_mode_changed");
     if (permission) {
-      // TODO(core): grants, loopback leases and pending approvals must stay with the source.
+      // Grants, session loopback and pending approvals stay with the source conversation.
+      const { allowSessionLoopback: _loopback, ...snapshot } = permission.snapshot;
       write({ ...envelope(), type: "session.permission_mode_changed", payload: {
         sessionId, sessionOnly: true, source: "fork", mode: permission.mode,
-        snapshot: permission.snapshot, expectedRevision: 0, revision: 1,
+        snapshot, expectedRevision: 0, revision: 1,
       } });
     }
 

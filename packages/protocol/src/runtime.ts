@@ -155,7 +155,25 @@ export interface RuntimePermissionSnapshot {
   reviewInstructions: string;
   reviewerModel?: ModelSelection;
   classifier: RuntimeClassifierSettings;
+  /**
+   * Session loopback (design §5, N4): commands this root conversation starts may
+   * reach local loopback services. Only ever set on a root session's own
+   * snapshot; never part of the personal default and never forked.
+   */
+  allowSessionLoopback?: boolean;
 }
+
+/** What the session loopback switch opens on this host's sandbox backend. */
+export interface RuntimeSessionLoopbackScope {
+  connect: boolean;
+  listen: boolean;
+  /** Shown next to the switch, e.g. that macOS does not include listening ports yet. */
+  note?: string;
+}
+
+/** The confirmation every client shows before turning session loopback on. */
+export const SESSION_LOOPBACK_CONFIRMATION_TEXT = "这会放行本机回环上的其他服务（数据库、开发服务器等），公网、局域网和 Unix socket 仍需单独审批；会话结束后自动失效";
+export const SESSION_LOOPBACK_MACOS_NOTE = "macOS 上暂不包含监听端口";
 
 export interface PermissionWriteCondition {
   expectedRevision: number;
@@ -170,6 +188,9 @@ export interface RuntimePermissionConfig {
   migrationNoticePending?: boolean;
   /** Restricted-mode Bash backend; absent when the host has not probed it yet. */
   backendCapabilities?: RuntimeSandboxBackendStatus;
+  /** Root session only: whether session loopback is on, and what it opens here. */
+  allowSessionLoopback?: boolean;
+  sessionLoopback?: RuntimeSessionLoopbackScope;
   profile: RuntimePermissionProfileId;
   profiles: RuntimePermissionProfileDescriptor[];
   reviewInstructions: string;

@@ -274,7 +274,10 @@ export interface SetPermissionDefaultsRequest extends RuntimePermissionUpdateOpt
   signal?: AbortSignal;
 }
 export interface SessionPermissionsRequest { sessionId: SessionId; signal?: AbortSignal }
-export interface SetSessionPermissionsRequest extends SessionPermissionsRequest, PermissionWriteCondition { profile: RuntimePermissionProfileId }
+export type SetSessionPermissionsRequest = SessionPermissionsRequest & PermissionWriteCondition & (
+  | { profile: RuntimePermissionProfileId; allowSessionLoopback?: never }
+  /** Session loopback of this root conversation (design §5, N4); a separate, revision-fenced change. */
+  | { allowSessionLoopback: boolean; profile?: never });
 
 export interface ListCommandsRequest {
   sessionId?: SessionId;

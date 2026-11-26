@@ -44,6 +44,8 @@ export interface CompileSandboxPolicyInput {
    * when it lies inside a write root.
    */
   hostState?: readonly string[];
+  /** Session loopback (design §5, N4) for this launch, already scoped to the backend. */
+  sessionLoopback?: { connect: boolean; listen: boolean; excludePorts: readonly number[] };
 }
 
 /** Files Chili reads its own configuration and run state from, protected even before they exist. */
@@ -137,6 +139,7 @@ export async function compileSandboxPolicy(input: CompileSandboxPolicyInput): Pr
       lan: input.egressProxy ? [] : approved.network.flatMap((target) => target.kind === "lan"
         ? [{ address: target.address, protocol: target.protocol, port: target.port, operation: target.operation }] : []),
       ...(input.egressProxy ? { egressProxy: { ...input.egressProxy } } : {}),
+      ...(input.sessionLoopback ? { sessionLoopback: { ...input.sessionLoopback, excludePorts: [...input.sessionLoopback.excludePorts] } } : {}),
     },
   };
 }

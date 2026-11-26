@@ -21,7 +21,7 @@ import { processList } from "./process-list-model.js";
 import { createUserInputDraft, type UserInputDraft } from "./user-input-drafts.js";
 import { ComposerAddMenu, ComposerModelChip, ComposerPermissionChip, ComposerSubmitButton } from "./ComposerControls.js";
 import { ComposerStats, useSessionStats } from "./ComposerStats.js";
-import { bashDisabledNotice, composerSubmitMode, FULL_ACCESS_WARNING, needsFullAccessConfirmation } from "./composer-controls-model.js";
+import { bashDisabledNotice, composerSubmitMode, FULL_ACCESS_WARNING, needsFullAccessConfirmation, SESSION_LOOPBACK_WARNING, sessionLoopbackChip } from "./composer-controls-model.js";
 import { conversationActivity } from "./conversation-activity.js";
 import { ResultsPanel } from "./ResultsPanel.js";
 import { DeliveryCard } from "./DeliveryCard.js";
@@ -205,6 +205,7 @@ export function App({ transport: hostTransport }: { transport: ControlTransport 
   const [archiveTarget, setArchiveTarget] = useState<RuntimeSessionSummary>();
   const [deleteTarget, setDeleteTarget] = useState<RuntimeSessionSummary>();
   const [fullAccessConfirmOpen, setFullAccessConfirmOpen] = useState(false);
+  const [loopbackConfirmOpen, setLoopbackConfirmOpen] = useState(false);
   const taskMenuButtonRefs = useRef(new Map<string, HTMLButtonElement>());
   const taskMenuRef = useRef<HTMLDivElement | null>(null);
   const dialogReturnFocusRef = useRef<HTMLElement | null>(null);
@@ -1418,6 +1419,21 @@ export function App({ transport: hostTransport }: { transport: ControlTransport 
       await reloadSessionConfig(selectedId);
     });
   };
+  const loopbackChip = selectedId && !selectedReadOnly ? sessionLoopbackChip(sessionConfig?.permission, composerMode) : undefined;
+  const applySessionLoopback = (enabled: boolean) => {
+    if (!selectedId) return;
+    void runAction(async () => {
+      if (sessionConfig?.permission.revision === undefined || sessionConfig.permission.rootSessionId !== selectedId) throw new Error("请刷新当前会话的权限设置。");
+      // Off resolves only after the commands that relied on it have been stopped.
+      await transport.setSessionLoopback(selectedId, enabled, { expectedRevision: sessionConfig.permission.revision, idempotencyKey: crypto.randomUUID() });
+      await reloadSessionConfig(selectedId);
+    });
+  };
+  const toggleSessionLoopback = () => {
+    if (!loopbackChip) return;
+    if (loopbackChip.on) applySessionLoopback(false);
+    else setLoopbackConfirmOpen(true);
+  };
   const changeComposerPermission = (profile: RuntimePermissionProfileId) => {
     if (needsFullAccessConfirmation(composerMode, profile)) setFullAccessConfirmOpen(true);
     else applyComposerPermission(profile);
@@ -1803,6 +1819,9 @@ export function App({ transport: hostTransport }: { transport: ControlTransport 
                   </> : null}
                   {permissionConfig && composerMode && !selectedReadOnly ? <ComposerPermissionChip profiles={permissionConfig.profiles} value={composerMode}
                     disabled={composerChoicesDisabled} onChange={changeComposerPermission} /> : null}
+                  {loopbackChip ? <button type="button" className={`composer-chip session-loopback-chip${loopbackChip.on ? " is-on" : ""}`}
+                    aria-pressed={loopbackChip.on} title={loopbackChip.title} disabled={composerChoicesDisabled}
+                    onClick={toggleSessionLoopback}>{loopbackChip.label}</button> : null}
                 </div>
                 <div className="composer-buttons">
                   {!selectedReadOnly ? <ComposerModelChip models={composerCatalog} modelKey={composerModelKey} reasoning={composerReasoning}
@@ -1901,6 +1920,15 @@ export function App({ transport: hostTransport }: { transport: ControlTransport 
           returnFocus={dialogReturnFocusRef.current}
           onClose={() => !working && setDeleteTarget(undefined)}
           onDelete={() => void deleteSession(deleteTarget)}
+        />
+      ) : null}
+
+      {loopbackConfirmOpen ? (
+        <SessionLoopbackConfirmDialog
+          disabled={working}
+          note={sessionConfig?.permission.sessionLoopback?.note}
+          onClose={() => !working && setLoopbackConfirmOpen(false)}
+          onConfirm={() => { setLoopbackConfirmOpen(false); applySessionLoopback(true); }}
         />
       ) : null}
 
@@ -2142,6 +2170,24 @@ function DeleteTaskDialog({
         <header className="modal-heading"><div><h2 id="delete-task-title">删除会话？</h2><p>{session.title || session.preview || "新会话"}</p></div></header>
         <div className="compact-dialog-body archive-warning"><Icon name="trash" /><p>会话及其历史记录将永久删除，无法恢复。工作区中的文件会保留。</p>{deleteDisabled ? <small>请先停止正在处理的会话，再删除。</small> : null}</div>
         <footer className="modal-actions"><span /><div><button autoFocus data-modal-initial-focus="true" className="secondary" type="button" disabled={disabled} onClick={onClose}>取消</button><button className="danger" type="button" disabled={disabled || deleteDisabled} onClick={onDelete}>删除会话</button></div></footer>
+      </div>
+    </ModalFrame>
+  );
+}
+
+function SessionLoopbackConfirmDialog({ disabled, note, onClose, onConfirm }: {
+  disabled: boolean;
+  note: string | undefined;
+  onClose: () => void;
+  onConfirm: () => void;
+}) {
+  useDialogEscape(onClose, disabled);
+  return (
+    <ModalFrame labelId="session-loopback-title" className="compact-dialog" onClose={onClose} closeDisabled={disabled}>
+      <div>
+        <header className="modal-heading"><div><h2 id="session-loopback-title">打开会话回环？</h2></div></header>
+        <div className="compact-dialog-body archive-warning"><Icon name="shield" /><p>{SESSION_LOOPBACK_WARNING}{note ? `（${note}）` : ""}</p></div>
+        <footer className="modal-actions"><span /><div><button autoFocus data-modal-initial-focus="true" className="secondary" type="button" disabled={disabled} onClick={onClose}>取消</button><button className="primary" type="button" disabled={disabled} onClick={onConfirm}>打开会话回环</button></div></footer>
       </div>
     </ModalFrame>
   );

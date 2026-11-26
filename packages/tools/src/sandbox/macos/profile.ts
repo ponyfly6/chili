@@ -22,6 +22,8 @@ export interface SeatbeltProfileInput {
     tcpListen: readonly number[];
     unixSockets: readonly string[];
     egressProxyPort?: number;
+    /** Session loopback: TCP connect to any localhost port except these (Chili's own and the proxy pool). */
+    sessionLoopbackConnect?: { excludePorts: readonly number[] };
     /** What the proxy lets through; drives the grant label only (the proxy enforces it). */
     egressMode?: "internet" | "lan";
     egressLanTargets?: readonly string[];
@@ -80,6 +82,20 @@ export function compileSeatbeltProfile(input: SeatbeltProfileInput): CompiledSea
 
   // Network: nothing at all unless a grant names it (design §5).
   const networkLines: string[] = [];
+  if (input.network.sessionLoopbackConnect) {
+    // Measured on macOS: under (deny default) a port deny cannot narrow a filtered "localhost:*" allow,
+    // but it can narrow one layered on an unfiltered allow. So: open outbound, close every IP destination
+    // and every Unix socket, reopen TCP to this host's own addresses, then close Chili's own ports.
+    // The per-port grants, sockets and proxy below come later and still win.
+    networkLines.push("(allow network-outbound)");
+    networkLines.push('(deny network-outbound (remote ip "*:*"))');
+    networkLines.push("(deny network-outbound (remote unix-socket))");
+    networkLines.push('(allow network-outbound (remote tcp "localhost:*"))');
+    for (const port of unique(input.network.sessionLoopbackConnect.excludePorts)) {
+      networkLines.push(`(deny network-outbound (remote tcp "localhost:${assertPort(port)}"))`);
+    }
+    grants.push({ kind: "loopback", label: "会话回环：此命令及其子进程可连接本机回环上的任意 TCP 端口（Chili 自有端口除外；macOS 上暂不包含监听端口）" });
+  }
   for (const port of unique(input.network.tcpConnect)) {
     networkLines.push(`(allow network-outbound (remote tcp "localhost:${assertPort(port)}"))`);
     grants.push({ kind: "loopback", label: `允许本命令及其子进程连接 localhost:${port}/TCP` });

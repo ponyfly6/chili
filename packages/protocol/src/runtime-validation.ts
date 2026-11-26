@@ -33,6 +33,7 @@ import {
   type RuntimeClassifierSettings,
   type RuntimePermissionConfig,
   type RuntimeSandboxBackendStatus,
+  type RuntimeSessionLoopbackScope,
   type RuntimePermissionDefaults,
   type RuntimeSessionPermissions,
   type RuntimeVersionedPermissions,
@@ -366,6 +367,15 @@ export function parseRuntimeSandboxBackendStatus(value: unknown, path = "backend
   };
 }
 
+function parseSessionLoopbackScope(value: unknown, path: string): RuntimeSessionLoopbackScope {
+  const record = parseRuntimeRecord(value, path);
+  return {
+    connect: parseRuntimeBoolean(record.connect, path + ".connect"),
+    listen: parseRuntimeBoolean(record.listen, path + ".listen"),
+    ...(record.note === undefined ? {} : { note: parseRuntimeString(record.note, path + ".note", { maxChars: 500 }) }),
+  };
+}
+
 export function parseRuntimePermissionConfig(value: unknown, path = "response"): RuntimePermissionConfig {
   const record = parseRuntimeRecord(value, path);
   return {
@@ -375,6 +385,8 @@ export function parseRuntimePermissionConfig(value: unknown, path = "response"):
     ...(record.classifier === undefined ? {} : { classifier: parseRuntimeClassifierSettings(record.classifier, path + ".classifier") }),
     ...(record.migrationNoticePending === undefined ? {} : { migrationNoticePending: parseRuntimeBoolean(record.migrationNoticePending, path + ".migrationNoticePending") }),
     ...(record.backendCapabilities === undefined ? {} : { backendCapabilities: parseRuntimeSandboxBackendStatus(record.backendCapabilities, path + ".backendCapabilities") }),
+    ...(record.allowSessionLoopback === undefined ? {} : { allowSessionLoopback: parseRuntimeBoolean(record.allowSessionLoopback, path + ".allowSessionLoopback") }),
+    ...(record.sessionLoopback === undefined ? {} : { sessionLoopback: parseSessionLoopbackScope(record.sessionLoopback, path + ".sessionLoopback") }),
     profile: parseRuntimeEnum(record.profile, RUNTIME_PERMISSION_PROFILE_IDS, `${path}.profile`),
     reviewInstructions: parseRuntimeReviewInstructions(record.reviewInstructions, `${path}.reviewInstructions`),
     defaultReviewInstructions: parseRuntimeReviewInstructions(record.defaultReviewInstructions, `${path}.defaultReviewInstructions`),
@@ -932,7 +944,8 @@ export function parseChiliEventArray(value: unknown, path = "response"): ChiliEv
 
 function validateProcessLeaseSummary(value: unknown, path: string): void {
   const lease = parseRuntimeRecord(value, path);
-  rejectRuntimeUnknownFields(lease, ["leaseId", "rootSessionId", "actorSessionId", "profile", "source", "scope", "backend", "grants", "label"], path);
+  rejectRuntimeUnknownFields(lease, ["leaseId", "rootSessionId", "actorSessionId", "profile", "source", "scope", "backend", "grants", "label", "sessionLoopback"], path);
+  if (lease.sessionLoopback !== undefined && lease.sessionLoopback !== true) throw new RuntimeValidationError(`${path}.sessionLoopback`, "must be true when present");
   parseRuntimeIdentifier(lease.leaseId, `${path}.leaseId`);
   parseRuntimeIdentifier(lease.rootSessionId, `${path}.rootSessionId`);
   parseRuntimeIdentifier(lease.actorSessionId, `${path}.actorSessionId`);
@@ -1058,6 +1071,7 @@ function validateRuntimeEventPayload(
       parseRuntimeReviewInstructions(snapshot.reviewInstructions, path + ".snapshot.reviewInstructions");
       if (snapshot.reviewerModel !== undefined) parseRuntimeReviewerModelSelection(snapshot.reviewerModel, path + ".snapshot.reviewerModel");
       parseRuntimeClassifierSettings(snapshot.classifier, path + ".snapshot.classifier");
+      if (snapshot.allowSessionLoopback !== undefined) parseRuntimeBoolean(snapshot.allowSessionLoopback, path + ".snapshot.allowSessionLoopback");
       const revision = parseRuntimeNonNegativeInteger(payload.expectedRevision, path + ".expectedRevision") + 1;
       if (payload.revision !== revision) throw new RuntimeValidationError(path + ".revision", "must follow expectedRevision");
       parseRuntimeEnum(payload.source, ["default", "migrated-default", "session", "fork"] as const, path + ".source");

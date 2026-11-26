@@ -70,6 +70,8 @@ export interface ControlTransport {
   consumePermissionMigrationNotice(): Promise<boolean>;
   permissionConfig(): Promise<DesktopResponseMap["permissions.get"]>;
   setPermission(profile: RuntimePermissionProfileId, options?: RuntimePermissionUpdateOptions & { sessionId?: string; expectedRevision?: number; idempotencyKey?: string }): Promise<DesktopResponseMap["permissions.set"]>;
+  /** Session loopback of one root conversation (design §5, N4). */
+  setSessionLoopback(sessionId: string, enabled: boolean, condition: { expectedRevision: number; idempotencyKey?: string }): Promise<DesktopResponseMap["permissions.session-loopback.set"]>;
   setDelegation(sessionId: string, policy: DelegationPolicy): Promise<DesktopResponseMap["session.delegation.set"]>;
   reloadMcp(sessionId?: string): Promise<DesktopResponseMap["mcp.reload"]>;
   connectMcp?(server: string, sessionId?: string): Promise<DesktopResponseMap["mcp.connect"]>;

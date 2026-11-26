@@ -1,5 +1,5 @@
 #!/usr/bin/env bun
-import { PERMISSION_MIGRATION_NOTICE } from "@chili/protocol";
+import { PERMISSION_MIGRATION_NOTICE, SESSION_LOOPBACK_CONFIRMATION_TEXT } from "@chili/protocol";
 import { waitForMcpAuthorization } from "./mcp-auth.js";
 import { stat } from "node:fs/promises";
 import { join, resolve as resolvePath } from "node:path";
@@ -1039,6 +1039,22 @@ async function repl(input: {
       console.log(jsonStringify(result));
     },
     approveOnce: async (sessionId, callId) => approveDeniedCallOnce(input.harness, sessionId, callId, input.shutdownSignal),
+    sessionLoopback: async (sessionId, action) => {
+      const current = await input.harness.permissions.getSession(sessionId);
+      const note = current.sessionLoopback?.note ? `（${current.sessionLoopback.note}）` : "";
+      if (action === "status") {
+        console.log(`[loopback] ${current.allowSessionLoopback ? "已打开" : "关闭"}${current.sessionLoopback ? note : "（这台机器的沙箱不支持）"}`);
+        return;
+      }
+      if (action === "on") {
+        if (!current.sessionLoopback) { console.error("[loopback] Session loopback needs a working sandbox backend on this host."); return; }
+        const answer = await rl.question(`${SESSION_LOOPBACK_CONFIRMATION_TEXT}${note}\n打开会话回环？[y/N] `, { signal: input.shutdownSignal }).catch(() => "");
+        if (!/^y(es)?$/iu.test(answer.trim())) { console.log("[loopback] 未改变。"); return; }
+      }
+      // Off returns only after the commands that relied on it have been stopped.
+      await input.harness.permissions.setSessionLoopback(sessionId, action === "on", { expectedRevision: current.revision!, idempotencyKey: crypto.randomUUID() });
+      console.log(action === "on" ? `[loopback] 已打开：本会话的命令可连接本机回环上的服务${note}。` : "[loopback] 已关闭，依赖它的命令已停止。");
+    },
     showMemory: async (cwd, scope) => handleMemoryReplCommand(input.harness, `show ${scope}`.trim(), cwd),
     addMemory: async (cwd, value) => input.harness.service.withSessionOperation(input.sessionId,
       () => handleMemoryReplCommand(input.harness, `add ${value}`.trim(), cwd)),

@@ -522,6 +522,7 @@ export async function createChiliHost(options: ChiliHostOptions): Promise<ChiliH
     const bashRunner = createHostBashRunner({
       permits: permissionCoordinator.permits,
       leases: processLeases,
+      hostOwnedPorts: allHostOwnedPorts,
       hostState: () => chiliStatePaths(chiliHome),
       ...(sandboxBackend ? { backend: sandboxBackend } : {}),
       settings: (sessionId) => permissions.settings(sessionId),

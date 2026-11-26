@@ -250,3 +250,17 @@ test("TUI /approve-once corrects the latest or a named automatic-review denial",
   expect(await run(context, "/approve-once")).toMatchObject({ type: "local_message", level: "error" });
   expect(completeCommandsSync(registry, denied, "/approve-once ").map((item) => item.label)).toEqual(["toolcall_new", "toolcall_old"]);
 });
+
+test("TUI /loopback confirms turning session loopback on and reports status by default", async () => {
+  const registry = createTuiCommandRegistry();
+  const run = async (input: string) => {
+    const match = resolveCommand(registry, context, input);
+    if (match.status !== "matched" || !match.command.run) throw new Error("Missing loopback command");
+    return match.command.run(context, match.args);
+  };
+  expect(await run("/loopback on")).toMatchObject({ type: "confirm", title: expect.stringContaining("公网、局域网和 Unix socket 仍需单独审批"),
+    result: { type: "session_loopback", action: "on" } });
+  expect(await run("/loopback off")).toEqual({ type: "session_loopback", action: "off" });
+  expect(await run("/loopback")).toEqual({ type: "session_loopback", action: "status" });
+  expect(await run("/loopback maybe")).toMatchObject({ type: "local_message", level: "error" });
+});
