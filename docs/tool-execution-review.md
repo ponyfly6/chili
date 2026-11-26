@@ -1,112 +1,619 @@
-# 工具执行与自动审查
+# 工具执行、沙箱与审批
 
-2026-10-07：Chili 的工具执行只保留 `full-access`（完全访问）和
-`auto-review`（自动审查），取代旧的规则与人工审批机制。
+2026-11-26：权限改为三档：「请求批准」「帮我批准」「完全访问」，取代 2026-10-07
+的「完全访问 / 自动审查」两档。前两档共用同一个操作系统沙箱，读文件、改工作区、
+暂存提交和离线测试都在沙箱内直接执行，不触发审批。只有越过沙箱边界的动作才送审，
+区别只在由谁审批：请求批准档由你决定，帮我批准档由审批模型决定。本文描述代码现状，
+入口是 `packages/tools/src/execution-plan/` 和 `packages/host/src/` 下的权限模块。
 
-## 用户配置
+## 三个档位
 
-首次启动默认使用自动审查。完全访问直接执行工具。自动审查对满足下述条件的
-内置只读调用按策略放行，其余调用由独立、无工具的模型根据用户意图和审查说明判断。
-用户可以在桌面设置中修改审查说明、恢复默认说明，以及选择审查模型。
-没有单独选择模型时，审查请求沿用当前任务的模型选择，但不共享其推理过程。
+| 显示名 | 协议 ID | 沙箱内的动作 | 越界的动作 |
+| --- | --- | --- | --- |
+| 请求批准 | `request-approval` | 直接执行 | 暂停，弹出人工审批卡片 |
+| 帮我批准 | `auto-review` | 直接执行 | 完整审批模型判断，可选分类器快速通道 |
+| 完全访问 | `full-access` | 按当前用户的系统权限执行 | 不审批 |
 
-个人配置保存在 `<CHILI_HOME>/review-settings.json`（通常为
-`~/.chili/review-settings.json`），包含 `profile`、`reviewInstructions` 和可选的
-`reviewerModel: { provider, model }`。设置更新立即作用于当前 Host 内的会话，
-并成为后续 Host 的默认值。已经打开的其他 Host 不会自动热加载这个文件。
-CLI 的 `--yes` 为当前进程选择完全访问。
+完全访问关闭 Chili 的文件与网络沙箱，同时跳过硬禁令、审批模型、分类器和扩展审查。
+例外：子 Agent 如果被委派了有限的读、写或网络范围，完全访问下它不能运行通用 Bash，
+因为没有沙箱就无法守住这些范围；能按对象检查的文件工具仍可使用。
 
-旧 `[permissions]` 配置不再参与执行，也不会自动转换成审查说明。
-不再提供本次／会话／项目／永久允许、工具和路径的允许规则、人工审批按钮。
-审查说明用于表达用户的判断标准；代码风格仍属于主模型的工作要求。
+全新安装的默认档是帮我批准。每一轮对话，Host 都把当前档位和规则写进提示词
+（`packages/host/src/approval.ts` 的 `reviewPromptFragment`）：说明沙箱里能做什么，
+越界要通过工具参数申请，被拒后不要原样重试。帮我批准档的提示词还附上当前审查说明。
+
+## 作用域与设置
+
+**根会话快照。** 档位属于根会话。新建根会话时，Host 把个人默认（档位、审查说明、
+`reviewerModel`、分类器设置）复制成会话快照，写成 `session.permission_mode_changed`
+事件，`source` 为 `default`、`session`、`fork` 或 `migrated-default`
+（`packages/host/src/session-permissions.ts`）。
+
+- 输入框和 `permissions.setSession(rootId, profile, { expectedRevision, idempotencyKey })`
+  只改当前根会话。HTTP 入口是 `GET/PATCH /sessions/{rootId}/permissions`。
+- 子 Agent 使用根会话的快照，自己不能切换。同一目录下的两个根会话可以用不同档位。
+  恢复会话沿用已保存的快照，fork 出的会话复制档位。
+- 每次切换，会话 revision 加一，该根会话尚未使用的许可全部作废。按旧档位或旧
+  revision 准备的调用会被拒绝，需要重新准备。
+- 从完全访问切到前两档时，Host 先终止该根会话在完全访问下启动的命令，确认结束后
+  才报告切换完成。15 秒内没结束时，切换照常记录，但会提示清理未确认。
+
+**个人默认。** 个人默认保存在 `<CHILI_HOME>/review-settings.json`（通常为
+`~/.chili/review-settings.json`），格式为 `schemaVersion: 2`，代码在
+`packages/host/src/user-review-state.ts`。
+
+- 内容包括 `profile`、`reviewInstructions`、可选的 `reviewerModel`、
+  `classifier: { enabled, fastPath, threshold }`，以及 `revision` 和 `globalRevision`。
+- 文件权限为 `0600`。写入采用同目录临时文件加原子替换，多个 Host 之间用文件锁互斥，
+  并按 `expectedRevision` 比较版本。HTTP 入口是 `GET/PATCH /permissions/default`。
+- 个人默认只影响以后新建的根会话，三档都可以设为默认。
+- 审查说明、审查模型或分类器设置变化时，`globalRevision` 递增，所有根会话的未用许可随之作废。
+
+**CLI。** `--permission-mode <request-approval|auto-review|full-access>` 设置本次目标根会话的档位。
+`--yes`（`-y`）等同于把目标根会话设为完全访问，不修改个人默认。
+
+**迁移。**
+
+- 旧设置中的 `auto-review` 映射为帮我批准，`full-access` 映射为完全访问。
+  审查说明原文完整保留，现在只用于判断越界动作。`reviewerModel` 也保留。
+- 第一次写入 v2 之前，原文件备份为 `review-settings.json.v1.bak`。
+- 文件损坏或出现未知档位时报配置错误，不会推断为完全访问。
+- 没有快照的旧会话首次被读取时，用迁移时记下的个人默认初始化一次，`source` 为
+  `migrated-default`。
+- 升级用户只看到一次迁移提示：「读取和工作区内操作不再审查；越界动作才会送审」
+  （`packages/protocol/src/runtime.ts` 的 `PERMISSION_MIGRATION_NOTICE`）。
+  桌面端在用户确认后才把它标为已读。全新安装不显示这条提示。
+- 旧的 `[permissions]` 配置不参与执行。旧客户端用全局写接口改权限时，会收到 409，
+  提示升级客户端。
 
 ## 执行链
 
-1. 工具执行器校验并固定实际参数、工具定义和资源身份。
-2. 执行器调用宿主的 `ToolExecutionGate`，传入完整参数、调用身份、工作目录、
-   工具说明和资源描述。`code_mode` 中的每个子调用也经过这一入口。
-3. 完全访问跳过全部模块的审查能力，返回仍需复核的本次许可。自动审查通过
-   必装的 `chili.execution-review` 模块先判断是否符合只读快速路径。需要模型判断时，
-   将具体动作、带来源的任务上下文和用户审查说明交给独立模型。内置模块允许后，
-   继续依次运行扩展模块的审查能力。
-4. 模型必须返回 `{ "decision": "allow" | "deny", "reason": "…" }`。
-   拒绝理由随工具失败反馈交回主模型，要求它停止用其他工具、命令或脚本追求同一结果，
-   并在仍需该操作时询问用户。调用失败、超时、无效输出也阻止执行，
-   但保留系统错误与审查拒绝的区别。
-5. 自动审查只有在全部能力允许时才能执行；任一拒绝立即结束，后续允许不能
-   覆盖它。真正执行前以及等待资源锁后，再检查调用与所有许可是否有效。
-   设置或相关用户上下文改变后，旧许可不能继续放行。完全访问切换为自动审查
-   也会使原许可失效。重新检查不会重复请求审查模型。
+1. 执行器冻结实参、工具定义和资源身份。Host 据此生成不可变的 `ExecutionPlan`
+   （`packages/tools/src/execution-plan/plan.ts`）。计划包含身份、动作、申请的增量、
+   委派上限、显式拒绝，以及准备时的档位和 revision。模型只能申请目标，计划里没有
+   任何由模型直接提供的授权。
+2. `PermissionCoordinator.assess`（`packages/host/src/permission-coordinator.ts`）调用
+   `assessExecution`（`packages/tools/src/execution-plan/assess.ts`），把调用分为三类：
+   - **沙箱内**：直接放行，`source: "policy"`，不装配审查上下文，也不调用模型。
+     包括以下几类（按 Host 注册的内置定义识别，同名替换无效）：
+     - 整盘读：`read`、`read_image`、`glob`、`grep`。
+     - Host 内部只读查询：`tool_search`、`mcp_status`、`agent_list`、`delegation_status` 等。
+     - 编排类：`code_mode`、`agent_spawn`、`agent_send` 等 Agent 编排和 `delegation_set`。
+       子调用各自过执行门。
+     - 只读展示：`activate_skill`、`present_file`。
+     - 管理本会话的进程：`process`。
+     - 不碰受保护对象的工作区写入。
+     - `use_default` 的 Bash。
+   - **越界**：交给人工或审批模型。包括 `require_escalated` 的 Bash、工作区外或受保护目标的
+     直接写入、未被直接放行的 MCP 工具，以及非 Host 内置的工具。
+   - **拒绝**：不出卡片，也不送审。拒绝分为 `hard_deny`、`not_authorizable`、
+     `backend_unavailable`、`unsupported_target` 四种。
+3. 请求批准档在 `module-gate.ts` 的 `preauthorize` 阶段等待人工决定。这一步发生在
+   调用占用调度槽和文件锁之前，也不计入模块的 60 秒时限。批准后，调用重新排队，
+   再复核对象和版本。
+4. `review` 阶段按档位处理：
+   - 完全访问不调用任何审查模块。
+   - 请求批准档用人工决定替代内置结果。
+   - 帮我批准档由内置模块 `chili.execution-review`（`approval.ts` 的
+     `createHostExecutionGate`）做完整审批，可以经过分类器。
+   - 内置结果为允许之后，扩展模块仍可追加否决，但不能把拒绝改成允许。
+5. Host 为本次调用签发一次性许可（`packages/tools/src/execution-plan/permit.ts`）。
+   快照、首次文件副作用、拿到锁之后、Bash 启动前，都会复核许可是否仍有效。
+   Bash 在启动前一刻原子消费许可，只能消费一次。档位、revision、委派或审查证据
+   变化后，旧许可失效。
 
-批准只属于这次具体调用，不积累成授权规则。结果记录在工具事件的 `review`
-元数据中。`review.source` 的 `policy` 表示内置只读策略放行，`model` 表示模型判断，
-`extension` 表示扩展拒绝。`review.reason` 保留理由。原来的 `approval()` 描述改名为
-`resources()`，用于核对资源身份、快照和委派范围。
+`code_mode` 里的每个子调用都有自己的 `callId` 和计划，分别过执行门。外层脚本只负责编排。
 
-宿主通过[模块化 Hook](../packages/host/hooks.md)装配审查能力。一个 `HostModule`
-可以同时提供多种能力；内置执行审查模块既提供 `prompt.collect` 审查说明，也提供
-`tools.review` 判断。`ToolExecutionGate` 是执行器调用这个能力的强制适配边界，
-不是另一个隐藏的 reviewer。Host 构造时要求正式内置审查模块存在，扩展不能用
-自己的 `allow` 替代它，也不能修改审查后的参数。
+## 沙箱边界
 
-模块清单在构造时固定，根与子 Agent 共用。扩展可以增加 `tools.review` 约束；
-提示词贡献、结果处理和生命周期观察本身没有放行权限。这个内部 TypeScript
-接口没有脚本插件加载器或 `next()` 中间件，也没有让主模型主动调用审查的工具。
+前两档的沙箱规则相同。实际的文件和网络权限由 `packages/host/src/sandbox-policy.ts`
+的 `compileSandboxPolicy` 编译，交给平台后端执行：可写范围为
+（工作区 ∪ 私有临时目录 ∪ 已核实的 Git 工作数据 ∪ 已批准的写增量），与委派写范围
+取交集，再扣除显式拒绝和受保护对象。网络只开放已批准的增量。
 
-可等待模块能力默认每次限时 30 秒，可配置到 60 秒。内置审查模块使用 60 秒，
-审查服务的 `reviewTimeoutMs` 同时生效，以先到的截止时间为准。超时和基础设施
-错误都不执行工具；它们与模型明确拒绝保留不同的错误来源。
+**读。** 整盘按当前用户已有的权限可读，包括主目录和凭据文件。`read`、`read_image`、
+`glob`、`grep` 都接受工作区外的绝对路径。配置里的显式读拒绝仍然有效。子 Agent
+如果被委派了有限的读范围，就不能运行 Bash，因为沙箱无法把 shell 限制在这个范围内。
 
-## 内置只读快速路径
+**写。** 默认可写的只有三处：工作区、本次命令专用的私有临时目录（`chili-sandbox-*`，
+`TMPDIR` 指向它）、已核实的 Git 工作数据。工作区内的写入不需要审批，包括直接写工具
+`write`、`edit`、`apply_patch`、`git_apply_patch` 和 Bash。
 
-使用默认审查说明时，宿主只对下列调用省去独立模型请求。自定义审查说明可能限制某个
-文件的读取，因此继续逐次交给模型判断。每次调用都进入同一个执行门，包括 `code_mode`
-的子调用。扩展仍可拒绝，执行前和等待资源锁后的许可复核照常进行。
+工作区本身过宽时，受限 Bash 拒绝运行：工作区是主目录、包含主目录的目录，或系统目录
+（例如 `/`、`/Users`、`/tmp`），因为其下所有个人文件都会变成可写。判断按对象身份进行，
+能识别 firmlink 和 bind mount（`packages/host/src/workspace-breadth.ts`）。这时可以
+打开具体的项目目录，或者主动切到完全访问。
 
-- 宿主在注册时固定内置工具定义，按定义身份识别来源。工具必须在下列清单内，声明
-  `risk: "read"` 和静态 `isReadOnly: true`，且没有破坏性声明。同名替换、动态工具、
-  MCP 工具和远端的 `readOnlyHint` 均不能凭名称或注解使用快速路径。
-- `read`（含别名 `read_file`）、`read_image`、`glob`、`grep` 要求文件系统资源描述
-  与操作类型相符，所有规范化资源均在当前工作区内。搜索还要核对实际搜索根目录。
-  `grep.path` 带空白时可能表示单一路径或多个目录，交给模型审查。
-- `tool_search` 查询当前会话可见的工具目录，`mcp_status` 查询工作区的连接状态，
-  `agent_list` 查询本次根会话的代理树，`delegation_status` 查询本会话的委派策略。
-  这四类查询都要求没有待访问的文件资源。
-- `activate_skill` 可能读取工作区外的技能，`process` 包含终止进程等动作，
-  `present_file` 会把文件呈现为用户交付物。这些调用继续交给模型审查。
+**Git 拓扑与受保护对象。** `packages/tools/src/git-topology/` 直接解析仓库文件，
+不执行仓库里的代码。它能识别普通 `.git/`、`.git` 指针文件、链接 worktree 和子模块。
 
-## 结果与观察边界
+- 链接 worktree 的真实 gitdir 和 commondir 位于工作区外，解析后加入可写范围。
+  index、objects、refs、reflog、HEAD、stash 等日常数据都可写，所以 `git add`、
+  本地 `commit`、切换到已有分支、`stash`、`rebase` 都不触发审批。
+- 以下对象受保护。修改它们（包括对应的 `.lock`、原子替换、删除和改名）需要审批：
+  - 所有生效的配置文件：本地 config、`config.worktree`、include 和 includeIf 引入的文件。
+  - `.git` 指针文件、`commondir`、反向 `gitdir`，以及 `worktrees/` 和 `modules/`。
+  - 实际生效的 hooks：默认 hooks 目录、`core.hooksPath`（相对路径按每个 worktree 根解析）、
+    `.husky/`，以及 lefthook、pre-commit 等转发入口。
+- 工作区根下的 `.chili`、`.agents`、`.codex` 默认写保护。Bash 的写增量不能打开它们，
+  会直接按 `not_authorizable` 拒绝。
+- 受保护对象的祖先目录禁止改名和删除，防止先 `mv .git x` 再重建目录来绕过保护。
+- 尚不存在的受保护对象会被预先禁止创建。
+- 批准某个精确的 Git 控制文件，只打开这一个对象和它的 `.lock`，其他控制对象仍受保护。
+- `git push -u`、`checkout -b x origin/x` 会写 `.git/config`，所以除了网络增量，
+  还要申请这个文件的写增量。这是预期行为。
+- 拓扑无法核实、有循环或规模超限时，受限 Bash 按 `backend_unavailable` 拒绝启动。
 
-工具执行后，`tools.processResult` 可以处理 `title`、`output` 和 `content`，
-不能改变规范化结果中的 `structuredData`、`metadata`、`artifactIds`。
-原始结果与 sidecar 只处理一次，工具完成事件保留原始审计输出。处理失败不会
-隐去真实执行已成功的事实，也不能成为自动重跑副作用的依据。
+**硬链接。** 每次启动前，后端都会扫描所有写根中 `nlink > 1` 的文件，即使整个工作区可写也照样扫描。
 
-模型生命周期通过 `purpose: "review"` 区分审查请求，同时保留发起会话的
-`agentRole: "root" | "child"` 和子会话的父级身份。内部模型流观察不会把审查
-内容自动写入公开运行事件、SSE 或会话历史，也不改变 provider 的重试策略。
-同步观察者异常只停用该模块的对应观察能力，不会卸载同一模块的 `tools.review`。
+- 一个 inode 的所有名字都在写根内，才视为安全。否则，它在写根里的名字都加入受保护对象。
+- `node_modules/.pnpm` 这类包管理器链接目录不逐个扫描，整个目录设为只读。如果
+  `node_modules` 其他位置有链接指向工作区外，最外层的 `node_modules` 整个变为只读。
+  在沙箱里安装依赖会因此失败，需要申请越界权限。
+- 扫描超出条目数或时间上限时，这个工作区的受限 Bash 显示为不可用。
+- 运行中新建的链接也会被阻止：macOS 由内核拒绝从只读源 `link()` 进写根，
+  Linux 由跨挂载点 `link()` 的 `EXDEV` 拒绝。
+- 直接写工具不原地改写文件：先在同目录写临时文件，再原子替换目录项，
+  所以多链接文件在工作区外的其他名字保持原内容（`packages/tools/src/file-mutation.ts`）。
+- 共享的扫描逻辑在 `packages/tools/src/sandbox/hardlinks.ts`。
 
-## 上下文和执行边界
+**网络默认断开。** 公网、局域网、本机 IPv4/IPv6 回环和路径型 Unix socket 都连不上。
 
-审查器使用宿主记录的用户输入来源区分人类指令、代理消息、命令展开内容、
-工具结果和用户问题的回答。工具参数或代理自述不能自行声称获得人类授权。
-上下文经过有界选择，并明确标注缺失；实际工具参数不会被静默截断后批准。
+- 继承来的代理环境变量会被清除。没有授权时，进程拿不到任何出口。
+- 父子进程之间的匿名管道照常可用。
+- 沙箱进程只继承 `PATH`、`HOME`、`SHELL`、`LANG`、`LC_ALL`、`TERM`，再加
+  `GIT_TERMINAL_PROMPT=0` 和调用自带的 env 覆盖（`bash-runner.ts` 的 `sandboxCommandEnv`）。
+  Host 自己的模型密钥不会传进去。
 
-自动审查的普通命令通过后可以正常执行，不需要模型另外请求沙箱提权。
-参数校验、工具版本一致性、取消、文件观察与委派给子代理的范围约束继续存在。
-审查是模型判断，不等于操作系统隔离，也不保证永不误判。
+**固定 helper。** `grep` 使用的 `rg`，以及直接工具使用的 Git helper，在前两档也通过同一个后端启动，
+同样断网。搜索类 helper 只读；Git helper 可以写工作区和 Git 工作数据。机器没有可用后端时，
+这些工具也会停用。
 
-这次模块化没有把审查升级成调查 Agent。审查请求仍无工具，只能使用宿主提供的
-动作和证据。增加只读调查能力需要另行定义证据范围、预算和失败策略，现有文档
-不承诺它已启用。
+**硬禁令。** 前两档中，能从实际 argv 判定为「递归删除系统根目录或整个用户主目录」的命令直接拒绝，
+不进入审批（`packages/tools/src/execution-plan/hard-deny.ts`）。
 
-旧审批事件和数据库记录保留，用于读取历史。恢复被中断的旧执行时，会关闭
-孤立的待审批记录，要求新的工具调用重新经过执行链，不恢复旧的人工授权。
+- 覆盖 `-rf`、`-r -f`、`--recursive --force` 等参数写法，以及 `sudo`、`doas`、`env`、
+  `command`、`nohup` 等包装。
+- 也覆盖 `cd ~ && rm -rf .` 这类先切目录再删的写法，并对 `xargs rm` 做兜底检查。
+- 主目录以 Host 认定的为准，不信任调用里传入的 `HOME`。
+- 第一版不做通用的命令前缀规则。
+
+## 越界申请
+
+**Bash。** Bash 工具有三个公开参数（解析见 `packages/tools/src/execution-plan/targets.ts`）：
+
+```json
+{
+  "command": "bun test integration",
+  "sandbox_permissions": "require_escalated",
+  "justification": "集成测试需要连接本机已启动的测试服务",
+  "permission_targets": {
+    "network": [{ "kind": "loopback", "protocol": "tcp", "port": 3000, "operation": "connect" }],
+    "write": []
+  }
+}
+```
+
+- `sandbox_permissions` 省略时为 `use_default`，在沙箱内运行。这时不能带
+  `justification` 或任何目标。
+- 设为 `require_escalated` 时，必须写非空的 `justification`，并至少列出一个目标。
+  理由只用来说明意图，本身不授予任何权限。
+- `permission_targets.network` 最多 16 项，有四种：
+  - `loopback`：协议 `tcp` 或 `udp`，端口，`connect` 或 `listen`。
+  - `unix_socket`：一个具体的绝对路径。
+  - `lan`：私网、链路本地或 ULA 的 IP 字面量，加端口、协议和方向。
+  - `internet`：`purpose` 和 `domains`。域名只作说明，不限制访问范围。
+- `permission_targets.write` 最多 32 项，格式为 `{ path, kind: "file" | "tree" }`。
+  路径必须是具体的绝对路径，不能是通配符，也不能是 `/`。
+- 非法端口、模糊路径、前后矛盾的目标，在参数校验时就会被拒绝。
+
+批准只授予所列的增量，其余限制继续由后端执行。以下申请在出卡片之前就会被拒绝：
+
+| 申请 | 拒绝类型 |
+| --- | --- |
+| 超出子 Agent 的委派上限 | `not_authorizable` |
+| 回环目标指向 Chili 自己监听的端口（出口代理、运行时 HTTP） | `not_authorizable` |
+| 写增量落在 `.chili`、`.agents`、`.codex` 内 | `not_authorizable` |
+| 后端做不到，或写根超出硬链接扫描上限 | `unsupported_target` / `backend_unavailable` |
+
+申请会说明「实际开放了什么」，卡片和审批模型看到的是同一份说明。
+
+**直接写工具。** `write`、`edit`、`apply_patch`、`git_apply_patch` 的目标在工作区外或属于受保护对象时，
+Host 在执行前算出这次调用的写增量，并绑定每个目标当前的对象身份，按会话档位送审，
+不需要模型改用 Bash。补丁里的所有目标会整组预检，任何一项被拒，整组都不执行。
+
+- 批准一个区外文件，不包括创建它缺失的父目录；那需要批准整棵目录。
+- 受保护对象只有精确批准它本身才会打开。批准整棵目录或区外增量都不会顺带打开它。
+- 网络挂载和 UNC 路径不能写。
+
+**被沙箱拦下之后。** Host 不会自动重试。Bash 结果可能带有
+`denial: { kind: "suspected_sandbox", hint }`（`packages/tools/src/execution-plan/denial.ts`）。
+
+- 这是根据程序输出做的启发式判断，不是后端的确认，伪造的错误文本不能换来任何授权。
+- 提示会写明已经完成的步骤不会重跑，并建议可能缺少的 `require_escalated` 目标。
+- 是否重新发起、申请什么，由模型决定，然后走正常审批。后台进程同样不会被自动重启。
+
+## 人工审批（请求批准）
+
+**谁能审批。** 卡片只发给已附着到该根会话的交互客户端：桌面端、TUI，以及在终端里
+运行的交互式 CLI REPL（`packages/tools/src/deferred-approval.ts`）。
+
+- 没有客户端时，需要审批的动作会被立即拒绝，提示「需要你的批准，但没有可交互的客户端」，
+  不会默认放行。一次性的 `chili "…"` 和管道输入的 REPL 都属于这种情况。
+- 最后一个客户端断开后，待审批项保留 30 秒，然后关闭。
+- 每个 Host 最多同时有 128 个待审批项。
+- 决定通过 `POST /sessions/{rootId}/approvals/{approvalId}/resolve` 提交，按 revision
+  做原子状态迁移。双击、多端同时提交或 SSE 回放，都最多生效一次。
+- 取消、会话关闭或 Host 关闭时，未完成的卡片会被关闭，对应动作不执行。
+
+**卡片内容。** 卡片展示：
+
+- 根会话，以及发起的 Agent（子 Agent 显示名字和路径）。
+- 完整动作。Bash 先逐行列出 env 覆盖（名字像凭据的变量值会被遮蔽），再列出原样的命令。
+  其他工具展示完整的规范化参数。
+- cwd、前台还是后台、`justification`。
+- 每项增量的实际含义，例如「允许此命令及其子进程连接 localhost:3000/TCP」。
+
+动作超过 100,000 字符时，不出卡片，直接拒绝，并提示拆成更小的调用。
+
+**按钮。** Shell 和文件动作的卡片有四个按钮，桌面、TUI 和 CLI 一致：
+
+- **仅本次**：只放行这一次调用。
+- **本会话内同一命令、同一权限不再询问**：记住这个精确动作，见下文。
+- **拒绝**：拦下这次调用，拒绝理由返回给模型。
+- **拒绝并说明怎么改**：必须填写说明。提交后立即中断该根会话的本轮，撤销未使用的许可，
+  取消尚未启动的嵌套调用。说明会持久化，作为该根会话的下一条输入。
+
+即使人已经批准，扩展模块仍然可以追加否决。请求批准档不做计数熔断。
+
+**本会话记忆。** 选择「本会话内…不再询问」后，Host 用带密钥的摘要记录这个动作
+（`packages/tools/src/execution-plan/action-key.ts`）。
+
+- 摘要覆盖：工具身份和修订号；命令原文的字节和前台/后台（其他工具用完整实参）；
+  cwd 和工作区；全部 env 覆盖；申请的增量和目标的对象身份；发起者及其委派链。
+- 不规范化空白和引号，不做前缀匹配，也不包含每次都会变的 `callId`。
+- 记忆挂在根会话下，同时绑定发起者和当时的 revision。
+- 根会话切换档位（revision 递增），或审查说明、审查模型、分类器设置变化（`globalRevision` 递增）后，
+  记忆不再命中。会话结束、归档、删除，或 Host 重启，记忆都会清空。
+- 每次命中仍然签发一张独立的一次性许可。
+
+## 模型审批（帮我批准）
+
+**完整审批。** 越界调用交给一个独立、无工具的审批模型，输入包括：
+
+- 固定的审查角色说明。
+- 带来源标记的任务证据（`packages/host/src/review-context.ts`）。只有标为
+  `human_user` 或 `human_answer` 的证据才代表人的意图。
+- 个人审查说明。
+- 本次的 `permissionRequest`：命令、cwd、env（遮蔽凭据值）、申请的增量和对应说明、发起者和委派链。
+
+关于模型的选择和输出：
+
+- 优先使用 `reviewerModel`，没设置时沿用任务模型的选择，但不共享任务的推理过程。
+- 模型必须只返回 `{ "decision": "allow" | "deny", "reason": "…" }`。
+- allow 只授权这一次调用，不会累积成规则。公网申请也由模型审批。
+
+以下情况都按基础设施错误处理，并阻止执行：调用失败、60 秒超时、输出无效或超长、
+模型尝试调用工具、输入超过 200,000 字节。这类错误与模型的明确拒绝分开记录。
+被拒时，拒绝理由返回给主模型，要求它先问用户是否仍需要这个结果。
+
+**误拒纠正。** 只有完整审批模型明确拒绝的调用，才提供纠正入口：
+
+- 桌面端的「批准这个动作一次」按钮。
+- CLI 的 `/approve-once [call-id]`。
+- HTTP 的 `POST /sessions/{rootId}/tool-calls/{callId}/correct`，可以带幂等键。
+
+硬禁令、策略拒绝、扩展否决和审查故障都不提供这个入口。点击后，Host 做两件事
+（`permission-coordinator.ts` 的 `beginCorrection`）：
+
+1. 向发起者的上下文注入一条说明：用户批准了这个具体动作，仅限完全相同的调用、仅限一次。
+2. 记录一次性指纹，覆盖全部实参、命令、理由、env、cwd、前后台、增量和发起者。
+
+**点击本身不执行工具。** 模型用新的 `callId` 重发完全相同的调用时，Host 消费指纹，
+只跳过这一次的模型审批，结果记为 `source: "user"`。
+
+- 改动任何一个参数，指纹都不命中。
+- 硬禁令、后端限制、委派上限和扩展否决仍然生效。
+- 原拒绝记录保留。
+- 可纠正的拒绝只保存在当前 Host 进程的内存里，Host 重启后无法再纠正。
+
+**熔断。** 帮我批准档按 `(rootSessionId, rootTurnId)` 统计完整审批模型的明确决定
+（`permission-coordinator.ts` 的 `ReviewDenialBreaker`），直接调用、`code_mode`
+子调用和同一轮的子 Agent 都计入。
+
+- 连续拒绝 3 次，或最近 50 次决定中拒绝 10 次，就中断本轮。窗口不满 50 次也可以触发。
+- 每轮只触发一次，下一次真正的人类输入开启新一轮。allow 会把连续拒绝数清零。
+- 以下情况不增加、也不清零计数：沙箱拦截、硬禁令、扩展否决、人工纠正、策略放行、
+  分类器放行或故障。
+- 审批基础设施连续失败 3 次也会中断本轮。这个计数单独进行，沿用
+  `packages/tools/src/dispatch-scope.ts` 的 `ToolReviewFailureGuard`。
+
+## 公网与局域网授权
+
+**受管出口代理。** 公网和局域网授权不是把沙箱整个打开，而是经过 Host 内置的受管出口代理
+（`packages/host/src/egress-proxy/`）。
+
+- 每个获批的进程树分到一个独立的代理端口。代理只监听 `127.0.0.1`，同一端口支持
+  HTTP CONNECT、普通 `http://` 转发和 SOCKS5（仅 CONNECT，无认证）。沙箱只能连到这个端口。
+- 代理对每个连接解析一次域名，再直接用解析出的 IP 建连，防止 DNS 重绑定。
+- 公网授权会拒绝以下目标：回环、私网、链路本地、CGNAT、组播、文档和保留地址段，
+  映射到这些范围的 IPv6 地址，本机各网卡地址及其所在子网，以及 `localhost` 这类名字。
+- 局域网授权按「地址 + 端口」精确匹配。一个命令同时有公网和局域网授权时，共用同一个端口，
+  按合并后的规则检查。
+- 授权进程会被注入 `HTTP(S)_PROXY`、`ALL_PROXY=socks5h://…` 和 `NODE_USE_ENV_PROXY=1`。
+  已批准的回环目标写进 `NO_PROXY`。
+- 机器上的固定路径有可信的 `nc` 或 `ncat` 时，还会注入 `GIT_SSH_COMMAND`，让 SSH
+  通过 SOCKS 出去。
+- 代理端口和运行时端口都属于 Chili 自己，命令不能申请回环访问它们。新代理也会避开
+  最近 6 小时内批准给命令的回环端口。
+
+**只对认代理的客户端有效。** 直接建立裸 socket 的程序，在获得授权后仍然连不出去，
+结果是安全的失败。代理只转发 TCP：UDP、QUIC、mDNS、`git://` 和入站连接都不可用。
+审批卡片会如实写明这些限制：
+
+> 此命令及其子进程可访问任意公网地址（经 Chili 代理，包含依赖脚本）。填写的域名仅说明用途。
+> 进程可以读取当前用户可读的所有文件，包括凭据。本机服务和局域网仍受限。
+
+整盘可读，加上不限域名的公网出站，可能导致凭据外泄。在帮我批准档，这类申请也由
+模型批准，这是已接受的产品风险。SSH 方式的 `git push` 如果要用 ssh-agent，
+还需要另外申请 `unix_socket`，即 `$SSH_AUTH_SOCK`。
+
+## 后台进程与租约
+
+`background: true` 的 Bash 命令持有一份租约，租约记录根会话、发起者、来源、后端和权限摘要。
+
+- 进程列表会显示租约，例如「本次 · 可连接 localhost:3000」。桌面端在「进程」面板，
+  TUI 在 `ProcessesView`。
+- 授权只在这棵进程树里有效，兄弟调用、新命令和其他会话都不能借用。
+- 进程树结束时按顺序回收：冻结新连接，结束进程树，关闭转发，删除私有临时目录，最后释放租约。
+- 租约记录写在 `<CHILI_HOME>/run/leases/`（`packages/host/src/process-leases.ts`）。
+  记录本身不授权任何东西，也不保存要发信号的 PID。
+- Host 重启后，只清理已退出 Host 遗留的临时目录和记录，不会向旧 PID 发信号。
+- 停止进程、停止 Agent、归档、删除和关闭 Host，都会结束对应的进程树。
+
+## MCP
+
+**`approval_mode`。** 在 `mcp.json` 里，工具级的 `tools.<name>.approval_mode` 优先，
+其次是服务级的 `default_tools_approval_mode`，都没配置时为 `auto`
+（`packages/mcp/src/approval.ts` 的 `resolveMcpApprovalRoute`）。
+
+| 模式 | 行为 |
+| --- | --- |
+| `auto` | 服务来自用户配置，并且 `tools/list` 声明了 `readOnlyHint: true` 时直接调用。其他情况按档位交给人或模型 |
+| `prompt` | 每次都走审批，包括只读工具。帮我批准档走完整审批，不经分类器 |
+| `approve` | 只有用户配置能使用，跳过调用审批。项目配置里写的 `approve` 会被忽略 |
+
+其他规则：
+
+- 服务的命令、地址、来源或身份变化后，旧信任不会套用到同名的新服务上，调用需要重新准备。
+- 人工卡片有五个按钮：「允许」「本会话允许」「总是允许」「拒绝」「拒绝并说明怎么改」。
+  - 「本会话允许」只在当前根会话内修改这个工具的审批策略。
+  - 「总是允许」把这个工具的 `approve` 和服务身份 `approval_identity` 原子写入**用户**配置。
+  - 在 `prompt` 模式下，卡片会注明选择这两项等于修改工具策略。
+  - 模型不能代替用户写入永久设置。
+
+**本地 stdio 服务进沙箱。** 前两档中，本地 stdio 服务按根会话权限，通过同一个后端启动
+（`packages/mcp/src/stdio-launch.ts`、`sandbox-policy.ts` 的 `compileMcpSandboxPolicy`）。
+
+- 沙箱基线与 Bash 相同：可写工作区，默认断网。
+- 服务需要的额外权限，在用户配置的服务条目里用 `permissions` 声明，目前只能声明
+  回环、Unix socket 和写路径。声明 `internet` 或 `lan` 的服务会被拒绝启动。
+- 服务启动时疑似缺少网络权限的，界面会收到 `mcp_network_permission_missing` 诊断。
+- 连接池按根会话、档位、委派、服务身份和配置隔离。完全访问会话启动的连接不会借给受限会话。
+- 完全访问下，stdio 服务直接在宿主上启动；带委派策略的子 Agent 启动的服务除外，仍进沙箱。
+- 远端 MCP 的 HTTP 由 Host 发出，按上面的审批规则处理。
+
+## 子 Agent
+
+- 子 Agent 的委派（`ToolAccessPolicy`）可以限制工具、写范围、读范围、网络目标和
+  区外写根（`read`、`network`、`extraWrite`）。`agent_spawn` 只能收窄父级的范围。
+- 子 Agent 可以在上限内申请越界，审批方与根会话相同。卡片显示在根会话里，标出实际发起者。
+- 超出上限的申请直接按 `not_authorizable` 拒绝，不出卡片。
+- 父级的一次性许可只属于父级那次调用，子 Agent 不能继承。
+
+## 风险分类器
+
+分类器只在帮我批准档生效（`packages/host/src/classifier/`），调用 OpenAI Decisions API
+（`POST https://api.openai.com/v1/decisions`，模型 `gpt-6-luna`）。
+
+**设置。** 设置是 `review-settings.json` 中的 `classifier: { enabled, fastPath, threshold }`，
+默认 `{ enabled: false, fastPath: false, threshold: 0.99 }`，属于根会话快照的一部分。
+桌面「设置 → 风险分类器」可以开关分类器和快速通道；关闭分类器时，快速通道一并关闭。阈值在界面上只读。
+
+**哪些调用会评分。** 只有帮我批准档里原本要走完整审批的调用，例如：
+
+- `auto` 模式下没有直接放行的 MCP 工具。
+- 工作区外或受保护目标的直接文件写入。
+- 非 Host 内置的工具。
+
+以下调用永远走完整审批，不评分：
+
+- `require_escalated` 的 Bash 调用（`skipReason: "escalated_shell"`）。
+- MCP `prompt` 模式的调用（`skipReason: "prompt_mode"`）。
+
+沙箱内直接执行的动作、请求批准档、完全访问和硬禁令都不调用分类器。
+
+**影子模式（开启后的默认状态）。** 对同一个合格调用，分类器和完整审批同时运行。
+工具只等完整审批，以它的决定为准。分类结果只记录下来，用于比较。
+
+**快速通道（默认关闭）。** 两边同时启动：
+
+- 先到的有效完整决定立即生效。
+- 如果先到的是有效低分（P ≥ 阈值），复核版本后放行，结果记为 `source: "classifier"`，
+  并取消仍在进行的完整审批。
+- 完整审批的拒绝或失败一旦落定，迟到的低分不能推翻它。
+- 每次评分只覆盖同一个动作。超过 2 次调用的序号差、动作或规则版本不同，记为 `stale`；
+  人类指令、设置、委派或授权版本变化，记为 `auth_changed`。两种情况都改走完整审批。
+  审批完成时、拿到锁之后和启动之前，都会复核评分。
+
+**分类器从不拒绝。** 它只能放行，或者把调用交给完整审批。以下情况都回落到完整审批：
+
+- 低于阈值。
+- 超过 6 秒超时、请求失败、拒答、格式错误。
+- 缺少密钥（`no_key`）、输入过大、证据不全。
+- 同时进行的分类超过 16 个。
+
+分类器的失败不计入基础设施熔断，分类器放行也不清零拒绝计数。
+
+**密钥来源**（`packages/host/src/classifier/credentials.ts`）。Host 启动时解析一次 `OPENAI_API_KEY`：
+
+1. 进程环境变量。
+2. `<CHILI_HOME>/.env.local`。
+3. 源码开发模式下，Chili 源码根目录的 `.env.local`（按 `import.meta` 定位）。
+
+任务的 cwd 不在查找路径里。不过在其他目录直接用 `bun` 运行源码 CLI 时，Bun 会先把该目录的
+`.env.local` 载入进程环境，它就排在了第一位；这时应加 `--no-env-file`。发布 CLI 和桌面 sidecar
+编译时已关闭 Bun 的 dotenv 自动加载，桌面源码 sidecar 也以 `--no-env-file` 启动。
+
+密钥只附加到固定的官方端点，不跟随重定向，也不会出现在工具 env、MCP env、日志、事件或界面里。
+但沙箱整盘可读，工具进程仍能自己读取 `.env.local` 文件。
+
+**影子报告。** 运行 `bun run scripts/classifier-report.ts [路径]` 查看，内容包括：
+合格调用数和配对覆盖率、误放候选（分类器判低风险、完整审批却拒绝）、两边延迟的 p50/p95，
+以及每千次调用的成本。没有 usage 的调用，成本记为「未知」。
+
+## 平台后端
+
+三个平台共用 `packages/tools/src/sandbox/contract.ts` 中的后端接口和能力报告。
+能力报告逐项给出状态（`supported`、`partial`、`unsupported`、`unknown`），覆盖：
+整盘读、写根、受保护对象、硬链接扫描、运行期硬链接阻止、默认断网、回环 connect 和 listen、
+Unix socket、局域网、经代理访问公网、进程树回收。
+
+Host 启动时探测后端，桌面输入框会显示「Bash 已停用：原因，可切换到完全访问」。
+后端不可用时，前两档停用 Bash 和依赖固定 helper 的工具，并提示可以切到完全访问。
+执行永远不会回落到无沙箱的宿主进程。
+
+**macOS（Seatbelt，`packages/tools/src/sandbox/macos/`）。**
+
+- 使用固定的 `/usr/bin/sandbox-exec`，规则为 `deny default` 加 `file-read*`。
+  不存在的受保护对象用 regex deny 预先禁止。同时禁止 fcntl 64/80/110，拒绝含符号链接的写根。
+- 回环 connect 只支持 TCP，能力报告为 `partial`。
+- **listen 无法限定在回环上**：Seatbelt 的 bind 规则会监听所有网卡，局域网主机也能连进来。
+  因此 `loopback listen` 申请当前一律拒绝（`unsupported_target`），开发服务器不能在沙箱里监听端口。
+- **UDP 不支持**：发送 UDP 需要在所有网卡上绑定临时端口，所以一律拒绝。
+- **局域网只部分支持**：后端本身不放行局域网，只能经出口代理，限于认代理客户端的 TCP connect。
+- Unix socket 用 `path-literal` 只放行申请的那个路径，不放行它所在的目录。
+- 公网只允许连到本次授权的代理端口，外加 TLS 校验所需的系统服务。
+- **单文件授权的 TOCTOU 缓解**：
+  - 批准时记录目标的对象身份（dev、ino、链接数和类型；尚不存在的目标记录最近的真实父目录）。
+    Host 和后端在启动前各核对一次，对象被替换就拒绝启动。
+  - 对这个文件，规则还禁止建链接、改标志、改属主和改 setuid，只允许以普通文件形式重建。
+  - 运行期间，Host 每 100 ms 检查一次，并监视父目录。目标变成非普通文件，或者链接数增加时，
+    立即结束整棵进程树，并报错「an approved object was replaced」。
+  - 已知局限：运行中用另一个单链接普通文件改名覆盖这个名字，检测不到；替换到终止之间可能有少量写入落地。
+    目录授权只在启动前核对。
+- 进程树回收：沙箱内的启动器在结束时向同一沙箱内的所有进程发 `SIGKILL`。
+  已知缺口：后代如果先杀掉启动器和监视进程，再用 `setsid` 脱离，就可能残留。
+- 可用的探测结果按系统版本缓存在进程内存中，没有 TTL；不可用的结果不缓存。
+
+**Linux（bwrap + seccomp，`packages/tools/src/sandbox/linux/`、`native/linux-sandbox/`）。**
+
+- 原生 helper `chili-linux-sandbox` 随 CLI 分发。安装脚本和 npm 包都把它放在 `chili` 旁边。
+- 查找顺序：
+  1. 设置了 `CHILI_LINUX_SANDBOX_HELPER` 时，只用它指向的路径。
+  2. CLI 可执行文件旁边。
+  3. `<CHILI_HOME>/bin/`。
+  只使用第一个找到的候选。从源码运行时，必须用环境变量指向 cargo 构建产物。
+- 信任规则（`helper-trust.ts`），每次探测和启动都会重新检查：
+  - 必须是普通可执行文件，属主为 root 或当前用户，组和其他用户不可写。
+  - 路径上的每级父目录也要满足这些要求；带粘滞位的目录（如 `/tmp`）例外。
+  - 路径上的符号链接必须属于 root。
+  - 不能位于本次启动可写的任何位置，包括工作区、写根和私有临时目录。
+  - 首次通过检查后，固定 dev、inode、大小和修改时间。之后 helper 一旦变化就不再运行，
+    需要重启 Chili。
+  - 安装目录组可写（例如 0775 的 npm prefix）也会导致检查失败。
+- helper 只使用固定位置、属于 root 的 `bwrap`，并拒绝 `LD_*` 等不安全环境变量。
+  沙箱内的规则：
+  - `--ro-bind / /` 提供整盘读，写根用 `--bind`，受保护对象用只读挂载覆盖。
+  - 受保护对象的祖先目录做成挂载点，对它们改名会返回 `EBUSY`。
+  - 不存在的受保护对象用 `/dev/null` 或只读空目录占位。
+  - 隔离 user、pid、net、ipc 命名空间，`--die-with-parent`，丢弃全部 capability，
+    设置 `no_new_privs`。
+  - seccomp 禁止 ptrace、io_uring 和嵌套 user 命名空间。
+- 网络：
+  - 回环 connect 通过桥接实现。
+  - listen 在宿主的 `127.0.0.1` 上绑定，只开放回环，所以 Linux 支持 `loopback listen`。
+  - Unix socket 由 seccomp user-notify 代理代为连接，只放行批准的路径。
+    路径长度达到 108 字节就无法授权。
+  - UDP 不支持，局域网只能经出口代理。
+- `chili --chili-sandbox-probe` 输出 JSON 探测结果。探测失败时 Bash 停用，不回落到 Landlock。
+  不可用的结果缓存 60 秒。
+- 已知错误会给出修复提示。例如 Ubuntu 24.04 的 `kernel.apparmor_restrict_unprivileged_userns=1`
+  会阻止非特权 user 命名空间，提示会给出 `/etc/apparmor.d/bwrap` profile 和
+  `sudo apparmor_parser -r` 的步骤，并说明改 sysctl 是不太安全的替代办法。
+  缺少 bubblewrap、容器的 seccomp 限制、WSL1 也有对应提示。WSL2 下会遮蔽 `/run/WSL`。
+- 不少 devcontainer 和 CI runner 禁止创建 user 命名空间，在这些环境里前两档的 Bash 会停用。
+
+**Windows。** 受限后端尚未启用：Host 在 Windows 上不创建后端，探测始终报告不可用。
+
+- 前两档停用 Bash 和依赖 `rg`/Git helper 的工具，可以切换到完全访问。
+- 完全访问下，Bash 只通过可信位置的 Git Bash 运行，不使用 WSL 的 `bash.exe`。
+- 本地 MCP stdio 在 Windows 上任何档位都不可用。
+- `native/windows-sandbox/` 已有 Git Bash 定位、WSL 启动拦截、Job Object 等部件，
+  通过验收后才会启用。
+
+## 审查记录
+
+执行器在 `tool.call_updated` 的 `metadata.review` 中记录 `{ decision, source, reason, permit }`。
+`permit` 是可展示的许可摘要。
+
+| `review.source` | 含义 |
+| --- | --- |
+| `policy` | Chili 规则直接决定，例如：沙箱内放行、完全访问放行、硬禁令、后端或委派拒绝、请求批准档未获批准、设置已变化 |
+| `model` | 完整审批模型的决定 |
+| `classifier` | 分类器快速通道放行（只会是 allow） |
+| `user` | 人工批准或拒绝，以及误拒纠正后的一次性放行 |
+| `extension` | 扩展模块追加的否决 |
+
+被拒调用的 `tool.call_finished` 带有 `reviewDenialSource`，取值为 `model`、`hard_deny`、`policy`、
+`extension`、`user` 或 `infrastructure`。客户端据此判断是否提供纠正按钮，只有 `model` 可以纠正。
+进程事件中的 `leaseSummary` 记录后台进程的授权。
+
+帮我批准档的越界调用（分类器关闭时记为 `skipReason: "disabled"`），以及开启分类器后的
+其他调用，还会追加一条 `metadata: { reviewObservation: true, review }` 的观测记录。
+它不改变审查结论，字段定义见 `packages/host/src/classifier/policy.ts`：
+
+```ts
+review.classifierEligible?: boolean;
+review.classifier?: {
+  purpose?: "classify";
+  mode: "shadow" | "fast";
+  outcome: "low" | "review" | "error" | "timeout" | "skipped";
+  probability?: number; threshold: number; ruleVersion: string;
+  latencyMs: number; inputTokens?: number; cachedTokens?: number; cacheWriteTokens?: number;
+  costUsd?: number | "unknown";
+  fastPathTaken: boolean;
+  skipReason?: "disabled" | "request-approval" | "full-access" | "direct" | "hard_deny" | "unsupported"
+    | "escalated_shell" | "prompt_mode" | "stale" | "auth_changed"
+    | "no_key" | "input_too_large" | "incomplete_evidence" | "capacity" | "cancelled";
+};
+review.reviewer?: { decision: "allow" | "deny"; latencyMs: number; inputTokens?: number; outputTokens?: number; costUsd?: number | "unknown" };
+```
+
+已选中的快速通道评分如果在执行前失效，Host 再追加一条记录，写入失效原因，
+并把 `fastPathTaken` 改为 `false`。
+
+## 与模块化 Hook 的关系
+
+宿主通过[模块化 Hook](../packages/host/hooks.md)装配审查能力。`chili.execution-review`
+是必装的内置模块，同时提供 `prompt.collect`（档位说明和审查说明）和 `tools.review`。
+扩展模块可以增加 `tools.review` 约束，但只能追加否决，不能替代内置审查，也不能修改审查后的参数。
+提示词贡献、结果处理和生命周期观察都没有放行权限。审查请求用 `purpose: "review"` 标记，
+不会自动写入公开运行事件、SSE 或会话历史。
+
+旧审批事件和数据库记录保留，用于读取历史。恢复被中断的执行时，Host 会关闭孤立的待审批项，
+要求新的调用重新经过执行链，不恢复旧的授权。
 
 ## 验证方式
 
-使用可控的假审查模型验证允许、拒绝、异常、取消、超时、并发设置变化、
-上下文来源、嵌套调用和 MCP 完整参数；用真实临时文件与本地进程验证执行效果。
-仓库全量测试、类型检查和 smoke gate 检查各端接线。
-这些检查验证软件行为，不代表对某个审查模型判断能力的评测。
+验证由以下几部分组成：
+
+- **单元与集成测试**：用可控的假审查模型覆盖档位、迁移、计划、许可、人工审批、记忆、纠错、
+  熔断、分类器仲裁和 MCP 路由。
+- **真实后端测试**：用真实临时文件、Git 仓库、本地端口和 socket 验证沙箱边界，
+  包括 macOS Seatbelt 和 Linux bwrap 后端。
+- **端到端**：`bun run smoke:permission-modes` 通过真实 Host 走完三档的主要路径，
+  桌面 Electron E2E 实际点击审批卡片。
+- **前后对照**：`scripts/permission-before-after.ts` 对比改造前后同一组任务的审批次数和耗时。
+
+这些检查验证的是软件行为，不代表对审批模型判断能力的评测。

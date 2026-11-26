@@ -96,30 +96,36 @@ signal 随 Stop 等取消；预览仍受模块时限和 Host 关闭约束。Memo
 
 ## 强制审查
 
-`chili.execution-review` 是正式注册的内置模块，同时提供审查说明
-`prompt.collect` 和自动审查 `tools.review`。Host 必须装配它，缺失时不能建立
+`chili.execution-review` 是正式注册的内置模块，同时提供档位与审查说明
+`prompt.collect` 和执行审查 `tools.review`。Host 必须装配它，缺失时不能建立
 执行 gate。扩展可以增加审查能力，但不能用自己的 `allow` 替换内置审查。
 
 ```mermaid
 flowchart LR
   E[ToolExecutor 固定动作] --> G[宿主 gate adapter]
   G --> F[完全访问：跳过全部 review]
-  G --> A[自动审查：内置 review → 扩展 review]
+  G --> H[请求批准：越界动作先等人工决定]
+  G --> A[帮我批准：内置 review]
+  H --> X2[扩展 review 追加否决]
+  A --> X2
   F --> C[复核许可与资源身份]
-  A --> C
+  X2 --> C
   C --> X[执行工具]
   X --> P[原始结果与 sidecar → 内容处理 → 结算]
 ```
 
 完全访问跳过所有模块的 `tools.review`，但保留设置 revision、取消和调用身份的
-许可复核。自动审查依次调用所有审查能力，只有全部允许才能执行；拒绝不会被
-后续允许覆盖。所有允许结果的 `assertCurrent` 保留并在副作用前复核，模式或
-审查说明改变后旧许可失效。
+许可复核。前两档中，沙箱内的动作由内置模块按策略直接允许，越界动作才需要决定：
+请求批准档在 gate 的 `preauthorize` 阶段等待人工决定，这一步在模块调用之前，
+不受下文的模块时限约束，随后以人工结果代替内置 review；帮我批准档由内置 review
+调用审批模型，可经风险分类器。两档的扩展审查都随后运行，只能追加否决，拒绝
+不会被后续允许覆盖。所有允许结果的 `assertCurrent` 保留并在副作用前复核，档位、
+revision 或审查说明改变后旧许可失效。
 
-内置审查仍是独立、无工具的模型请求，没有只读调查 Agent 能力。用户只有
-`full-access` 和 `auto-review` 两种模式，可修改审查说明和选择审查模型。
+内置审查仍是独立、无工具的模型请求，没有只读调查 Agent 能力。用户有
+`request-approval`、`auto-review` 和 `full-access` 三档，可修改审查说明和选择审查模型。
 普通调用、`code_mode` 子调用、子 Agent 与 MCP 工具均由执行器强制进入 gate。
-详见[工具执行与自动审查](../../docs/tool-execution-review.md)。
+详见[工具执行、沙箱与审批](../../docs/tool-execution-review.md)。
 
 ## 工具结果与执行事实
 

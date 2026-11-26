@@ -24,8 +24,10 @@ At most one list read and one snapshot read are in flight, with timer-after-sett
 polling. Read requests do not own the send/stop locks. Supported ordinary model
 questions have bounded answer cards and require a separate `sessions.input`
 capability. MCP forms and questions outside the supported projection still ask
-the user to return to the desktop. Tool execution uses the selected Full Access
-or Auto-review mode without human approval controls.
+the user to return to the desktop. Tool execution follows the conversation's
+permission mode (Request Approval, Auto-review or Full Access). The page has no
+approval controls: Request Approval cards are decided on the desktop, and a call
+that needs approval while no interactive client is attached is refused.
 An unknown send outcome clears that submitted draft and tells the user to inspect
 the task before issuing another command; unknown operations are never submitted
 as new commands during reconnection.

@@ -191,10 +191,10 @@ working directory or permission declaration requires fresh confirmation.
 
 Supply the authoritative session snapshot with `HostMcpRuntimeOptions.resolveSession`
 (`ChiliHostOptions.resolveMcpSession`). Include the root, effective profile,
-actor/delegation and its revision. The standalone Host currently derives this
-from the persisted ancestry and existing settings. Phase A supplies per-root
-settings here. Call `releaseSession(actor, false)` on a delegation change,
-and `releaseSession(root, false)` on a root authority change to revoke running
+actor/delegation and its revision. The standalone Host derives this from the
+persisted ancestry and the root session's permission snapshot. Call
+`releaseSession(actor, false)` on a delegation change, and
+`releaseSession(root, false)` on a root authority change to revoke running
 groups immediately. Sessionless inventories defer stdio. Manual connect
 accepts a session ID, including via the existing HTTP session query.
 
@@ -202,8 +202,10 @@ Inject `HostMcpRuntimeOptions.sandbox` (`ChiliHostOptions.mcpSandbox`) with
 the platform `SandboxBackend` and execution planner's `compilePolicy`. The
 planner receives the snapshot, **only** the configured `PermissionTargets`
 (empty on upgrade), workspace and cancellation signal. It compiles the root
-baseline, validates targets against delegation, canonicalizes paths, protects
-metadata and allocates any egress lease. The backend probe gates preparation.
+baseline, validates targets against delegation, canonicalizes paths and
+protects metadata. Declarations may list loopback, Unix socket and write
+targets; a server declaring `internet` or `lan` is refused for now. The backend
+probe gates preparation.
 An unavailable backend reports its reason and the full-access option.
 Windows stdio remains disabled.
 

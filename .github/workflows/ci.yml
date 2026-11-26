@@ -62,6 +62,12 @@ jobs:
       - name: Dependency audit
         run: bun run audit
 
+  # Real bubblewrap + seccomp sandbox on ubuntu-24.04 (bubblewrap, ripgrep,
+  # CHILI_REQUIRE_LINUX_SANDBOX=1); see linux-sandbox.yml for the AppArmor userns handling.
+  linux-sandbox:
+    name: Linux sandbox
+    uses: ./.github/workflows/linux-sandbox.yml
+
   macos-seatbelt:
     name: macOS Seatbelt
     runs-on: macos-latest

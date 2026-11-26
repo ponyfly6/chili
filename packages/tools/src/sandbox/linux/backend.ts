@@ -22,7 +22,16 @@ import {
 } from "../contract.js";
 import { classifyLinuxFailure, classifyProcVersion, PROC_MOUNT_FAILURE, type LinuxFailure, type LinuxHelperInfo } from "./diagnostics.js";
 import { readLinuxHelperInfo } from "./helper-process.js";
-import { LINUX_SANDBOX_HELPER_ENV, LINUX_SANDBOX_HELPER_NAME, linuxHelperTrustProblem, resolveTrustedLinuxHelper } from "./helper-trust.js";
+import {
+  chiliHomeBin,
+  LINUX_SANDBOX_HELPER_ENV,
+  LINUX_SANDBOX_HELPER_NAME,
+  linuxHelperIdentity,
+  linuxHelperTrustProblem,
+  resolveTrustedLinuxHelper,
+  sameLinuxHelperIdentity,
+  type LinuxHelperIdentity,
+} from "./helper-trust.js";
 import { runLinuxProbe, type LinuxProbeDetails } from "./probe.js";
 
 export { LINUX_SANDBOX_HELPER_ENV, LINUX_SANDBOX_HELPER_NAME } from "./helper-trust.js";
@@ -176,14 +185,44 @@ export function createLinuxBwrapBackend(options: LinuxBwrapBackendOptions = {}):
   let mountProc = true;
 
   /** The helper for a launch that can write `writable`, or why there is none. */
+  /** Identity of the helper the first time it passed every check; later launches must match it. */
+  let pinnedHelper: LinuxHelperIdentity | undefined;
+  /**
+   * Set when the pinned helper changed. Sticky: automatic probes would execute
+   * the replaced binary on the host, so only `probe({ refresh: true })` (an
+   * explicit re-check, e.g. after reinstalling) clears it.
+   */
+  let helperChanged: string | undefined;
+  /**
+   * The helper for a launch that can write `writable`, or why there is none.
+   * Runs on every probe and every launch: location, owner, modes, symlinks,
+   * this plan's write roots, then the pinned identity.
+   */
   const helperFor = (writable: readonly string[]): { path?: string; problem?: string } => {
+    let found: { path?: string; problem?: string };
     if (options.helperPath) {
       const problem = linuxHelperTrustProblem(options.helperPath, writable);
-      return problem ? { problem } : { path: options.helperPath };
+      found = problem ? { problem } : { path: options.helperPath };
+    } else {
+      found = resolveTrustedLinuxHelper(writable);
+      if (!found.path && !found.problem) {
+        found = { problem: `The Linux sandbox helper (${LINUX_SANDBOX_HELPER_NAME}) was not found. Install it next to the chili executable or in ${chiliHomeBin()}, or point ${LINUX_SANDBOX_HELPER_ENV} at a build.` };
+      }
     }
-    const resolved = resolveTrustedLinuxHelper(writable);
-    if (resolved.path || resolved.problem) return resolved;
-    return { problem: `The Linux sandbox helper (${LINUX_SANDBOX_HELPER_NAME}) was not found. Build it with \`cargo build --release\` in native/linux-sandbox, install it next to the chili executable or in $CHILI_HOME/bin, or set ${LINUX_SANDBOX_HELPER_ENV}.` };
+    if (!found.path) return found;
+    let identity: LinuxHelperIdentity;
+    try { identity = linuxHelperIdentity(found.path); }
+    catch { return { problem: `The Linux sandbox helper ${found.path} disappeared.` }; }
+    if (helperChanged) return { problem: helperChanged };
+    if (!pinnedHelper) {
+      pinnedHelper = identity;
+    } else if (!sameLinuxHelperIdentity(pinnedHelper, identity)) {
+      // Never run a binary that changed since it was checked.
+      helperChanged = `The Linux sandbox helper ${identity.path} changed after it was checked, so it is not run; restricted Bash stays unavailable until the sandbox is probed again explicitly.`;
+      cachedProbe = undefined;
+      return { problem: helperChanged };
+    }
+    return found;
   };
 
   const environmentRefusal = (): string | undefined => {
@@ -257,6 +296,12 @@ export function createLinuxBwrapBackend(options: LinuxBwrapBackendOptions = {}):
   return {
     id: "linux-bwrap",
     async probe(probeOptions: LinuxProbeOptions = {}) {
+      if (probeOptions.refresh) {
+        helperChanged = undefined;
+        pinnedHelper = undefined;
+      } else if (helperChanged) {
+        return unavailable("linux-bwrap/helper-changed", helperChanged);
+      }
       const stale = cachedProbe && !(await cachedProbe.result.then((result) => result.available, () => false))
         && Date.now() - cachedProbe.at >= unavailableTtlMs;
       if (!cachedProbe || probeOptions.refresh || stale) {
@@ -266,9 +311,9 @@ export function createLinuxBwrapBackend(options: LinuxBwrapBackendOptions = {}):
         entry.result.catch(() => { if (cachedProbe === entry) cachedProbe = undefined; });
       }
       const base = await cachedProbe.result;
-      if (!base.available || !probeOptions.writeRoots?.length) return base;
-      // Per workspace, never cached: the helper must not be writable from it.
-      const { problem } = helperFor(probeOptions.writeRoots.map((root) => root.path));
+      if (!base.available) return base;
+      // Never cached: the helper must not be writable from this workspace and must still be the pinned binary.
+      const { problem } = helperFor(probeOptions.writeRoots?.map((root) => root.path) ?? []);
       return problem ? { ...base, available: false, disabledReason: problem } : base;
     },
     async prepareLaunch(request: SandboxLaunchRequest): Promise<PreparedSandboxLaunch> {

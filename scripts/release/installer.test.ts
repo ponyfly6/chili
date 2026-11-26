@@ -1,12 +1,16 @@
 import { expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
 const installer = resolve(import.meta.dirname, "../../apps/web/public/install.sh");
 
-async function fixture(run: (directory: string, invoke: (extra?: Record<string, string>) => Promise<{ code: number; output: string }>) => Promise<void>) {
+async function fixture(
+  run: (directory: string, invoke: (extra?: Record<string, string>) => Promise<{ code: number; output: string }>) => Promise<void>,
+  options: { target?: string; files?: Record<string, string> } = {},
+) {
+  const target = options.target ?? "darwin-arm64";
   const directory = await mkdtemp(join(tmpdir(), "chili-installer-test-"));
   const shims = join(directory, "shims");
   const assets = join(directory, "assets");
@@ -14,8 +18,9 @@ async function fixture(run: (directory: string, invoke: (extra?: Record<string, 
   try {
     await Promise.all([mkdir(shims), mkdir(assets), mkdir(destination)]);
     await writeFile(join(assets, "chili"), '#!/bin/sh\nprintf "chili 0.1.0\\n"\n', { mode: 0o755 });
-    const asset = "chili-0.1.0-darwin-arm64.tar.gz";
-    const tar = Bun.spawn(["tar", "-czf", join(assets, asset), "chili"], { cwd: assets, stdout: "ignore", stderr: "pipe" });
+    for (const [name, data] of Object.entries(options.files ?? {})) await writeFile(join(assets, name), data, { mode: 0o755 });
+    const asset = `chili-0.1.0-${target}.tar.gz`;
+    const tar = Bun.spawn(["tar", "-czf", join(assets, asset), "chili", ...Object.keys(options.files ?? {})], { cwd: assets, stdout: "ignore", stderr: "pipe" });
     expect(await tar.exited).toBe(0);
     const checksum = createHash("sha256").update(await readFile(join(assets, asset))).digest("hex");
     await writeFile(join(assets, "SHA256SUMS"), `${checksum}  ${asset}\n`);
@@ -88,4 +93,25 @@ test("default installation adds the user PATH once without replacing shell confi
     expect(contents.split('export PATH="$HOME/.local/bin:$PATH"')).toHaveLength(2);
     expect(await readFile(join(directory, ".local/bin/chili"), "utf8")).toContain("chili 0.1.0");
   });
+});
+
+test("on Linux the shell installer places the sandbox helper beside chili", async () => {
+  const helper = '#!/bin/sh\nprintf "chili-linux-sandbox 0.1.0\\n"\n';
+  await fixture(async (directory, invoke) => {
+    const result = await invoke({ MOCK_OS: "Linux" });
+    expect(result.code).toBe(0);
+    const installed = join(directory, "installed tools");
+    expect(await readFile(join(installed, "chili-linux-sandbox"), "utf8")).toBe(helper);
+    expect((await stat(join(installed, "chili-linux-sandbox"))).mode & 0o777).toBe(0o755);
+    expect(result.output).toContain("chili-linux-sandbox");
+  }, { target: "linux-arm64", files: { "chili-linux-sandbox": helper } });
+});
+
+test("on Linux a release without the sandbox helper is refused and nothing is replaced", async () => {
+  await fixture(async (directory, invoke) => {
+    const result = await invoke({ MOCK_OS: "Linux" });
+    expect(result.code).not.toBe(0);
+    expect(result.output).toContain("no Linux sandbox helper");
+    expect(await readFile(join(directory, "installed tools/chili"), "utf8")).toBe("previous installation");
+  }, { target: "linux-arm64" });
 });

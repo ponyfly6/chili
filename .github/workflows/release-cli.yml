@@ -31,6 +31,8 @@ jobs:
       - run: bun test --only-failures
       - run: bun run smoke:all
       - run: bun run audit
+      - name: Rust targets for the static Linux sandbox helper (linked with rust-lld)
+        run: rustup target add x86_64-unknown-linux-musl aarch64-unknown-linux-musl
       - run: bun run release:build
       - run: bun run release:npm
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
@@ -65,11 +67,25 @@ jobs:
         with:
           name: cli-release
           path: dist/releases/
+      - name: Let the packaged Linux helper pass the real sandbox probe
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends bubblewrap
+          # ubuntu-24.04 restricts unprivileged user namespaces; allow bwrap only (see linux-sandbox.yml).
+          if [ "$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>/dev/null)" = "1" ]; then
+            printf '%s\n' 'abi <abi/4.0>,' 'include <tunables/global>' 'profile bwrap /usr/bin/bwrap flags=(unconfined) {' '  userns,' '  include if exists <local/bwrap>' '}' \
+              | sudo tee /etc/apparmor.d/bwrap > /dev/null
+            sudo apparmor_parser -r /etc/apparmor.d/bwrap
+          fi
       - name: Restore executable permission and verify native CLI
         env:
           TARGET: ${{ matrix.target }}
         run: |
           chmod +x dist/releases/v*/"$TARGET"/chili
+          for helper in dist/releases/v*/"$TARGET"/chili-linux-sandbox; do
+            if [ -f "$helper" ]; then chmod 755 "$helper"; fi
+          done
           bun run release:smoke "$TARGET"
 
   draft:
