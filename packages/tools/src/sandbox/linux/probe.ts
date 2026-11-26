@@ -151,6 +151,8 @@ export async function runLinuxProbe(options: {
   tempRoot?: string;
   /** Directory on the workspace volume for the file fixtures (created if missing). */
   volumeBase?: string;
+  /** Re-checked before every helper run (the pinned identity). */
+  beforeSpawn?: () => string | undefined;
 }): Promise<LinuxProbeOutcome> {
   const base = await realpath(await mkdtemp(join(options.tempRoot ?? tmpdir(), "chili-linux-probe-")));
   let fsBase = base;
@@ -235,7 +237,7 @@ export async function runLinuxProbe(options: {
       const result = await runHelper(options.helperPath, [
         "run", "--policy-file", policyFile, "--cwd", ws, ...options.extraArgs, ...runArgs, "--",
         ...command, ...args,
-      ], { cwd: ws, timeoutMs: options.timeoutMs, ...(options.signal ? { signal: options.signal } : {}) });
+      ], { cwd: ws, timeoutMs: options.timeoutMs, ...(options.signal ? { signal: options.signal } : {}), ...(options.beforeSpawn ? { beforeSpawn: options.beforeSpawn } : {}) });
       let report: ProbeReport | undefined;
       try { report = JSON.parse(result.stdout.trim().split("\n").at(-1) ?? "") as ProbeReport; } catch { report = undefined; }
       return { result, report };

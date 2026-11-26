@@ -61,6 +61,12 @@ export interface LinuxBwrapBackendOptions {
   probeTimeoutMs?: number;
   /** Whole-probe deadline (default `SANDBOX_PROBE_DEADLINE_MS`); a later result counts as unavailable. */
   probeDeadlineMs?: number;
+  /**
+   * The Host's workspace. Always treated as writable by sandboxed commands, so
+   * a helper inside it (e.g. a local npm install under `node_modules`) is never
+   * run, not even by the first probe.
+   */
+  workspaceRoot?: string;
   /** Reuse an unavailable probe result for this long (default 60 s); available results are kept. */
   unavailableProbeTtlMs?: number;
   /** Test seams. */
@@ -121,6 +127,11 @@ export function summarizeLinuxGrants(policy: SandboxPolicy): SandboxGrantSummary
   }
   for (const path of policy.network.unixSockets) grants.push({ kind: "unix_socket", label: `unix socket ${path}` });
   for (const lan of policy.network.lan) grants.push({ kind: "lan", label: `${lan.operation} ${lan.address}:${lan.port}/${lan.protocol.toUpperCase()}` });
+  const session = policy.network.sessionLoopback;
+  if (session?.connect || session?.listen) {
+    const verbs = [session.connect ? "connect to" : "", session.listen ? "listen on" : ""].filter(Boolean).join(" and ");
+    grants.push({ kind: "loopback", label: `session loopback: ${verbs} any localhost TCP port except Chili's own (${session.excludePorts.length} excluded)` });
+  }
   if (policy.network.egressProxy) {
     grants.push({ kind: "internet", label: `public internet via Chili's managed proxy (127.0.0.1:${policy.network.egressProxy.port})` });
   }
@@ -217,6 +228,11 @@ export function createLinuxBwrapBackend(options: LinuxBwrapBackendOptions = {}):
       }
     }
     if (!found.path) return found;
+    return pinOrRefuse(found);
+  };
+  /** Pin the identity at the first full pass; afterwards it must match before every run. */
+  const pinOrRefuse = (found: { path?: string; problem?: string }): { path?: string; problem?: string } => {
+    if (!found.path) return found;
     let identity: LinuxHelperIdentity;
     try { identity = linuxHelperIdentity(found.path); }
     catch { return { problem: `The Linux sandbox helper ${found.path} disappeared.` }; }
@@ -252,13 +268,18 @@ export function createLinuxBwrapBackend(options: LinuxBwrapBackendOptions = {}):
     ...(hardlinkPrescan === "host" ? ["--no-hardlink-prescan"] : []),
   ];
 
-  async function probeOnce(signal?: AbortSignal, volumeBase?: string): Promise<LinuxSandboxCapabilities> {
+  /** Paths sandboxed commands can write besides a launch's own roots. */
+  const alwaysWritable = (): string[] => options.workspaceRoot ? [options.workspaceRoot] : [];
+
+  async function probeOnce(writable: readonly string[], signal?: AbortSignal, volumeBase?: string): Promise<LinuxSandboxCapabilities> {
     const refusal = environmentRefusal();
     if (refusal) return unavailable(`linux-bwrap/${platform}`, refusal);
-    const { path: helper, problem } = helperFor([]);
+    // Every static check (owner, modes, symlinks, workspace and write roots) before the helper runs at all.
+    const { path: helper, problem } = helperFor(writable);
     if (!helper) return unavailable("linux-bwrap/no-helper", problem ?? "The Linux sandbox helper is unavailable.");
+    const beforeSpawn = (): string | undefined => pinOrRefuse({ path: helper }).problem;
     let info: LinuxHelperInfo;
-    try { info = await readLinuxHelperInfo(helper); }
+    try { info = await readLinuxHelperInfo(helper, 5_000, beforeSpawn); }
     catch (error) { return unavailable("linux-bwrap/helper-error", error instanceof Error ? error.message : String(error)); }
     const version = `linux-bwrap/${info.helperVersion} ${info.bwrapVersion ?? "no-bwrap"} kernel/${info.kernel}`;
     if (info.wsl1) return unavailable(version, "WSL1 cannot create the user namespaces the Linux sandbox needs. Use WSL2 for sandboxed commands.");
@@ -274,6 +295,7 @@ export function createLinuxBwrapBackend(options: LinuxBwrapBackendOptions = {}):
         ...(hardlinkPrescan === "host" ? ["--no-hardlink-prescan"] : []),
       ],
       timeoutMs: options.probeTimeoutMs ?? 15_000,
+      beforeSpawn,
       ...(signal ? { signal } : {}),
       ...(options.tempRoot ? { tempRoot: options.tempRoot } : {}),
       ...(volumeBase ? { volumeBase } : {}),
@@ -308,6 +330,13 @@ export function createLinuxBwrapBackend(options: LinuxBwrapBackendOptions = {}):
       } else if (helperChanged) {
         return unavailable("linux-bwrap/helper-changed", helperChanged);
       }
+      const refusal = environmentRefusal();
+      if (refusal) return unavailable(`linux-bwrap/${platform}`, refusal);
+      const writable = [...alwaysWritable(), ...(probeOptions.writeRoots?.map((root) => root.path) ?? []),
+        ...(probeOptions.workspaceRoot ? [probeOptions.workspaceRoot] : [])];
+      // Static trust first: a helper this workspace (or these roots) could have written never runs.
+      const { problem: untrusted } = helperFor(writable);
+      if (untrusted) return unavailable("linux-bwrap/untrusted-helper", untrusted);
       // Second gate: the file cases run on the workspace's own volume, in a private directory under its .chili/.
       let volume = "tmp";
       let volumeBase: string | undefined;
@@ -325,7 +354,7 @@ export function createLinuxBwrapBackend(options: LinuxBwrapBackendOptions = {}):
         && Date.now() - cached.at >= unavailableTtlMs;
       if (!cached || probeOptions.refresh || stale) {
         const entry = { at: Date.now(), result: withSandboxProbeDeadline("linux-bwrap", "linux-bwrap/probe", options.probeDeadlineMs ?? SANDBOX_PROBE_DEADLINE_MS,
-          probeOptions.signal, (signal) => probeOnce(signal, volumeBase)) as Promise<LinuxSandboxCapabilities> };
+          probeOptions.signal, (signal) => probeOnce(writable, signal, volumeBase)) as Promise<LinuxSandboxCapabilities> };
         cached = entry;
         cachedProbes.set(volume, entry);
         // A failed or aborted probe must not stay cached at all.
@@ -334,14 +363,14 @@ export function createLinuxBwrapBackend(options: LinuxBwrapBackendOptions = {}):
       const base = await cached.result;
       if (!base.available) return base;
       // Never cached: the helper must not be writable from this workspace and must still be the pinned binary.
-      const { problem } = helperFor(probeOptions.writeRoots?.map((root) => root.path) ?? []);
+      const { problem } = helperFor(writable);
       return problem ? { ...base, available: false, disabledReason: problem } : base;
     },
     async prepareLaunch(request: SandboxLaunchRequest): Promise<PreparedSandboxLaunch> {
       if (request.signal?.aborted) throw abortError();
       const refusal = environmentRefusal();
       if (refusal) throw new SandboxLaunchRefusedError("backend_unavailable", refusal);
-      const { path: helper, problem } = helperFor(writablePaths(request.policy, request.workspaceRoot));
+      const { path: helper, problem } = helperFor([...alwaysWritable(), ...writablePaths(request.policy, request.workspaceRoot)]);
       if (!helper) throw new SandboxLaunchRefusedError("backend_unavailable", problem ?? "The Linux sandbox helper is unavailable.");
       const unsupported = unsupportedLinuxTarget(request.policy);
       if (unsupported) throw new SandboxLaunchRefusedError("unsupported_target", unsupported);
