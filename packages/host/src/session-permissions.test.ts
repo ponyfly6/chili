@@ -1,8 +1,9 @@
 import { expect, test } from "bun:test";
-import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { chmod, copyFile, mkdir, mkdtemp, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DEFAULT_CLASSIFIER_SETTINGS, timestampNow, type SessionId, type ToolCallId, type TurnId } from "@chili/protocol";
+import { createLinuxBwrapBackend, resolveLinuxSandboxHelper, type SandboxWriteTarget } from "@chili/tools";
 import { createChiliHost, type ChiliHostOptions } from "./host.js";
 import { createHostMcpRuntime } from "./mcp-control.js";
 import { createHostExecutionGate } from "./approval.js";
@@ -179,6 +180,54 @@ test("permission reads report why restricted Bash is off, as one bounded line", 
       const session = await host.service.createSession();
       expect((await host.permissions.getSession(session.sessionId)).backendCapabilities).toEqual(expected);
       expect(probes).toBeGreaterThan(0);
+    } finally { await host.close(); }
+  });
+});
+
+test("the status probe checks the Host workspace like a launch does, so both agree", async () => {
+  await fixture(async (options) => {
+    const seen: Array<readonly SandboxWriteTarget[] | undefined> = [];
+    const workspace = await realpath(options.cwd);
+    const backend = {
+      id: "linux-bwrap" as const,
+      // Like the Linux backend with its helper inside the workspace: fine globally, refused for this workspace.
+      probe: async (probe?: { writeRoots?: readonly SandboxWriteTarget[] }) => {
+        seen.push(probe?.writeRoots);
+        const refused = probe?.writeRoots?.some((root) => root.path === workspace);
+        return { backend: "linux-bwrap" as const, version: "test", available: !refused, features: {} as never,
+          ...(refused ? { disabledReason: `the helper ${workspace}/target/chili-linux-sandbox is inside ${workspace}, which sandboxed commands can write` } : {}) };
+      },
+      prepareLaunch: async () => { throw new Error("Bash must not start in this test"); },
+    };
+    const host = await createChiliHost({ ...options, sandboxBackend: backend });
+    try {
+      const status = await host.permissions.refreshBackendStatus();
+      expect(seen[0]).toEqual([{ path: workspace, kind: "tree", origin: "workspace" }]);
+      expect(status?.available).toBe(false);
+      expect(status?.disabledReason).toContain("which sandboxed commands can write");
+      // Repeated reads within the reuse window do not probe the workspace again.
+      const probes = seen.length;
+      await host.permissions.refreshBackendStatus();
+      host.permissions.get();
+      expect(seen.length).toBe(probes);
+    } finally { await host.close(); }
+  });
+});
+
+test.skipIf(process.platform !== "linux" || !resolveLinuxSandboxHelper())("Linux: a helper inside the workspace shows as unavailable in the status, not only at launch", async () => {
+  await fixture(async (options) => {
+    const workspace = await realpath(options.cwd);
+    const target = join(workspace, "native", "target", "release");
+    await mkdir(target, { recursive: true });
+    for (const dir of [workspace, join(workspace, "native"), join(workspace, "native", "target"), target]) await chmod(dir, 0o755);
+    const helper = join(target, "chili-linux-sandbox");
+    await copyFile(resolveLinuxSandboxHelper()!, helper);
+    await chmod(helper, 0o755);
+    const host = await createChiliHost({ ...options, sandboxBackend: createLinuxBwrapBackend({ helperPath: helper }) });
+    try {
+      const status = await host.permissions.refreshBackendStatus();
+      expect(status?.available).toBe(false);
+      expect(status?.disabledReason).toContain("which sandboxed commands can write");
     } finally { await host.close(); }
   });
 });

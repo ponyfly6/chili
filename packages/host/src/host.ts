@@ -423,12 +423,21 @@ export async function createChiliHost(options: ChiliHostOptions): Promise<ChiliH
         : process.platform === "linux" ? createLinuxBwrapBackend() : undefined);
     const classifier = new HostClassifier(sqliteStore, eventStore,
       resolveClassifierApiKey({ env: process.env, chiliHome }), options.classifierFetch);
-    // Clients show why restricted Bash is off; the probe result is cached by the backend.
+    // Clients show why restricted Bash is off. Probe with the workspace write root that launches use,
+    // so a backend that would refuse it (helper inside the workspace, hard-link limits) says so here.
+    // Reads refresh this on every turn; the workspace check runs at most every 30 s.
+    const statusWriteRoots = [{ path: cwd, kind: "tree" as const, origin: "workspace" as const }];
+    let scopedStatus: { at: number; status: Promise<RuntimeSandboxBackendStatus> } | undefined;
     permissionBackendStatus = async () => {
       if (!sandboxBackend) return { backend: "none", available: false, disabledReason: "这台机器没有可用的沙箱后端" };
-      const capabilities = await sandboxBackend.probe();
-      return { backend: capabilities.backend, available: capabilities.available,
-        ...(capabilities.disabledReason ? { disabledReason: capabilities.disabledReason } : {}) };
+      if (!scopedStatus || Date.now() - scopedStatus.at >= 30_000) {
+        const entry = { at: Date.now(), status: sandboxBackend.probe({ writeRoots: statusWriteRoots }).then((capabilities) => ({
+          backend: capabilities.backend, available: capabilities.available,
+          ...(capabilities.disabledReason ? { disabledReason: capabilities.disabledReason } : {}) })) };
+        scopedStatus = entry;
+        entry.status.catch(() => { if (scopedStatus === entry) scopedStatus = undefined; });
+      }
+      return scopedStatus.status;
     };
     void permissions.refreshBackendStatus();
     const permissionCoordinator = new PermissionCoordinator({
