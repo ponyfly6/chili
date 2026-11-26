@@ -4089,6 +4089,7 @@ test("SDK permission routes preserve scope, write conditions and upgrade errors"
     setDefaults(profile, options, condition) { updates.push({ profile, options, condition }); return { ...defaults, profile: profile ?? defaults.profile }; },
     async getSession(id) { expect(id).toBe(sessionId); return session; },
     async setSession(id, profile, condition) { updates.push({ id, profile, condition }); return { ...session, profile }; },
+    async setSessionLoopback(id, enabled, condition) { updates.push({ id, loopback: enabled, condition }); return { ...session, allowSessionLoopback: enabled }; },
     async consumeMigrationNotice() { return true; },
   } });
   const client = new HttpRuntimeClient({ baseUrl: "http://chili.test", fetch: ((url, init) => handler(new Request(url, init))) as typeof fetch });
@@ -4099,18 +4100,25 @@ test("SDK permission routes preserve scope, write conditions and upgrade errors"
   const condition = { expectedRevision: 1, idempotencyKey: "session-update" };
   await client.setSessionPermissions({ sessionId, profile: "request-approval", ...condition });
   await client.setPermissionDefaults({ classifier, expectedRevision: 0, idempotencyKey: "defaults-update" });
+  // Session loopback is its own fenced change of the root session (design §5, N4).
+  expect(await client.setSessionPermissions({ sessionId, allowSessionLoopback: true, expectedRevision: 1, idempotencyKey: "loopback" }))
+    .toMatchObject({ allowSessionLoopback: true });
   expect(updates).toEqual([
     { id: sessionId, profile: "request-approval", condition },
     { profile: undefined, options: { classifier }, condition: { expectedRevision: 0, idempotencyKey: "defaults-update" } },
+    { id: sessionId, loopback: true, condition: { expectedRevision: 1, idempotencyKey: "loopback" } },
   ]);
+  updates.length = 2;
   await expect(client.setPermissionProfile({ profile: "full-access" })).rejects.toThrow("Upgrade");
   const url = "http://chili.test/sessions/settings_root/permissions";
-  for (const body of [{ profile: "full-access" }, { profile: "full-access", ...condition, reviewerModel: null }]) {
+  for (const body of [{ profile: "full-access" }, { profile: "full-access", ...condition, reviewerModel: null },
+    { profile: "full-access", allowSessionLoopback: true, ...condition }, { allowSessionLoopback: "yes", ...condition }]) {
     expect((await handler(new Request(url, { method: "PATCH", body: JSON.stringify(body) }))).status).toBe(400);
   }
   const row = base.sessionRows.get(sessionId)!;
   base.sessionRows.set(sessionId, { ...row, agent: { parentSessionId: "other" as SessionId, name: "helper", path: "/root/helper", policy: {} } });
   expect((await handler(new Request(url))).status).toBe(403);
+  expect((await handler(new Request(url, { method: "PATCH", body: JSON.stringify({ allowSessionLoopback: true, ...condition }) }))).status).toBe(403);
   expect((await handler(new Request(url, { method: "PATCH", body: JSON.stringify({ profile: "full-access", ...condition }) }))).status).toBe(403);
   expect(updates).toHaveLength(2);
 });

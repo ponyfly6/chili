@@ -55,6 +55,27 @@ test("network grants are exact: TCP port rules, socket path-literal (never a dir
   compiles(input);
 });
 
+test("session loopback opens local TCP except Chili's ports, keeps IP and Unix sockets closed, and later grants still win", () => {
+  const input: SeatbeltProfileInput = { ...empty, network: { tcpConnect: [3000], tcpListen: [], unixSockets: ["/private/tmp/x/agent.sock"],
+    sessionLoopbackConnect: { excludePorts: [4777, 47600] }, egressProxyPort: 47600 } };
+  const { profile, grants } = compileSeatbeltProfile(input);
+  const lines = profile.split("\n").filter((line) => line.includes("network-outbound"));
+  // Order matters (measured on macOS): unfiltered allow, IP and socket denies, local TCP, Chili's ports, then grants.
+  expect(lines.slice(0, 6)).toEqual([
+    "(allow network-outbound)",
+    '(deny network-outbound (remote ip "*:*"))',
+    "(deny network-outbound (remote unix-socket))",
+    '(allow network-outbound (remote tcp "localhost:*"))',
+    '(deny network-outbound (remote tcp "localhost:4777"))',
+    '(deny network-outbound (remote tcp "localhost:47600"))',
+  ]);
+  // This launch's own proxy port, its single-port grant and its socket come after and stay reachable.
+  expect(lines.indexOf('(allow network-outbound (remote tcp "localhost:47600"))')).toBeGreaterThan(5);
+  expect(lines.findIndex((line) => line.includes("unix-socket (path-literal"))).toBeGreaterThan(5);
+  expect(grants[0]).toMatchObject({ kind: "loopback", label: expect.stringContaining("会话回环") });
+  compiles(input);
+});
+
 test("a LAN-only proxy lease is labelled as LAN, never as public internet", () => {
   const lan = compileSeatbeltProfile({ ...empty, network: { tcpConnect: [], tcpListen: [], unixSockets: [], egressProxyPort: 4100,
     egressMode: "lan", egressLanTargets: ["192.168.1.5:8080"] } });

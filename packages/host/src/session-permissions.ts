@@ -1,5 +1,5 @@
-import type { PermissionWriteCondition, RuntimePermissionDefaults, RuntimeSandboxBackendStatus, RuntimeSessionPermissions, RuntimePermissionProfileId, RuntimePermissionUpdateOptions, SessionId } from "@chili/protocol";
-import { parsePermissionWriteCondition, timestampNow } from "@chili/protocol";
+import type { PermissionWriteCondition, RuntimePermissionDefaults, RuntimeSandboxBackendStatus, RuntimeSessionLoopbackScope, RuntimeSessionPermissions, RuntimePermissionProfileId, RuntimePermissionUpdateOptions, SessionId } from "@chili/protocol";
+import { parsePermissionWriteCondition, SESSION_LOOPBACK_MACOS_NOTE, timestampNow } from "@chili/protocol";
 import { SessionAccessError, SessionInputConflictError, type ObservableEventStore, type SqliteEventStore } from "@chili/store";
 import { assertSupportedPermissionProfile, runtimePermissionConfig, type ReviewSettings } from "./approval.js";
 import {
@@ -11,6 +11,16 @@ export interface PermissionModeChange {
   rootSessionId: SessionId;
   previous: RuntimePermissionProfileId;
   next: RuntimePermissionProfileId;
+  /** Session loopback before and after (design §5, N4); turning it off reclaims dependent process trees. */
+  loopback?: { previous: boolean; next: boolean };
+}
+
+/** What session loopback opens on a sandbox backend: macOS cannot confine a listener to loopback yet. */
+export function sessionLoopbackScope(backend: Pick<RuntimeSandboxBackendStatus, "backend" | "available"> | undefined): RuntimeSessionLoopbackScope | undefined {
+  if (!backend?.available) return undefined;
+  if (backend.backend === "macos-seatbelt") return { connect: true, listen: false, note: SESSION_LOOPBACK_MACOS_NOTE };
+  if (backend.backend === "linux-bwrap") return { connect: true, listen: true };
+  return undefined;
 }
 
 export interface HostPermissionProfileControl {
@@ -22,6 +32,8 @@ export interface HostPermissionProfileControl {
   setDefaults(profile: RuntimePermissionProfileId | undefined, options: RuntimePermissionUpdateOptions, condition: PermissionWriteCondition): Promise<RuntimePermissionDefaults>;
   getSession(rootSessionId: SessionId): Promise<RuntimeSessionPermissions>;
   setSession(rootSessionId: SessionId, profile: RuntimePermissionProfileId, condition: PermissionWriteCondition): Promise<RuntimeSessionPermissions>;
+  /** Turns session loopback on or off for this root only; off is reported after dependent trees are reclaimed. */
+  setSessionLoopback(rootSessionId: SessionId, enabled: boolean, condition: PermissionWriteCondition): Promise<RuntimeSessionPermissions>;
   consumeMigrationNotice(): Promise<boolean>;
   /** Re-probe the restricted-mode Bash backend; later reads report the result (design §10). */
   refreshBackendStatus(): Promise<RuntimeSandboxBackendStatus | undefined>;
@@ -90,10 +102,14 @@ export async function createPermissionProfileControl(chiliHome: string, store: S
     return settings(sessionId);
   }
 
-  const sessionConfig = (event: Awaited<ReturnType<typeof ensure>>): RuntimeSessionPermissions => withBackend({
-    ...runtimePermissionConfig(event.snapshot), rootSessionId: event.sessionId, revision: event.revision,
-    classifier: event.snapshot.classifier, globalRevision: defaults().globalRevision,
-  });
+  const sessionConfig = (event: Pick<Awaited<ReturnType<typeof ensure>>, "snapshot" | "sessionId" | "revision">): RuntimeSessionPermissions => {
+    const scope = sessionLoopbackScope(backend);
+    return withBackend({
+      ...runtimePermissionConfig(event.snapshot), rootSessionId: event.sessionId, revision: event.revision,
+      classifier: event.snapshot.classifier, globalRevision: defaults().globalRevision,
+      allowSessionLoopback: event.snapshot.allowSessionLoopback === true, ...(scope ? { sessionLoopback: scope } : {}),
+    });
+  };
 
   async function setDefaults(profile: RuntimePermissionProfileId | undefined, options: RuntimePermissionUpdateOptions, condition?: PermissionWriteCondition) {
     if (profile !== undefined) assertSupportedPermissionProfile(profile);
@@ -101,6 +117,44 @@ export async function createPermissionProfileControl(chiliHome: string, store: S
     const updated = config(await updatePermissionDefaults(chiliHome, profile, options, fence));
     await install.onChanged?.();
     return updated;
+  }
+
+  /** One CAS-fenced snapshot change of a root session: its mode or its session loopback. */
+  async function updateSession(rootSessionId: SessionId, change: { profile?: RuntimePermissionProfileId; allowSessionLoopback?: boolean }, input: PermissionWriteCondition) {
+    const condition = parsePermissionWriteCondition(input);
+    store.assertSessionOwnership(rootSessionId);
+    const current = await ensure(rootSessionId);
+    const profile = change.profile ?? current.snapshot.profile;
+    const loopback = change.allowSessionLoopback ?? current.snapshot.allowSessionLoopback === true;
+    const matches = (prior: NonNullable<ReturnType<typeof store.permissionEvent>>) => prior.expectedRevision === condition.expectedRevision
+      && prior.mode === profile && (prior.snapshot.allowSessionLoopback === true) === loopback;
+    const replay = () => {
+      const prior = store.permissionEvent(rootSessionId, condition.idempotencyKey);
+      if (prior && !matches(prior)) throw new SessionInputConflictError("Permission idempotency key already used");
+      return prior;
+    };
+    const receipt = replay();
+    // A retried request reports success only after the original change's tightening completed.
+    if (receipt) { await changesInFlight.get(rootSessionId); return sessionConfig(receipt); }
+    const { allowSessionLoopback: _previous, ...base } = current.snapshot;
+    const snapshot = { ...base, profile, ...(loopback ? { allowSessionLoopback: true } : {}) };
+    const payload = { sessionId: rootSessionId, sessionOnly: true as const, mode: profile, source: "session" as const,
+      snapshot, ...condition, revision: condition.expectedRevision + 1 };
+    try {
+      await events.append({ type: "session.permission_mode_changed", id: crypto.randomUUID(), sessionId: rootSessionId, time: timestampNow(), payload });
+    } catch (error) {
+      if (!(error instanceof SessionInputConflictError)) throw error;
+      const prior = replay();
+      if (!prior) throw error;
+      await changesInFlight.get(rootSessionId);
+      return sessionConfig(prior);
+    }
+    // Awaited: a tightening is only reported after processes beyond the new boundary are gone.
+    const change$ = Promise.resolve(install.onChanged?.({ rootSessionId, previous: current.snapshot.profile, next: profile,
+      loopback: { previous: current.snapshot.allowSessionLoopback === true, next: loopback } }));
+    changesInFlight.set(rootSessionId, change$);
+    try { await change$; } finally { if (changesInFlight.get(rootSessionId) === change$) changesInFlight.delete(rootSessionId); }
+    return sessionConfig(payload);
   }
 
   return {
@@ -130,36 +184,16 @@ export async function createPermissionProfileControl(chiliHome: string, store: S
       return sessionConfig(event);
     },
     async setSession(rootSessionId: SessionId, profile: RuntimePermissionProfileId, input: PermissionWriteCondition) {
-      const condition = parsePermissionWriteCondition(input);
       assertSupportedPermissionProfile(profile);
-      store.assertSessionOwnership(rootSessionId);
-      const current = await ensure(rootSessionId);
-      const replay = () => {
-        const prior = store.permissionEvent(rootSessionId, condition.idempotencyKey);
-        if (prior && (prior.expectedRevision !== condition.expectedRevision || prior.mode !== profile)) {
-          throw new SessionInputConflictError("Permission idempotency key already used");
-        }
-        return prior;
-      };
-      const receipt = replay();
-      // A retried request reports success only after the original change's tightening completed.
-      if (receipt) { await changesInFlight.get(rootSessionId); return sessionConfig(receipt); }
-      const payload = { sessionId: rootSessionId, sessionOnly: true as const, mode: profile, source: "session" as const,
-        snapshot: { ...current.snapshot, profile }, ...condition, revision: condition.expectedRevision + 1 };
-      try {
-        await events.append({ type: "session.permission_mode_changed", id: crypto.randomUUID(), sessionId: rootSessionId, time: timestampNow(), payload });
-      } catch (error) {
-        if (!(error instanceof SessionInputConflictError)) throw error;
-        const prior = replay();
-        if (!prior) throw error;
-        await changesInFlight.get(rootSessionId);
-        return sessionConfig(prior);
+      return updateSession(rootSessionId, { profile }, input);
+    },
+    async setSessionLoopback(rootSessionId: SessionId, enabled: boolean, input: PermissionWriteCondition) {
+      if (typeof enabled !== "boolean") throw new TypeError("allowSessionLoopback must be a boolean");
+      // Turning it on needs a backend that can enforce it; turning it off always works.
+      if (enabled && !sessionLoopbackScope(await refreshBackendStatus() ?? backend)) {
+        throw new SessionInputConflictError("Session loopback needs a working sandbox backend on this host (macOS Seatbelt or Linux bwrap).");
       }
-      // Awaited: a tightening is only reported after processes beyond the new boundary are gone.
-      const change = Promise.resolve(install.onChanged?.({ rootSessionId, previous: current.snapshot.profile, next: profile }));
-      changesInFlight.set(rootSessionId, change);
-      try { await change; } finally { if (changesInFlight.get(rootSessionId) === change) changesInFlight.delete(rootSessionId); }
-      return sessionConfig(payload);
+      return updateSession(rootSessionId, { allowSessionLoopback: enabled }, input);
     },
   };
 }

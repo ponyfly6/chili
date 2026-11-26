@@ -1,5 +1,6 @@
 import {
   DELEGATION_POLICIES,
+  parseRuntimeBoolean,
   parseRuntimeEnum,
   parsePermissionWriteCondition,
   type PermissionWriteCondition,
@@ -144,6 +145,8 @@ export interface UserInputController {
 export interface PermissionProfileControl {
   getSession?(rootSessionId: SessionId): Promise<RuntimePermissionConfig>;
   setSession?(rootSessionId: SessionId, profile: RuntimePermissionProfileId, condition: PermissionWriteCondition): Promise<RuntimePermissionConfig>;
+  /** Session loopback of one root conversation (design §5, N4). */
+  setSessionLoopback?(rootSessionId: SessionId, enabled: boolean, condition: PermissionWriteCondition): Promise<RuntimePermissionConfig>;
   consumeMigrationNotice?(): Promise<boolean>;
   get(): RuntimePermissionConfig | Promise<RuntimePermissionConfig>;
   setDefaults?(profile: RuntimePermissionProfileId | undefined, options: RuntimePermissionUpdateOptions, condition: PermissionWriteCondition): RuntimePermissionConfig | Promise<RuntimePermissionConfig>;
@@ -230,10 +233,16 @@ export function createRuntimeHttpHandler(options: RuntimeHttpHandlerOptions): (r
           await options.service.assertSessionTurnAllowed(route.sessionId);
         }
         const fields = ["profile", "expectedRevision", "idempotencyKey"];
-        const body = await readJson<Record<string, unknown>>(request, route.sessionId ? fields : [...fields, "classifier", "reviewInstructions", "reviewerModel"]);
-        const { profile, expectedRevision, idempotencyKey, ...settings } = body;
+        const body = await readJson<Record<string, unknown>>(request, route.sessionId ? [...fields, "allowSessionLoopback"] : [...fields, "classifier", "reviewInstructions", "reviewerModel"]);
+        const { profile, expectedRevision, idempotencyKey, allowSessionLoopback, ...settings } = body;
         const condition = parsePermissionWriteCondition({ expectedRevision, idempotencyKey }, "body");
         if (route.sessionId) {
+          // One change per write: either the mode or session loopback, each fenced by the revision.
+          if (allowSessionLoopback !== undefined) {
+            if (profile !== undefined) throw badRequest("Change the mode and session loopback in separate requests");
+            if (!control.setSessionLoopback) return jsonError(501, "Session loopback unavailable");
+            return json(await control.setSessionLoopback(route.sessionId, parseRuntimeBoolean(allowSessionLoopback, "body.allowSessionLoopback"), condition));
+          }
           if (!control.setSession) return jsonError(501, "Session permissions unavailable");
           const mode = parseRuntimeEnum(profile, RUNTIME_PERMISSION_PROFILE_IDS, "body.profile");
           return json(await control.setSession(route.sessionId, mode, condition));

@@ -28,6 +28,8 @@ export interface ReviewSettings {
   globalRevision?: number;
   rootSessionId?: SessionId;
   classifier?: RuntimeClassifierSettings;
+  /** Session loopback of the root conversation (design §5, N4). */
+  allowSessionLoopback?: boolean;
 }
 
 export function samePermissionRevision(left: Pick<ReviewSettings, "revision" | "globalRevision">, right: Pick<ReviewSettings, "revision" | "globalRevision">): boolean {
@@ -88,11 +90,14 @@ export function reviewPromptFragment(settings: Omit<ReviewSettings, "revision">)
   return {
     id: "chili.execution-review", layer: "developer", source: "runtime", priority: 20,
     lifecycle: "turn", trust: "system",
-    content: settings.profile === "full-access"
+    content: (settings.profile === "full-access"
       ? "Tool execution mode: Full Access. Chili's sandbox, hard denials and permission review are off: tools and Bash run directly with the user's operating-system permissions. Continue following the user's task and any delegated scope."
       : settings.profile === "request-approval"
         ? `Tool execution mode: Request Approval. ${SANDBOXED_MODE_NOTE} Calls beyond the sandbox (bash with sandbox_permissions="require_escalated", MCP tools whose approval mode asks for review, writes outside the workspace or to Git control files) pause until the user decides. Do not ask for approval in chat; request it through the tool parameters with a clear justification. If the user denies an action, do not retry it unchanged.`
-        : `Tool execution mode: Auto-review. ${SANDBOXED_MODE_NOTE} Calls beyond the sandbox are reviewed by an independent model; do not request permission or invoke a reviewer yourself. If review denies an action, ask the user if it is still needed before pursuing that outcome. Current user review instructions (they apply to actions beyond the sandbox):\n${settings.reviewInstructions}`,
+        : `Tool execution mode: Auto-review. ${SANDBOXED_MODE_NOTE} Calls beyond the sandbox are reviewed by an independent model; do not request permission or invoke a reviewer yourself. If review denies an action, ask the user if it is still needed before pursuing that outcome. Current user review instructions (they apply to actions beyond the sandbox):\n${settings.reviewInstructions}`)
+      + (settings.profile !== "full-access" && settings.allowSessionLoopback
+        ? "\nSession loopback is on for this conversation: Bash may connect to services on localhost/127.0.0.1 (any TCP port except Chili's own) without requesting a loopback target. Public internet, LAN and Unix sockets still need explicit permission_targets."
+        : ""),
   };
 }
 

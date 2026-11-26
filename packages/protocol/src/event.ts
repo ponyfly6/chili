@@ -79,6 +79,8 @@ export interface ProcessLeaseSummary {
   grants: string[];
   /** Display label: approval scope and grants. */
   label: string;
+  /** The tree depends on session loopback: turning it off or ending the session reclaims it. */
+  sessionLoopback?: true;
 }
 
 export const PROCESS_LEASE_LIMITS = Object.freeze({ grants: 32, grantChars: 512, labelChars: 2_048, backendChars: 64 });
