@@ -565,6 +565,54 @@ describe.skipIf(!helper)("Linux bwrap backend with real processes", () => {
     }
   }, 30_000);
 
+  describe("session loopback (design §5 N4)", () => {
+    test("connect: any loopback port except excluded ones; closed ports stay closed; UDP, Unix, LAN stay off", async () => {
+      const service = await tcpServer("session-service");
+      const other = await tcpServer("other-service");
+      const owned = await tcpServer("chili-owned");
+      const unix = await unixServer(join(fx.socks, "session.sock"), "unix");
+      servers.push(service, other, owned, unix);
+      const closed = (await tcpServer("x").then(async (server) => { await server.close(); return server.port; }));
+      const session = policy({ sessionLoopback: { connect: true, listen: false, excludePorts: [owned.port, 47600] } });
+      const result = await run(session, ["bash", "-c", [
+        probe("--tcp", String(service.port), "--tcp", String(service.port), "--tcp", String(other.port), "--tcp", String(owned.port), "--tcp", String(closed), "--unix", unix.path!).join(" "),
+        `bash -c '${probe("--tcp", String(service.port)).join(" ")}'`,
+        `(echo x > /dev/udp/127.0.0.1/${service.port}) 2>/dev/null && echo UDP_SENT || echo UDP_DENIED`,
+        "(exec 3<>/dev/tcp/10.255.255.1/80) 2>/dev/null && echo LAN_OPEN || echo LAN_DENIED",
+      ].join("; ")]);
+      const [parentLine, childLine] = result.stdout.split("\n").filter((line) => line.startsWith("{"));
+      const parent = JSON.parse(parentLine!);
+      const tcp = results(parent, "tcp").map((entry) => entry.result.value ?? entry.result.errno);
+      expect(tcp).toEqual(["session-service", "session-service", "other-service", 111, 111]);
+      expect(results(parent, "unix")[0]?.result.ok).toBe(false);
+      expect(results(JSON.parse(childLine!), "tcp")[0]?.result.value).toBe("session-service");
+      expect(result.stdout).toContain("UDP_DENIED");
+      expect(result.stdout).toContain("LAN_DENIED");
+      expect([service.accepted(), other.accepted(), owned.accepted(), unix.accepted()]).toEqual([3, 1, 0, 0]);
+    }, 30_000);
+
+    test("listen: any loopback port, reachable from the host through the reverse ingress, closed with the tree", async () => {
+      const port = (await tcpServer("x").then(async (server) => { await server.close(); return server.port; }));
+      const sandbox = run(policy({ sessionLoopback: { connect: true, listen: true, excludePorts: [47600] } }), probe("--serve", String(port)));
+      expect(await dialUntil(port, "chili-probe-served", 5_000)).toBe("chili-probe-served");
+      expect(results(report(await sandbox), "serve")[0]?.result.ok).toBe(true);
+      expect(await dialUntil(port, "error:ECONNREFUSED", 5_000)).toBe("error:ECONNREFUSED");
+      // Listening on an excluded port is refused.
+      const excluded = await run(policy({ sessionLoopback: { connect: true, listen: true, excludePorts: [port] } }), probe("--serve", String(port)));
+      expect(results(report(excluded), "serve")[0]?.result.ok).toBe(false);
+    }, 30_000);
+
+    test("without the switch nothing beyond explicit grants opens", async () => {
+      const service = await tcpServer("not-for-you");
+      servers.push(service);
+      const result = await run(policy({ sessionLoopback: { connect: false, listen: false, excludePorts: [] } }), probe("--tcp", String(service.port), "--serve", "0"));
+      const data = report(result);
+      expect(results(data, "tcp")[0]?.result.ok).toBe(false);
+      expect(results(data, "serve")[0]?.result.ok).toBe(false);
+      expect(service.accepted()).toBe(0);
+    }, 20_000);
+  });
+
   describe("helper replaced from inside a workspace (Codex review round 3)", () => {
     test("a dev helper in the current workspace is refused, with the install hint", async () => {
       const devTarget = join(fx.ws, "native", "target", "release");

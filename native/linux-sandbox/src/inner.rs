@@ -268,9 +268,28 @@ fn supervise(main: libc::pid_t, sigfd: OwnedFd, mut factory: Option<OwnedFd>, sp
     }
 }
 
-/// Create one TCP socket inside the namespace for reverse ingress.
+/// Requests from the supervisor, answered from inside the namespace:
+/// `S4`/`S6` a new TCP socket (reverse ingress), `L4:<port>`/`L6:<port>` a
+/// loopback listener on that port (session-loopback connect bridges).
 fn serve_factory(channel: &OwnedFd) -> bool {
     match sys::recv_tagged(channel.as_raw_fd()) {
+        Ok(Some((tag, _))) if tag.starts_with(b"L4:") || tag.starts_with(b"L6:") => {
+            let port = std::str::from_utf8(&tag[3..]).ok().and_then(|p| p.parse::<u16>().ok());
+            let bound = match (port, tag.starts_with(b"L6:")) {
+                (Some(port), false) => TcpListener::bind((Ipv4Addr::LOCALHOST, port)),
+                (Some(port), true) => TcpListener::bind((Ipv6Addr::LOCALHOST, port)),
+                (None, _) => Err(io::Error::from_raw_os_error(libc::EINVAL)),
+            };
+            match bound {
+                Ok(listener) => {
+                    let _ = sys::send_tagged(channel.as_raw_fd(), b"OK", Some(listener.as_raw_fd()));
+                }
+                Err(err) => {
+                    let _ = sys::send_tagged(channel.as_raw_fd(), format!("E:{}", sys::errno_of(&err)).as_bytes(), None);
+                }
+            }
+            true
+        }
         Ok(Some((tag, _))) => {
             let family = if tag == b"S6" { libc::AF_INET6 } else { libc::AF_INET };
             let fd = unsafe { libc::socket(family, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };

@@ -72,7 +72,7 @@ const NOTIF_ID_VALID: u64 = ioc(IOC_WRITE, 2, mem::size_of::<u64>());
 
 const MAX_IN_FLIGHT: usize = 64;
 
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct BrokerPolicy {
     /// Approved socket paths in the host view.
     pub unix_sockets: Vec<PathBuf>,
@@ -80,6 +80,8 @@ pub struct BrokerPolicy {
     pub connect_ports: BTreeSet<u16>,
     /// Ports the command may bind (and therefore connect to from inside).
     pub listen_ports: BTreeSet<u16>,
+    /// Session loopback: any loopback TCP port outside the excluded set.
+    pub session: Option<Arc<crate::bridge::SessionPorts>>,
 }
 
 pub fn spawn(listener: OwnedFd, policy: Arc<BrokerPolicy>) -> io::Result<std::thread::JoinHandle<()>> {
@@ -187,18 +189,35 @@ fn decide(listener: RawFd, req: &SeccompNotif, policy: &BrokerPolicy) -> Result<
     }
 
     if is_bind {
-        return match request {
-            Request::Inet4(ip, port) if (ip.is_loopback() || ip.is_unspecified()) && bind_port_allowed(policy, port) => {
+        let session_listen = policy.session.as_ref().filter(|session| session.listen);
+        let allowed = |port: u16| bind_port_allowed(policy, port) || session_listen.is_some_and(|session| session.allows(port));
+        let (v6, result, socket) = match request {
+            Request::Inet4(ip, port) if (ip.is_loopback() || ip.is_unspecified()) && allowed(port) => {
+                if let Some(session) = session_listen {
+                    session.release_for_bind(port);
+                }
                 let socket = sys::pidfd_getfd(&pidfd, target_fd).map_err(|err| sys::errno_of(&err))?;
-                bind_inet4(&socket, ip, port)
+                (false, bind_inet4(&socket, ip, port), socket)
             }
-            Request::Inet6(ip, port) if (ip.is_loopback() || ip.is_unspecified()) && bind_port_allowed(policy, port) => {
+            Request::Inet6(ip, port) if (ip.is_loopback() || ip.is_unspecified()) && allowed(port) => {
+                if let Some(session) = session_listen {
+                    session.release_for_bind(port);
+                }
                 let socket = sys::pidfd_getfd(&pidfd, target_fd).map_err(|err| sys::errno_of(&err))?;
-                bind_inet6(&socket, ip, port)
+                (true, bind_inet6(&socket, ip, port), socket)
             }
-            Request::Other(errno) => Err(errno),
-            _ => Err(libc::EACCES),
+            Request::Other(errno) => return Err(errno),
+            _ => return Err(libc::EACCES),
         };
+        if result.is_ok() {
+            if let (Some(session), Some(port)) = (policy.session.as_ref(), bound_port(&socket)) {
+                // Ephemeral ports too: the host's way in follows the port actually bound.
+                if session.allows(port) {
+                    session.after_bind(v6, port);
+                }
+            }
+        }
+        return result;
     }
 
     match request {
@@ -212,11 +231,14 @@ fn decide(listener: RawFd, req: &SeccompNotif, policy: &BrokerPolicy) -> Result<
             if !ip.is_loopback() {
                 return Err(libc::ENETUNREACH);
             }
-            if ip != Ipv4Addr::LOCALHOST || !connect_port_allowed(policy, port) {
+            if ip != Ipv4Addr::LOCALHOST {
                 return Err(libc::ECONNREFUSED);
             }
-            let socket = sys::pidfd_getfd(&pidfd, target_fd).map_err(|err| sys::errno_of(&err))?;
-            connect_inet4(&socket, ip, port)
+            if connect_port_allowed(policy, port) {
+                let socket = sys::pidfd_getfd(&pidfd, target_fd).map_err(|err| sys::errno_of(&err))?;
+                return connect_inet4(&socket, ip, port);
+            }
+            session_connect(policy, &pidfd, target_fd, false, port, |socket| connect_inet4(socket, ip, port))
         }
         Request::Inet6(ip, port) => {
             let mapped = ip.to_ipv4_mapped();
@@ -225,11 +247,15 @@ fn decide(listener: RawFd, req: &SeccompNotif, policy: &BrokerPolicy) -> Result<
                 return Err(libc::ENETUNREACH);
             }
             let exact = ip == Ipv6Addr::LOCALHOST || mapped == Some(Ipv4Addr::LOCALHOST);
-            if !exact || !connect_port_allowed(policy, port) {
+            if !exact {
                 return Err(libc::ECONNREFUSED);
             }
-            let socket = sys::pidfd_getfd(&pidfd, target_fd).map_err(|err| sys::errno_of(&err))?;
-            connect_inet6(&socket, ip, port)
+            if connect_port_allowed(policy, port) {
+                let socket = sys::pidfd_getfd(&pidfd, target_fd).map_err(|err| sys::errno_of(&err))?;
+                return connect_inet6(&socket, ip, port);
+            }
+            // A v4-mapped destination reaches the IPv4 listener inside the namespace.
+            session_connect(policy, &pidfd, target_fd, mapped.is_none(), port, |socket| connect_inet6(socket, ip, port))
         }
         Request::Unspec => {
             // connect(AF_UNSPEC) dissolves an association; harmless.
@@ -238,6 +264,41 @@ fn decide(listener: RawFd, req: &SeccompNotif, policy: &BrokerPolicy) -> Result<
             raw_connect(&socket, &addr as *const _ as *const libc::sockaddr, mem::size_of::<libc::sockaddr>())
         }
         Request::Other(errno) => Err(errno),
+    }
+}
+
+/// Session loopback connect: only after the host port answered does the caller's socket get connected.
+fn session_connect(
+    policy: &BrokerPolicy,
+    pidfd: &OwnedFd,
+    target_fd: RawFd,
+    v6: bool,
+    port: u16,
+    connect: impl FnOnce(&OwnedFd) -> Result<(), i32>,
+) -> Result<(), i32> {
+    let Some(session) = policy.session.as_ref().filter(|session| session.connect && session.allows(port)) else {
+        return Err(libc::ECONNREFUSED);
+    };
+    session.prepare_connect(v6, port)?;
+    let socket = sys::pidfd_getfd(pidfd, target_fd).map_err(|err| sys::errno_of(&err))?;
+    let result = connect(&socket);
+    if matches!(result, Err(errno) if errno != libc::EINPROGRESS) {
+        session.abandon_connect(v6, port);
+    }
+    result
+}
+
+/// The local port a socket is bound to.
+fn bound_port(socket: &OwnedFd) -> Option<u16> {
+    let mut storage: libc::sockaddr_storage = unsafe { mem::zeroed() };
+    let mut len = mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+    if unsafe { libc::getsockname(socket.as_raw_fd(), &mut storage as *mut _ as *mut libc::sockaddr, &mut len) } != 0 {
+        return None;
+    }
+    let raw = unsafe { std::slice::from_raw_parts(&storage as *const _ as *const u8, len as usize) };
+    match parse_sockaddr(raw) {
+        Ok(Request::Inet4(_, port)) | Ok(Request::Inet6(_, port)) => Some(port),
+        _ => None,
     }
 }
 
