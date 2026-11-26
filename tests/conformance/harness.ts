@@ -87,6 +87,9 @@ const SCRIPT_PREFIX = "CONFORMANCE-SCRIPT:";
  */
 export class ScriptedTaskModel implements ModelRouter {
   readonly #scripts = new Map<string, ScriptStep[]>();
+  readonly #reactions: Array<{ pattern: RegExp; id: string }> = [];
+  /** Reaction scripts by the user message that triggered them. */
+  readonly #active = new Map<string, string>();
   #next = 0;
 
   register(steps: readonly ScriptStep[]): string {
@@ -95,11 +98,30 @@ export class ScriptedTaskModel implements ModelRouter {
     return `${SCRIPT_PREFIX}${id}`;
   }
 
+  /** Once a user message without a script matches `pattern` (e.g. a Host correction note), replay `steps`. */
+  reactTo(pattern: RegExp, steps: readonly ScriptStep[]): void {
+    const id = this.register([...steps, { text: "done" }]).slice(SCRIPT_PREFIX.length);
+    this.#reactions.push({ pattern, id });
+  }
+
   async *stream(input: ModelStreamInput): AsyncIterable<ModelStreamEvent> {
     const lastUser = input.messages.findLastIndex((message) => message.role === "user");
     const text = input.messages[lastUser]?.parts.flatMap((part) => part.type === "text" ? [part.text] : []).join("") ?? "";
     const match = new RegExp(`${SCRIPT_PREFIX}(s\\d+)`).exec(text);
-    const script = match ? this.#scripts.get(match[1]!) : undefined;
+    let scriptId = match?.[1];
+    if (!scriptId) {
+      const reaction = this.#reactions.findIndex((item) => item.pattern.test(text));
+      if (reaction >= 0) {
+        scriptId = this.#reactions[reaction]!.id;
+        // Consumed once the reaction's first step was issued for this message.
+        if (!input.messages.slice(lastUser + 1).some((message) => message.role === "assistant")) this.#reactions.splice(reaction, 1);
+        this.#scripts.set(`${scriptId}`, this.#scripts.get(scriptId)!);
+        this.#active.set(input.messages[lastUser]!.id, scriptId);
+      } else {
+        scriptId = this.#active.get(input.messages[lastUser]?.id ?? "");
+      }
+    }
+    const script = scriptId ? this.#scripts.get(scriptId) : undefined;
     if (!script) {
       yield { type: "text_delta", text: "ack" };
       yield { type: "finish", reason: "stop" };
@@ -315,6 +337,8 @@ export function resultText(call: CallRecord | undefined): string {
 export class Harness {
   readonly sessions: ConformanceSession[] = [];
   #closed = false;
+  /** Only a scratch directory the harness created itself is removed on close. */
+  ownsScratch = false;
 
   private constructor(
     /** Every event the Host reported through `onEvent` (including transient process events). */
@@ -365,7 +389,9 @@ export class Harness {
         corrections: host, permissions: host.permissions, commands: host.commands, mcp: host.mcp,
       });
       const client = new HttpRuntimeClient({ baseUrl: server.url });
-      return new Harness(events, scratch, workspace, chiliHome, host, server, client, model, reviewer, new FakeHuman(client), internet);
+      const harness = new Harness(events, scratch, workspace, chiliHome, host, server, client, model, reviewer, new FakeHuman(client), internet);
+      harness.ownsScratch = !options.scratch;
+      return harness;
     } catch (error) {
       await host?.close().catch(() => undefined);
       await internet?.close();
@@ -390,7 +416,7 @@ export class Harness {
     await this.server.close().catch(() => undefined);
     await this.host.close().catch(() => undefined);
     await this.internet?.close().catch(() => undefined);
-    if (process.env.CHILI_CONFORMANCE_KEEP !== "1") await rm(this.scratch, { recursive: true, force: true }).catch(() => undefined);
+    if (this.ownsScratch && process.env.CHILI_CONFORMANCE_KEEP !== "1") await rm(this.scratch, { recursive: true, force: true }).catch(() => undefined);
   }
 }
 
@@ -411,6 +437,9 @@ export class ConformanceSession {
 
   /** Submit one prompt that replays `steps`, wait until the conversation is idle and pair calls with results. */
   async run(steps: readonly ScriptStep[], options: { cwd?: string } = {}): Promise<RunOutcome> {
+    // Agent completion notices may still be running a follow-up turn of this conversation.
+    await this.harness.host.waitForAgents();
+    await this.harness.host.service.waitForIdle();
     const before = (await this.messages()).length;
     const text = this.harness.model.register([...steps, { text: "done" }]);
     const outcome = await this.harness.client.submitPrompt({ sessionId: this.id, text, ...(options.cwd ? { cwd: options.cwd } : {}) });

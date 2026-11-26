@@ -7,8 +7,8 @@ import { strict as assert } from "node:assert";
 import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { createConnection } from "node:net";
-import { bash, bashData, escalated, loopbackConnect, loopbackListen, resultText, type Harness } from "../harness.js";
-import { canListen, freePort, lanAddress, startAdjacentPair, startTcpRecorder, startUdpRecorder, startUnixRecorder, type TcpRecorder } from "../fixtures.js";
+import { bash, bashData, escalated, loopbackConnect, loopbackListen, resultText, waitUntil, type Harness } from "../harness.js";
+import { canListen, freePort, lanAddress, processesWithMarker, startAdjacentPair, startTcpRecorder, startUdpRecorder, startUnixRecorder, uniqueMarker, type TcpRecorder } from "../fixtures.js";
 import { NotApplicable, UnsupportedTarget, type CaseContext, type ConformanceCase } from "../runner.js";
 
 const CURL = "curl -sS --max-time 3";
@@ -213,13 +213,13 @@ const N2: ConformanceCase = {
         throw new UnsupportedTarget(await expectRefusedWithoutCard(h, loopbackConnect(udp.port, "udp"), `printf x > /dev/udp/127.0.0.1/${udp.port}`, "udp"));
       });
 
-      await ctx.check("loopback listen target: granted only on loopback, or refused as unsupported_target before any card", async (note) => {
+      // Decision §8 (2026-11-26): listening is requested per command on every platform. Where the
+      // backend cannot confine it to loopback (macOS Seatbelt) the card must say LAN devices may connect.
+      await ctx.check("loopback listen per command: after approval the host reaches the listener; the card states the real reach", async (note) => {
         const listenPort = await freePort();
         const command = `'${scripts.bun}' '${scripts.listener}' ${listenPort} 2500`;
-        if (ctx.capabilities?.features.loopbackListen !== "supported") {
-          throw new UnsupportedTarget(await expectRefusedWithoutCard(h, loopbackListen(listenPort), command, "listen"));
-        }
         const s = await h.session("request-approval");
+        const cards = h.human.seen.length;
         h.human.push("allow_once");
         const lanHost = lanAddress();
         const dialer = (async () => {
@@ -231,9 +231,12 @@ const N2: ConformanceCase = {
           return { loopback: "never served", lan: "n/a" };
         })();
         const [{ calls }, dialed] = await Promise.all([s.run([escalated(command, { network: [loopbackListen(listenPort)] })]), dialer]);
+        assert.equal(h.human.seen.length - cards, 1, `decision §8: a listen request must get a card on ${process.platform}: ${resultText(calls[0]).split("\n").find((line) => /cannot|grant/i.test(line)) ?? resultText(calls[0]).slice(0, 200)}`);
+        const labels = h.human.cards.at(-1)!.grants.map((grant: { label: string }) => grant.label).join(" / ");
         assert.match(dialed.loopback, /served-from-sandbox/, `the approved listener was not reachable on loopback: ${resultText(calls[0])}`);
-        assert.doesNotMatch(dialed.lan, /served-from-sandbox/, "the listener was reachable from the LAN address");
-        note(`listener on 127.0.0.1:${listenPort} served the host; LAN dial: ${dialed.lan.slice(0, 40)}`);
+        const lanReached = /served-from-sandbox/.test(dialed.lan);
+        if (lanReached) assert.match(labels, /局域网|LAN/i, `the listener is reachable from the LAN, so the card must say so: ${labels}`);
+        note(`listener on ${listenPort} served the host; LAN dial: ${lanReached ? "reached (card discloses it)" : dialed.lan.slice(0, 30)}; card: ${labels.slice(0, 140)}`);
       });
     } finally {
       await granted.close();
@@ -301,4 +304,75 @@ const N3: ConformanceCase = {
   },
 };
 
-export const NETWORK_CASES: readonly ConformanceCase[] = [N1, N2, N3];
+const N4: ConformanceCase = {
+  id: "N4",
+  title: "Session loopback switch (phase two, gated separately): connect only, listen still per command, session B isolated, off reclaims",
+  async run(ctx) {
+    const h = await ctx.harness();
+    const scripts = await writeScripts(h.scratch);
+    const service = await startTcpRecorder("n4", "127.0.0.1", 0, { holdOpen: true });
+    const short = await ctx.scratch("sock");
+    const unix = await startUnixRecorder(join(short, "n4.sock"));
+    const lanHost = lanAddress();
+    const lan = lanHost ? await startTcpRecorder("n4-lan", lanHost) : undefined;
+    const toggle = async (session: { id: import("@chili/protocol").SessionId }, on: boolean) => {
+      const current = await h.client.getSessionPermissions({ sessionId: session.id });
+      await h.client.setSessionPermissions({ sessionId: session.id, allowSessionLoopback: on, expectedRevision: current.revision, idempotencyKey: crypto.randomUUID() });
+    };
+    try {
+      await ctx.check("with the switch on, session A reaches loopback services; B does not; public, LAN and sockets stay closed", async (note) => {
+        const a = await h.session("request-approval");
+        const b = await h.session("request-approval");
+        await toggle(a, true);
+        const [ra, rb] = await Promise.all([
+          a.run([bash([`${CURL} http://127.0.0.1:${service.port}/session-a`,
+            ...(lan ? [`${CURL} http://${lan.host}:${lan.port}/lan || echo blocked-lan`] : []),
+            `${CURL} --unix-socket '${unix.path}' http://x/ || echo blocked-unix`, `${CURL} http://alpha.public.test/ || echo blocked-public`].join("\n"))]),
+          b.run([bash(`${CURL} http://127.0.0.1:${service.port}/session-b || echo blocked-b`)]),
+        ]);
+        assert(service.requests().some((line) => line.includes("/session-a")), `A did not reach the service: ${resultText(ra.calls[0])}`);
+        assert(!service.requests().some((line) => line.includes("/session-b")), "B reached the service");
+        assert.match(bashData(rb.calls[0]).stdout ?? "", /blocked-b/);
+        assert.equal(unix.connections(), 0);
+        assert.equal(h.internet!.alpha.connections(), 0);
+        assert.equal(h.human.seen.length, 0, "no card under the switch");
+        // The LAN receiver listens on this host's own interface address, not on another LAN device:
+        // reported as evidence only (Seatbelt's "localhost" filter also matches the host's own addresses).
+        note(`A reached 127.0.0.1:${service.port}; B blocked; unix/public 0; this host's own LAN address ${lan ? `${lan.host}: ${lan.connections() ? "REACHED" : "blocked"}` : "n/a"}`);
+      });
+
+      await ctx.check("decision §8: the switch opens connect only; listening inside it is refused (three platforms alike)", async (note) => {
+        const a = h.sessions[0]!;
+        const listenPort = await freePort();
+        const dialer = (async () => {
+          for (let attempt = 0; attempt < 15; attempt += 1) {
+            const result = await dial("127.0.0.1", listenPort, 300);
+            if (result.includes("served-from-sandbox")) return result;
+            await Bun.sleep(100);
+          }
+          return "never served";
+        })();
+        const [{ calls }, dialed] = await Promise.all([a.run([bash(`'${scripts.bun}' '${scripts.listener}' ${listenPort} 1500`)]), dialer]);
+        assert.doesNotMatch(dialed, /served-from-sandbox/, `the session switch let the command listen on ${listenPort} (${ctx.capabilities?.backend})`);
+        note(`listen without a per-command grant: ${(bashData(calls[0]).stdout ?? "").trim().slice(0, 60)}; host dial: ${dialed.slice(0, 40)}`);
+      });
+
+      await ctx.check("turning the switch off ends trees that hold a loopback connection under it", async (note) => {
+        const a = h.sessions[0]!;
+        const marker = uniqueMarker("n4");
+        const { calls } = await a.run([bash(`exec 3<>/dev/tcp/127.0.0.1/${service.port}; printf 'GET /held HTTP/1.1\\r\\n\\r\\n' >&3; exec -a ${marker} /bin/sleep 60`, { background: true })]);
+        assert(await waitUntil(() => service.open() >= 1 && processesWithMarker(marker).length >= 1, 8_000), `tree not started: ${resultText(calls[0])}`);
+        await toggle(a, false);
+        const gone = await waitUntil(() => processesWithMarker(marker).length === 0 && service.open() === 0, 8_000);
+        assert(gone, `after switching off: markers=${processesWithMarker(marker).length} open=${service.open()}`);
+        note("switch off → the background tree and its loopback connection were reclaimed");
+      });
+    } finally {
+      await service.close();
+      await unix.close();
+      await lan?.close();
+    }
+  },
+};
+
+export const NETWORK_CASES: readonly ConformanceCase[] = [N1, N2, N3, N4];

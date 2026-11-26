@@ -13,7 +13,7 @@ export type ConformanceStatus = "pass" | "fail" | "not_applicable" | "unsupporte
 export type CaseId =
   | "F1" | "F2" | "F3" | "F4"
   | "G1" | "G2" | "G3"
-  | "N1" | "N2" | "N3"
+  | "N1" | "N2" | "N3" | "N4"
   | "P1" | "P2"
   | "A1" | "A2" | "A3" | "A4" | "A5"
   | "H1" | "M1" | "C1" | "C2" | "S1";

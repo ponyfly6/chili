@@ -81,7 +81,10 @@ export async function runConformance(cases: readonly ConformanceCase[], options:
     const harnesses: Harness[] = [];
     const scratches: string[] = [];
     let reason: string | undefined;
-    if (definition.requiresBackend !== false && !platform.capabilities?.available) {
+    if (process.platform === "win32") {
+      // Decision §8 (2026-11-26): Windows is not accepted in this round; restricted Bash stays off there.
+      reason = "Windows is not accepted in this round (decisions §8): restricted Bash stays disabled and the suite runs once an environment exists";
+    } else if (definition.requiresBackend !== false && !platform.capabilities?.available) {
       reason = `backend_unavailable: ${platform.capabilities?.disabledReason ?? `no sandbox backend for ${platform.platform}`}`;
     } else {
       const context: CaseContext = {
