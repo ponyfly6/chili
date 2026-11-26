@@ -155,18 +155,19 @@ macOsTest("N4 (macOS, real Seatbelt): only session A connects to local services;
   }
 }, 60_000);
 
-linuxTest("N4 (Linux, bwrap): session loopback connects and listens on loopback for session A only", async () => {
+linuxTest("N4 (Linux, bwrap): session loopback connects to loopback for session A only; listening stays refused", async () => {
   const service = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response("local service") });
   try {
     await withHarness(async ({ host, bash, loopback }) => {
       const a = (await host.service.createSession()).sessionId;
       const b = (await host.service.createSession()).sessionId;
       await loopback(a, true);
-      expect(await host.permissions.getSession(a)).toMatchObject({ allowSessionLoopback: true, sessionLoopback: { connect: true, listen: true } });
+      expect(await host.permissions.getSession(a)).toMatchObject({ allowSessionLoopback: true, sessionLoopback: { connect: true, listen: false } });
       expect(reached(await bash(a, curl(`http://127.0.0.1:${service.port}/`)))).toBe(true);
       expect(reached(await bash(b, curl(`http://127.0.0.1:${service.port}/`)))).toBe(false);
+      // Decisions §8: the switch does not include listening; that needs its own per-command request.
       const listener = await bash(a, { command: `python3 -c "import socket; s=socket.socket(); s.bind(('127.0.0.1', 0)); s.listen(); print('LISTEN', 'OK')"` });
-      expect(listener.output).toContain("LISTEN OK");
+      expect(listener.output).not.toContain("LISTEN OK");
       expect(reached(await bash(a, curl("http://198.51.100.7/")))).toBe(false);
       await loopback(a, false);
       expect(reached(await bash(a, curl(`http://127.0.0.1:${service.port}/`)))).toBe(false);

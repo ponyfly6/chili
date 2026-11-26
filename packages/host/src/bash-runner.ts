@@ -183,10 +183,10 @@ export function createHostBashRunner(options: HostBashRunnerOptions): BashRunner
     if (!(await options.settings(request.sessionId)).allowSessionLoopback) return undefined;
     const network = grant.plan.authority.delegation.network;
     if (network !== undefined && !network.includes("*") && !network.includes("loopback")) return undefined;
-    const listen = backendId === "linux-bwrap";
-    if (backendId !== "macos-seatbelt" && !listen) return undefined;
+    if (backendId !== "macos-seatbelt" && backendId !== "linux-bwrap") return undefined;
     const excludePorts = [...new Set([...(options.hostOwnedPorts?.() ?? []), ...egressProxyPoolPorts()])].sort((left, right) => left - right);
-    return { connect: true, listen, excludePorts };
+    // Decisions §8: connections only, on every platform; a listener is requested per command.
+    return { connect: true, listen: false, excludePorts };
   }
 
   async function runPermitted(request: BashRunRequest, markSessionLoopback: () => void = () => undefined): Promise<BashRunResult> {
