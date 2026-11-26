@@ -119,6 +119,12 @@
 不能伪造记录：Chili 的状态对所有写入授权都受保护（见下文），纠错记录和会话审批的
 动作键使用各自独立的随机密钥，读到其中一个也无法替另一个签名。
 
+把密钥移出整盘读范围的评估结论：暂不改动。读到密钥的价值有限，因为伪造记录还需要写
+Chili 的状态，而它对所有授权都受保护。macOS Keychain 在源码运行时按 bun 二进制授予
+访问权，沙箱里的 bun 进程同样能取到，等于没有保护；Linux 需要 Secret Service（D-Bus），
+Windows 需要 DPAPI，各端成本不同。如果以后要收紧，较省事的做法是把密钥放进
+`<CHILI_HOME>` 下单独的文件，并加入所有启动和读文件工具的默认读拒绝。
+
 **写。** 默认可写的只有三处：工作区、本次命令专用的私有临时目录（`chili-sandbox-*`，
 `TMPDIR` 指向它）、已核实的 Git 工作数据。工作区内的写入不需要审批，包括直接写工具
 `write`、`edit`、`apply_patch`、`git_apply_patch` 和 Bash。
@@ -139,10 +145,10 @@
   - `.git` 指针文件、`commondir`、反向 `gitdir`，以及 `worktrees/` 和 `modules/`。
   - 实际生效的 hooks：默认 hooks 目录、`core.hooksPath`（相对路径按每个 worktree 根解析）、
     `.husky/`，以及 lefthook、pre-commit 等转发入口。
-- 工作区根下的 `.chili`、`.agents`、`.codex` 默认写保护。任何写入授权都不能打开它们：
-  Bash 写增量、MCP `permissions`、直接写工具和会话回环都一样，精确批准它本身也不行。
-  写增量落在任何 `.chili`、`.agents`、`.codex` 目录内都按 `not_authorizable` 拒绝；
-  整棵授权目录根下（以及被授权目录覆盖的主目录下）的这三个目录同样受保护。
+- 工作区自己的 `.chili`、`.agents`、`.codex` 默认写保护，包括工作区内嵌套的同名目录。
+  任何写入授权都不能打开它们：Bash 写增量、MCP `permissions`、直接写工具和会话回环都一样，
+  精确批准它本身也不行，写增量落在其中按 `not_authorizable` 拒绝。工作区外的同名目录
+  （例如 `~/.codex`、`~/.agents/skills`）按普通的区外写处理，批准后可以写。
 - Chili 自己的状态（`<CHILI_HOME>` 下除 `memory/` 外的所有条目）对所有写入授权都受保护，
   直接写工具和沙箱共用同一份清单（`packages/tools/src/chili-home-protection.ts`）。
   已知的名字即使还不存在也预先禁止创建：`bin/`、`run/`、`auth.json`、`mcp.json`、
@@ -225,7 +231,7 @@
 | --- | --- |
 | 超出子 Agent 的委派上限 | `not_authorizable` |
 | 回环目标指向 Chili 的保留端口（4777、控制端口池 47500–47599、出口代理池 47600–47727，无论当前是否在监听）或 Chili 自己登记的其他监听端口 | `not_authorizable` |
-| 写增量落在 `.chili`、`.agents`、`.codex` 内，或落在 Chili 的状态上 | `not_authorizable` |
+| 写增量落在工作区的 `.chili`、`.agents`、`.codex` 内（含嵌套的同名目录），或落在 Chili 的状态上 | `not_authorizable` |
 | 后端做不到，或写根超出硬链接扫描上限 | `unsupported_target` / `backend_unavailable` |
 
 申请会说明「实际开放了什么」，卡片和审批模型看到的是同一份说明。
@@ -411,7 +417,7 @@ Host 在执行前算出这次调用的写增量，并绑定每个目标当前的
 - 沙箱基线与 Bash 相同：可写工作区，默认断网。
 - 服务需要的额外权限，在用户配置的服务条目里用 `permissions` 声明，目前只能声明
   回环、Unix socket 和写路径。声明 `internet` 或 `lan` 的服务会被拒绝启动。
-- 声明了 Chili 保留端口、或写目标包含 `.chili`、`.agents`、`.codex` 或 Chili 状态的服务，
+- 声明了 Chili 保留端口、或写目标包含工作区的 `.chili`、`.agents`、`.codex` 或 Chili 状态的服务，
   在信任确认阶段就被停用（`mcp_permissions_not_authorizable`），谁确认都不能启用；启动时还会再查一次。
 - 服务启动时疑似缺少网络权限的，界面会收到 `mcp_network_permission_missing` 诊断。
 - 连接池按根会话、档位、委派、服务身份和配置隔离。完全访问会话启动的连接不会借给受限会话。

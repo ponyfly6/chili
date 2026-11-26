@@ -1,9 +1,7 @@
 import { existsSync } from "node:fs";
 import { realpath } from "node:fs/promises";
-import { homedir } from "node:os";
-import { isAbsolute, join, relative, sep } from "node:path";
+import { isAbsolute, relative, sep } from "node:path";
 import {
-  AGENT_METADATA_DIRECTORIES,
   canonicalAbsoluteResourcePath,
   chiliHomeProtectedObjects,
   chiliOwnedPortRefusal,
@@ -117,13 +115,9 @@ export async function compileSandboxPolicy(input: CompileSandboxPolicyInput): Pr
   for (const path of [...(input.resourceDenials?.writePaths ?? []), ...(input.resourceDenials?.readPaths ?? [])]) {
     protectedObjects.push({ path, kind: "tree", reason: "explicit-deny" });
   }
-  // Chili's state, and agent metadata directly under every tree grant (and the home directory a grant covers):
-  // a grant root that covers them never removes their protection; the backend applies these after every grant.
-  const metadataRoots = approved.write.filter((target) => target.kind === "tree").map((target) => target.path);
-  const home = await realpath(homedir()).catch(() => undefined);
-  if (home && approved.write.some((target) => target.kind === "tree" && inside(target.path, home))) metadataRoots.push(home);
-  const metadata = metadataRoots.flatMap((root) => AGENT_METADATA_DIRECTORIES.map((name) => join(root, name)));
-  for (const path of [...(input.hostState ?? []), ...metadata]) {
+  // Chili's state: a grant root that covers it never removes its protection; the backend applies these
+  // after every grant. (Agent metadata outside the workspace is ordinary: an approval may open it.)
+  for (const path of input.hostState ?? []) {
     const canonical = await canonicalAbsoluteResourcePath("/", path);
     protectedObjects.push({ path: canonical, kind: "tree", reason: "agent-metadata", ...(existsSync(canonical) ? {} : { absent: true }) });
   }
@@ -157,11 +151,11 @@ export async function compileSandboxPolicy(input: CompileSandboxPolicyInput): Pr
 /**
  * What an MCP server's `permissions` may never declare (design §5, §7.2): a loopback
  * port in Chili's reserved ranges or registered as Chili's own, or a write into
- * agent metadata or Chili's state. Checked when the user confirms the server and
- * again at every launch. Write paths must be canonical and absolute.
+ * Chili's state or the workspace's agent metadata. Checked when the user confirms
+ * the server and again at every launch. Write paths must be canonical and absolute.
  */
 export function mcpPermissionLimitsRefusal(targets: PermissionTargets,
-  options: { hostOwnedPorts?: Iterable<number>; hostState?: readonly string[]; chiliHome?: string } = {}): string | undefined {
+  options: { hostOwnedPorts?: Iterable<number>; hostState?: readonly string[]; chiliHome?: string; workspace?: string } = {}): string | undefined {
   const owned = new Set(options.hostOwnedPorts ?? []);
   for (const target of targets.network) {
     if (target.kind !== "loopback") continue;
@@ -170,7 +164,8 @@ export function mcpPermissionLimitsRefusal(targets: PermissionTargets,
   }
   const state = options.hostState?.map((path) => ({ path, kind: "tree" as const, reason: "agent-metadata" as const }));
   for (const target of targets.write) {
-    const refusal = protectedStateRefusal(target.path, { ...(options.chiliHome ? { chiliHome: options.chiliHome } : {}), ...(state ? { state } : {}) });
+    const refusal = protectedStateRefusal(target.path, { ...(options.chiliHome ? { chiliHome: options.chiliHome } : {}), ...(state ? { state } : {}),
+      ...(options.workspace ? { workspace: options.workspace } : {}) });
     if (refusal) return `This MCP server declares a write to ${target.path}, which is ${refusal}; no approval can open it.`;
   }
   return undefined;
@@ -209,7 +204,7 @@ export async function compileMcpSandboxPolicy(
   // Chili's own listeners and reserved ranges, agent metadata and Chili's state are never an MCP target.
   const limited = mcpPermissionLimitsRefusal({ network: parsed.value.network, write: canonicalWrites },
     { hostOwnedPorts: options.hostOwnedPorts ?? [], ...(options.hostState ? { hostState: options.hostState } : {}),
-      ...(options.chiliHome ? { chiliHome: options.chiliHome } : {}) });
+      ...(options.chiliHome ? { chiliHome: options.chiliHome } : {}), workspace: workspaceRoot });
   if (limited) throw new Error(limited);
   const write = canonicalWrites;
   return compileSandboxPolicy({ approved: { network: parsed.value.network, write }, workspaceRoot,

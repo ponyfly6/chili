@@ -599,7 +599,7 @@ class HostMcpRuntimeImpl implements HostMcpRuntime, RuntimeMcpControlService, Mc
     this.assertOpen();
     await this.oauth.reset();
     this.assertOpen();
-    const loaded = await loadUserMcpConfig(this.options.chiliHome);
+    const loaded = await loadUserMcpConfig(this.options.chiliHome, this.options.cwd);
     this.assertOpen();
     const next = await this.createScope("user", loaded);
     if (this.lifecycle !== "open") {
@@ -1275,13 +1275,14 @@ function runMcpCommand(
 
 type PromiseCommandRunResult = Promise<PromptCommandRunResult>;
 
-async function loadUserMcpConfig(chiliHome: string): Promise<LoadedMcpConfig> {
+/** `workspace`: the Host's own, whose agent metadata a declaration may never name (each launch checks its own again). */
+async function loadUserMcpConfig(chiliHome: string, workspace?: string): Promise<LoadedMcpConfig> {
   const errors: RuntimeMcpReloadError[] = [];
   const userRaw = await readJsonIfExists(userMcpConfigPath(chiliHome), errors);
   const parsed = parseMcpConfig(userRaw);
   const diagnostics = [...parsed.diagnostics];
   return {
-    config: enforceMcpPermissionLimits(parsed.config, diagnostics, chiliHome),
+    config: enforceMcpPermissionLimits(parsed.config, diagnostics, chiliHome, workspace),
     diagnostics,
     errors,
   };
@@ -1306,7 +1307,7 @@ async function loadProjectMcpConfig(cwd: string, chiliHome: string): Promise<Loa
     if (server.type === "stdio") server.cwd = resolve(cwd, server.cwd ?? ".");
   }
   return {
-    config: enforceProjectMcpTrustPolicy(enforceMcpPermissionLimits(config, diagnostics, chiliHome), diagnostics, explicitlyTrustedUserServers(userRaw)),
+    config: enforceProjectMcpTrustPolicy(enforceMcpPermissionLimits(config, diagnostics, chiliHome, cwd), diagnostics, explicitlyTrustedUserServers(userRaw)),
     diagnostics,
     errors,
   };
@@ -1317,11 +1318,12 @@ async function loadProjectMcpConfig(cwd: string, chiliHome: string): Promise<Loa
  * Chili's reserved loopback ports or a write into agent metadata or Chili's state:
  * such a server is disabled with an error, whoever trusts it (design §5, §7.2).
  */
-function enforceMcpPermissionLimits(config: McpConfig, diagnostics: McpDiagnostic[], chiliHome: string): McpConfig {
+function enforceMcpPermissionLimits(config: McpConfig, diagnostics: McpDiagnostic[], chiliHome: string, workspace?: string): McpConfig {
   const servers: Record<string, McpServerConfig> = Object.create(null);
   for (const [name, server] of Object.entries(config.servers)) {
     const refusal = server.permissions ? mcpPermissionLimitsRefusal({ network: server.permissions.network,
-      write: server.permissions.write.map((target) => ({ ...target, path: resolve(target.path) })) }, { chiliHome, hostState: chiliStatePaths(chiliHome) }) : undefined;
+      write: server.permissions.write.map((target) => ({ ...target, path: resolve(target.path) })) },
+      { chiliHome, hostState: chiliStatePaths(chiliHome), ...(workspace ? { workspace } : {}) }) : undefined;
     if (refusal && server.enabled) {
       diagnostics.push({ severity: "error", code: "mcp_permissions_not_authorizable", message: `MCP server "${server.name}" was disabled: ${refusal}`,
         path: `servers.${server.name}.permissions`, source: server.source });

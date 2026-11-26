@@ -75,7 +75,7 @@ const escalatingRequests = (): ToolReviewRequest[] => {
     ...["mcp_resource_read", "agent_spawn", "delegation_set", "future_builtin"].map((toolName) => ({ ...noResources, toolName })),
     ...["activate_skill", "present_file"].map((toolName) => ({ ...noResources, toolName, risk: "write" as const, builtin: { staticallyReadOnly: false } })),
     // Writes outside the workspace or into Git control files need approval.
-    ...[["/outside/file"], ["../sibling"], ["nested/.codex/config"], [".git/config"]].map((patterns) => ({
+    ...[["/outside/file"], ["../sibling"], [".git/config"]].map((patterns) => ({
       ...write, resources: { permission: "write", patterns, metadata: {} } })),
   ];
 };
@@ -98,8 +98,11 @@ for (const profile of ["auto-review", "request-approval"] as const) {
     // Agent metadata is refused outright: no card, no model.
     const calls = review.modelCalls;
     const write = { ...workspaceRead, toolName: "write", risk: "write" as const, builtin: { staticallyReadOnly: false, resourcePolicy: "filesystem" as const } };
-    expect(await review.gate.review({ ...write, resources: { permission: "write", patterns: [".agents/skill.md"], metadata: {} } }))
-      .toMatchObject({ decision: "deny", source: "policy", reason: expect.stringContaining("agent metadata") });
+    // Also a nested directory of the same name inside the workspace.
+    for (const patterns of [[".agents/skill.md"], ["nested/.codex/config"]]) {
+      expect(await review.gate.review({ ...write, resources: { permission: "write", patterns, metadata: {} } }))
+        .toMatchObject({ decision: "deny", source: "policy", reason: expect.stringContaining("agent metadata") });
+    }
     expect(review.modelCalls).toBe(calls);
   });
 }

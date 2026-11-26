@@ -154,14 +154,17 @@ test("the trust confirmation never accepts a server declaring Chili's reserved p
     controlPool: server({ network: [{ kind: "loopback", protocol: "tcp", port: 47_500, operation: "connect" }] }),
     store: server({ write: [{ path: join(chiliHome, "chili.sqlite"), kind: "file" }] }),
     metadata: server({ write: [{ path: join(cwd, ".agents"), kind: "tree" }] }),
+    nested: server({ write: [{ path: join(cwd, "packages", "app", ".codex", "config.toml"), kind: "file" }] }),
     fine: server({ network: [{ kind: "loopback", protocol: "tcp", port: 5432, operation: "connect" }], write: [{ path: join(chiliHome, "memory"), kind: "tree" }] }),
+    // Outside the workspace these names are ordinary paths an approval may open.
+    userCodex: server({ write: [{ path: join(root, "user-home", ".codex"), kind: "tree" }] }),
   }));
   const host = await createChiliHost({ cwd, chiliHome, model: "fake", permissionProfile: "auto-review", mcpConnectMode: "manual",
     staleTurnRecoveryIntervalMs: false, sandboxBackend: recordingBackend([]) });
   try {
     const { servers } = await host.mcp.list({ cwd });
     const enabled = Object.fromEntries(servers.map((entry) => [entry.name, entry.enabled]));
-    expect(enabled).toEqual({ proxyPool: false, controlPool: false, store: false, metadata: false, fine: true });
+    expect(enabled).toEqual({ proxyPool: false, controlPool: false, store: false, metadata: false, nested: false, fine: true, userCodex: true });
   } finally {
     await host.close();
     await rm(root, { recursive: true, force: true });
