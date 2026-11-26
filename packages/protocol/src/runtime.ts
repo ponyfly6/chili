@@ -167,7 +167,7 @@ export interface RuntimePermissionSnapshot {
 export interface RuntimeSessionLoopbackScope {
   connect: boolean;
   listen: boolean;
-  /** Shown next to the switch, e.g. that macOS does not include listening ports yet. */
+  /** A platform-specific remark shown next to the switch (none today: every platform connects only). */
   note?: string;
   /**
    * Chili listeners on ports outside its reserved ranges (a user-chosen serve or
@@ -179,7 +179,13 @@ export interface RuntimeSessionLoopbackScope {
 
 /** The confirmation every client shows before turning session loopback on. */
 export const SESSION_LOOPBACK_CONFIRMATION_TEXT = "这会放行本机回环上的其他服务（数据库、开发服务器等），公网、局域网和 Unix socket 仍需单独审批；会话结束后自动失效";
-export const SESSION_LOOPBACK_MACOS_NOTE = "macOS 上暂不包含监听端口";
+/** Decisions §8: what the switch covers, the same on every platform; listening is a per-command request. */
+export const SESSION_LOOPBACK_SCOPE_TEXT = "只放行连接本机服务；启动监听需另行申请";
+
+/** The description every client shows next to the switch: its scope, plus any warning from the Host. */
+export function sessionLoopbackDescription(scope: RuntimeSessionLoopbackScope | undefined): string {
+  return `${SESSION_LOOPBACK_SCOPE_TEXT}${scope?.note ? `；${scope.note}` : ""}${scope?.warning ? `。${scope.warning}` : ""}`;
+}
 
 export interface PermissionWriteCondition {
   expectedRevision: number;

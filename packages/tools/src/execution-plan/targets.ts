@@ -124,14 +124,22 @@ export function networkTargetKey(target: SandboxNetworkTarget): string {
 }
 
 /** User-facing statements of exactly what an approval opens (design §5 card text). */
-export function permissionGrantSummaries(targets: PermissionTargets): SandboxGrantSummary[] {
+/** Decisions §8: what a listen grant means on macOS, shown verbatim on cards and to the review model. */
+export function listenGrantLabel(port: number, backend?: string): string {
+  // Linux confines the listener to the sandbox's own loopback; Seatbelt can scope a listener to a port only.
+  return backend === "linux-bwrap"
+    ? `启动开发服务器并监听 ${port} 端口（仅本机回环）`
+    : `启动开发服务器并监听 ${port} 端口；如果服务绑定所有网卡，局域网设备也可能访问`;
+}
+
+export function permissionGrantSummaries(targets: PermissionTargets, options: { backend?: string } = {}): SandboxGrantSummary[] {
   const grants: SandboxGrantSummary[] = [];
   for (const target of targets.network) {
     switch (target.kind) {
       case "loopback":
         grants.push({ kind: "loopback", label: target.operation === "connect"
           ? `允许此命令及其子进程连接 localhost:${target.port}/${target.protocol.toUpperCase()}`
-          : `允许此命令及其子进程监听 localhost:${target.port}/${target.protocol.toUpperCase()}（仅本机回环）` });
+          : listenGrantLabel(target.port, options.backend) });
         break;
       case "unix_socket":
         grants.push({ kind: "unix_socket", label: `允许此命令及其子进程连接 Unix socket ${target.path}` });

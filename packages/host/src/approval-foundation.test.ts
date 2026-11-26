@@ -1,10 +1,10 @@
 import { expect, test } from "bun:test";
 import type { ModelRouter, ModelStreamEvent, ModelStreamInput } from "@chili/core";
-import type { SessionId, ToolCallId, TurnId } from "@chili/protocol";
-import { ToolReviewFailureGuard, type ToolReviewRequest } from "@chili/tools";
+import { DEFAULT_CLASSIFIER_SETTINGS, type SessionId, type ToolCallId, type TurnId } from "@chili/protocol";
+import { permissionGrantSummaries, ToolReviewFailureGuard, type ToolReviewRequest } from "@chili/tools";
 import { HostModuleRegistry } from "./hooks.js";
 import { createModuleExecutionGate } from "./module-gate.js";
-import { createExecutionReviewModule, createHostExecutionGate, DEFAULT_REVIEW_INSTRUCTIONS, type ReviewSettings } from "./approval.js";
+import { createExecutionReviewModule, createHostExecutionGate, DEFAULT_REVIEW_INSTRUCTIONS, reviewPromptFragment, type ReviewSettings } from "./approval.js";
 
 const request: ToolReviewRequest = {
   sessionId: "session" as SessionId, turnId: "turn" as TurnId, callId: "call" as ToolCallId,
@@ -184,4 +184,17 @@ test("changing the active model invalidates a permit that used the task model fa
   const permit = await gate.review(request);
   selection = { provider: "fixture", model: "second" };
   await expect(permit.assertCurrent?.()).rejects.toThrow("active reviewer model changed");
+});
+
+test("decisions §8: restricted prompts say a dev server requests its listen port, which the LAN may reach on macOS, and session loopback never covers it", () => {
+  const settings = { profile: "auto-review" as const, reviewInstructions: "x", classifier: DEFAULT_CLASSIFIER_SETTINGS };
+  const restricted = reviewPromptFragment(settings).content;
+  expect(restricted).toContain("per-command loopback listen grant");
+  expect(restricted).toContain("On macOS the listener may also be reachable from the LAN");
+  expect(reviewPromptFragment({ ...settings, allowSessionLoopback: true }).content).toContain("It never covers listening");
+  expect(reviewPromptFragment({ ...settings, profile: "full-access" }).content).not.toContain("listen grant");
+  // Cards and the review payload carry the decided text verbatim on macOS; Linux keeps listeners on loopback.
+  const listen = { network: [{ kind: "loopback" as const, protocol: "tcp" as const, port: 5173, operation: "listen" as const }], write: [] };
+  expect(permissionGrantSummaries(listen, { backend: "macos-seatbelt" })).toEqual([{ kind: "loopback", label: "启动开发服务器并监听 5173 端口；如果服务绑定所有网卡，局域网设备也可能访问" }]);
+  expect(permissionGrantSummaries(listen, { backend: "linux-bwrap" })[0]!.label).toBe("启动开发服务器并监听 5173 端口（仅本机回环）");
 });

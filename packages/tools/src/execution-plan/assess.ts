@@ -142,6 +142,9 @@ export function assessExecution(request: ToolReviewRequest, context: ExecutionAs
     // a classifier score or a correction (design §4.1), for direct tools exactly as for Bash.
     const metadata = write.map((target) => metadataSegment(target.path, workspace)).find(Boolean);
     if (metadata) return { kind: "refused", refusal: "not_authorizable", reason: `Writes cannot open protected agent metadata (${metadata}).` };
+    // Nor Chili's state or agent metadata elsewhere (the coordinator checks the canonical paths again).
+    const state = write.map((target) => protectedStateRefusal(target.path, context.chiliHome ? { chiliHome: context.chiliHome } : {})).find(Boolean);
+    if (state) return { kind: "refused", refusal: "not_authorizable", reason: `Writes cannot open ${state}.` };
     // Direct writes beyond a delegated cap are as unauthorizable as Bash increments (design §2.1).
     const delegated = plan ? delegatedTargetsRefusal(requested, plan.authority.delegation, workspace) : undefined;
     if (delegated) return { kind: "refused", refusal: "not_authorizable", reason: delegated };
@@ -212,7 +215,7 @@ function assessShell(request: ToolReviewRequest, plan: ExecutionPlan | undefined
     kind: "escalation",
     reason: plan?.authority.justification ?? "Bash requested permissions beyond the sandbox.",
     requested,
-    grants: permissionGrantSummaries(requested),
+    grants: permissionGrantSummaries(requested, capabilities ? { backend: capabilities.backend } : {}),
   };
 }
 

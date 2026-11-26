@@ -3,7 +3,7 @@ import { useAppContext, useKeyboard, useRenderer, useTerminalDimensions } from "
 import type { KeyEvent, MouseEvent, ScrollBoxRenderable, Selection } from "@opentui/core";
 import { collectCommandNodes, completeCommandsSync, resolveCommand, type ResolveCommandResult } from "@chili/commands";
 import type { ChatSessionView, ChatTranscriptItem, HttpRuntimeClient, RuntimeSessionSummary } from "@chili/sdk";
-import { bashDisabledNoticeText, normalizeSessionTitle, SESSION_TITLE_MAX_CHARS } from "@chili/protocol";
+import { bashDisabledNoticeText, normalizeSessionTitle, SESSION_TITLE_MAX_CHARS, sessionLoopbackDescription } from "@chili/protocol";
 import type {
   DelegationPolicy,
   MessageImageContent,
@@ -3197,7 +3197,7 @@ function statusPageModel(input: StatusPageInput): StatusPageModel {
 
 function sessionLoopbackStatusText(config: ChatRuntimeState["permissionConfig"]): string {
   if (!config) return "Session loopback: unknown (no permission settings loaded).";
-  const note = config.sessionLoopback?.note ? `; ${config.sessionLoopback.note}` : "";
+  const note = `（${sessionLoopbackDescription(config.sessionLoopback)}）`;
   return config.allowSessionLoopback ? `会话回环：已打开${note}` : `会话回环：关闭${config.sessionLoopback ? note : "（这台机器的沙箱不支持）"}`;
 }
 
@@ -3581,7 +3581,7 @@ async function applyCommandResult(
     }
     if (await runtime.setSessionLoopback(result.action === "on")) {
       actions.appendLocalItem("info", result.action === "on"
-        ? `会话回环已打开：本会话的命令可连接本机回环上的服务${config?.sessionLoopback?.note ? `（${config.sessionLoopback.note}）` : ""}。`
+        ? `会话回环已打开：本会话的命令可连接本机回环上的服务（${sessionLoopbackDescription(config?.sessionLoopback)}）。`
         : "会话回环已关闭，依赖它的命令已停止。");
     }
     return;

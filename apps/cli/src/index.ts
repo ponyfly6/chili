@@ -1,5 +1,5 @@
 #!/usr/bin/env bun
-import { PERMISSION_MIGRATION_NOTICE, SESSION_LOOPBACK_CONFIRMATION_TEXT } from "@chili/protocol";
+import { PERMISSION_MIGRATION_NOTICE, SESSION_LOOPBACK_CONFIRMATION_TEXT, sessionLoopbackDescription } from "@chili/protocol";
 import { waitForMcpAuthorization } from "./mcp-auth.js";
 import { stat } from "node:fs/promises";
 import { join, resolve as resolvePath } from "node:path";
@@ -1042,7 +1042,7 @@ async function repl(input: {
     approveOnce: async (sessionId, callId) => approveDeniedCallOnce(input.harness, sessionId, callId, input.shutdownSignal),
     sessionLoopback: async (sessionId, action) => {
       const current = await input.harness.permissions.getSession(sessionId);
-      const note = current.sessionLoopback?.note ? `（${current.sessionLoopback.note}）` : "";
+      const note = `（${sessionLoopbackDescription(current.sessionLoopback)}）`;
       if (action === "status") {
         console.log(`[loopback] ${current.allowSessionLoopback ? "已打开" : "关闭"}${current.sessionLoopback ? note : "（这台机器的沙箱不支持）"}`);
         return;

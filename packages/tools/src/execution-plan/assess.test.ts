@@ -185,3 +185,13 @@ test("Full Access refuses general Bash when any read, write, network or extra-wr
   expect(assessExecution(shell("ls", { delegation: { read: ["*"], network: ["*"], extraWrite: ["*"], writeScope: ["*"], executeScope: ["ls"] } }), context("full-access")))
     .toMatchObject({ kind: "sandboxed" });
 });
+
+test("decisions §8: a macOS listen request is an ordinary escalation (card or reviewer) with the decided grant text", () => {
+  const macos = { ...capabilities, features: { ...capabilities.features, loopbackListen: "supported" as const } };
+  for (const profile of ["request-approval", "auto-review"] as const) {
+    expect(assessExecution(shell("bun run dev", { targets: loopback(5173, { operation: "listen" }) }), context(profile, { capabilities: macos }))).toMatchObject({
+      kind: "escalation", grants: [{ kind: "loopback", label: "启动开发服务器并监听 5173 端口；如果服务绑定所有网卡，局域网设备也可能访问" }] });
+  }
+  // A backend that did not pass its listen probe still refuses before any card.
+  expect(assessExecution(shell("bun run dev", { targets: loopback(5173, { operation: "listen" }) }), context())).toMatchObject({ kind: "refused", refusal: "unsupported_target" });
+});

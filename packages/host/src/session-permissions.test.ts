@@ -2,7 +2,8 @@ import { expect, test } from "bun:test";
 import { chmod, copyFile, mkdir, mkdtemp, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { DEFAULT_CLASSIFIER_SETTINGS, timestampNow, type SessionId, type ToolCallId, type TurnId } from "@chili/protocol";
+import { bashDisabledNoticeText, DEFAULT_CLASSIFIER_SETTINGS, timestampNow, type SessionId, type ToolCallId, type TurnId } from "@chili/protocol";
+import { noSandboxBackendReason } from "./session-permissions.js";
 import { createLinuxBwrapBackend, resolveLinuxSandboxHelper, type SandboxWriteTarget } from "@chili/tools";
 import { createChiliHost, type ChiliHostOptions } from "./host.js";
 import { createHostMcpRuntime } from "./mcp-control.js";
@@ -236,8 +237,13 @@ test("a host without any sandbox backend reports restricted Bash as unavailable"
   await fixture(async (options) => {
     const host = await createChiliHost({ ...options, sandboxBackend: null });
     try {
-      expect(await host.permissions.refreshBackendStatus()).toEqual({ backend: "none", available: false, disabledReason: "这台机器没有可用的沙箱后端" });
+      expect(await host.permissions.refreshBackendStatus()).toEqual({ backend: "none", available: false, disabledReason: noSandboxBackendReason() });
       expect(host.permissions.get().backendCapabilities?.available).toBe(false);
+      // Decisions §8: Windows is not accepted this round; restricted Bash stays off and the notice points at Full Access.
+      expect(bashDisabledNoticeText({ backend: "none", available: false, disabledReason: noSandboxBackendReason("win32") }, "auto-review"))
+        .toBe("Bash 已停用：Windows 沙箱尚未验收，可切换到完全访问");
+      expect(bashDisabledNoticeText({ backend: "none", available: false, disabledReason: noSandboxBackendReason("darwin") }, "request-approval"))
+        .toBe("Bash 已停用：这台机器没有可用的沙箱后端，可切换到完全访问");
     } finally { await host.close(); }
   });
 });
@@ -255,7 +261,7 @@ test("session loopback is a CAS-fenced change of one root only, never a default 
       const [first, retry] = await Promise.all([host.permissions.setSessionLoopback(a, true, condition), host.permissions.setSessionLoopback(a, true, condition)]);
       expect(first).toEqual(retry);
       expect(first).toMatchObject({ allowSessionLoopback: true, profile: "auto-review", revision: initial.revision! + 1,
-        sessionLoopback: { connect: true, listen: false, note: "macOS 上暂不包含监听端口" } });
+        sessionLoopback: { connect: true, listen: false } });
       // The same key for another change, or a stale revision, is refused.
       await expect(host.permissions.setSessionLoopback(a, false, condition)).rejects.toThrow("idempotency");
       await expect(host.permissions.setSessionLoopback(a, false, { ...condition, idempotencyKey: "stale" })).rejects.toThrow("revision");

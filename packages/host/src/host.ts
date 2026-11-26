@@ -95,7 +95,7 @@ import {
   createExecutionReviewModule,
 } from "./approval.js";
 import { buildToolReviewContext } from "./review-context.js";
-import { createPermissionProfileControl, type HostPermissionProfileControl } from "./session-permissions.js";
+import { createPermissionProfileControl, noSandboxBackendReason, type HostPermissionProfileControl } from "./session-permissions.js";
 import { createHostBashRunner, createSandboxedHelperLauncher, unavailableHelperLauncher } from "./bash-runner.js";
 import { createEgressProxyManager, type EgressProxyManagerOptions } from "./egress-proxy/index.js";
 import { HostClassifier, type DecisionsFetch } from "./classifier/host-classifier.js";
@@ -448,7 +448,7 @@ export async function createChiliHost(options: ChiliHostOptions): Promise<ChiliH
     const statusWriteRoots = [{ path: cwd, kind: "tree" as const, origin: "workspace" as const }];
     let scopedStatus: { at: number; status: Promise<RuntimeSandboxBackendStatus> } | undefined;
     permissionBackendStatus = async () => {
-      if (!sandboxBackend) return { backend: "none", available: false, disabledReason: "这台机器没有可用的沙箱后端" };
+      if (!sandboxBackend) return { backend: "none", available: false, disabledReason: noSandboxBackendReason() };
       if (!scopedStatus || Date.now() - scopedStatus.at >= 30_000) {
         const entry = { at: Date.now(), status: sandboxBackend.probe({ writeRoots: statusWriteRoots }).then((capabilities) => ({
           backend: capabilities.backend, available: capabilities.available,

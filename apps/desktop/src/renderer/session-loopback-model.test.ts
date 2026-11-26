@@ -4,9 +4,14 @@ import { processLeaseSummary } from "./process-list-model.js";
 import { SESSION_LOOPBACK_WARNING, sessionLoopbackChip } from "./composer-controls-model.js";
 
 test("the composer offers session loopback only for a saved root conversation in a restricted mode", () => {
-  const scope = { connect: true, listen: false, note: "macOS 上暂不包含监听端口" };
-  expect(sessionLoopbackChip({ rootSessionId: "session_a" as never, allowSessionLoopback: false, sessionLoopback: scope }, "auto-review"))
-    .toEqual({ on: false, label: "会话回环", title: expect.stringContaining("macOS 上暂不包含监听端口") });
+  // Decisions §8: the same scope and description on every platform.
+  const scope = { connect: true, listen: false };
+  const off = sessionLoopbackChip({ rootSessionId: "session_a" as never, allowSessionLoopback: false, sessionLoopback: scope }, "auto-review");
+  expect(off).toEqual({ on: false, label: "会话回环", title: "允许本会话的命令连接本机回环上的服务（只放行连接本机服务；启动监听需另行申请）" });
+  expect(off?.title).not.toContain("macOS");
+  // A Host warning (a Chili listener outside the reserved ports) is shown next to the switch too.
+  expect(sessionLoopbackChip({ rootSessionId: "session_a" as never, allowSessionLoopback: true, sessionLoopback: { ...scope, warning: "Chili 服务端口 8080 不在保留端口范围内" } }, "auto-review")?.title)
+    .toContain("Chili 服务端口 8080");
   expect(sessionLoopbackChip({ rootSessionId: "session_a" as never, allowSessionLoopback: true, sessionLoopback: scope }, "request-approval"))
     .toMatchObject({ on: true, label: "会话回环：开", title: expect.stringContaining("停止依赖它的命令") });
   expect(sessionLoopbackChip({ rootSessionId: "session_a" as never, sessionLoopback: scope }, "full-access")).toBeUndefined();

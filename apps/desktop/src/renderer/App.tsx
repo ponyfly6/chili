@@ -44,7 +44,7 @@ import { eventMatchesProject, PendingSessionSelection, ProjectViewMemory } from 
 import { useDesktopTheme } from "./useDesktopTheme.js";
 import { getDesktopBuildInfo } from "../shared/build-info.js";
 import { RESULT_PREVIEW_ESCAPE_EVENT } from "../shared/result-preview.js";
-import { PERMISSION_MIGRATION_NOTICE, isRetiredModel, SESSION_TITLE_MAX_CHARS } from "@chili/protocol";
+import { PERMISSION_MIGRATION_NOTICE, isRetiredModel, SESSION_TITLE_MAX_CHARS, sessionLoopbackDescription } from "@chili/protocol";
 import { hasRuntimePartStreamGap } from "@chili/sdk";
 import type {
   ChiliEvent,
@@ -1926,7 +1926,7 @@ export function App({ transport: hostTransport }: { transport: ControlTransport 
       {loopbackConfirmOpen ? (
         <SessionLoopbackConfirmDialog
           disabled={working}
-          note={sessionConfig?.permission.sessionLoopback?.note}
+          note={sessionLoopbackDescription(sessionConfig?.permission.sessionLoopback)}
           onClose={() => !working && setLoopbackConfirmOpen(false)}
           onConfirm={() => { setLoopbackConfirmOpen(false); applySessionLoopback(true); }}
         />

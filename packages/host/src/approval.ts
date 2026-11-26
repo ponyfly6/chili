@@ -96,7 +96,10 @@ export function reviewPromptFragment(settings: Omit<ReviewSettings, "revision">)
         ? `Tool execution mode: Request Approval. ${SANDBOXED_MODE_NOTE} Calls beyond the sandbox (bash with sandbox_permissions="require_escalated", MCP tools whose approval mode asks for review, writes outside the workspace or to Git control files) pause until the user decides. Do not ask for approval in chat; request it through the tool parameters with a clear justification. If the user denies an action, do not retry it unchanged.`
         : `Tool execution mode: Auto-review. ${SANDBOXED_MODE_NOTE} Calls beyond the sandbox are reviewed by an independent model; do not request permission or invoke a reviewer yourself. If review denies an action, ask the user if it is still needed before pursuing that outcome. Current user review instructions (they apply to actions beyond the sandbox):\n${settings.reviewInstructions}`)
       + (settings.profile !== "full-access" && settings.allowSessionLoopback
-        ? "\nSession loopback is on for this conversation: Bash may connect to services on localhost/127.0.0.1 (any TCP port except Chili's own) without requesting a loopback target. Public internet, LAN and Unix sockets still need explicit permission_targets."
+        ? "\nSession loopback is on for this conversation: Bash may connect to services on localhost/127.0.0.1 (any TCP port except Chili's own) without requesting a loopback target. It never covers listening: a dev server still requests its port with operation \"listen\". Public internet, LAN and Unix sockets still need explicit permission_targets."
+        : "")
+      + (settings.profile !== "full-access"
+        ? "\nA dev server needs a per-command loopback listen grant for its port; the grant ends with that process tree. On macOS the listener may also be reachable from the LAN if the server binds all interfaces."
         : ""),
   };
 }
