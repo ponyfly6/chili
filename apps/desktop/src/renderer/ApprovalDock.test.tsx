@@ -26,7 +26,7 @@ test("the card shows every fact needed to decide, with model text escaped and th
   expect(html).toContain("&lt;b&gt;Install&lt;/b&gt; the formatter");
   expect(html).toContain("允许连接 localhost:3000/TCP");
   expect(html).toContain("此命令及其子进程可访问任意公网地址（经 Chili 代理，包含依赖脚本）");
-  expect(html).toContain("仅限这个后台进程树，进程结束即失效");
+  expect(html).toContain("仅本次：这个后台进程树，进程结束即失效");
   for (const label of ["仅本次", "本会话内同一命令、同一权限不再询问", "拒绝", "拒绝并说明怎么改"]) expect(html).toContain(`>${label}</button>`);
   expect(html).not.toContain("总是允许");
 });
