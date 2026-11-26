@@ -573,8 +573,11 @@ suite("single-file grants stay bound to the approved object", () => {
     const running = runProcess(prepared.executable, prepared.args, { cwd: prepared.cwd, env: prepared.env, timeoutMs: 20_000, maxOutputBytes: 65_536, signal: replacement.signal })
       .then((result) => result, (error: unknown) => error);
     await new Promise((resolve) => setTimeout(resolve, 500));
-    unlinkSync(f.approved);
-    linkSync(f.other, f.approved);
+    // Swap atomically: the sandboxed loop may recreate the name between an
+    // unlink and a link, so link the outside file to a side name and rename it over.
+    const swap = `${f.approved}.swap`;
+    linkSync(f.other, swap);
+    renameSync(swap, f.approved);
     const outcome = await running;
     stop();
     await prepared.cleanup();
