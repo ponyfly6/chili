@@ -81,6 +81,9 @@ export function linuxHelperTrustProblem(path: string, writable: readonly string[
   for (const root of writable) {
     const resolved = realOrSelf(root);
     if (within(resolved, real)) {
+      if (real.includes(`${sep}node_modules${sep}`)) {
+        return `the helper ${real} comes from a local npm install inside ${resolved}, which sandboxed commands can write; install Chili globally (npm install -g usechili) or put the helper in ${chiliHomeBin()}`;
+      }
       return `the helper ${real} is inside ${resolved}, which sandboxed commands can write; install it to ${chiliHomeBin()} (or next to the chili executable) instead`;
     }
   }
