@@ -38,6 +38,7 @@ const winner = await reviewWithClassifier({
 
 - 两个生产者只返回结果。完整审批生产者先完成自身的有效性校验，在失败时抛原有完整审批错误。计数、许可发布及执行由调用方根据唯一 `winner` 结算。只有 `breaker === "full_review"` 的有效模型决定进入拒绝熔断计数。仲裁返回的完整审批基础设施错误进入原有失败 guard。父取消沿原取消路径处理。低风险胜出返回 `source: "classifier", breaker: "ignore"`，被取消的另一分支不会再次向调用方报告失败。
 - 分类器完成审批时仲裁器调用 `revalidateScore`。取得执行锁后以及实际启动前，都调用 `revalidateScore(winner.binding, freshLiveState)`。返回 `stale` 或 `auth_changed` 时撤销分类许可，按最新计划重新路由；仍需完整模型审批时只运行完整审批。检查与启动之间保留执行门的原子授权屏障。状态读取失败同样无法使用评分。扩展否决照常执行。
+- **settings revision 变化让评分过期时，计划作废，需要重新准备。** 执行计划在准备阶段绑定权限档位、根会话 revision 和全局 revision（§2.2 第 5 步）。评分因证据、授权、委派等版本变化过期时，按上一条回落为完整审批；如果过期的原因是 settings revision 变了，执行门会因计划绑定的版本不再成立，直接拒绝这次调用（「Permission settings changed after this call was prepared; prepare and request it again.」），不会在新设置下补做一次完整审批。模型需要按新设置重新发起调用。这是有意的行为，与熔断计数无关：这次拒绝来自策略，不计入模型拒绝熔断。
 - 传入真实父调用的取消信号。影子工具返回后，单次分类仍受父取消、6 秒期限和 Host 进程内最多 16 个在途分类的限制。快速模式完整审批先落定时取消分类。传输单次 POST，禁重定向，无重试，响应体限制为 16 KiB。HTTP 错误仅提供类别和状态码。
 - Host 按 `(sessionId, callId)` 排队追加 `tool.call_updated.payload.metadata.review`，关闭时排空写入队列。工具结束后补记的评分保留已有工具状态。`classifierEligible` 让报告能统计仍无结果的合格调用。若已选中的评分在执行前失效，Host 追加失效原因并将 `fastPathTaken` 改为 `false`。报告和 SDK 按事件顺序合并这些字段。观测记录的字段由 `ReviewMetadata` 定义。
 - `inputTokens` 为 API 报告的输入总数；未命中缓存的输入按 `(inputTokens - cachedTokens) × 0.10 / 1,000,000` 美元计算。首次写入缓存的输入已经包含在总数中，`cacheWriteTokens` 用于观察写入量。缺少或不一致的 usage 记录为 `"unknown"`。分类器不会用输出 token 或 `confidence` 推算费用或低风险概率。

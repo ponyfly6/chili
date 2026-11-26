@@ -47,7 +47,7 @@ test("the dock shows every fact of the card and the four buttons", () => {
     "运行方式：前台",
     "目的：集成测试需要本机服务",
     "新增权限：可连接 localhost:3000/tcp",
-    "有效期：仅限这次调用及其子进程",
+    "有效期：仅本次：这次调用及其子进程；选「本会话…」：本会话内完全相同的命令和权限不再询问",
     "1 仅本次 · 2 本会话内同一命令、同一权限不再询问 · 3 拒绝 · 4 拒绝并说明怎么改",
   ]);
 });
@@ -61,7 +61,7 @@ test("sub-agent, background, internet and escaped control text are labelled", ()
   expect(lines).toContain("发起者：子 Agent tester (/root/tester)（会话 session_child）");
   expect(lines).toContain("> printf '\\x1b[2J'");
   expect(lines).toContain("运行方式：后台进程");
-  expect(lines).toContain("有效期：仅限这个后台进程树，进程结束即失效");
+  expect(lines.some((line) => line.startsWith("有效期：仅本次：这个后台进程树，进程结束即失效"))).toBe(true);
   expect(lines.some((line) => line.startsWith("注意：公网授权允许该命令及其子进程访问任意公网地址"))).toBe(true);
 });
 

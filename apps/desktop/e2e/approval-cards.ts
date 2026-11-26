@@ -84,7 +84,7 @@ async function assertCardFacts(card: Locator, target: string): Promise<void> {
   assert.match(text, /模型提供/u);
   assert.match(text, /Approval fixture: write one file outside the workspace/u);
   assert.ok(text.includes(`允许写入文件 ${target}`), "The card lists the exact increment");
-  assert.match(text, /仅限这次调用及其子进程/u);
+  assert.match(text, /仅本次：这次调用及其子进程/u);
   for (const label of ["仅本次", "本会话内同一命令、同一权限不再询问", "拒绝", "拒绝并说明怎么改"]) {
     assert.equal(await card.getByRole("button", { name: label, exact: true }).count(), 1, `The card offers ${label}`);
   }

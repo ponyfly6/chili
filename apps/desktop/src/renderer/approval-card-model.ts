@@ -1,4 +1,5 @@
 import {
+  approvalValidityText,
   escapeApprovalDisplayText,
   type ApprovalCard,
   type ApprovalClosureReason,
@@ -185,9 +186,7 @@ export function approvalPurpose(card: ApprovalCard): string | undefined {
 }
 
 export function approvalValidity(card: ApprovalCard): string {
-  const scope = card.background ? "仅限这个后台进程树，进程结束即失效" : "仅限这次调用及其子进程";
-  if (!card.options.includes("allow_session")) return scope;
-  return `${scope}；选择「${approvalActionLabel(card, "allow_session")}」时，本会话内${isMcpApproval(card) ? "此工具" : "同一命令、同一权限"}不再询问`;
+  return approvalValidityText(card);
 }
 
 /** One key per card revision and button: a repeated click replays the same decision. */

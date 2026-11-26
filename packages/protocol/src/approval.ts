@@ -102,6 +102,18 @@ export interface RuntimeApprovalResolveResult {
   feedback?: string;
 }
 
+/**
+ * The "有效期" line of an approval card, shared by the CLI, TUI and desktop:
+ * what "仅本次" covers and, when offered, what "本会话…" remembers.
+ */
+export function approvalValidityText(card: { background: boolean; options: readonly ApprovalDecisionAction[] }): string {
+  const once = card.background ? "仅本次：这个后台进程树，进程结束即失效" : "仅本次：这次调用及其子进程";
+  if (!card.options.includes("allow_session")) return once;
+  // MCP cards (they offer allow_always) remember the tool; shell cards the exact command and permissions.
+  const remembered = card.options.includes("allow_always") ? "本会话内此工具不再询问" : "本会话内完全相同的命令和权限不再询问";
+  return `${once}；选「本会话…」：${remembered}`;
+}
+
 export function isHumanApprovalAction(value: unknown): value is ApprovalDecisionAction {
   return typeof value === "string" && (HUMAN_APPROVAL_ACTIONS as readonly string[]).includes(value);
 }

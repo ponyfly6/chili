@@ -52,8 +52,8 @@ test("shell cards offer the four CLI/TUI buttons and explain the scope of each",
     ["deny", "拒绝", "danger"],
     ["deny_with_feedback", "拒绝并说明怎么改", "danger"],
   ]);
-  expect(approvalValidity(bashCard)).toBe("仅限这次调用及其子进程；选择「本会话内同一命令、同一权限不再询问」时，本会话内同一命令、同一权限不再询问");
-  expect(approvalValidity({ ...bashCard, background: true, options: ["allow_once", "deny"] })).toBe("仅限这个后台进程树，进程结束即失效");
+  expect(approvalValidity(bashCard)).toBe("仅本次：这次调用及其子进程；选「本会话…」：本会话内完全相同的命令和权限不再询问");
+  expect(approvalValidity({ ...bashCard, background: true, options: ["allow_once", "deny"] })).toBe("仅本次：这个后台进程树，进程结束即失效");
 });
 
 test("MCP cards use 允许 / 本会话允许 / 总是允许 and flag policy changes in prompt mode", () => {
