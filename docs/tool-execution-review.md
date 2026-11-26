@@ -500,8 +500,9 @@ Host 启动时探测后端，桌面输入框会显示「Bash 已停用：原因�
 - 使用固定的 `/usr/bin/sandbox-exec`，规则为 `deny default` 加 `file-read*`。
   不存在的受保护对象用 regex deny 预先禁止。同时禁止 fcntl 64/80/110，拒绝含符号链接的写根。
 - 回环 TCP connect 报告为 `supported`；UDP 是单独的可选能力 `loopbackUdp`，报告为 `unsupported`。
-- **listen 无法限定在回环上**：Seatbelt 的 bind 规则会监听所有网卡，局域网主机也能连进来。
-  因此 `loopback listen` 申请当前一律拒绝（`unsupported_target`），开发服务器不能在沙箱里监听端口。
+- **listen 无法限定在回环上**：Seatbelt 只能按端口放行监听，进程若绑定所有网卡，局域网设备也能连进来。
+  按 decisions §8，`loopback listen` 可以按单条命令申请，只放行获批端口，授权随该进程树结束而失效；
+  卡片要写明局域网也可能访问（执行门的卡片文案改动由 core 负责）。
 - **UDP 不支持**：发送 UDP 需要在所有网卡上绑定临时端口，所以一律拒绝。
 - **局域网只部分支持**：后端本身不放行局域网，只能经出口代理，限于认代理客户端的 TCP connect。
 - Unix socket 用 `path-literal` 只放行申请的那个路径，不放行它所在的目录。

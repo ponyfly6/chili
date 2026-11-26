@@ -2,6 +2,7 @@
  * Runs the conformance table on the current platform and produces the
  * machine-readable report plus a Markdown table (design §11).
  */
+import { readFileSync } from "node:fs";
 import { mkdir, rm, writeFile } from "node:fs/promises";
 import { release, version as osVersion } from "node:os";
 import { join } from "node:path";
@@ -48,10 +49,25 @@ export function platformBackend(): SandboxBackend | undefined {
   return undefined;
 }
 
+function describeOs(): string {
+  if (process.platform === "darwin") {
+    const product = Bun.spawnSync(["/usr/bin/sw_vers", "-productVersion"]).stdout.toString().trim();
+    const build = Bun.spawnSync(["/usr/bin/sw_vers", "-buildVersion"]).stdout.toString().trim();
+    if (product) return `macOS ${product} (${build})`;
+  }
+  if (process.platform === "linux") {
+    try {
+      const pretty = /^PRETTY_NAME="?([^"\n]*)"?/m.exec(readFileSync("/etc/os-release", "utf8"))?.[1];
+      if (pretty) return pretty;
+    } catch { /* fall through */ }
+  }
+  return osVersion();
+}
+
 export async function describePlatform(): Promise<PlatformSummary & { gate?: EnablementGate }> {
   const backend = platformBackend();
   const summary: PlatformSummary & { gate?: EnablementGate } = {
-    platform: process.platform, arch: process.arch, osRelease: release(), osVersion: osVersion(), bun: Bun.version,
+    platform: process.platform, arch: process.arch, osRelease: release(), osVersion: describeOs(), bun: Bun.version,
     backend: backend?.id ?? "none",
   };
   if (!backend) return summary;
