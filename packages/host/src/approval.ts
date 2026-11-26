@@ -91,12 +91,12 @@ export function reviewPromptFragment(settings: Omit<ReviewSettings, "revision">)
     content: settings.profile === "full-access"
       ? "Tool execution mode: Full Access. Chili's sandbox, hard denials and permission review are off: tools and Bash run directly with the user's operating-system permissions. Continue following the user's task and any delegated scope."
       : settings.profile === "request-approval"
-        ? `Tool execution mode: Request Approval. ${SANDBOXED_MODE_NOTE} Calls beyond the sandbox (bash with sandbox_permissions="require_escalated", MCP tools, skills, writes to protected or outside paths) pause until the user decides. Do not ask for approval in chat; request it through the tool parameters with a clear justification. If the user denies an action, do not retry it unchanged.`
+        ? `Tool execution mode: Request Approval. ${SANDBOXED_MODE_NOTE} Calls beyond the sandbox (bash with sandbox_permissions="require_escalated", MCP tools whose approval mode asks for review, writes outside the workspace or to Git control files) pause until the user decides. Do not ask for approval in chat; request it through the tool parameters with a clear justification. If the user denies an action, do not retry it unchanged.`
         : `Tool execution mode: Auto-review. ${SANDBOXED_MODE_NOTE} Calls beyond the sandbox are reviewed by an independent model; do not request permission or invoke a reviewer yourself. If review denies an action, ask the user if it is still needed before pursuing that outcome. Current user review instructions (they apply to actions beyond the sandbox):\n${settings.reviewInstructions}`,
   };
 }
 
-const SANDBOXED_MODE_NOTE = "Reads, workspace edits, local tests and local git add/commit/stash run directly inside Chili's OS sandbox without approval; Bash has no network there (not even localhost or Unix sockets).";
+const SANDBOXED_MODE_NOTE = "Reads, workspace edits, local tests, local git add/commit/stash, activate_skill and present_file run directly inside Chili's OS sandbox without approval; Bash has no network there (not even localhost or Unix sockets). Agent metadata (.chili, .agents, .codex) is never writable.";
 
 export const EXECUTION_REVIEW_MODULE_ID = "chili.execution-review";
 
