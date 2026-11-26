@@ -223,7 +223,7 @@ export class PermissionCoordinator {
           first !== undefined && (AGENT_METADATA_DIRECTORIES as readonly string[]).includes(first));
         if (metadata) return { kind: "refused", refusal: "not_authorizable", reason: `Writes cannot open protected agent metadata (${metadata}).` };
         // Nor Chili's own state or any agent metadata directory, wherever a symlink leads (design §4.1, §6.2).
-        const state = canonical.map((target) => protectedStateRefusal(target.path, this.options.chiliHome ? { chiliHome: this.options.chiliHome } : {})).find(Boolean);
+        const state = canonical.map((target) => protectedStateRefusal(target.path, { workspace, ...(this.options.chiliHome ? { chiliHome: this.options.chiliHome } : {}) })).find(Boolean);
         if (state) return { kind: "refused", refusal: "not_authorizable", reason: `Writes cannot open ${state}.` };
       }
       // Bind each target to its current object identity.

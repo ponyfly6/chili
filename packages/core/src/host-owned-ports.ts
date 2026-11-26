@@ -28,9 +28,17 @@ export function bindInControlPortPool<T>(bind: (port: number) => T, pool: ChiliP
   // Random start, then in order: concurrent servers rarely race for one port.
   const offset = Math.floor(Math.random() * ports.length);
   for (let index = 0; index < ports.length; index += 1) {
-    try { return bind(ports[(offset + index) % ports.length]!); } catch { /* Busy: try the next port. */ }
+    try { return bind(ports[(offset + index) % ports.length]!); } catch (error) {
+      // Only a busy port moves on; any other error (bad TLS options, …) is the caller's.
+      if (!isBindFailure(error)) throw error;
+    }
   }
   throw new Error(`No free port in Chili's control port pool ${pool.start}–${pool.start + pool.size - 1}: stop another Chili server, or pass an explicit port.`);
+}
+
+function isBindFailure(error: unknown): boolean {
+  const code = typeof error === "object" && error !== null && "code" in error ? String(error.code) : "";
+  return code === "EADDRINUSE" || code === "EACCES" || (error instanceof Error && /Failed to bind|EADDRINUSE|address already in use/iu.test(error.message));
 }
 
 /** Shown when a user picks a listener port outside Chili's reserved ranges (design §5, N4). */
