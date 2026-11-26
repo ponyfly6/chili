@@ -19,7 +19,8 @@ export interface PermissionModeChange {
 export function sessionLoopbackScope(backend: Pick<RuntimeSandboxBackendStatus, "backend" | "available"> | undefined): RuntimeSessionLoopbackScope | undefined {
   if (!backend?.available) return undefined;
   if (backend.backend === "macos-seatbelt") return { connect: true, listen: false, note: SESSION_LOOPBACK_MACOS_NOTE };
-  if (backend.backend === "linux-bwrap") return { connect: true, listen: true };
+  // Decisions §8: the switch only connects on every platform; listening is a per-command request.
+  if (backend.backend === "linux-bwrap") return { connect: true, listen: false };
   return undefined;
 }
 

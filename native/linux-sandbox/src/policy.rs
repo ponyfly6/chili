@@ -163,25 +163,24 @@ pub struct NetworkPlan {
     /// Approved Unix socket paths (host view, canonical).
     pub unix_sockets: Vec<PathBuf>,
     /// Session loopback: TCP to any loopback port outside `excluded_ports`.
+    /// Connect only (decisions §8): listening is always a per-command grant.
     pub session_connect: bool,
-    /// Session loopback: listen on any loopback port outside `excluded_ports`.
-    pub session_listen: bool,
     /// Chili's own ports and the egress proxy pool; never reachable through session loopback.
     pub excluded_ports: BTreeSet<u16>,
 }
 
 impl NetworkPlan {
     pub fn is_offline(&self) -> bool {
-        self.connect_ports.is_empty() && self.listen_ports.is_empty() && self.unix_sockets.is_empty() && !self.session_connect && !self.session_listen
+        self.connect_ports.is_empty() && self.listen_ports.is_empty() && self.unix_sockets.is_empty() && !self.session_connect
     }
 
     pub fn inet_allowed(&self) -> bool {
-        !self.connect_ports.is_empty() || !self.listen_ports.is_empty() || self.session_connect || self.session_listen
+        !self.connect_ports.is_empty() || !self.listen_ports.is_empty() || self.session_connect
     }
 
-    /// The command may bind and listen (explicit listen grants or session loopback listen).
+    /// The command may bind and listen: only through explicit `loopback listen` grants.
     pub fn listening(&self) -> bool {
-        !self.listen_ports.is_empty() || self.session_listen
+        !self.listen_ports.is_empty()
     }
 }
 
@@ -239,8 +238,12 @@ impl SandboxPolicy {
             plan.connect_ports.insert(proxy.port);
         }
         if let Some(session) = &self.network.session_loopback {
+            if session.listen {
+                return Err(Error::unsupported(
+                    "the session loopback switch only opens connections; listening needs a `loopback listen` grant for the command".into(),
+                ));
+            }
             plan.session_connect = session.connect;
-            plan.session_listen = session.listen;
             plan.excluded_ports = session.exclude_ports.iter().copied().collect();
         }
         for raw in &self.network.unix_sockets {
@@ -301,12 +304,15 @@ mod tests {
     #[test]
     fn compiles_session_loopback() {
         let policy = parse(
-            r#"{"filesystem":{"readAll":true,"writeRoots":[]},"network":{"sessionLoopback":{"connect":true,"listen":true,"excludePorts":[47600,47601,8123]}}}"#,
+            r#"{"filesystem":{"readAll":true,"writeRoots":[]},"network":{"sessionLoopback":{"connect":true,"listen":false,"excludePorts":[47600,47601,8123]}}}"#,
         )
         .unwrap();
         let plan = policy.network_plan().unwrap();
-        assert!(plan.session_connect && plan.session_listen && plan.listening() && plan.inet_allowed() && !plan.is_offline());
+        assert!(plan.session_connect && !plan.listening() && plan.inet_allowed() && !plan.is_offline());
         assert!(plan.excluded_ports.contains(&8123) && plan.connect_ports.is_empty());
+        // Listening is never part of the switch (decisions §8).
+        let listen = parse(r#"{"filesystem":{"readAll":true,"writeRoots":[]},"network":{"sessionLoopback":{"connect":true,"listen":true,"excludePorts":[]}}}"#).unwrap();
+        assert!(matches!(listen.network_plan(), Err(Error::UnsupportedTarget(_))));
     }
 
     #[test]

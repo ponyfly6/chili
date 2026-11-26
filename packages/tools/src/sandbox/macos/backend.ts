@@ -22,13 +22,12 @@ export interface MacOsSeatbeltBackendOptions {
   /**
    * Seatbelt can scope a listen grant to a port but not to the loopback
    * interface: `localhost:P` also permits binding 0.0.0.0:P and accepting LAN
-   * peers. Filtering by peer does not help: network-inbound is checked at
-   * listen() with no peer, so a required `(remote ip "localhost:*")` makes
-   * listen() fail and an OR-ed one never applies (both measured in
-   * backend.test.ts; real non-loopback peers checked with an OrbStack
-   * container). `refuse` (default) rejects listen
-   * grants as `unsupported_target`; `port-scoped` allows them and says so in
-   * the grant label. Choosing `port-scoped` changes design §5 behaviour.
+   * peers, and filtering by peer is impossible because network-inbound is
+   * checked at listen() with no peer (both measured in backend.test.ts; real
+   * non-loopback peers checked with an OrbStack container). Per the user's
+   * decision (decisions.md §8) `port-scoped` is the default: only the approved
+   * port, for this command's process tree, with a card that says LAN devices may
+   * reach it. `refuse` rejects listen grants as `unsupported_target`.
    */
   listen?: "refuse" | "port-scoped";
   hardlinkScanLimits?: Partial<HardlinkScanLimits>;
@@ -42,7 +41,7 @@ export function createMacOsSeatbeltBackend(options: MacOsSeatbeltBackendOptions 
     id: "macos-seatbelt",
     probe: (probeOptions) => probeMacOsSeatbelt(backend, {
       cache: options.probeCache ?? defaultProbeCache,
-      listen: options.listen ?? "refuse",
+      listen: options.listen ?? "port-scoped",
       ...(options.hardlinkScanLimits ? { hardlinkScanLimits: options.hardlinkScanLimits } : {}),
     }, probeOptions),
     prepareLaunch: (request) => prepareLaunch(request, options),
@@ -55,7 +54,7 @@ async function prepareLaunch(request: SandboxLaunchRequest, options: MacOsSeatbe
     throw new SandboxLaunchRefusedError("backend_unavailable", "macOS Seatbelt is not available on this host.");
   }
   if (request.signal?.aborted) throw abortError();
-  const { input, offline } = normalizePolicy(request.policy, options.listen ?? "refuse");
+  const { input, offline } = normalizePolicy(request.policy, options.listen ?? "port-scoped");
 
   let scanned;
   try {
@@ -125,7 +124,7 @@ async function prepareLaunch(request: SandboxLaunchRequest, options: MacOsSeatbe
 }
 
 /** Validates and spells every path the way the kernel will see it. */
-export function normalizePolicy(policy: SandboxPolicy, listen: "refuse" | "port-scoped"): { input: SeatbeltProfileInput; offline: boolean } {
+export function normalizePolicy(policy: SandboxPolicy, listen: "refuse" | "port-scoped" = "port-scoped"): { input: SeatbeltProfileInput; offline: boolean } {
   const { filesystem, network } = policy;
   if (network.lan.length > 0) {
     const target = network.lan[0]!;

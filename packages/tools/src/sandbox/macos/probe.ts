@@ -73,6 +73,8 @@ interface ProbeListeners {
   tcpPort: number;
   /** Free at reservation time; nothing listens there. */
   freePort: number;
+  /** Two adjacent ports free at reservation time, for the granted and the neighbouring listener. */
+  listenPort: number;
   received: Map<string, number>;
   sockets: { granted: string; sibling: string };
   close(): Promise<void>;
@@ -143,9 +145,13 @@ async function runProbe(backend: SandboxBackend, version: string, settings: MacO
       `( exec 9<>/dev/tcp/127.0.0.1/${P + 1} ) 2>/dev/null && echo TCP_ADJACENT_BAD || echo TCP_ADJACENT_DENIED`,
       `/usr/bin/nc -U "${listeners.sockets.granted}" < /dev/null > /dev/null 2>&1 && echo UNIX_GRANTED_OK || echo UNIX_GRANTED_DENIED`,
       `/usr/bin/nc -U "${listeners.sockets.sibling}" < /dev/null > /dev/null 2>&1 && echo UNIX_SIBLING_BAD || echo UNIX_SIBLING_DENIED`,
+      ...(settings.listen === "port-scoped" ? [listenCheck(listeners.listenPort, "LISTEN_GRANTED"), listenCheck(listeners.listenPort + 1, "LISTEN_ADJACENT")] : []),
     ].join("\n");
     const granted = await runCase(backend, policy({
-      loopback: [{ protocol: "tcp", port: P, operation: "connect" }],
+      loopback: [
+        { protocol: "tcp", port: P, operation: "connect" },
+        ...(settings.listen === "port-scoped" ? [{ protocol: "tcp" as const, port: listeners.listenPort, operation: "listen" as const }] : []),
+      ],
       unixSockets: [listeners.sockets.granted],
       lan: [],
     }), ws, grantedScript, signal);
@@ -164,7 +170,7 @@ async function runProbe(backend: SandboxBackend, version: string, settings: MacO
       offlineByDefault: status(o.has("NET_DENIED") && o.has("UDP_DENIED") && o.has("UNIX_DENIED") && o.has("LISTEN_DENIED") && offlineReceived.size === 0),
       // TCP connect to exactly the granted port (the adjacent port stayed closed).
       loopbackConnect: status(tcpGranted),
-      loopbackListen: settings.listen === "port-scoped" ? "partial" : "unsupported",
+      loopbackListen: settings.listen === "port-scoped" && g.has("LISTEN_GRANTED_OK") && g.has("LISTEN_ADJACENT_DENIED") ? "supported" : "unsupported",
       loopbackUdp: "unsupported",
       unixSocketPath: status(g.has("UNIX_GRANTED_OK") && g.has("UNIX_SIBLING_DENIED") && (listeners.received.get("unix:granted") ?? 0) > 0 && !listeners.received.has("unix:sibling")),
       lan: "unsupported",
@@ -181,7 +187,7 @@ async function runProbe(backend: SandboxBackend, version: string, settings: MacO
         loopbackConnect: "TCP connect to the granted port only.",
         loopbackUdp: "UDP grants are refused because sending needs an ephemeral bind on every interface.",
         loopbackListen: settings.listen === "port-scoped"
-          ? "Port-scoped: the process may bind every interface on the granted port."
+          ? "监听端口可能被局域网访问：Seatbelt 只能按端口放行监听，无法限定为回环；只放行获批端口，授权随该进程树结束而失效。"
           : "Refused: Seatbelt cannot confine a listener to loopback.",
         lan: "Seatbelt network filters only distinguish localhost from all hosts.",
         ...(hasPerl ? {} : { processTree: "Verified for process-group changes only; /usr/bin/perl is unavailable for the setsid case." }),
@@ -195,6 +201,11 @@ async function runProbe(backend: SandboxBackend, version: string, settings: MacO
     if (fsRoot && fsRoot !== root) rmSync(fsRoot, { recursive: true, force: true });
     if (createdVolumeBase) try { rmdirSync(createdVolumeBase); } catch { /* not empty or gone */ }
   }
+}
+
+/** Prints `<label>_OK` if a listener stays up on the port, `<label>_DENIED` if listen() is refused. */
+function listenCheck(port: number, label: string): string {
+  return `( /usr/bin/nc -l 127.0.0.1 ${port} > /dev/null 2>&1 & l=$!; sleep 0.3; if kill -0 $l 2>/dev/null; then echo ${label}_${label.endsWith("ADJACENT") ? "BAD" : "OK"}; kill $l; else echo ${label}_DENIED; fi )`;
 }
 
 async function startListeners(socketDirectory: string): Promise<ProbeListeners> {
@@ -220,12 +231,22 @@ async function startListeners(socketDirectory: string): Promise<ProbeListeners> 
     probe.once("error", reject);
     probe.listen(0, "127.0.0.1", () => { const { port } = probe.address() as { port: number }; probe.close(() => resolve(port)); });
   });
+  let listenPort = 0;
+  for (let attempt = 0; attempt < 20 && !listenPort; attempt += 1) {
+    const candidate = await new Promise<Server>((resolve, reject) => { const s = createServer(); s.once("error", reject); s.listen(0, "127.0.0.1", () => resolve(s)); });
+    const port = (candidate.address() as { port: number }).port;
+    const neighbour = await new Promise<Server | undefined>((resolve) => { const s = createServer(); s.once("error", () => resolve(undefined)); s.listen(port + 1, "127.0.0.1", () => resolve(s)); });
+    if (neighbour) { listenPort = port; await new Promise<void>((resolve) => neighbour.close(() => resolve())); }
+    await new Promise<void>((resolve) => candidate.close(() => resolve()));
+  }
+  if (!listenPort) throw new Error("could not reserve two adjacent free loopback ports");
   const sockets = { granted: join(socketDirectory, "a.sock"), sibling: join(socketDirectory, "b.sock") };
   await listen("unix:granted", { path: sockets.granted });
   await listen("unix:sibling", { path: sockets.sibling });
   return {
     tcpPort,
     freePort,
+    listenPort,
     received,
     sockets,
     close: async () => { await Promise.all(servers.map((server) => new Promise<void>((resolve) => server.close(() => resolve())))); },

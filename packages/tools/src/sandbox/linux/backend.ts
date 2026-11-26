@@ -128,9 +128,8 @@ export function summarizeLinuxGrants(policy: SandboxPolicy): SandboxGrantSummary
   for (const path of policy.network.unixSockets) grants.push({ kind: "unix_socket", label: `unix socket ${path}` });
   for (const lan of policy.network.lan) grants.push({ kind: "lan", label: `${lan.operation} ${lan.address}:${lan.port}/${lan.protocol.toUpperCase()}` });
   const session = policy.network.sessionLoopback;
-  if (session?.connect || session?.listen) {
-    const verbs = [session.connect ? "connect to" : "", session.listen ? "listen on" : ""].filter(Boolean).join(" and ");
-    grants.push({ kind: "loopback", label: `session loopback: ${verbs} any localhost TCP port except Chili's own (${session.excludePorts.length} excluded)` });
+  if (session?.connect) {
+    grants.push({ kind: "loopback", label: `session loopback: connect to any localhost TCP port except Chili's own (${session.excludePorts.length} excluded)` });
   }
   if (policy.network.egressProxy) {
     grants.push({ kind: "internet", label: `public internet via Chili's managed proxy (127.0.0.1:${policy.network.egressProxy.port})` });
@@ -145,6 +144,8 @@ export function unsupportedLinuxTarget(policy: SandboxPolicy): string | undefine
   const udp = policy.network.loopback.find((grant) => grant.protocol === "udp");
   if (udp) return `loopback UDP port ${udp.port} is not supported by the Linux backend yet`;
   if (!policy.filesystem.readAll) return "restricted read access is not supported by the Linux backend";
+  // Decisions §8: the switch only opens connections, on every platform.
+  if (policy.network.sessionLoopback?.listen) return "the session loopback switch only opens connections; listening needs a `loopback listen` grant for the command";
   return undefined;
 }
 

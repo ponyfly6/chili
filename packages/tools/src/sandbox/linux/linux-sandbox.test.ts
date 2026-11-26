@@ -588,7 +588,7 @@ describe.skipIf(!helper)("Linux bwrap backend with real processes", () => {
     }
   }, 30_000);
 
-  describe("session loopback (design §5 N4)", () => {
+  describe("session loopback (design §5 N4, decisions §8: connect only)", () => {
     test("connect: any loopback port except excluded ones; closed ports stay closed; UDP, Unix, LAN stay off", async () => {
       const service = await tcpServer("session-service");
       const other = await tcpServer("other-service");
@@ -614,15 +614,25 @@ describe.skipIf(!helper)("Linux bwrap backend with real processes", () => {
       expect([service.accepted(), other.accepted(), owned.accepted(), unix.accepted()]).toEqual([3, 1, 0, 0]);
     }, 30_000);
 
-    test("listen: any loopback port, reachable from the host through the reverse ingress, closed with the tree", async () => {
+    test("listen is never part of the switch: refused under it, still available as a per-command grant", async () => {
       const port = (await tcpServer("x").then(async (server) => { await server.close(); return server.port; }));
-      const sandbox = run(policy({ sessionLoopback: { connect: true, listen: true, excludePorts: [47600] } }), probe("--serve", String(port)));
+      // Switch on (connect only): binding/listening is refused inside the sandbox.
+      const switched = await run(policy({ sessionLoopback: { connect: true, listen: false, excludePorts: [47600] } }), probe("--serve", String(port)));
+      expect(results(report(switched), "serve")[0]?.result.ok).toBe(false);
+      expect(await connectOnce(port)).toBe("error:ECONNREFUSED");
+      // A policy that still asks the switch for listening is refused before anything runs (decisions §8).
+      const refused = await backend.prepareLaunch({ argv: ["true"], cwd: fx.ws, env,
+        policy: policy({ sessionLoopback: { connect: true, listen: true, excludePorts: [] } }) }).catch((e: unknown) => e);
+      expect(refused).toBeInstanceOf(SandboxLaunchRefusedError);
+      expect((refused as SandboxLaunchRefusedError).kind).toBe("unsupported_target");
+      const direct = await runHelperDirect(policy({ sessionLoopback: { connect: true, listen: true, excludePorts: [] } }), ["true"]);
+      expect(direct.code).toBe(126);
+      expect(direct.stderr).toContain("error[unsupported_target]");
+      // An explicit `loopback listen` grant alongside the switch keeps its reverse ingress.
+      const granted = run(policy({ loopback: [{ protocol: "tcp", port, operation: "listen" }], sessionLoopback: { connect: true, listen: false, excludePorts: [47600] } }), probe("--serve", String(port)));
       expect(await dialUntil(port, "chili-probe-served", 5_000)).toBe("chili-probe-served");
-      expect(results(report(await sandbox), "serve")[0]?.result.ok).toBe(true);
+      expect(results(report(await granted), "serve")[0]?.result.ok).toBe(true);
       expect(await dialUntil(port, "error:ECONNREFUSED", 5_000)).toBe("error:ECONNREFUSED");
-      // Listening on an excluded port is refused.
-      const excluded = await run(policy({ sessionLoopback: { connect: true, listen: true, excludePorts: [port] } }), probe("--serve", String(port)));
-      expect(results(report(excluded), "serve")[0]?.result.ok).toBe(false);
     }, 30_000);
 
     test("without the switch nothing beyond explicit grants opens", async () => {
