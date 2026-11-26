@@ -42,6 +42,9 @@
     },
     {
       "path": "./packages/remote-control"
+    },
+    {
+      "path": "./tests/conformance"
     }
   ]
 }

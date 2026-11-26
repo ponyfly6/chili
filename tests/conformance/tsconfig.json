@@ -1,0 +1,23 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "outDir": "dist",
+    "rootDir": ".",
+    "tsBuildInfoFile": "dist/.tsbuildinfo"
+  },
+  "include": [
+    "**/*.ts"
+  ],
+  "exclude": [
+    "dist"
+  ],
+  "references": [
+    { "path": "../../packages/core" },
+    { "path": "../../packages/host" },
+    { "path": "../../packages/mcp" },
+    { "path": "../../packages/protocol" },
+    { "path": "../../packages/sdk" },
+    { "path": "../../packages/server" },
+    { "path": "../../packages/tools" }
+  ]
+}
