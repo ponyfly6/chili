@@ -898,12 +898,23 @@ class HostMcpRuntimeImpl implements HostMcpRuntime, RuntimeMcpControlService, Mc
       };
       const close = client.close.bind(client);
       let closing: Promise<void> | undefined;
+      let stopWatch: (() => void) | undefined;
       client.close = () => closing ??= (async () => {
+        stopWatch?.();
         try { await close(); } finally {
           await wrapped.revoke();
           await launch.cleanup();
         }
       })();
+      // A path-authorized object replaced outside the sandbox ends the server's whole tree (design §2.1).
+      const watch = (launch as { watchGrantedObjects?: (onViolation: (violation: { path: string; reason: string }) => void) => () => void }).watchGrantedObjects;
+      stopWatch = watch?.call(launch, (violation) => {
+        const diagnostic = { severity: "error" as const, code: "mcp_grant_replaced", path: `servers.${server.name}.permissions.write`, source: server.source,
+          message: `Stopped this MCP server: an approved object was replaced (${violation.reason}).` };
+        scope.diagnostics = appendMcpDiagnostic(scope.diagnostics, diagnostic);
+        this.publishDiagnostic(diagnostic);
+        void client.close().catch(() => undefined);
+      });
       return client;
     } catch (error) {
       await revoke?.();

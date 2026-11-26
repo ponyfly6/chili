@@ -440,3 +440,30 @@ test("after a crash, a restarted Host deletes only the private temp directories 
     expect(leases.active().map((item) => item.leaseId)).toEqual(["lease_live"]);
   } finally { await rm(root, { recursive: true, force: true }); }
 });
+
+test("a background command whose granted object is replaced is stopped with its whole tree", async () => {
+  const { ManagedProcessManager } = await import("@chili/tools");
+  const output = { preview: "", truncated: false, truncatedBy: null, totalLines: 0, totalBytes: 0, previewLines: 0, previewBytes: 0 };
+  const capture = { append() {}, finish: async () => output, snapshot: async () => output } as never;
+  let violate: ((violation: { path: string; reason: string }) => void) | undefined;
+  const base = fakeSandboxBackend();
+  const backend: SandboxBackend = { ...base, prepareLaunch: async (launch) => ({ backend: "macos-seatbelt", executable: "/bin/sh",
+    args: ["-c", "sleep 30 & wait"], env: { ...launch.env }, cwd: launch.cwd, grants: [], cleanup: async () => {},
+    watchGrantedObjects: (onViolation) => { violate = onViolation; return () => undefined; } }) };
+  const permits = new ExecutionPermitIssuer();
+  const runner = createHostBashRunner({ permits, backend });
+  const manager = new ManagedProcessManager();
+  const owner = { sessionId: "session_test" as never, workspaceRoot: repo };
+  const target = join(repo, "granted.txt");
+  try {
+    const processId = manager.start({ owner, runner, capture,
+      request: { ...request(repo, "serve"), background: true, timeoutMs: 0,
+        permit: issueTestPermit(permits, { command: "serve", cwd: repo, background: true, approved: { network: [], write: [{ path: target, kind: "file" }] } }) } });
+    for (let attempt = 0; attempt < 200 && !violate; attempt++) await Bun.sleep(5);
+    expect(violate).toBeFunction();
+    violate!({ path: target, reason: "inode changed" });
+    const settled = await manager.read(owner, processId, { waitMs: 5_000 });
+    expect(settled.status).toBe("failed");
+    expect(settled.error).toContain("an approved object was replaced (inode changed)");
+  } finally { await manager.close(); }
+});
