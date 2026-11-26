@@ -95,6 +95,11 @@ export class McpStdioGuardianOwner {
     };
   }
 
+  /** Process groups of servers whose end has not been confirmed (still running, or a cleanup that failed). */
+  liveGroups(): number[] {
+    return [...this.runs.values()].flatMap((run) => run.pid ? [run.pid] : []);
+  }
+
   close(): Promise<void> {
     if (this.closePromise) return this.closePromise;
     this.closed = true;

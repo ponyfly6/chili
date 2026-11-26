@@ -1,11 +1,12 @@
 import { expect, test } from "bun:test";
-import { mkdir, mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ModelRouter } from "@chili/core";
-import type { SessionId } from "@chili/protocol";
+import type { SessionId, ToolCallId, TurnId } from "@chili/protocol";
+import { createExecutionPlan, shellEnvDigest, type ToolReviewRequest } from "@chili/tools";
 import { createChiliHost } from "./host.js";
-import { fakeSandboxBackend, issueTestPermit } from "./permission-testing.js";
+import { AVAILABLE_TEST_CAPABILITIES, fakeSandboxBackend, issueTestPermit } from "./permission-testing.js";
 import { PermissionCoordinator, PermissionTighteningIncompleteError, runReclaimSteps } from "./permission-coordinator.js";
 
 test("leaving Full Access ends host processes started under it before the switch is reported", async () => {
@@ -160,3 +161,32 @@ test("a tightening whose reclaim fails is marked incomplete; the retried request
     expect((await host.permissions.getSession(sessionId)).tighteningIncomplete).toBeUndefined();
   } finally { await host.close(); await rm(root, { recursive: true, force: true }); }
 }, 30_000);
+
+test("an explicit Bash write inside a protected object is not authorizable before any card; the exact Git control object stays approvable (round 6 §2)", async () => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "chili-protected-write-")));
+  try {
+    const workspace = join(root, "repo");
+    await mkdir(workspace);
+    Bun.spawnSync(["git", "init", "-q", workspace]);
+    const chiliHome = join(root, "home");
+    await mkdir(join(chiliHome, "memory"), { recursive: true });
+    const coordinator = new PermissionCoordinator({ chiliHome, capabilities: async () => AVAILABLE_TEST_CAPABILITIES });
+    const request = (path: string, kind: "file" | "tree" = "file"): ToolReviewRequest => {
+      const targets = { network: [], write: [{ path, kind }] };
+      const plan = createExecutionPlan({
+        identity: { rootSessionId: "root" as SessionId, rootTurnId: "turn" as TurnId, actorSessionId: "root" as SessionId, delegationChain: ["root" as SessionId],
+          turnId: "turn" as TurnId, callId: "call" as ToolCallId, attemptId: "attempt" },
+        action: { toolName: "bash", builtin: true, invocation: "direct", input: { command: "x" }, cwd: workspace, workspaceRoot: workspace,
+          shell: { command: "x", background: false, envDigest: shellEnvDigest(undefined), envKeys: [] } },
+        authority: { sandbox: "require_escalated", justification: "needed", requested: targets, delegation: {} },
+      });
+      return { sessionId: "root" as SessionId, turnId: "turn" as TurnId, callId: "call" as ToolCallId, toolName: "bash", toolDescription: "bash",
+        risk: "execute", input: { command: "x" }, cwd: workspace, builtin: { staticallyReadOnly: false, resourcePolicy: "process" }, plan };
+    };
+    for (const path of [join(workspace, ".git", "hooks", "pre-commit"), join(chiliHome, "sessions", "x.json")]) {
+      expect(await coordinator.assess(request(path), "request-approval")).toMatchObject({ kind: "refused", refusal: "not_authorizable" });
+    }
+    expect(await coordinator.assess(request(join(workspace, ".git", "config")), "request-approval")).toMatchObject({ kind: "escalation" });
+    expect(await coordinator.assess(request(join(chiliHome, "memory", "notes.md")), "request-approval")).toMatchObject({ kind: "escalation" });
+  } finally { await rm(root, { recursive: true, force: true }); }
+});

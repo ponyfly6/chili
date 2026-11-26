@@ -1,10 +1,10 @@
 import { expect, test } from "bun:test";
-import { mkdtemp, mkdir, realpath, rm } from "node:fs/promises";
+import { mkdtemp, mkdir, readdir, realpath, rm } from "node:fs/promises";
 import { connect, createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { hostOwnedPorts } from "@chili/core";
+import { foreignHostOwnedPorts, hostOwnedPorts, releaseHostPortHolds } from "@chili/core";
 import { prepareMcpStdioLaunch } from "@chili/mcp";
 import type { SandboxBackend, SandboxLaunchRequest } from "@chili/tools";
 import { createChiliHost } from "./host.js";
@@ -223,3 +223,80 @@ test.skipIf(process.platform === "win32")("an MCP server whose tree has not conf
     await rm(root, { recursive: true, force: true });
   }
 }, 45_000);
+
+test.skipIf(process.platform === "win32")("Host shutdown ends process trees before proxy ports; a tree that did not end keeps its port held across processes (round 6 §3)", async () => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "chili-host-close-order-")));
+  const cwd = join(root, "workspace");
+  const chiliHome = join(root, "home");
+  const listener = createServer((socket) => socket.end());
+  const launches: SandboxLaunchRequest[] = [];
+  await mkdir(cwd, { recursive: true });
+  await mkdir(chiliHome, { recursive: true });
+  await new Promise<void>((ok, fail) => listener.once("error", fail).listen(0, "127.0.0.1", ok));
+  const address = listener.address();
+  if (!address || typeof address === "string") throw new Error("Missing test endpoint");
+  const fixture = fileURLToPath(new URL("../../mcp/src/fixtures/stdio-permission-server.mjs", import.meta.url));
+  await Bun.write(join(chiliHome, "mcp.json"), JSON.stringify({ web: { command: process.execPath,
+    args: [fixture, join(root, "outside"), String(address.port)], cwd, permissions: { network: [{ kind: "internet", purpose: "docs search" }] } } }));
+  const host = await createChiliHost({ cwd, chiliHome, model: "fake", permissionProfile: "auto-review", mcpConnectMode: "manual",
+    staleTurnRecoveryIntervalMs: false, sandboxBackend: recordingBackend(launches), permissionReclaimTimeoutMs: 200 });
+  let guardian: number | undefined;
+  try {
+    const { sessionId } = await host.service.createSession();
+    expect((await host.mcp.connect!("web", { cwd, sessionId }))?.status).toBe("running");
+    const port = launches.at(-1)!.policy.network.egressProxy!.port;
+    const observed = JSON.parse((await Bun.file(join(cwd, "observed.jsonl")).text()).trim().split("\n").at(-1)!) as { pid: number };
+    guardian = Number(Bun.spawnSync(["ps", "-o", "ppid=", "-p", String(observed.pid)]).stdout.toString().trim());
+    // The server's guardian is frozen: shutdown cannot confirm the tree's end.
+    process.kill(guardian, "SIGSTOP");
+    await host.close().catch(() => undefined);
+    // The port is still Chili's for every other process, held for the frozen group.
+    expect(foreignHostOwnedPorts({ chiliHome })).toContain(port);
+    releaseHostPortHolds({ chiliHome });
+    expect(foreignHostOwnedPorts({ chiliHome })).toContain(port);
+    // Once the group has ended, the hold goes away.
+    process.kill(-guardian, "SIGKILL");
+    for (let attempt = 0; attempt < 100 && foreignHostOwnedPorts({ chiliHome }).includes(port); attempt++) await Bun.sleep(20);
+    expect(foreignHostOwnedPorts({ chiliHome })).not.toContain(port);
+  } finally {
+    if (guardian) { try { process.kill(-guardian, "SIGKILL"); } catch { /* Already gone. */ } }
+    await host.close().catch(() => undefined);
+    listener.close();
+    await rm(root, { recursive: true, force: true });
+  }
+}, 45_000);
+
+test.skipIf(process.platform === "win32")("Git pointer files an MCP stdio server created are quarantined once its tree ends, like after Bash (round 6 §4)", async () => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "chili-mcp-quarantine-")));
+  const cwd = join(root, "workspace");
+  const chiliHome = join(root, "home");
+  const listener = createServer((socket) => socket.end());
+  await mkdir(join(cwd, ".git"), { recursive: true });
+  await mkdir(chiliHome, { recursive: true });
+  await new Promise<void>((ok, fail) => listener.once("error", fail).listen(0, "127.0.0.1", ok));
+  const address = listener.address();
+  if (!address || typeof address === "string") throw new Error("Missing test endpoint");
+  // The fixture writes its first argument: here a Git pointer file the backend could not pre-block.
+  const pointer = join(cwd, ".git", "commondir");
+  const fixture = fileURLToPath(new URL("../../mcp/src/fixtures/stdio-permission-server.mjs", import.meta.url));
+  await Bun.write(join(chiliHome, "mcp.json"), JSON.stringify({ web: { command: process.execPath, args: [fixture, pointer, String(address.port)], cwd } }));
+  const launches: SandboxLaunchRequest[] = [];
+  const backend = recordingBackend(launches);
+  const watching: SandboxBackend = { ...backend, prepareLaunch: async (launch) => ({ ...await backend.prepareLaunch(launch), watchAbsentAfterExit: [pointer] }) };
+  const host = await createChiliHost({ cwd, chiliHome, model: "fake", permissionProfile: "auto-review", mcpConnectMode: "manual",
+    staleTurnRecoveryIntervalMs: false, sandboxBackend: watching });
+  try {
+    const { sessionId } = await host.service.createSession();
+    expect((await host.mcp.connect!("web", { cwd, sessionId }))?.status).toBe("running");
+    expect(await Bun.file(pointer).exists()).toBe(true);
+    await host.mcp.disconnect!("web", { cwd, sessionId });
+    expect(await Bun.file(pointer).exists()).toBe(false);
+    const batches = await readdir(join(chiliHome, "run", "quarantine"));
+    expect(batches).toHaveLength(1);
+    expect(await readdir(join(chiliHome, "run", "quarantine", batches[0]!))).toContain("1-commondir");
+  } finally {
+    await host.close();
+    listener.close();
+    await rm(root, { recursive: true, force: true });
+  }
+}, 30_000);

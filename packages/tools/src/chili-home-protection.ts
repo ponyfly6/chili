@@ -6,59 +6,36 @@ import type { SandboxProtectedObject } from "./sandbox/contract.js";
 /**
  * Chili's own state under `CHILI_HOME` (design §2.1, §6.2): settings, credentials,
  * the store (denial corrections, review history), `run/` leases and ports. The
- * one list both the OS sandbox and the direct file tools enforce. No approval,
- * grant root, MCP declaration or session switch opens it; only Memory, which an
- * approval may change (decision §2), is left out.
- *
- * Known names are protected before they exist (`absent: true`): a command must
- * not plant a config file, a SQLite WAL that rewrites the store on next open, a
- * lock or a temp file Chili would follow.
+ * one rule the approvals, the direct file tools and the OS sandbox enforce: no
+ * approval, grant root, MCP declaration or session switch opens any of it; only
+ * Memory, which an approval may change (decision §2), is left out. Protecting the
+ * whole tree also covers names that do not exist yet (a planted config, a SQLite
+ * WAL, a lock, a temp file Chili creates later).
  */
-const STATE_FILES = ["auth.json", "mcp.json", "config.toml", "review-settings.json", "providers.json", "skills.json", "last-model.json", ".env.local"] as const;
-/** What Chili writes next to a state file: a fixed-name temp, a lock, the cross-process lock database. */
-const FILE_COMPANIONS = ["", ".tmp", ".lock", ".coord.sqlite", ".coord.sqlite-wal", ".coord.sqlite-shm", ".coord.sqlite-journal"] as const;
-const DATABASES = ["chili.sqlite", "memory.sqlite"] as const;
-const DATABASE_COMPANIONS = ["", "-wal", "-shm", "-journal"] as const;
-const STATE_TREES = ["bin", "run", "mcp-auth", "sessions", "snapshots", "skills", "backups"] as const;
 /** The only top-level entry an approval may change. */
 const MEMORY = "memory";
 
-export function chiliHomeStateNames(): string[] {
-  return [...new Set([
-    ...STATE_FILES.flatMap((name) => FILE_COMPANIONS.map((suffix) => name + suffix)),
-    ...DATABASES.flatMap((name) => DATABASE_COMPANIONS.map((suffix) => name + suffix)),
-    ...STATE_TREES,
-  ])].sort();
-}
-
 /**
- * Every protected object under `chiliHome`.
- *
- * - Outside every write root: the existing top-level entries except Memory, plus
- *   the known names before they exist (nothing else under it is writable anyway).
- * - Inside a write root (`writeRoots`, tree roots): the whole of `CHILI_HOME`
- *   except `memory/`, so a link cannot be replaced and a temp file Chili creates
- *   after the launch cannot be written (4th review §6); plus where its top-level
- *   symlinks lead, so writing through a link is refused too.
+ * Every protected object of `chiliHome`, wherever it lies (round 6 §1): the
+ * whole tree except `memory/`, the same for approvals, direct writes and the
+ * sandbox. A top-level link is protected as a path by the tree itself (also
+ * when it dangles or leads into `memory/`, whose targets stay Memory); where a
+ * link leads outside `CHILI_HOME`, the target is protected too, so writing
+ * through it is refused. `writeRoots` is accepted for callers that pass it; the
+ * answer no longer depends on it.
  */
-export function chiliHomeProtectedObjects(chiliHome: string, options: { writeRoots?: readonly string[] } = {}): SandboxProtectedObject[] {
+export function chiliHomeProtectedObjects(chiliHome: string, _options: { writeRoots?: readonly string[] } = {}): SandboxProtectedObject[] {
   const home = canonical(chiliHome);
   let entries: string[] = [];
-  try { entries = readdirSync(home); } catch { /* Not created yet: the known names still apply. */ }
-  if (options.writeRoots?.some((root) => sameOrInside(canonical(root), home))) {
-    const linked = entries.filter((name) => name !== MEMORY).flatMap((name) => {
-      const path = join(home, name);
-      try { return lstatSync(path).isSymbolicLink() ? [realpathSync(path)] : []; } catch { return []; }
-    }).filter((target) => !sameOrInside(home, target));
-    return [
-      { path: home, kind: "tree", reason: "agent-metadata", except: [join(home, MEMORY)], ...(existsSync(home) ? {} : { absent: true }) },
-      ...linked.map((path) => ({ path, kind: "tree" as const, reason: "agent-metadata" as const })),
-    ];
-  }
-  return [...new Set([...entries, ...chiliHomeStateNames()])].filter((name) => name !== MEMORY).sort().map((name) => {
+  try { entries = readdirSync(home); } catch { /* Not created yet: the tree is protected before it exists. */ }
+  const linked = entries.filter((name) => name !== MEMORY).flatMap((name) => {
     const path = join(home, name);
-    return { path, kind: "tree" as const, reason: "agent-metadata" as const, ...(existsSync(path) ? {} : { absent: true }) };
-  });
+    try { return lstatSync(path).isSymbolicLink() ? [realpathSync(path)] : []; } catch { return []; }
+  }).filter((target) => !sameOrInside(home, target));
+  return [
+    { path: home, kind: "tree", reason: "agent-metadata", except: [join(home, MEMORY)], ...(existsSync(home) ? {} : { absent: true }) },
+    ...[...new Set(linked)].map((path) => ({ path, kind: "tree" as const, reason: "agent-metadata" as const })),
+  ];
 }
 
 /** `realpath` of the path, or of its nearest existing ancestor plus the rest. */

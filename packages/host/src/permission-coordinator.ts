@@ -34,7 +34,7 @@ import {
 import { APPROVAL_LIMITS, type RuntimePermissionProfileId } from "@chili/protocol";
 import { delegatedAgentInput, hostOwnedPorts as registeredHostOwnedPorts } from "@chili/core";
 import { workspaceBreadth } from "./workspace-breadth.js";
-import { GIT_CONFIG_GRANT_NOTE, gitConfigWriteTargets } from "./sandbox-policy.js";
+import { GIT_CONFIG_GRANT_NOTE, gitConfigWriteTargets, protectedWriteTargetRefusal } from "./sandbox-policy.js";
 
 /** Codex guardian thresholds (`circuit_breaker.rs:3-7`). */
 export const AUTO_REVIEW_MAX_CONSECUTIVE_DENIALS = 3;
@@ -111,6 +111,8 @@ interface RunningLaunch {
   forceClose: (() => void)[];
   /** A reclaim was ordered but the tree has not ended yet: every later tightening of the root retries it. */
   pendingCleanup: boolean;
+  /** Process groups of the launch's tree, so a Host shutting down can hold its ports until they end. */
+  groups: number[];
 }
 
 /**
@@ -233,6 +235,12 @@ export class PermissionCoordinator {
       const write = await withObjectIdentities(assessment.requested.write);
       assessment = { ...assessment, requested: { ...assessment.requested, write } };
     }
+    // An explicit write inside a protected object (workspace metadata, CHILI_HOME, Git control objects) would
+    // reopen it where nested mounts override a read-only parent; it is not authorizable (round 6 §2).
+    if (assessment.kind === "escalation" && request.plan?.action.shell && assessment.requested.write.length) {
+      const inside = await protectedWriteTargetRefusal(request.plan.action.workspaceRoot, assessment.requested.write, this.options.chiliHome).catch(() => undefined);
+      if (inside) return { kind: "refused", refusal: "not_authorizable", reason: inside };
+    }
     if (assessment.kind === "escalation" && request.plan?.action.shell && capabilities) {
       // Before any card: the backend must accept these exact write roots (for example its hard-link scan limit).
       const scoped = await this.options.capabilities?.({ workspaceRoot: request.plan.action.workspaceRoot, writeRoots: [
@@ -327,7 +335,7 @@ export class PermissionCoordinator {
    * step 5). The returned signal aborts the launch; call `end` when it settles.
    */
   beginLaunch(input: { rootSessionId: SessionId; profile: RuntimePermissionProfileId; rootTurnId?: TurnId; permitId?: string }): {
-    signal: AbortSignal; end(): void; useSessionLoopback(): void; onForceClose(close: () => void): void } {
+    signal: AbortSignal; end(): void; useSessionLoopback(): void; onForceClose(close: () => void, group?: number): void } {
     const controller = new AbortController();
     let settle!: () => void;
     const settled = new Promise<void>((resolve) => { settle = resolve; });
@@ -335,13 +343,30 @@ export class PermissionCoordinator {
     const pending = input.permitId ? this.pendingLoopback.get(input.permitId) : undefined;
     if (input.permitId) this.pendingLoopback.delete(input.permitId);
     const launch: RunningLaunch = { rootSessionId: input.rootSessionId, profile: input.profile, controller, settled, loopbackPorts: pending?.ports ?? [],
-      sessionLoopback: false, forceClose: [], pendingCleanup: false };
+      sessionLoopback: false, forceClose: [], pendingCleanup: false, groups: [] };
     this.launches.add(launch);
     // A running process keeps its root turn alive for the breaker and turn guards.
     const leave = input.rootTurnId ? this.activity.enter(input.rootSessionId, input.rootTurnId) : () => undefined;
     return { signal: controller.signal, end: () => { this.launches.delete(launch); leave(); settle(); },
       useSessionLoopback: () => { launch.sessionLoopback = true; },
-      onForceClose: (close) => { launch.forceClose.push(close); } };
+      onForceClose: (close, group) => { launch.forceClose.push(close); if (group) launch.groups.push(group); } };
+  }
+
+  /**
+   * Host shutdown (round 6 §3): ends every running launch, waits until they have
+   * all ended or `timeoutMs` passes, and returns the process groups of the trees
+   * that did not confirm their end (empty when everything ended).
+   */
+  async reclaimAll(reason: Error, timeoutMs = this.options.reclaimTimeoutMs ?? 15_000): Promise<{ confirmed: boolean; groups: number[] }> {
+    const running = [...this.launches];
+    for (const launch of running) { try { launch.controller.abort(reason); } catch { /* Keep reclaiming the others. */ } }
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    await Promise.race([Promise.all(running.map((launch) => launch.settled)),
+      new Promise<void>((resolve) => { timer = setTimeout(resolve, timeoutMs); timer.unref?.(); })]);
+    clearTimeout(timer);
+    const left = running.filter((launch) => this.launches.has(launch));
+    for (const launch of left) for (const close of launch.forceClose) { try { close(); } catch { /* Best effort. */ } }
+    return { confirmed: left.length === 0, groups: [...new Set(left.flatMap((launch) => launch.groups))] };
   }
 
   /** Process trees of a root a reclaim ordered but that have not ended yet. */

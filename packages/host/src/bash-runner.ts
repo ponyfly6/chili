@@ -83,8 +83,8 @@ export interface HostBashRunnerOptions {
     signal: AbortSignal; end(): void;
     /** Marks the launch as depending on session loopback: turning it off reclaims this tree. */
     useSessionLoopback?(): void;
-    /** What a timed-out reclaim closes at once: this launch's proxy lease and forwarding (design §5.2). */
-    onForceClose?(close: () => void): void;
+    /** What a timed-out reclaim closes at once: this launch's proxy lease and forwarding, or its tree (with its process group). */
+    onForceClose?(close: () => void, group?: number): void;
   } };
   /** Ports session loopback never opens: Chili's own listeners, read at each launch. */
   hostOwnedPorts?: () => Iterable<number>;
@@ -180,7 +180,7 @@ export function createHostBashRunner(options: HostBashRunnerOptions): BashRunner
         rootTurnId: registered.plan.identity.rootTurnId, permitId: registered.permitId });
       try {
         return await runPermitted(launch ? { ...input, signal: AbortSignal.any([input.signal, launch.signal]) } : input,
-          () => launch?.useSessionLoopback?.(), (close) => launch?.onForceClose?.(close));
+          () => launch?.useSessionLoopback?.(), (close, group) => launch?.onForceClose?.(close, group));
       } catch (error) {
         // The Host reclaimed this tree (a tightened mode or session loopback turned off): a stop, with its reason.
         if (launch?.signal.aborted && !input.signal.aborted) {
@@ -208,7 +208,7 @@ export function createHostBashRunner(options: HostBashRunnerOptions): BashRunner
   }
 
   async function runPermitted(request: BashRunRequest, markSessionLoopback: () => void = () => undefined,
-    onForceClose: (close: () => void) => void = () => undefined): Promise<BashRunResult> {
+    onForceClose: (close: () => void, group?: number) => void = () => undefined): Promise<BashRunResult> {
       const permit = request.permit;
       if (!permit) throw new Error("Bash requires a Host execution permit; this call was not admitted by the Host execution gate.");
       const binding: ExecutionPermitBinding = {
@@ -340,7 +340,7 @@ export function createHostBashRunner(options: HostBashRunnerOptions): BashRunner
               ...(request.onOutput ? { onOutput: request.onOutput } : {}),
               ...(request.onRawOutput ? { onRawOutput: request.onRawOutput } : {}),
               // A reclaim that has not confirmed the end kills the whole tree again on every retry.
-              onTreeHandle: (tree) => onForceClose(() => tree.kill()),
+              onTreeHandle: (tree) => onForceClose(() => tree.kill(), tree.group),
             }).catch((error: unknown) => {
               throw replaced ? new Error(`Stopped the sandboxed command: an approved object was replaced (${replaced.reason}).`) : error;
             });

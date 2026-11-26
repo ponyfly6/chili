@@ -21,7 +21,7 @@ import {
   type SandboxProtectedObject,
   type SandboxWriteTarget,
 } from "../contract.js";
-import { applySandboxEnablementRule, SANDBOX_PROBE_DEADLINE_MS, withSandboxProbeDeadline } from "../gate.js";
+import { applySandboxEnablementRule, SANDBOX_PROBE_DEADLINE_MS, sandboxProbeVolumes, weakerSandboxCapabilities, withSandboxProbeDeadline } from "../gate.js";
 import { classifyLinuxFailure, classifyProcVersion, PROC_MOUNT_FAILURE, type LinuxFailure, type LinuxHelperInfo } from "./diagnostics.js";
 import { readLinuxHelperInfo } from "./helper-process.js";
 import {
@@ -366,12 +366,13 @@ export function createLinuxBwrapBackend(options: LinuxBwrapBackendOptions = {}):
       if (untrusted) return unavailable("linux-bwrap/untrusted-helper", untrusted);
       // Second gate: the file cases run on the workspace's own volume, in a private directory under its .chili/.
       let volume = "tmp";
-      let volumeBase: string | undefined;
+      let volumeBases: string[] = [];
       if (probeOptions.workspaceRoot) {
         try {
-          const root = realpathSync(probeOptions.workspaceRoot);
-          volume = `dev-${statSync(root).dev}`;
-          volumeBase = join(root, ".chili");
+          // The workspace volume always, and `.chili`'s volume too when it lies elsewhere.
+          const volumes = sandboxProbeVolumes(probeOptions.workspaceRoot);
+          volume = volumes.key;
+          volumeBases = volumes.bases;
         } catch (error) {
           return unavailable("linux-bwrap/workspace", `The Linux sandbox probe cannot inspect the workspace ${probeOptions.workspaceRoot}: ${error instanceof Error ? error.message : String(error)}`);
         }
@@ -381,7 +382,15 @@ export function createLinuxBwrapBackend(options: LinuxBwrapBackendOptions = {}):
         && Date.now() - cached.at >= unavailableTtlMs;
       if (!cached || probeOptions.refresh || stale) {
         const entry = { at: Date.now(), result: withSandboxProbeDeadline("linux-bwrap", "linux-bwrap/probe", options.probeDeadlineMs ?? SANDBOX_PROBE_DEADLINE_MS,
-          probeOptions.signal, (signal) => probeOnce(writable, signal, volumeBase)) as Promise<LinuxSandboxCapabilities> };
+          probeOptions.signal, async (signal) => {
+            let combined: LinuxSandboxCapabilities | undefined;
+            for (const volumeBase of volumeBases.length ? volumeBases : [undefined]) {
+              const result = await probeOnce(writable, signal, volumeBase);
+              combined = combined ? weakerSandboxCapabilities(combined, result) as LinuxSandboxCapabilities : result;
+              if (!combined.available) break;
+            }
+            return combined!;
+          }) as Promise<LinuxSandboxCapabilities> };
         cached = entry;
         cachedProbes.set(volume, entry);
         // A failed or aborted probe must not stay cached at all.

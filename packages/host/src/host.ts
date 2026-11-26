@@ -14,6 +14,9 @@ import {
   chiliBasePromptFragment,
   hostOwnedPorts as registeredHostOwnedPorts,
   reserveHostOwnedPort,
+  foreignHostOwnedPorts,
+  holdHostOwnedPorts,
+  releaseHostPortHolds,
   resolveChiliMemoryDirectories,
   type ModelRouter,
   type ModelLifecycleHooks,
@@ -425,8 +428,10 @@ export async function createChiliHost(options: ChiliHostOptions): Promise<ChiliH
     // One managed egress proxy per Host; a lease per approved internet/LAN launch (design §5.1).
     const egress = createEgressProxyManager({
       ...options.egressProxy,
-      // Never place a proxy on a port a command may already reach directly.
-      avoidPorts: () => [...(options.egressProxy?.avoidPorts?.() ?? []), ...permissionCoordinator.activeLoopbackPorts()],
+      // Never place a proxy on a port a command may already reach directly, nor on one another Chili
+      // process still holds for a tree that has not ended (round 6 §3).
+      avoidPorts: () => [...(options.egressProxy?.avoidPorts?.() ?? []), ...permissionCoordinator.activeLoopbackPorts(),
+        ...foreignHostOwnedPorts({ chiliHome })],
       // Every Chili process refuses loopback grants to this lease's port, not only this Host.
       registerPort: (port) => reserveHostOwnedPort(port, { chiliHome, purpose: "egress-proxy" }),
     });
@@ -531,6 +536,8 @@ export async function createChiliHost(options: ChiliHostOptions): Promise<ChiliH
     const processLeases = new ProcessLeaseRecords(processLeaseDirectory(chiliHome), { tempRoots: [await realpath(tmpdir())] });
     // Before any launch: release what leases of a crashed Host left behind (design §5.2).
     await processLeases.reclaimOrphans();
+    // Ports a previous Host held for trees that had not ended: released once those groups are gone.
+    try { releaseHostPortHolds({ chiliHome }); } catch { /* Readers keep live holds anyway. */ }
     const bashRunner = createHostBashRunner({
       permits: permissionCoordinator.permits,
       quarantineDirectory: join(chiliHome, "run", "quarantine"),
@@ -907,24 +914,35 @@ export async function createChiliHost(options: ChiliHostOptions): Promise<ChiliH
       startDrain(() => processes.close("runtime_closed"));
       startDrain(() => options.userInputQueue?.denyAll("Runtime closed while waiting for user input."));
       startDrain(() => approvals.closeAll("host_closed"));
-      startDrain(() => egress.close());
       startDrain(() => staleTurnRecoveryRun?.catch(() => undefined));
+      // Process trees first (foreground, background, MCP); proxy ports only once they have ended (round 6 §3).
+      const reclaim = permissionCoordinator.reclaimAll(new Error("Stopped: the Chili Host is shutting down."), options.permissionReclaimTimeoutMs);
 
       const cleanupActor = (async (): Promise<void> => {
         const drainResults = await Promise.allSettled(pendingDrains);
         for (const result of drainResults) {
           if (result.status === "rejected") errors.push(result.reason);
         }
+        const trees = await reclaim;
         // Cancelling a hook does not cancel an already started atomic file write.
         // Keep ownership until it settles so an old Host cannot overwrite a new one.
         for (const result of await Promise.allSettled(pendingModelSelectionWrites)) {
           if (result.status === "rejected") errors.push(result.reason);
         }
+        let mcpConfirmed = true;
         try {
           await mcpRuntime?.close();
         } catch (error) {
+          mcpConfirmed = false;
           errors.push(error);
         } finally {
+          // Proxy ports a tree that did not confirm its end may still reach stay registered across processes
+          // until those groups end (or the next Host start), so no other lease reuses them.
+          const unconfirmed = [...trees.groups, ...(mcpRuntime?.unconfirmedProcessGroups() ?? [])];
+          if (!trees.confirmed || !mcpConfirmed || unconfirmed.length) {
+            try { holdHostOwnedPorts(egress.reservedPorts(), { chiliHome, groups: unconfirmed }); } catch (error) { errors.push(error); }
+          }
+          try { await egress.close(); } catch (error) { errors.push(error); }
           try {
             await classifier.drain();
             unsubscribeObserver();

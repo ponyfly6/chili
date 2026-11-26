@@ -115,6 +115,8 @@ export interface HostMcpRuntime {
     target: { server: string; tool: string; identity: string }, signal: AbortSignal): Promise<HumanApprovalOutcome>;
   releaseSession(sessionId: SessionId, ending?: boolean): Promise<void>;
   invalidateSessionConnections(): Promise<void>;
+  /** Process groups of local servers whose end is not confirmed (after `close`, those it could not stop). */
+  unconfirmedProcessGroups(): number[];
   close(): Promise<void>;
 }
 
@@ -161,6 +163,7 @@ class HostMcpRuntimeImpl implements HostMcpRuntime, RuntimeMcpControlService, Mc
   private userScope: McpManagerScope | undefined;
   readonly sessionApprovals = new McpSessionApprovals();
   private stdioGuardian: Promise<McpStdioGuardianOwner> | undefined;
+  private stdioGuardianOwner: McpStdioGuardianOwner | undefined;
   private readonly localScopes = new Map<SessionId, { key: string; root: string; generation: symbol; pending: Promise<McpManagerScope> }>();
   private readonly projectScopes = new Map<string, Promise<McpManagerScope>>();
   private readonly liveScopes = new Set<McpManagerScope>();
@@ -678,6 +681,10 @@ class HostMcpRuntimeImpl implements HostMcpRuntime, RuntimeMcpControlService, Mc
    * attempted even when another fails; failures are collected, and servers whose
    * close failed earlier are retried here, so a retried change continues the reclaim.
    */
+  unconfirmedProcessGroups(): number[] {
+    return this.stdioGuardianOwner?.liveGroups() ?? [];
+  }
+
   async invalidateSessionConnections(): Promise<void> {
     const results = await Promise.allSettled([
       ...[...this.localScopes.keys()].map((actor) => this.releaseSession(actor, false)),
@@ -893,6 +900,7 @@ class HostMcpRuntimeImpl implements HostMcpRuntime, RuntimeMcpControlService, Mc
         throw error;
       });
       const owner = await this.stdioGuardian;
+      this.stdioGuardianOwner = owner;
       signal.throwIfAborted();
       let denied = false;
       const wrapped = owner.wrap({ command: launch.executable, args: [...launch.args], env: launch.env, cwd: launch.cwd },

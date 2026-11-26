@@ -150,15 +150,17 @@ Windows 需要 DPAPI，各端成本不同。如果以后要收紧，较省事的
   写增量落在其中按 `not_authorizable` 拒绝。工作区内嵌套的同名目录（例如 `packages/app/.codex`）
   是普通的工作区内容，直接写工具和 Bash 一样在沙箱内直接执行；工作区外的同名目录
   （例如 `~/.codex`、`~/.agents/skills`）按普通的区外写处理，批准后可以写。
-- Chili 自己的状态（`<CHILI_HOME>` 下除 `memory/` 外的一切）对所有写入授权都受保护，
-  直接写工具和沙箱共用同一套判定（`packages/tools/src/chili-home-protection.ts`）。
-  - `CHILI_HOME` 在所有写根之外时，保护现有条目和已知名字，已知名字即使还不存在也预先禁止创建：
-    `bin/`、`run/`、`auth.json`、`mcp.json`、`config.toml`、`review-settings.json` 等配置文件
-    及其 `.tmp`、`.lock`、`.coord.sqlite`，以及 `chili.sqlite` 及其 `-wal`、`-shm`、`-journal`。
-  - `CHILI_HOME` 落在工作区或任何写根之内时，整个目录（除 `memory/`）作为一棵受保护树：
-    macOS 用 subpath 否决并排除 `memory/`，Linux 用只读挂载，再把 `memory/` 单独挂成可写；
-    顶层符号链接指向的对象也一并保护。这样链接本身不能被替换，启动后才新建的设置临时文件也写不了。
+- Chili 自己的状态：`<CHILI_HOME>` 整棵树（除 `memory/`）不论在哪，都不可授权、不可写。审批、直接写工具
+  和沙箱用同一套判定（`packages/tools/src/chili-home-protection.ts`）。
+  - macOS 用 subpath 否决并排除 `memory/`；Linux 只读挂载整棵树，再把 `memory/` 单独挂成可写。
+  - 整棵树受保护，所以还不存在的名字（配置、SQLite WAL、锁、启动后才新建的设置临时文件）也写不了。
+  - 顶层链接：链接路径本身总在树内受保护，悬空或指向 `memory/` 的也一样（`memory/` 里的目标仍按 Memory 处理）；
+    指向 `CHILI_HOME` 以外的，目标也一并保护，经链接写入同样被拒。
   - 授权根覆盖这些对象时保护仍然有效，Seatbelt 把它们放在所有授权之后，作为最终否决。
+- 落在受保护对象内部的写根（工作区根的元数据目录、`CHILI_HOME`、Git 控制对象），包括委派写范围，编译策略时
+  一律剔除，否则 Linux 上嵌套挂载会覆盖只读父树；显式申请的写增量在出卡片之前按 `not_authorizable` 拒绝
+  （`sandbox-policy.ts` 的 `protectedWriteTargetRefusal`）。例外只有 `memory/`，以及被精确批准的 Git 控制对象本身。
+  Git 拓扑自己核实的工作数据（index、refs 等）不在此列。
 - 受保护对象的祖先目录禁止改名和删除，防止先 `mv .git x` 再重建目录来绕过保护。
 - 尚不存在的受保护对象会被预先禁止创建。
 - 批准某个精确的 Git 控制文件，只打开这一个对象和它的 `.lock`，其他控制对象仍受保护。
@@ -618,14 +620,23 @@ Host 启动时探测后端，桌面输入框会显示「Bash 已停用：原因�
   （`packages/core/src/host-owned-ports.ts` 的 `outOfPoolPortWarning`、会话权限的 `sessionLoopback.warning`）。
 - 公网与局域网授权只经 Chili 的出口代理生效，只认代理的客户端才能用；直接建立 socket 的程序仍然连不出去
   （`packages/host/src/egress-proxy/`、`packages/tools/src/execution-plan/assess.ts` 的 `unsupportedTarget`）。
-- 第二道启用门在工作区所在的卷上探测；如果 `.chili` 指向另一卷，那一卷的行为没有被测到
-  （`packages/tools/src/sandbox/gate.ts`）。
+- 第二道启用门在工作区所在的卷上探测（`<workspace>/.chili/` 下的私有目录）。`.chili` 指向另一卷时两卷都测：
+  工作区卷改在工作区根下临时的 `.chili-sandbox-probe/` 里测，测完删除；两次结果取较弱的
+  （`packages/tools/src/sandbox/gate.ts` 的 `sandboxProbeVolumes`）。
+- 收紧未完成：杀不掉的旧进程树会一直保留原来的权限，这是根本性限制。Host 会把会话标记为
+  `tighteningIncomplete`，每次重试都再杀一次、再切断一次代理转发；旧版本签发的许可已全部失效，
+  按新版本启动的进程照常运行（`packages/host/src/permission-coordinator.ts` 的 `permissionModeChanged`）。
+- Host 关闭时先回收进程树，确认结束或超时后才释放代理端口；超时的话，端口在跨进程注册表里一直登记，
+  直到那些进程组结束（或下一次 Host 启动时清理）（`packages/core/src/host-owned-ports.ts` 的 `holdHostOwnedPorts`）。
 
 **Linux（bwrap）**
 - Git 指针和配置文件（`commondir`、`gitdir`、`config.worktree`、include 文件）不能预先占位，
-  只能在进程树结束后隔离到 `<CHILI_HOME>/run/quarantine/`（Bash 和 MCP stdio 服务都适用）。从被创建到被隔离之间，
-  用户在宿主上运行的 Git 仍可能读到它；MCP 服务的这个窗口是它的整个运行期。Host 崩溃或清理失败时会遗留
-  （`packages/host/src/git-pointer-quarantine.ts`）。
+  只能在进程树结束后隔离到 `<CHILI_HOME>/run/quarantine/`。从被创建到被隔离之间，用户在宿主上运行的 Git
+  仍可能读到它；Host 崩溃或清理失败时会遗留（`packages/host/src/git-pointer-quarantine.ts`）。
+- 本地 MCP stdio 服务同样在进程树结束后隔离（`mcp-control.ts` 的停止步骤），但服务通常长时间运行，
+  这段窗口就是服务的整个生命周期。
+- 隔离只看进程树结束时被监视的路径上有没有文件：同一时间用户或其他进程在这些路径新建的 Git 指针，
+  也可能被误隔离（内容完整保留在隔离目录里，可以手动移回）。
 
 **Windows**
 - 本轮未验收。前两档 Bash 停用，提示可以切换到完全访问；本地 MCP stdio 不可用

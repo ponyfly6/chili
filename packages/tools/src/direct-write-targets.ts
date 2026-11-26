@@ -209,7 +209,8 @@ export function directWriteRefusal(
     // Only an exact approval of the protected object itself opens it; tree
     // grants, aliases and outside-workspace increments never do (§4.1). Agent
     // metadata and Chili's state are never opened, not even by an exact approval.
-    if (target.protection?.reason === "agent-metadata" || !(target.protection?.via === "path"
+    // A file inside a protected tree is not the object itself (round 6 §2): only the object opens.
+    if (target.protection?.reason === "agent-metadata" || !(target.protection?.via === "path" && target.protection.object === target.canonicalPath
       && approvals.some((grant) => grant.kind === "file" && grant.path === target.canonicalPath && identityMatches(grant, target)))) {
       return `Path points to protected workspace metadata: ${target.requestedPath}`;
     }

@@ -1,4 +1,4 @@
-import { mkdirSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { defaultChiliHome } from "@chili/providers";
 import { CHILI_CONTROL_PORT_POOL, CHILI_DEFAULT_RUNTIME_PORT, CHILI_RESERVED_PORTS_TEXT, chiliPoolPorts, chiliReservedPortKind, type ChiliPortPool } from "@chili/tools/reserved-ports";
@@ -86,21 +86,86 @@ export function reserveHostOwnedPort(port: number, options: { chiliHome?: string
 
 /** Every Host-owned port visible to this process, including other live Chili processes. */
 export function hostOwnedPorts(options: { chiliHome?: string } = {}): number[] {
-  const ports = new Set<number>([CHILI_DEFAULT_RUNTIME_PORT, ...local.keys()]);
+  return registeredPorts(options, true);
+}
+
+/** Ports other Chili processes registered or a shut-down Host still holds; never this process's own reservations. */
+export function foreignHostOwnedPorts(options: { chiliHome?: string } = {}): number[] {
+  return registeredPorts(options, false);
+}
+
+function registeredPorts(options: { chiliHome?: string }, includeOwn: boolean): number[] {
+  const ports = new Set<number>(includeOwn ? [CHILI_DEFAULT_RUNTIME_PORT, ...local.keys()] : []);
   const directory = hostPortRegistryDirectory(options.chiliHome);
   let names: string[] = [];
   try { names = readdirSync(directory); } catch { /* No other process registered a port. */ }
   for (const name of names) {
+    // A hold outlives its Host: the port stays Chili's while any process group it names may be alive.
+    const hold = /^hold-(\d+)-[0-9a-f-]+\.json$/.exec(name);
+    if (hold) {
+      if (holdIsLive(join(directory, name))) ports.add(Number(hold[1]));
+      else { try { rmSync(join(directory, name), { force: true }); } catch { /* Another reader removed it. */ } }
+      continue;
+    }
     const match = /^(\d+)-(\d+)-[0-9a-f-]+\.json$/.exec(name);
     if (!match) continue;
     const pid = Number(match[1]);
     const port = Number(match[2]);
+    if (!includeOwn && pid === process.pid) continue;
     if (isAlive(pid)) ports.add(port);
     else {
       try { rmSync(join(directory, name), { force: true }); } catch { /* Another reader removed it. */ }
     }
   }
   return [...ports].sort((left, right) => left - right);
+}
+
+/**
+ * Keeps ports registered after this process ends (round 6 §3): a Host that shut
+ * down before the process trees that could reach them confirmed their end. The
+ * hold lasts while any of `groups` (process group ids) may be alive; without
+ * groups it lasts until the next Host start releases it (`releaseHostPortHolds`).
+ */
+export function holdHostOwnedPorts(ports: Iterable<number>, options: { chiliHome?: string; groups?: readonly number[] } = {}): void {
+  const directory = hostPortRegistryDirectory(options.chiliHome);
+  mkdirSync(directory, { recursive: true, mode: 0o700 });
+  for (const port of new Set(ports)) {
+    if (!Number.isInteger(port) || port < 1 || port > 65_535) continue;
+    writeFileSync(join(directory, `hold-${port}-${crypto.randomUUID()}.json`),
+      JSON.stringify({ port, groups: [...new Set(options.groups ?? [])], heldBy: process.pid, createdAt: Date.now() }), { flag: "wx", mode: 0o600 });
+  }
+}
+
+/** At Host start: drops holds whose process groups have all ended, and holds that name none. */
+export function releaseHostPortHolds(options: { chiliHome?: string } = {}): void {
+  const directory = hostPortRegistryDirectory(options.chiliHome);
+  let names: string[] = [];
+  try { names = readdirSync(directory); } catch { return; }
+  for (const name of names) {
+    if (!/^hold-\d+-[0-9a-f-]+\.json$/.test(name)) continue;
+    const groups = holdGroups(join(directory, name));
+    if (groups?.some(groupMayBeAlive)) continue;
+    try { rmSync(join(directory, name), { force: true }); } catch { /* Another Host released it. */ }
+  }
+}
+
+function holdGroups(path: string): number[] | undefined {
+  try {
+    const parsed = JSON.parse(readFileSync(path, "utf8")) as { groups?: unknown };
+    return Array.isArray(parsed.groups) ? parsed.groups.filter((group): group is number => Number.isSafeInteger(group) && group > 0) : [];
+  } catch { return undefined; }
+}
+
+function holdIsLive(path: string): boolean {
+  const groups = holdGroups(path);
+  // Unreadable: keep it. No groups: kept until a Host start releases it.
+  return groups === undefined || groups.length === 0 || groups.some(groupMayBeAlive);
+}
+
+function groupMayBeAlive(group: number): boolean {
+  try { process.kill(-group, 0); return true; } catch (error) {
+    return typeof error === "object" && error !== null && "code" in error && error.code === "EPERM";
+  }
 }
 
 function isAlive(pid: number): boolean {
