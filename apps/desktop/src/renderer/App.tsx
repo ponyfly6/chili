@@ -1,5 +1,6 @@
 import { MAX_PROMPT_IMAGES, PROMPT_IMAGE_TYPES, type DesktopPromptImage } from "../shared/prompt-images.js";
 import { clipboardImages, readComposerImage } from "./composer-images.js";
+import { writeClipboard } from "./clipboard.js";
 import { promptWithQuotes, quoteSourceLabel, type ComposerQuote, type QuoteSource } from "./composer-quotes.js";
 import { useReadingPreferences } from "./useReadingPreferences.js";
 import { createContext, Fragment, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react";
@@ -170,6 +171,7 @@ export function App({ transport: hostTransport }: { transport: ControlTransport 
   const sidebarActivity = useRef(new SidebarActivityMemory());
   const requestedProjectSession = useRef(new PendingSessionSelection());
   const [error, setError] = useState<string>();
+  const [copyNotice, setCopyNotice] = useState<string>();
   const [working, setWorking] = useState(false);
   const [loadingSession, setLoadingSession] = useState(false);
   const [resyncing, setResyncing] = useState(false);
@@ -1032,7 +1034,18 @@ export function App({ transport: hostTransport }: { transport: ControlTransport 
     await openSession(String(forked.id));
   });
 
-  const copyText = (text: string) => { void navigator.clipboard?.writeText(text).catch(() => undefined); };
+  // A copy action always confirms or reports failure; a silent miss leaves the previous clipboard to be pasted.
+  const copyText = (text: string, done: string) => {
+    void writeClipboard(text).then((copied) => {
+      if (copied) setCopyNotice(done);
+      else setError("没能写入剪贴板，请重试。");
+    });
+  };
+  useEffect(() => {
+    if (!copyNotice) return;
+    const timer = setTimeout(() => setCopyNotice(undefined), 1800);
+    return () => clearTimeout(timer);
+  }, [copyNotice]);
 
   /** Forget a folder in the sidebar; an active folder hands over to another one first. */
   const removeProject = async (projectId: string) => {
@@ -1054,7 +1067,7 @@ export function App({ transport: hostTransport }: { transport: ControlTransport 
       ...(!readOnly ? [{ id: "rename", label: "重命名", icon: "pencil", shortcut: "R", onSelect: () => { returnFocus(); setRenameTarget(session); } } as const] : []),
       ...(!readOnly && transport.forkSession ? [{ id: "fork", label: "分叉会话", icon: "fork", shortcut: "F", onSelect: () => void forkSession(session) } as const] : []),
       "separator",
-      { id: "copy-id", label: "复制会话 ID", icon: "copy", onSelect: () => copyText(id) },
+      { id: "copy-id", label: "复制会话 ID", icon: "copy", onSelect: () => copyText(id, "已复制会话 ID") },
       "separator",
       ...(!readOnly ? [{ id: "archive", label: "归档会话", icon: "archive", shortcut: "A", onSelect: () => { returnFocus(); setArchiveTarget(session); } } as const] : []),
       { id: "delete", label: "删除会话", icon: "trash", danger: true, onSelect: () => { returnFocus(); setDeleteTarget(session); } },
@@ -1572,7 +1585,7 @@ export function App({ transport: hostTransport }: { transport: ControlTransport 
               if (window.innerWidth <= 640) closeSidebar();
             }}
             onUnpin={(projectId, sessionId, title) => void setPinned(projectId, sessionId, title, false)}
-            onCopyId={copyText} />
+            onCopyId={(sessionId) => copyText(sessionId, "已复制会话 ID")} />
           <div className="directory-heading"><span>目录</span><div><button className="icon-button" aria-label="Add project" title="打开目录" disabled={!workspaceSwitchEnabled} onClick={() => void chooseWorkspace()}><Icon name="plus" /></button></div></div>
           <ProjectSidebar projects={desktop.projects ?? []} activeId={desktop.projectId} disabled={!workspaceSwitchEnabled}
             selectedSessionId={selectedId} revealKey={JSON.stringify([sessionQuery, sessionListStatus])}
@@ -1583,7 +1596,7 @@ export function App({ transport: hostTransport }: { transport: ControlTransport 
               onNewSessionIn: (projectId) => void chooseWorkspace(projectId).then(() => openNewTaskRef.current()),
               ...(transport.revealProject ? { onReveal: (projectId: string) => void runAction(async () => { await transport.revealProject!(projectId); }) } : {}),
               ...(transport.openProject ? { onOpenIn: (projectId: string, app: DesktopProjectOpener) => void runAction(async () => { await transport.openProject!(projectId, app); }) } : {}),
-              onCopyPath: copyText,
+              onCopyPath: (path: string) => copyText(path, "已复制路径"),
               ...(transport.removeProject ? { onRemove: (projectId: string) => void removeProject(projectId) } : {}),
             }}>
           {(initialLimit) => <section className="session-section">
@@ -1951,6 +1964,7 @@ export function App({ transport: hostTransport }: { transport: ControlTransport 
           onClose={() => setSettingsOpen(false)} />
       </ModalFrame> : null}
       {actionNotice}
+      {copyNotice ? <div className="copy-toast" role="status">{copyNotice}</div> : null}
     </div>
     </ActionNoticeContext.Provider>
   );
