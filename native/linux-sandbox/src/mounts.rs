@@ -41,6 +41,8 @@ pub struct MountOptions {
     pub hardlink_prescan: bool,
     /// Host path of this helper binary, bound at `HELPER_VIEW`.
     pub helper_exe: Option<PathBuf>,
+    /// The command line: regular files under host `/tmp` named on it stay readable at their path.
+    pub argv: Vec<OsString>,
 }
 
 pub struct MountPlan {
@@ -56,7 +58,8 @@ pub struct MountPlan {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Op {
-    // Ordering within the same path: ancestors first, protections last.
+    // Ordering within the same path: write roots and ancestors first, protections last.
+    WriteRoot,
     AncestorBind,
     ReadOnly,
     PlaceholderFile,
@@ -164,6 +167,16 @@ fn containing_root<'a>(roots: &'a [WriteRoot], path: &Path) -> Option<&'a WriteR
         .max_by_key(|root| depth(&root.path))
 }
 
+/// Absent Git control files that Git reads as soon as they exist (pointer
+/// files, `config.worktree`, include files). Their `.lock` siblings are never
+/// read and keep their placeholders, so a write through Git's locking fails.
+/// Must match `readsWhenPresent` in packages/tools/src/sandbox/linux/backend.ts.
+pub fn reads_when_present(object: &crate::policy::ProtectedObject) -> bool {
+    let reason = object.reason.as_deref().unwrap_or("");
+    let name = Path::new(&object.path).file_name().and_then(|name| name.to_str()).unwrap_or("");
+    matches!(reason, "git-control" | "git-pointer") && !name.ends_with(".lock")
+}
+
 /// Host `/tmp` is replaced by the private tmp; a cwd that only exists in the
 /// host `/tmp` is reachable read-only through the host-tmp view.
 fn cwd_view(cwd: &Path, roots: &[WriteRoot], private_tmp: Option<&Path>) -> PathBuf {
@@ -202,7 +215,24 @@ fn plan_with(policy: &SandboxPolicy, cwd: &Path, options: &MountOptions, created
         return Err(Error::unsupported("filesystem.readAll=false is not supported (phase one is whole-disk read)".into()));
     }
 
-    let resolved = fs.write_roots.iter().map(|root| write_targets::resolve(root, created)).collect::<Result<Vec<_>>>()?;
+    // A root inside another tree root (and not inside a protected tree) is already
+    // writable once its protection is lifted: mounting it separately would turn
+    // Git's lock-and-rename into EEXIST/EBUSY. It is still kind- and identity-checked.
+    let tree_roots: Vec<PathBuf> = fs.write_roots.iter().filter(|root| root.kind == TargetKind::Tree)
+        .filter_map(|root| normalized_absolute(&root.path, "write root").ok()).collect();
+    let protected_trees_in_policy: Vec<PathBuf> = fs.protected_objects.iter().filter(|object| object.kind == TargetKind::Tree)
+        .filter_map(|object| normalized_absolute(&object.path, "protected object").ok()).collect();
+    let mut resolved = Vec::new();
+    for root in &fs.write_roots {
+        let path = normalized_absolute(&root.path, "write root")?;
+        let covered = tree_roots.iter().any(|tree| tree != &path && path.starts_with(tree))
+            && !protected_trees_in_policy.iter().any(|tree| path.starts_with(tree));
+        if covered {
+            write_targets::validate_covered(root)?;
+        } else {
+            resolved.push(write_targets::resolve(root, created)?);
+        }
+    }
     let root_identities: Vec<(PathBuf, u64, u64)> = resolved.iter().map(|root| (root.path.clone(), root.dev, root.ino)).collect();
     let mut roots: Vec<WriteRoot> = resolved.into_iter().map(|root| WriteRoot { path: root.path, kind: root.kind }).collect();
     roots.sort_by_key(|root| depth(&root.path));
@@ -251,6 +281,13 @@ fn plan_with(policy: &SandboxPolicy, cwd: &Path, options: &MountOptions, created
             Some(missing) => {
                 if !missing.starts_with(&root_path) {
                     continue; // parent outside the write roots: cannot be created anyway
+                }
+                if missing == path && object.kind == TargetKind::File && reads_when_present(object) {
+                    // Git reads these as soon as they exist, so any placeholder breaks it
+                    // (defect D5). The Host checks them after the tree ends and quarantines
+                    // what was created; renames of their ancestors stay blocked.
+                    ancestors_for.push((missing, root_path));
+                    continue;
                 }
                 let kind = if missing == path && object.kind == TargetKind::File { PlaceholderKind::File } else { PlaceholderKind::Dir };
                 match placeholders::claim(&missing, kind)? {
@@ -344,17 +381,34 @@ fn plan_with(policy: &SandboxPolicy, cwd: &Path, options: &MountOptions, created
     }
     run_rebuild_args(&mut args, options);
 
-    let mut expected = Vec::new();
-    for root in &roots {
-        push_path(&mut args, "--bind", &root.path, &root.path);
-        expected.push(root.path.clone());
+    // Regular files under host /tmp named on the command line (a Git helper's patch
+    // file, a script) are read-only at the same path in the private /tmp.
+    let mut host_tmp_files = 0;
+    for arg in options.argv.iter().skip(1) {
+        let Some(text) = arg.to_str() else { continue };
+        let Ok(path) = normalized_absolute(text, "argument") else { continue };
+        if !path.starts_with("/tmp") || path == Path::new("/tmp") || host_tmp_files >= 16 {
+            continue;
+        }
+        if containing_root(&roots, &path).is_some() || private_tmp.as_deref().is_some_and(|tmp| path.starts_with(tmp)) {
+            continue;
+        }
+        let regular = std::fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_file());
+        if regular && std::fs::canonicalize(&path).is_ok_and(|real| real == path) {
+            push_path(&mut args, "--ro-bind", &path, &path);
+            host_tmp_files += 1;
+        }
     }
-    let mut ordered: Vec<(PathBuf, Op)> = ops.into_iter().collect();
+
+    let mut expected = Vec::new();
+    let mut ordered: Vec<(PathBuf, Op)> = ops.into_iter().filter(|(path, op)| *op != Op::AncestorBind || !roots.iter().any(|root| &root.path == path)).collect();
+    // One depth-sorted order: a grant inside a protected tree is mounted after (on top of) that tree.
+    ordered.extend(roots.iter().map(|root| (root.path.clone(), Op::WriteRoot)));
     ordered.sort_by(|(a, op_a), (b, op_b)| depth(a).cmp(&depth(b)).then(op_a.cmp(op_b)).then(a.cmp(b)));
     for (host, op) in ordered {
         let view = to_view(&host);
         match op {
-            Op::AncestorBind => push_path(&mut args, "--bind", &host, &view),
+            Op::WriteRoot | Op::AncestorBind => push_path(&mut args, "--bind", &host, &view),
             Op::ReadOnly => push_path(&mut args, "--ro-bind", &host, &view),
             Op::PlaceholderFile | Op::MaskFile => push_path(&mut args, "--ro-bind", Path::new("/dev/null"), &view),
             Op::PlaceholderDir | Op::MaskDir => {
@@ -374,4 +428,71 @@ fn plan_with(policy: &SandboxPolicy, cwd: &Path, options: &MountOptions, created
     args.push(cwd_view(&cwd, &roots, private_tmp.as_deref()).into_os_string());
 
     Ok(MountPlan { args, expected_mounts: expected, placeholders, root_identities, created: Vec::new() })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn files_git_reads_when_present_get_no_placeholder() {
+        let base = std::env::temp_dir().join(format!("chili-mounts-d5-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("ws/.git")).unwrap();
+        let ws = std::fs::canonicalize(base.join("ws")).unwrap();
+        let w = ws.display();
+        let policy = crate::policy::parse(&format!(
+            r#"{{"filesystem":{{"readAll":true,"writeRoots":[{{"path":"{w}","kind":"tree"}}],"protectedObjects":[
+                {{"path":"{w}/.git/commondir","kind":"file","absent":true,"reason":"git-pointer"}},
+                {{"path":"{w}/.git/commondir.lock","kind":"file","absent":true,"reason":"git-pointer"}},
+                {{"path":"{w}/.git/config.worktree","kind":"file","absent":true,"reason":"git-control"}},
+                {{"path":"{w}/.chili","kind":"tree","absent":true,"reason":"agent-metadata"}}]}},"network":{{}}}}"#
+        ))
+        .unwrap();
+        let options = MountOptions { mount_proc: true, disable_userns: false, mask_wsl: false, hardlink_prescan: false, helper_exe: None, argv: Vec::new() };
+        let plan = plan(&policy, &ws, &options).unwrap();
+        let args: Vec<String> = plan.args.iter().map(|arg| arg.to_string_lossy().into_owned()).collect();
+        let null_bound = |path: String| args.windows(3).any(|win| win[0] == "--ro-bind" && win[1] == "/dev/null" && win[2] == path);
+        assert!(!null_bound(format!("{w}/.git/commondir")), "Git would fail to read a commondir placeholder");
+        assert!(!null_bound(format!("{w}/.git/config.worktree")));
+        assert!(null_bound(format!("{w}/.git/commondir.lock")), "lock files keep their placeholder");
+        assert!(args.windows(2).any(|win| win[0] == "--tmpfs" && win[1] == format!("{w}/.chili")));
+        // Renaming the parent stays refused: .git is still a mount point.
+        assert!(args.windows(3).any(|win| win[0] == "--bind" && win[1] == format!("{w}/.git") && win[2] == format!("{w}/.git")));
+        crate::placeholders::release(plan.placeholders);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn approved_control_files_inside_the_workspace_are_not_separate_mounts() {
+        let base = std::env::temp_dir().join(format!("chili-mounts-cover-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("ws/.git/hooks")).unwrap();
+        std::fs::write(base.join("ws/.git/config"), "[core]\n").unwrap();
+        std::fs::write(base.join("ws/.git/hooks/pre-commit"), "#!/bin/sh\n").unwrap();
+        let ws = std::fs::canonicalize(base.join("ws")).unwrap();
+        let w = ws.display();
+        // Core lifted the protection of exactly .git/config and its lock, and granted both.
+        let policy = crate::policy::parse(&format!(
+            r#"{{"filesystem":{{"readAll":true,"writeRoots":[
+                {{"path":"{w}","kind":"tree","origin":"workspace"}},{{"path":"{w}/.git","kind":"tree","origin":"git"}},
+                {{"path":"{w}/.git/config","kind":"file","origin":"grant"}},{{"path":"{w}/.git/config.lock","kind":"file","origin":"grant"}},
+                {{"path":"{w}/.git/hooks/pre-commit","kind":"file","origin":"grant"}}],
+              "protectedObjects":[{{"path":"{w}/.git/hooks","kind":"tree","reason":"git-hooks"}}]}},"network":{{}}}}"#
+        ))
+        .unwrap();
+        let options = MountOptions { mount_proc: true, disable_userns: false, mask_wsl: false, hardlink_prescan: false, helper_exe: None, argv: Vec::new() };
+        let plan = plan(&policy, &ws, &options).unwrap();
+        let args: Vec<String> = plan.args.iter().map(|arg| arg.to_string_lossy().into_owned()).collect();
+        let index = |flag: &str, path: String| args.windows(3).position(|win| win[0] == flag && win[1] == path && win[2] == path);
+        assert!(index("--bind", format!("{w}/.git/config")).is_none(), "covered by the workspace root: no file mount (rename would be EBUSY)");
+        assert!(!ws.join(".git/config.lock").exists(), "a covered pending grant is not pre-created (Git's O_EXCL lock must work)");
+        assert!(plan.created.is_empty());
+        // Inside a protected tree a grant still needs its own mount, on top of the tree's read-only one.
+        let tree = index("--ro-bind", format!("{w}/.git/hooks")).expect("hooks stay read-only");
+        let hook = index("--bind", format!("{w}/.git/hooks/pre-commit")).expect("the approved hook is writable");
+        assert!(hook > tree);
+        crate::placeholders::release(plan.placeholders);
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

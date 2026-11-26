@@ -7,7 +7,7 @@ export type { DiscoveredRepository, GitProjectProbe } from "./discover.js";
 export { resolveHooksPath } from "./hooks.js";
 export { findProtectedMatch } from "./protection.js";
 export type { ProtectedPathMatch, ProtectedPathQuery } from "./protection.js";
-export { AGENT_METADATA_DIRECTORIES, GIT_WORKING_DATA, gitConfigValue, resolveGitTopology } from "./topology.js";
+export { AGENT_METADATA_DIRECTORIES, GIT_WORKING_DATA, bumpGitTopologyEpoch, gitConfigValue, resolveGitTopology } from "./topology.js";
 export type { GitTopologyLimits, ResolveGitTopologyOptions } from "./topology.js";
 export type * from "./types.js";
 export { wildmatch } from "./wildmatch.js";

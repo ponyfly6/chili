@@ -522,6 +522,7 @@ export async function createChiliHost(options: ChiliHostOptions): Promise<ChiliH
     await processLeases.reclaimOrphans();
     const bashRunner = createHostBashRunner({
       permits: permissionCoordinator.permits,
+      quarantineDirectory: join(chiliHome, "run", "quarantine"),
       leases: processLeases,
       hostOwnedPorts: allHostOwnedPorts,
       hostState: () => chiliStatePaths(chiliHome),

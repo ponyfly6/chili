@@ -85,6 +85,7 @@ fn run_outer(options: RunOptions) -> Result<i32> {
         mask_wsl: wsl,
         hardlink_prescan: options.hardlink_prescan,
         helper_exe: std::fs::read_link("/proc/self/exe").ok(),
+        argv: options.argv.clone(),
     };
     let plan = mounts::plan(&options.policy, &options.cwd, &mount_options)?;
 

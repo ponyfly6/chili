@@ -8,7 +8,7 @@
 import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { chmod, lstat, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { objectIdentity, sameObjectIdentity } from "../../execution-plan/identity.js";
 import {
   SandboxLaunchRefusedError,
@@ -18,6 +18,7 @@ import {
   type SandboxGrantSummary,
   type SandboxLaunchRequest,
   type SandboxPolicy,
+  type SandboxProtectedObject,
   type SandboxWriteTarget,
 } from "../contract.js";
 import { applySandboxEnablementRule, SANDBOX_PROBE_DEADLINE_MS, withSandboxProbeDeadline } from "../gate.js";
@@ -147,6 +148,30 @@ export function unsupportedLinuxTarget(policy: SandboxPolicy): string | undefine
   // Decisions §8: the switch only opens connections, on every platform.
   if (policy.network.sessionLoopback?.listen) return "the session loopback switch only opens connections; listening needs a `loopback listen` grant for the command";
   return undefined;
+}
+
+/**
+ * Absent Git control files Git reads as soon as they exist (pointer files,
+ * `config.worktree`, include files). A placeholder would make every Git
+ * command fail, so the helper leaves them creatable and the Host checks them
+ * after the tree ends (defect D5). `.lock` siblings are never read and keep
+ * their placeholders. Must match `reads_when_present` in native mounts.rs.
+ */
+export function readsWhenPresent(object: SandboxProtectedObject): boolean {
+  return object.kind === "file" && (object.reason === "git-control" || object.reason === "git-pointer") && !basename(object.path).endsWith(".lock");
+}
+
+/** The read-when-present files of this policy that are absent now, inside a write root, with an existing parent. */
+async function absentFilesToWatch(policy: SandboxPolicy): Promise<string[]> {
+  const inRoot = (path: string): boolean => policy.filesystem.writeRoots.some((root) => root.kind === "tree"
+    ? path.startsWith(`${root.path}/`) : path === root.path);
+  const watched: string[] = [];
+  for (const object of policy.filesystem.protectedObjects) {
+    if (!readsWhenPresent(object) || !inRoot(object.path)) continue;
+    const exists = async (path: string) => lstat(path).then(() => true, () => false);
+    if (!await exists(object.path) && await exists(dirname(object.path))) watched.push(object.path);
+  }
+  return watched;
 }
 
 function abortError(): Error {
@@ -388,6 +413,7 @@ export function createLinuxBwrapBackend(options: LinuxBwrapBackendOptions = {}):
       // The command's environment is data for the helper, not the helper's environment.
       const envFile = join(dir, "env.json");
       await writeFile(envFile, JSON.stringify(request.env), { mode: 0o600 });
+      const watchAbsentAfterExit = await absentFilesToWatch(request.policy);
       let cleaned = false;
       return {
         backend: "linux-bwrap",
@@ -396,6 +422,7 @@ export function createLinuxBwrapBackend(options: LinuxBwrapBackendOptions = {}):
         env: { ...LINUX_HELPER_ENV },
         cwd: request.cwd,
         grants: summarizeLinuxGrants(request.policy),
+        ...(watchAbsentAfterExit.length ? { watchAbsentAfterExit } : {}),
         async cleanup() {
           if (cleaned) return;
           cleaned = true;

@@ -186,6 +186,15 @@ export interface PreparedSandboxLaunch {
    * whole tree (design §2.1). Returns a stop function. Call before spawning.
    */
   watchGrantedObjects?(onViolation: (violation: SandboxGrantViolation) => void): () => void;
+  /**
+   * Absent protected files this launch does not block from being created,
+   * because the program reads them as soon as they exist and a placeholder
+   * would break it (Linux: Git's `commondir`, `gitdir`, `config.worktree` and
+   * missing include files). They were absent at launch. After the whole tree
+   * ends, the Host must quarantine any that now exist and warn the user and
+   * the model (defect D5).
+   */
+  watchAbsentAfterExit?: readonly string[];
 }
 
 export interface SandboxGrantViolation {
