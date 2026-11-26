@@ -80,7 +80,7 @@ pub struct BrokerPolicy {
     pub connect_ports: BTreeSet<u16>,
     /// Ports the command may bind (and therefore connect to from inside).
     pub listen_ports: BTreeSet<u16>,
-    /// Session loopback: any loopback TCP port outside the excluded set.
+    /// Session loopback (connect only): any loopback TCP port outside the excluded set.
     pub session: Option<Arc<crate::bridge::SessionPorts>>,
 }
 
@@ -189,35 +189,19 @@ fn decide(listener: RawFd, req: &SeccompNotif, policy: &BrokerPolicy) -> Result<
     }
 
     if is_bind {
-        let session_listen = policy.session.as_ref().filter(|session| session.listen);
-        let allowed = |port: u16| bind_port_allowed(policy, port) || session_listen.is_some_and(|session| session.allows(port));
-        let (v6, result, socket) = match request {
-            Request::Inet4(ip, port) if (ip.is_loopback() || ip.is_unspecified()) && allowed(port) => {
-                if let Some(session) = session_listen {
-                    session.release_for_bind(port);
-                }
+        // Only explicit `loopback listen` grants bind; the session switch never does (decisions §8).
+        return match request {
+            Request::Inet4(ip, port) if (ip.is_loopback() || ip.is_unspecified()) && bind_port_allowed(policy, port) => {
                 let socket = sys::pidfd_getfd(&pidfd, target_fd).map_err(|err| sys::errno_of(&err))?;
-                (false, bind_inet4(&socket, ip, port), socket)
+                bind_inet4(&socket, ip, port)
             }
-            Request::Inet6(ip, port) if (ip.is_loopback() || ip.is_unspecified()) && allowed(port) => {
-                if let Some(session) = session_listen {
-                    session.release_for_bind(port);
-                }
+            Request::Inet6(ip, port) if (ip.is_loopback() || ip.is_unspecified()) && bind_port_allowed(policy, port) => {
                 let socket = sys::pidfd_getfd(&pidfd, target_fd).map_err(|err| sys::errno_of(&err))?;
-                (true, bind_inet6(&socket, ip, port), socket)
+                bind_inet6(&socket, ip, port)
             }
-            Request::Other(errno) => return Err(errno),
-            _ => return Err(libc::EACCES),
+            Request::Other(errno) => Err(errno),
+            _ => Err(libc::EACCES),
         };
-        if result.is_ok() {
-            if let (Some(session), Some(port)) = (policy.session.as_ref(), bound_port(&socket)) {
-                // Ephemeral ports too: the host's way in follows the port actually bound.
-                if session.allows(port) {
-                    session.after_bind(v6, port);
-                }
-            }
-        }
-        return result;
     }
 
     match request {
@@ -276,7 +260,7 @@ fn session_connect(
     port: u16,
     connect: impl FnOnce(&OwnedFd) -> Result<(), i32>,
 ) -> Result<(), i32> {
-    let Some(session) = policy.session.as_ref().filter(|session| session.connect && session.allows(port)) else {
+    let Some(session) = policy.session.as_ref().filter(|session| session.allows(port)) else {
         return Err(libc::ECONNREFUSED);
     };
     session.prepare_connect(v6, port)?;
@@ -286,20 +270,6 @@ fn session_connect(
         session.abandon_connect(v6, port);
     }
     result
-}
-
-/// The local port a socket is bound to.
-fn bound_port(socket: &OwnedFd) -> Option<u16> {
-    let mut storage: libc::sockaddr_storage = unsafe { mem::zeroed() };
-    let mut len = mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
-    if unsafe { libc::getsockname(socket.as_raw_fd(), &mut storage as *mut _ as *mut libc::sockaddr, &mut len) } != 0 {
-        return None;
-    }
-    let raw = unsafe { std::slice::from_raw_parts(&storage as *const _ as *const u8, len as usize) };
-    match parse_sockaddr(raw) {
-        Ok(Request::Inet4(_, port)) | Ok(Request::Inet6(_, port)) => Some(port),
-        _ => None,
-    }
 }
 
 fn connect_port_allowed(policy: &BrokerPolicy, port: u16) -> bool {

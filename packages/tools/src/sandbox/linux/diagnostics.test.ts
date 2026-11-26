@@ -85,10 +85,13 @@ describe("Linux plan helpers", () => {
     ]);
   });
 
-  test("session loopback shows up in the grant summary", () => {
+  test("session loopback shows up in the grant summary, and never includes listening", () => {
     const policy = basePolicy();
-    policy.network = { loopback: [], unixSockets: [], lan: [], sessionLoopback: { connect: true, listen: true, excludePorts: [47600, 47601] } };
-    expect(summarizeLinuxGrants(policy).at(-1)).toEqual({ kind: "loopback", label: "session loopback: connect to and listen on any localhost TCP port except Chili's own (2 excluded)" });
+    policy.network = { loopback: [], unixSockets: [], lan: [], sessionLoopback: { connect: true, listen: false, excludePorts: [47600, 47601] } };
+    expect(summarizeLinuxGrants(policy).at(-1)).toEqual({ kind: "loopback", label: "session loopback: connect to any localhost TCP port except Chili's own (2 excluded)" });
+    expect(unsupportedLinuxTarget(policy)).toBeUndefined();
+    policy.network = { ...policy.network, sessionLoopback: { connect: true, listen: true, excludePorts: [] } };
+    expect(unsupportedLinuxTarget(policy)).toContain("`loopback listen` grant");
   });
 
   test("LAN and loopback UDP are refused before any card is shown", () => {

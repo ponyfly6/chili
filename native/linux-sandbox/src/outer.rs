@@ -201,15 +201,8 @@ fn run_outer(options: RunOptions) -> Result<i32> {
                         let _ = bridge::spawn_ingress(listener, v6, port, Arc::clone(&factory), Arc::clone(&limits), Arc::clone(&stopping));
                     }
                 }
-                if network.session_connect || network.session_listen {
-                    session = Some(bridge::SessionPorts::new(
-                        Arc::clone(&factory),
-                        Arc::clone(&limits),
-                        Arc::clone(&stopping),
-                        network.session_connect,
-                        network.session_listen,
-                        network.excluded_ports.clone(),
-                    ));
+                if network.session_connect {
+                    session = Some(bridge::SessionPorts::new(Arc::clone(&factory), Arc::clone(&limits), Arc::clone(&stopping), network.excluded_ports.clone()));
                 }
             }
             if let Some(listener) = handoff.notify {
