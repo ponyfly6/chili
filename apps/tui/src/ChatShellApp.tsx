@@ -3,7 +3,7 @@ import { useAppContext, useKeyboard, useRenderer, useTerminalDimensions } from "
 import type { KeyEvent, MouseEvent, ScrollBoxRenderable, Selection } from "@opentui/core";
 import { collectCommandNodes, completeCommandsSync, resolveCommand, type ResolveCommandResult } from "@chili/commands";
 import type { ChatSessionView, ChatTranscriptItem, HttpRuntimeClient, RuntimeSessionSummary } from "@chili/sdk";
-import { normalizeSessionTitle, SESSION_TITLE_MAX_CHARS } from "@chili/protocol";
+import { bashDisabledNoticeText, normalizeSessionTitle, SESSION_TITLE_MAX_CHARS } from "@chili/protocol";
 import type {
   DelegationPolicy,
   MessageImageContent,
@@ -485,6 +485,15 @@ export function ChatShellSurface(props: {
     () => correctableRows.map((item) => ({ id: item.id, toolName: item.toolName, summary: item.inputSummary.command ?? item.inputSummary.title })),
     [correctableRows],
   );
+  // Restricted modes need a sandbox backend for Bash; say so once when it is off (design §8).
+  const bashNotice = bashDisabledNoticeText(props.runtime.permissionConfig?.backendCapabilities,
+    props.runtime.permissionConfig?.profiles.find((profile) => profile.current)?.id);
+  const announcedBashNotice = useRef<string | undefined>(undefined);
+  useEffect(() => {
+    if (!bashNotice || announcedBashNotice.current === bashNotice) return;
+    announcedBashNotice.current = bashNotice;
+    appendLocalItem("error", bashNotice);
+  }, [appendLocalItem, bashNotice]);
   // Denials replayed on mount or after a session switch are not announced; each new one gets a hint once.
   const correctableHints = useRef({ sessionKey, since: Date.now(), announced: new Set<string>() });
   useEffect(() => {
@@ -3168,6 +3177,7 @@ function statusPageModel(input: StatusPageInput): StatusPageModel {
     { key: "status:processes", text: `background processes: ${input.processExperience.summary}`, tone: "text" },
     { key: "status:session", text: `session: ${input.runtime.activeSessionId ?? "none"}`, tone: "text" },
     { key: "status:mode", text: `mode: ${input.options.modeName}`, tone: "text" },
+    ...permissionStatusRows(input.runtime),
     { key: "status:model", text: `model: ${modelLabel}`, tone: "text" },
     { key: "status:connection", text: `connection: ${connection}`, tone: "text" },
     { key: "status:auth", text: `auth: ${auth}`, tone: "text" },
@@ -3183,6 +3193,19 @@ function statusPageModel(input: StatusPageInput): StatusPageModel {
       : []),
   );
   return { rows, text: rows.map((row) => row.text).join("\n") };
+}
+
+/** The session's permission mode and, in the restricted modes, whether Bash has a sandbox backend. */
+function permissionStatusRows(runtime: ChatRuntimeState): StatusPageRow[] {
+  const current = runtime.permissionConfig?.profiles.find((profile) => profile.current);
+  if (!current) return [];
+  const notice = bashDisabledNoticeText(runtime.permissionConfig?.backendCapabilities, current.id);
+  const backend = runtime.permissionConfig?.backendCapabilities;
+  return [
+    { key: "status:permissions", text: `permissions: ${current.label}`, tone: "text" },
+    ...(notice ? [{ key: "status:bash", text: notice, tone: "error" as const }]
+      : backend && current.id !== "full-access" ? [{ key: "status:bash", text: `bash sandbox: ${backend.backend}`, tone: "text" as const }] : []),
+  ];
 }
 
 function statusPageRowFg(tone: Exclude<StatusPageRowTone, "spacer">, theme: TuiTheme): string {

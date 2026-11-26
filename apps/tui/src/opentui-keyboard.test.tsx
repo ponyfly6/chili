@@ -3055,6 +3055,33 @@ test("running disabled composer does not switch to prompt history", async () => 
   }
 });
 
+test("the TUI says Bash is off in a restricted mode without a sandbox backend", async () => {
+  const app = await mountShell(runtimeFixture(), {
+    runtime: {
+      permissionConfig: {
+        profile: "auto-review",
+        reviewInstructions: "Review potentially destructive operations.",
+        defaultReviewInstructions: "Review potentially destructive operations.",
+        profiles: [
+          { id: "full-access", label: "Full Access", description: "Execute directly", current: false },
+          { id: "auto-review", label: "Auto-review", description: "Review each action", current: true },
+        ],
+        backendCapabilities: { backend: "macos-seatbelt", available: false, disabledReason: "Seatbelt probe failed" },
+      },
+    },
+  });
+  try {
+    await waitForFrameText(app, "Bash 已停用：Seatbelt probe failed");
+    await typeText(app, "/status");
+    await press(app, () => app.mockInput.pressEnter());
+    const frame = app.captureCharFrame();
+    expect(frame).toContain("permissions: Auto-review");
+    expect(frame).toContain("Bash 已停用：Seatbelt probe failed");
+  } finally {
+    app.renderer.destroy();
+  }
+});
+
 test("/permissions offers both active execution modes and persists the selection", async () => {
   const selected: string[] = [];
   const app = await mountShell(runtimeFixture(), {
