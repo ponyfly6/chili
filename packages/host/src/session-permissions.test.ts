@@ -2,7 +2,8 @@ import { expect, test } from "bun:test";
 import { chmod, copyFile, mkdir, mkdtemp, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { DEFAULT_CLASSIFIER_SETTINGS, timestampNow, type SessionId, type ToolCallId, type TurnId } from "@chili/protocol";
+import { bashDisabledNoticeText, DEFAULT_CLASSIFIER_SETTINGS, timestampNow, type SessionId, type ToolCallId, type TurnId } from "@chili/protocol";
+import { noSandboxBackendReason } from "./session-permissions.js";
 import { createLinuxBwrapBackend, resolveLinuxSandboxHelper, type SandboxWriteTarget } from "@chili/tools";
 import { createChiliHost, type ChiliHostOptions } from "./host.js";
 import { createHostMcpRuntime } from "./mcp-control.js";
@@ -236,8 +237,13 @@ test("a host without any sandbox backend reports restricted Bash as unavailable"
   await fixture(async (options) => {
     const host = await createChiliHost({ ...options, sandboxBackend: null });
     try {
-      expect(await host.permissions.refreshBackendStatus()).toEqual({ backend: "none", available: false, disabledReason: "这台机器没有可用的沙箱后端" });
+      expect(await host.permissions.refreshBackendStatus()).toEqual({ backend: "none", available: false, disabledReason: noSandboxBackendReason() });
       expect(host.permissions.get().backendCapabilities?.available).toBe(false);
+      // Decisions §8: Windows is not accepted this round; restricted Bash stays off and the notice points at Full Access.
+      expect(bashDisabledNoticeText({ backend: "none", available: false, disabledReason: noSandboxBackendReason("win32") }, "auto-review"))
+        .toBe("Bash 已停用：Windows 沙箱尚未验收，可切换到完全访问");
+      expect(bashDisabledNoticeText({ backend: "none", available: false, disabledReason: noSandboxBackendReason("darwin") }, "request-approval"))
+        .toBe("Bash 已停用：这台机器没有可用的沙箱后端，可切换到完全访问");
     } finally { await host.close(); }
   });
 });
@@ -255,7 +261,7 @@ test("session loopback is a CAS-fenced change of one root only, never a default 
       const [first, retry] = await Promise.all([host.permissions.setSessionLoopback(a, true, condition), host.permissions.setSessionLoopback(a, true, condition)]);
       expect(first).toEqual(retry);
       expect(first).toMatchObject({ allowSessionLoopback: true, profile: "auto-review", revision: initial.revision! + 1,
-        sessionLoopback: { connect: true, listen: false, note: "macOS 上暂不包含监听端口" } });
+        sessionLoopback: { connect: true, listen: false } });
       // The same key for another change, or a stale revision, is refused.
       await expect(host.permissions.setSessionLoopback(a, false, condition)).rejects.toThrow("idempotency");
       await expect(host.permissions.setSessionLoopback(a, false, { ...condition, idempotencyKey: "stale" })).rejects.toThrow("revision");
@@ -269,6 +275,26 @@ test("session loopback is a CAS-fenced change of one root only, never a default 
       expect(await host.permissions.getSession(fork)).toMatchObject({ profile: "request-approval", allowSessionLoopback: false });
       const off = await host.permissions.setSessionLoopback(a, false, { expectedRevision: moved.revision!, idempotencyKey: "off" });
       expect(off.allowSessionLoopback).toBe(false);
+    } finally { await host.close(); }
+  });
+});
+
+test("session loopback warns about Chili listeners outside the reserved ranges (4th review §1)", async () => {
+  await fixture(async (options) => {
+    const { fakeSandboxBackend } = await import("./permission-testing.js");
+    const owned = new Set([4777, 47_510, 47_650]);
+    const host = await createChiliHost({ ...options, sandboxBackend: fakeSandboxBackend(), hostOwnedPorts: () => owned });
+    try {
+      const a = (await host.service.createSession({ permissionProfile: "auto-review" })).sessionId;
+      const initial = await host.permissions.getSession(a);
+      const on = await host.permissions.setSessionLoopback(a, true, { expectedRevision: initial.revision!, idempotencyKey: "on" });
+      // Only reserved ports: nothing to warn about.
+      expect(on.sessionLoopback?.warning).toBeUndefined();
+      // A user-chosen serve port outside the pools is named, so the user knows earlier commands could reach it.
+      owned.add(8080);
+      const warned = await host.permissions.getSession(a);
+      expect(warned.sessionLoopback?.warning).toContain("8080");
+      expect(warned.sessionLoopback?.warning).not.toContain("4777");
     } finally { await host.close(); }
   });
 });

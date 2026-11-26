@@ -10,6 +10,7 @@ import {
 import type { ProcessLeaseSummary } from "@chili/protocol";
 import { createHostBashRunner, createSandboxedHelperLauncher, sandboxCommandEnv } from "./bash-runner.js";
 import { ProcessLeaseRecords } from "./process-leases.js";
+import { chiliStatePaths } from "./sandbox-policy.js";
 import { fakeSandboxBackend, issueTestPermit, type TestPermitOptions } from "./permission-testing.js";
 
 const macOsTest = process.platform === "darwin" ? test : test.skip;
@@ -198,6 +199,35 @@ macOsTest("approved increments open exactly one loopback port, one Unix socket a
     for (const listener of listeners) listener.stop(true);
     await rm(root, { recursive: true, force: true });
   }
+});
+
+macOsTest("a tree grant covering CHILI_HOME and agent metadata never opens them: the protections are the final veto (4th review §4, §5)", async () => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "chili-runner-state-")));
+  try {
+    const workspace = join(root, "workspace");
+    const chiliHome = join(root, "chili-home");
+    await mkdir(join(workspace, ".agents"), { recursive: true });
+    await mkdir(join(chiliHome, "memory"), { recursive: true });
+    await mkdir(join(root, "other", ".codex"), { recursive: true });
+    await writeFile(join(chiliHome, "config.toml"), "original\n");
+    const permits = new ExecutionPermitIssuer();
+    const runner = createHostBashRunner({ permits, backend: createMacOsSeatbeltBackend(), hostState: () => chiliStatePaths(chiliHome) });
+    // A tree grant over the workspace's parent (covering CHILI_HOME and the workspace metadata), and one over
+    // another directory with its own `.codex`.
+    const approved: PermissionTargets = { network: [], write: [{ path: root, kind: "tree" }, { path: join(root, "other"), kind: "tree" }] };
+    const attempts = ["chili.sqlite-wal", "mcp.json", "mcp.json.lock", "review-settings.json.coord.sqlite", "auth.json.tmp", "run/leases/x.json", "bin/helper"]
+      .map((name) => join(chiliHome, name)).concat(join(workspace, ".agents", "x"), join(workspace, ".chili", "x"), join(root, "other", ".codex", "auth.json"), join(root, ".agents"));
+    const command = [...attempts.map((path) => `(mkdir -p '${join(path, "..")}' 2>/dev/null; printf forged > '${path}') 2>/dev/null`),
+      `(printf forged > '${join(chiliHome, "config.toml")}') 2>/dev/null`, `(mv '${join(chiliHome, "config.toml")}' '${join(root, "moved")}') 2>/dev/null`,
+      `printf ok > '${join(chiliHome, "memory", "notes.md")}'`, `printf ok > '${join(root, "other", "plain.txt")}'`].join("; ");
+    const result = await runner.run({ ...request(workspace, command), permit: issueTestPermit(permits, { command, cwd: workspace, approved }) });
+    expect(result.exitCode).toBe(0);
+    for (const path of attempts) await expect(readFile(path, "utf8")).rejects.toThrow();
+    expect(await readFile(join(chiliHome, "config.toml"), "utf8")).toBe("original\n");
+    // Memory and ordinary paths under the same grant stay writable.
+    expect(await readFile(join(chiliHome, "memory", "notes.md"), "utf8")).toBe("ok");
+    expect(await readFile(join(root, "other", "plain.txt"), "utf8")).toBe("ok");
+  } finally { await rm(root, { recursive: true, force: true }); }
 });
 
 macOsTest("explicit read denies dominate the sandbox, including aliases and parent renames", async () => {

@@ -115,6 +115,10 @@
 `glob`、`grep` 都接受工作区外的绝对路径。配置里的显式读拒绝仍然有效。子 Agent
 如果被委派了有限的读范围，就不能运行 Bash，因为沙箱无法把 shell 限制在这个范围内。
 
+整盘读也包括 `<CHILI_HOME>/chili.sqlite` 里的 `host_secrets` 表。读到它只能看到密钥，
+不能伪造记录：Chili 的状态对所有写入授权都受保护（见下文），纠错记录和会话审批的
+动作键使用各自独立的随机密钥，读到其中一个也无法替另一个签名。
+
 **写。** 默认可写的只有三处：工作区、本次命令专用的私有临时目录（`chili-sandbox-*`，
 `TMPDIR` 指向它）、已核实的 Git 工作数据。工作区内的写入不需要审批，包括直接写工具
 `write`、`edit`、`apply_patch`、`git_apply_patch` 和 Bash。
@@ -135,8 +139,16 @@
   - `.git` 指针文件、`commondir`、反向 `gitdir`，以及 `worktrees/` 和 `modules/`。
   - 实际生效的 hooks：默认 hooks 目录、`core.hooksPath`（相对路径按每个 worktree 根解析）、
     `.husky/`，以及 lefthook、pre-commit 等转发入口。
-- 工作区根下的 `.chili`、`.agents`、`.codex` 默认写保护。Bash 的写增量不能打开它们，
-  会直接按 `not_authorizable` 拒绝。
+- 工作区根下的 `.chili`、`.agents`、`.codex` 默认写保护。任何写入授权都不能打开它们：
+  Bash 写增量、MCP `permissions`、直接写工具和会话回环都一样，精确批准它本身也不行。
+  写增量落在任何 `.chili`、`.agents`、`.codex` 目录内都按 `not_authorizable` 拒绝；
+  整棵授权目录根下（以及被授权目录覆盖的主目录下）的这三个目录同样受保护。
+- Chili 自己的状态（`<CHILI_HOME>` 下除 `memory/` 外的所有条目）对所有写入授权都受保护，
+  直接写工具和沙箱共用同一份清单（`packages/tools/src/chili-home-protection.ts`）。
+  已知的名字即使还不存在也预先禁止创建：`bin/`、`run/`、`auth.json`、`mcp.json`、
+  `config.toml`、`review-settings.json` 等配置文件及其 `.tmp`、`.lock`、`.coord.sqlite`，
+  以及 `chili.sqlite` 及其 `-wal`、`-shm`、`-journal`。授权根覆盖这些对象时保护仍然有效，
+  Seatbelt 把它们放在所有授权之后，作为最终否决。
 - 受保护对象的祖先目录禁止改名和删除，防止先 `mv .git x` 再重建目录来绕过保护。
 - 尚不存在的受保护对象会被预先禁止创建。
 - 批准某个精确的 Git 控制文件，只打开这一个对象和它的 `.lock`，其他控制对象仍受保护。
@@ -212,8 +224,8 @@
 | 申请 | 拒绝类型 |
 | --- | --- |
 | 超出子 Agent 的委派上限 | `not_authorizable` |
-| 回环目标指向 Chili 自己监听的端口（出口代理、运行时 HTTP） | `not_authorizable` |
-| 写增量落在 `.chili`、`.agents`、`.codex` 内 | `not_authorizable` |
+| 回环目标指向 Chili 的保留端口（4777、控制端口池 47500–47599、出口代理池 47600–47727，无论当前是否在监听）或 Chili 自己登记的其他监听端口 | `not_authorizable` |
+| 写增量落在 `.chili`、`.agents`、`.codex` 内，或落在 Chili 的状态上 | `not_authorizable` |
 | 后端做不到，或写根超出硬链接扫描上限 | `unsupported_target` / `backend_unavailable` |
 
 申请会说明「实际开放了什么」，卡片和审批模型看到的是同一份说明。
@@ -224,6 +236,7 @@ Host 在执行前算出这次调用的写增量，并绑定每个目标当前的
 
 - 批准一个区外文件，不包括创建它缺失的父目录；那需要批准整棵目录。
 - 受保护对象只有精确批准它本身才会打开。批准整棵目录或区外增量都不会顺带打开它。
+  Agent 元数据和 Chili 的状态例外：精确批准也不会打开。
 - 网络挂载和 UNC 路径不能写。
 
 **被沙箱拦下之后。** Host 不会自动重试。Bash 结果可能带有
@@ -398,6 +411,8 @@ Host 在执行前算出这次调用的写增量，并绑定每个目标当前的
 - 沙箱基线与 Bash 相同：可写工作区，默认断网。
 - 服务需要的额外权限，在用户配置的服务条目里用 `permissions` 声明，目前只能声明
   回环、Unix socket 和写路径。声明 `internet` 或 `lan` 的服务会被拒绝启动。
+- 声明了 Chili 保留端口、或写目标包含 `.chili`、`.agents`、`.codex` 或 Chili 状态的服务，
+  在信任确认阶段就被停用（`mcp_permissions_not_authorizable`），谁确认都不能启用；启动时还会再查一次。
 - 服务启动时疑似缺少网络权限的，界面会收到 `mcp_network_permission_missing` 诊断。
 - 连接池按根会话、档位、委派、服务身份和配置隔离。完全访问会话启动的连接不会借给受限会话。
 - 完全访问下，stdio 服务直接在宿主上启动；带委派策略的子 Agent 启动的服务除外，仍进沙箱。

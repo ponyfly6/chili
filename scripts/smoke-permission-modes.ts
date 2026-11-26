@@ -274,7 +274,9 @@ try {
     const before = approvals.length;
     const { results } = await run([{ command: `/usr/bin/curl -sS --max-time 3 http://127.0.0.1:${controlPort}/`, sandbox_permissions: "require_escalated",
       justification: "Reach the local service", permission_targets: { network: [connect(controlPort)] } }]);
-    assert.match(results[0]?.error ?? "", /belongs to Chili/);
+    // The runtime server binds in Chili's control port pool, which is never grantable (4th review §1, §2).
+    assert.ok(controlPort >= 47_500 && controlPort <= 47_599, `the runtime server port ${controlPort} is in the control pool`);
+    assert.match(results[0]?.error ?? "", /reserved for Chili itself \(the control port pool/);
     assert.equal(approvals.length, before, "no card for a Host-owned port");
   });
 

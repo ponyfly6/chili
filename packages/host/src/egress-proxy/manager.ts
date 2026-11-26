@@ -1,4 +1,5 @@
 import { createServer, type AddressInfo, type Server, type Socket } from "node:net";
+import { CHILI_EGRESS_PORT_POOL, chiliPoolPorts, type ChiliPortPool } from "@chili/tools";
 import { isPublicAddress as defaultIsPublicAddress } from "./address-policy.js";
 import {
   createDnsLookupSlots,
@@ -72,13 +73,13 @@ export interface EgressProxyManagerOptions {
   portPool?: EgressPortPool | null;
 }
 
-export interface EgressPortPool { start: number; size: number }
+export type EgressPortPool = ChiliPortPool;
 
-/** Loopback ports reserved for managed egress proxies. */
-export const EGRESS_PROXY_PORT_POOL: EgressPortPool = Object.freeze({ start: 47_600, size: 128 });
+/** Loopback ports reserved for managed egress proxies (shared with the execution gate, reserved-ports.ts). */
+export const EGRESS_PROXY_PORT_POOL: EgressPortPool = CHILI_EGRESS_PORT_POOL;
 
 export function egressProxyPoolPorts(pool: EgressPortPool = EGRESS_PROXY_PORT_POOL): number[] {
-  return Array.from({ length: pool.size }, (_, index) => pool.start + index);
+  return chiliPoolPorts(pool);
 }
 
 interface OpenGrantBase {
@@ -104,6 +105,12 @@ export interface EgressProxyGrant extends EgressProxyEnvironment {
   recentConnections(): readonly EgressConnectionRecord[];
   /** Refuses new connections; existing ones stay until `close` (lease reclaim step 1, design §5.2). */
   freeze(): void;
+  /**
+   * Freezes and disconnects every connection now, but keeps the port bound so no
+   * other lease reuses it while the tree that knew it may still run. Used when a
+   * reclaim times out; `close` still releases the port once the tree has ended.
+   */
+  sever(): void;
   /** Stops listening and disconnects every connection of this grant. Idempotent. */
   close(): Promise<void>;
 }
@@ -214,6 +221,11 @@ export function createEgressProxyManager(options: EgressProxyManagerOptions = {}
 
     freeze(): void {
       this.#frozen = true;
+    }
+
+    sever(): void {
+      this.#frozen = true;
+      for (const connection of [...this.#connections]) connection.close("grant_closed");
     }
 
     close(): Promise<void> {

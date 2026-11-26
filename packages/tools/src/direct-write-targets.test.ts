@@ -6,6 +6,7 @@ import { createApplyPatchTool } from "./builtins/apply-patch.js";
 import { createEditTool } from "./builtins/edit.js";
 import { createReadFileTool } from "./builtins/read-file.js";
 import { createWriteFileTool } from "./builtins/write-file.js";
+import { chiliHomeProtectedObjects } from "./chili-home-protection.js";
 import { classifyDirectWriteTargets, recheckDirectWrite, type DirectWriteAuthority } from "./direct-write-targets.js";
 import { ToolExecutor } from "./executor.js";
 import { FileReadStateStore } from "./file-read-state.js";
@@ -178,6 +179,33 @@ test("only an exact approval opens one protected object; the others stay protect
   await expect(createWriteFileTool().execute({ filePath: ".chili/state.json", content: "{}\n" }, context(workspace, { approvedWrites: [{ path: workspace, kind: "tree" }] })))
     .rejects.toThrow("protected workspace metadata");
   expect(original).not.toContain("chili = approved");
+});
+
+test("direct tools and the sandbox share one CHILI_HOME list; no approval opens it or agent metadata (4th review §4, §5)", async () => {
+  const { workspace, outside } = await repository();
+  const chiliHome = join(outside, "chili-home");
+  await mkdir(join(chiliHome, "memory"), { recursive: true });
+  await writeFile(join(chiliHome, "config.toml"), "original\n");
+  const state = chiliHomeProtectedObjects(chiliHome);
+  const withState = (authority: DirectWriteAuthority) => ({ ...context(workspace, authority), protectedState: state });
+  const tree: DirectWriteAuthority = { approvedWrites: [{ path: outside, kind: "tree" }] };
+  const write = createWriteFileTool();
+  // Existing and absent state, each also with an exact file approval of that very object.
+  for (const name of ["config.toml", "chili.sqlite-wal", "mcp.json", "mcp.json.lock", "auth.json.tmp", "review-settings.json.coord.sqlite", "run/leases/x.json", "bin/chili-helper"]) {
+    const path = join(chiliHome, name);
+    for (const authority of [tree, { approvedWrites: [{ path, kind: "file" as const }] }]) {
+      await expect(write.execute({ filePath: path, content: "forged\n" }, withState(authority))).rejects.toThrow("protected workspace metadata");
+    }
+  }
+  expect(await readFile(join(chiliHome, "config.toml"), "utf8")).toBe("original\n");
+  await expect(lstat(join(chiliHome, "chili.sqlite-wal"))).rejects.toThrow("ENOENT");
+  // Memory stays writable under an approval (decision §2).
+  await write.execute({ filePath: join(chiliHome, "memory", "notes.md"), content: "ok\n" }, withState(tree));
+  expect(await readFile(join(chiliHome, "memory", "notes.md"), "utf8")).toBe("ok\n");
+  // An exact approval of a workspace metadata file never opens it either.
+  const agents = join(workspace, ".agents", "skills.json");
+  await expect(write.execute({ filePath: agents, content: "{}\n" }, withState({ approvedWrites: [{ path: agents, kind: "file" }] })))
+    .rejects.toThrow("protected workspace metadata");
 });
 
 test("classification reports roles, display paths and object identities", async () => {

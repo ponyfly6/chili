@@ -1,8 +1,13 @@
-import { readdirSync } from "node:fs";
+import { existsSync } from "node:fs";
 import { realpath } from "node:fs/promises";
+import { homedir } from "node:os";
 import { isAbsolute, join, relative, sep } from "node:path";
 import {
+  AGENT_METADATA_DIRECTORIES,
   canonicalAbsoluteResourcePath,
+  chiliHomeProtectedObjects,
+  chiliOwnedPortRefusal,
+  protectedStateRefusal,
   delegatedTargetsRefusal,
   objectIdentity,
   sameObjectIdentity,
@@ -48,18 +53,14 @@ export interface CompileSandboxPolicyInput {
   sessionLoopback?: { connect: boolean; listen: boolean; excludePorts: readonly number[] };
 }
 
-/** Files Chili reads its own configuration and run state from, protected even before they exist. */
-const CHILI_STATE_NAMES = ["run", "config.toml", "mcp.json", "review-settings.json", "providers.json", ".env.local"] as const;
-
 /**
- * Chili's own state under `CHILI_HOME` (settings, credentials, `run/` leases
- * and ports): every top-level entry except Memory, which an approval may
- * change (decision §2), plus the known state files even before they exist.
+ * Chili's own state under `CHILI_HOME` (settings, credentials, the store, `run/`
+ * leases and ports): the list the direct file tools enforce too
+ * (`chiliHomeProtectedObjects`), every top-level entry except Memory plus the
+ * known names even before they exist.
  */
 export function chiliStatePaths(chiliHome: string): string[] {
-  let entries: string[] = [];
-  try { entries = readdirSync(chiliHome); } catch { /* Not created yet: the known names below still apply. */ }
-  return [...new Set([...entries, ...CHILI_STATE_NAMES])].filter((name) => name !== "memory").map((name) => join(chiliHome, name)).sort();
+  return chiliHomeProtectedObjects(chiliHome).map((object) => object.path);
 }
 
 /**
@@ -109,13 +110,22 @@ export async function compileSandboxPolicy(input: CompileSandboxPolicyInput): Pr
       lockCompanions.push(`${target.path}.lock`);
     }
   }
+  // Agent metadata (`.chili`, `.agents`, `.codex`) is never opened by an approval either (design §4.1).
   const protectedObjects: SandboxProtectedObject[] = topology.protectedObjects.filter((object) =>
-    object.reason === "hardlink-alias" || object.reason === "explicit-deny" || !opened.has(`${object.kind}:${object.path}`));
+    object.reason === "hardlink-alias" || object.reason === "explicit-deny" || object.reason === "agent-metadata"
+    || !opened.has(`${object.kind}:${object.path}`));
   for (const path of [...(input.resourceDenials?.writePaths ?? []), ...(input.resourceDenials?.readPaths ?? [])]) {
     protectedObjects.push({ path, kind: "tree", reason: "explicit-deny" });
   }
-  for (const path of input.hostState ?? []) {
-    protectedObjects.push({ path: await canonicalAbsoluteResourcePath("/", path), kind: "tree", reason: "agent-metadata" });
+  // Chili's state, and agent metadata directly under every tree grant (and the home directory a grant covers):
+  // a grant root that covers them never removes their protection; the backend applies these after every grant.
+  const metadataRoots = approved.write.filter((target) => target.kind === "tree").map((target) => target.path);
+  const home = await realpath(homedir()).catch(() => undefined);
+  if (home && approved.write.some((target) => target.kind === "tree" && inside(target.path, home))) metadataRoots.push(home);
+  const metadata = metadataRoots.flatMap((root) => AGENT_METADATA_DIRECTORIES.map((name) => join(root, name)));
+  for (const path of [...(input.hostState ?? []), ...metadata]) {
+    const canonical = await canonicalAbsoluteResourcePath("/", path);
+    protectedObjects.push({ path: canonical, kind: "tree", reason: "agent-metadata", ...(existsSync(canonical) ? {} : { absent: true }) });
   }
   // Per-command increments outside the shared roots; the backend isolates their inodes.
   // The approval's object identity travels with the root so the backend can refuse a replaced object.
@@ -145,6 +155,28 @@ export async function compileSandboxPolicy(input: CompileSandboxPolicyInput): Pr
 }
 
 /**
+ * What an MCP server's `permissions` may never declare (design §5, §7.2): a loopback
+ * port in Chili's reserved ranges or registered as Chili's own, or a write into
+ * agent metadata or Chili's state. Checked when the user confirms the server and
+ * again at every launch. Write paths must be canonical and absolute.
+ */
+export function mcpPermissionLimitsRefusal(targets: PermissionTargets,
+  options: { hostOwnedPorts?: Iterable<number>; hostState?: readonly string[]; chiliHome?: string } = {}): string | undefined {
+  const owned = new Set(options.hostOwnedPorts ?? []);
+  for (const target of targets.network) {
+    if (target.kind !== "loopback") continue;
+    const refusal = chiliOwnedPortRefusal(target.port, owned);
+    if (refusal) return `This MCP server declares loopback port ${target.port}, which it cannot be granted: ${refusal} Use a different port.`;
+  }
+  const state = options.hostState?.map((path) => ({ path, kind: "tree" as const, reason: "agent-metadata" as const }));
+  for (const target of targets.write) {
+    const refusal = protectedStateRefusal(target.path, { ...(options.chiliHome ? { chiliHome: options.chiliHome } : {}), ...(state ? { state } : {}) });
+    if (refusal) return `This MCP server declares a write to ${target.path}, which is ${refusal}; no approval can open it.`;
+  }
+  return undefined;
+}
+
+/**
  * Local MCP stdio servers in the restricted modes (design §7.2): the workspace
  * baseline plus only the targets the user confirmed in the server's
  * `permissions` declaration. A narrowly delegated actor gets no increments.
@@ -153,7 +185,7 @@ export async function compileMcpSandboxPolicy(
   session: { restrictedDelegation?: boolean }, targets: PermissionTargets, workspace: string, signal: AbortSignal,
   /** The starting actor's delegation caps `D`; a child's server is bound by them, not by the root's. */
   delegation?: ExecutionDelegation,
-  options: { hostOwnedPorts?: Iterable<number>; hostState?: readonly string[];
+  options: { hostOwnedPorts?: Iterable<number>; hostState?: readonly string[]; chiliHome?: string;
     egressProxy?: { port: number; leaseId: string; mode?: "internet" | "lan"; lanTargets?: readonly string[] } } = {},
 ): Promise<SandboxPolicy> {
   signal.throwIfAborted();
@@ -174,12 +206,11 @@ export async function compileMcpSandboxPolicy(
   if (parsed.value.network.some((target) => target.kind === "internet" || target.kind === "lan") && !options.egressProxy) {
     throw new Error("This MCP server declares internet or LAN access, which needs Chili's managed egress proxy; it is not running.");
   }
-  // Chili's own listeners (runtime HTTP, control, remote control, egress proxies) are never an MCP target.
-  const owned = new Set(options.hostOwnedPorts ?? []);
-  const borrowed = parsed.value.network.find((target) => target.kind === "loopback" && owned.has(target.port));
-  if (borrowed && borrowed.kind === "loopback") {
-    throw new Error(`This MCP server declares loopback port ${borrowed.port}, which Chili itself listens on (runtime, control or proxy); it cannot be granted. Use a different port.`);
-  }
+  // Chili's own listeners and reserved ranges, agent metadata and Chili's state are never an MCP target.
+  const limited = mcpPermissionLimitsRefusal({ network: parsed.value.network, write: canonicalWrites },
+    { hostOwnedPorts: options.hostOwnedPorts ?? [], ...(options.hostState ? { hostState: options.hostState } : {}),
+      ...(options.chiliHome ? { chiliHome: options.chiliHome } : {}) });
+  if (limited) throw new Error(limited);
   const write = canonicalWrites;
   return compileSandboxPolicy({ approved: { network: parsed.value.network, write }, workspaceRoot,
     ...(options.hostState ? { hostState: options.hostState } : {}),

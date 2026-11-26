@@ -17,7 +17,7 @@ import type { FileReadStateStore } from "./file-read-state.js";
 import type { HelperProcessLauncher } from "./helper-launcher.js";
 import type { ToolDispatchScope, ToolReviewFailureGuard } from "./dispatch-scope.js";
 import type { ExecutionPermissionBinding, ExecutionPlan } from "./execution-plan/plan.js";
-import type { BashSandboxRequest, PermissionTargets, PlanRefusalKind } from "./sandbox/contract.js";
+import type { BashSandboxRequest, PermissionTargets, PlanRefusalKind, SandboxProtectedObject } from "./sandbox/contract.js";
 import type { ExecutionGrant, ExecutionPermit, ExecutionPermitIssuer, ToolReviewSource } from "./execution-plan/permit.js";
 
 export type { ToolReviewSource } from "./execution-plan/permit.js";
@@ -114,6 +114,8 @@ export interface ChiliToolExecutionContext extends ToolExecutionContext {
   assertFileResourceAccess?: (paths: readonly string[], access: "read" | "write") => Promise<void>;
   /** Host-compiled direct-write authority (approved Δ.write, full access); absent means workspace-only writes. */
   directWriteAuthority?: DirectWriteAuthority;
+  /** Chili's own state under `CHILI_HOME`, which direct writes never open (shared with the OS sandbox). */
+  protectedState?: readonly SandboxProtectedObject[];
   /** Starts fixed `rg`/Git helpers for this call; restricted plans inject their SandboxBackend launcher. */
   launchHelperProcess?: HelperProcessLauncher;
   fileReads?: FileReadStateStore;
@@ -347,6 +349,8 @@ export interface ToolExecutorOptions {
   permissionBinding?: (sessionId: SessionId) => Promise<ExecutionPermissionBinding>;
   /** Host launcher for a call's fixed `rg`/Git helpers, compiled from its permit (restricted modes). */
   helperLauncher?: (grant: ExecutionGrant) => HelperProcessLauncher | undefined;
+  /** Chili's own state under `CHILI_HOME` (`chiliHomeProtectedObjects`), read for each call. */
+  protectedState?: () => readonly SandboxProtectedObject[];
 }
 
 export interface ExecuteToolInput {

@@ -1049,6 +1049,7 @@ export class ToolExecutor {
       signal: input.signal ?? new AbortController().signal,
       cwd: input.cwd,
       fileReads: this.fileReads.forSession(input.sessionId),
+      ...(this.options.protectedState ? { protectedState: this.options.protectedState() } : {}),
       ...(executionPolicy ? { executionPolicy } : {}),
       ...(callerToolPolicy ? { callerToolPolicy: structuredClone(callerToolPolicy) } : {}),
       ...(assertCurrentAuthorization ? { assertCurrentAuthorization } : {}),

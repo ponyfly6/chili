@@ -100,3 +100,70 @@ test("the trust confirmation states what declared permissions allow", async () =
     write: [{ path: "/data/out", kind: "tree" }] })).toBe("此服务可经代理连接局域网 192.168.1.5:8080/TCP；此服务可写入目录 /data/out");
   expect(mcpPermissionStatements(undefined)).toBe("无额外权限（离线，仅工作区）");
 });
+
+test.skipIf(process.platform === "win32")("an MCP server whose stop fails part-way leaves the change incomplete; the retry finishes only the failed steps (4th review §3)", async () => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "chili-mcp-revoke-")));
+  const cwd = join(root, "workspace");
+  const chiliHome = join(root, "home");
+  const listener = createServer((socket) => socket.end());
+  await mkdir(cwd, { recursive: true });
+  await mkdir(chiliHome, { recursive: true });
+  await new Promise<void>((ok, fail) => listener.once("error", fail).listen(0, "127.0.0.1", ok));
+  const address = listener.address();
+  if (!address || typeof address === "string") throw new Error("Missing test endpoint");
+  const fixture = fileURLToPath(new URL("../../mcp/src/fixtures/stdio-permission-server.mjs", import.meta.url));
+  await Bun.write(join(chiliHome, "mcp.json"), JSON.stringify({ web: { command: process.execPath, args: [fixture, join(root, "outside"), String(address.port)] } }));
+  const launches: SandboxLaunchRequest[] = [];
+  let cleanups = 0;
+  const backend = recordingBackend(launches);
+  const failingOnce: SandboxBackend = { ...backend, prepareLaunch: async (launch) => ({ ...await backend.prepareLaunch(launch),
+    cleanup: async () => { if (cleanups++ === 0) throw new Error("sandbox cleanup failed"); } }) };
+  const host = await createChiliHost({ cwd, chiliHome, model: "fake", permissionProfile: "auto-review", mcpConnectMode: "manual",
+    staleTurnRecoveryIntervalMs: false, sandboxBackend: failingOnce });
+  try {
+    const { sessionId } = await host.service.createSession();
+    expect((await host.mcp.connect!("web", { cwd, sessionId }))?.status).toBe("running");
+    const current = await host.permissions.getSession(sessionId);
+    const condition = { expectedRevision: current.revision, idempotencyKey: "mcp-revoke" };
+    const failed = await host.permissions.setSession(sessionId, "request-approval", condition).catch((error: unknown) => error);
+    expect((failed as Error).name).toBe("PermissionTighteningIncompleteError");
+    expect((failed as Error).message).toContain("sandbox cleanup failed");
+    expect((await host.permissions.getSession(sessionId)).tighteningIncomplete).toContain("sandbox cleanup failed");
+    expect(cleanups).toBe(1);
+    // The retried request runs the failed step again (not the whole close) and then reports success.
+    const retried = await host.permissions.setSession(sessionId, "request-approval", condition);
+    expect(retried.profile).toBe("request-approval");
+    expect(retried.tighteningIncomplete).toBeUndefined();
+    expect(cleanups).toBe(2);
+  } finally {
+    await host.close();
+    listener.close();
+    await rm(root, { recursive: true, force: true });
+  }
+}, 30_000);
+
+test("the trust confirmation never accepts a server declaring Chili's reserved ports or writes into its state or agent metadata (4th review §2, §4)", async () => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "chili-mcp-limits-")));
+  const cwd = join(root, "workspace");
+  const chiliHome = join(root, "home");
+  await mkdir(cwd, { recursive: true });
+  await mkdir(chiliHome, { recursive: true });
+  const server = (permissions: unknown) => ({ command: "/bin/true", permissions });
+  await Bun.write(join(chiliHome, "mcp.json"), JSON.stringify({
+    proxyPool: server({ network: [{ kind: "loopback", protocol: "tcp", port: 47_650, operation: "connect" }] }),
+    controlPool: server({ network: [{ kind: "loopback", protocol: "tcp", port: 47_500, operation: "connect" }] }),
+    store: server({ write: [{ path: join(chiliHome, "chili.sqlite"), kind: "file" }] }),
+    metadata: server({ write: [{ path: join(cwd, ".agents"), kind: "tree" }] }),
+    fine: server({ network: [{ kind: "loopback", protocol: "tcp", port: 5432, operation: "connect" }], write: [{ path: join(chiliHome, "memory"), kind: "tree" }] }),
+  }));
+  const host = await createChiliHost({ cwd, chiliHome, model: "fake", permissionProfile: "auto-review", mcpConnectMode: "manual",
+    staleTurnRecoveryIntervalMs: false, sandboxBackend: recordingBackend([]) });
+  try {
+    const { servers } = await host.mcp.list({ cwd });
+    const enabled = Object.fromEntries(servers.map((entry) => [entry.name, entry.enabled]));
+    expect(enabled).toEqual({ proxyPool: false, controlPool: false, store: false, metadata: false, fine: true });
+  } finally {
+    await host.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});

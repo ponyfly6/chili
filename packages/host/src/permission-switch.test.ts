@@ -6,6 +6,7 @@ import type { ModelRouter } from "@chili/core";
 import type { SessionId } from "@chili/protocol";
 import { createChiliHost } from "./host.js";
 import { fakeSandboxBackend } from "./permission-testing.js";
+import { PermissionCoordinator, PermissionTighteningIncompleteError, runReclaimSteps } from "./permission-coordinator.js";
 
 test("leaving Full Access ends host processes started under it before the switch is reported", async () => {
   const root = await mkdtemp(join(tmpdir(), "chili-permission-switch-"));
@@ -67,5 +68,79 @@ test("an idempotent retry of a tightening mode change waits until the old proces
     await host.permissions.setSession(sessionId, "auto-review", condition);
     expect(settled).toHaveLength(1);
     await first;
+  } finally { await host.close(); await rm(root, { recursive: true, force: true }); }
+}, 30_000);
+
+test("reclaim steps never short-circuit: a failing MCP step still ends the Bash trees, and both failures are reported (4th review §3)", async () => {
+  const coordinator = new PermissionCoordinator({ reclaimTimeoutMs: 5_000 });
+  const root = "root_reclaim" as SessionId;
+  const launch = coordinator.beginLaunch({ rootSessionId: root, profile: "full-access" });
+  launch.signal.addEventListener("abort", () => launch.end(), { once: true });
+  const error = await runReclaimSteps([
+    () => { throw new Error("MCP server did not stop"); },
+    () => coordinator.permissionModeChanged({ rootSessionId: root, previous: "full-access", next: "auto-review" }),
+  ]).catch((caught: unknown) => caught);
+  expect(error).toBeInstanceOf(PermissionTighteningIncompleteError);
+  expect((error as Error).message).toContain("MCP server did not stop");
+  // The MCP failure did not stop the Bash step.
+  expect(launch.signal.aborted).toBe(true);
+  expect(coordinator.pendingCleanup(root)).toBe(0);
+});
+
+test("a reclaim that times out cuts proxy leases and forwarding at once, records the tree, and a retry continues it (4th review §3)", async () => {
+  const coordinator = new PermissionCoordinator({ reclaimTimeoutMs: 50 });
+  const root = "root_timeout" as SessionId;
+  const launch = coordinator.beginLaunch({ rootSessionId: root, profile: "auto-review" });
+  launch.useSessionLoopback();
+  const forced: string[] = [];
+  launch.onForceClose(() => forced.push("lease severed"));
+  // The tree ignores the abort for now.
+  const change = { rootSessionId: root, previous: "auto-review" as const, next: "auto-review" as const, loopback: { previous: true, next: false } };
+  await expect(coordinator.permissionModeChanged(change)).rejects.toThrow("did not stop within");
+  expect(forced).toEqual(["lease severed"]);
+  expect(coordinator.pendingCleanup(root)).toBe(1);
+  // A later tightening of the root, even an unrelated one, retries the recorded tree.
+  await expect(coordinator.permissionModeChanged({ rootSessionId: root, previous: "auto-review", next: "request-approval" })).rejects.toThrow("did not stop within");
+  launch.end();
+  await coordinator.permissionModeChanged({ rootSessionId: root, previous: "request-approval", next: "request-approval" });
+  expect(coordinator.pendingCleanup(root)).toBe(0);
+});
+
+test("a tightening whose reclaim fails is marked incomplete; the retried request continues it and succeeds only once done (4th review §3)", async () => {
+  const root = await mkdtemp(join(tmpdir(), "chili-permission-incomplete-"));
+  const cwd = join(root, "workspace");
+  await mkdir(cwd, { recursive: true });
+  let calls = 0;
+  const model: ModelRouter = { async *stream() {
+    if (calls++ === 0) {
+      // Ignores SIGTERM: the reclaim cannot finish within the (shortened) timeout.
+      yield { type: "tool_call", name: "bash", input: { command: "trap '' TERM; sleep 30", background: true } };
+      yield { type: "finish", reason: "tool_use" };
+      return;
+    }
+    yield { type: "finish", reason: "stop" };
+  } };
+  const settled: string[] = [];
+  const host = await createChiliHost({ cwd, chiliHome: join(root, "home"), modelRouter: model, permissionProfile: "full-access",
+    mcpConnectMode: "manual", staleTurnRecoveryIntervalMs: false, sandboxBackend: fakeSandboxBackend(), permissionReclaimTimeoutMs: 100,
+    modules: [{ id: "fixture.settled", runtime: { eventTypes: ["process.settled"], event: (event) => { settled.push(String((event.payload as { status?: string }).status)); } } }] });
+  try {
+    const sessionId = (await host.service.createSession()).sessionId as SessionId;
+    await host.service.submitPrompt({ sessionId, text: "start" });
+    const current = await host.permissions.getSession(sessionId);
+    const condition = { expectedRevision: current.revision, idempotencyKey: "tighten-incomplete" };
+    const failed = await host.permissions.setSession(sessionId, "auto-review", condition).catch((error: unknown) => error);
+    expect((failed as Error).name).toBe("PermissionTighteningIncompleteError");
+    expect((failed as Error).message).toContain("did not stop within");
+    // The change is durable, and the session says its tightening is incomplete.
+    const marked = await host.permissions.getSession(sessionId);
+    expect(marked.profile).toBe("auto-review");
+    expect(marked.tighteningIncomplete).toContain("did not stop within");
+    // Retrying the same request continues the reclaim; it succeeds once the tree has ended.
+    for (let attempt = 0; attempt < 100 && !settled.length; attempt++) await Bun.sleep(100);
+    expect(settled).toHaveLength(1);
+    const retried = await host.permissions.setSession(sessionId, "auto-review", condition);
+    expect(retried.tighteningIncomplete).toBeUndefined();
+    expect((await host.permissions.getSession(sessionId)).tighteningIncomplete).toBeUndefined();
   } finally { await host.close(); await rm(root, { recursive: true, force: true }); }
 }, 30_000);

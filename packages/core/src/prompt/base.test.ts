@@ -18,6 +18,8 @@ test("default Chili base prompt covers core prompt behavior without growing too 
   expect(DEFAULT_CHILI_BASE_PROMPT).toContain("require_escalated");
   expect(DEFAULT_CHILI_BASE_PROMPT).toContain("permission_targets");
   expect(DEFAULT_CHILI_BASE_PROMPT).toContain("any public address");
+  // Decisions §8: a dev server requests its listen port per command; on macOS the LAN may reach it.
+  expect(DEFAULT_CHILI_BASE_PROMPT).toContain('needs operation "listen" on its port; on macOS the LAN may reach it');
   expect(DEFAULT_CHILI_BASE_PROMPT).not.toContain("unsandboxed by default");
   expect(DEFAULT_CHILI_BASE_PROMPT).not.toContain("task_batch");
   expect(DEFAULT_CHILI_BASE_PROMPT).toContain("what changed, what you ran");

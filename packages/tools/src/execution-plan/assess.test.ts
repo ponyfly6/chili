@@ -68,6 +68,26 @@ test("refusals happen before any card: hard denials, missing backends, unsupport
     .toMatchObject({ kind: "refused", refusal: "not_authorizable" });
 });
 
+test("Chili's reserved ports and state are never authorizable, whether or not anything listens now (4th review §2, §4)", () => {
+  // The default runtime port, the control pool and the egress pool, with no Host-owned port registered at all.
+  for (const port of [4777, 47_500, 47_599, 47_600, 47_727]) {
+    for (const operation of ["connect", "listen"]) {
+      expect(assessExecution(shell("x", { targets: loopback(port, { operation }) }), context("auto-review", { capabilities: { ...capabilities, features: { ...capabilities.features, loopbackListen: "supported" } } })))
+        .toMatchObject({ kind: "refused", refusal: "not_authorizable", reason: expect.stringContaining("reserved for Chili") });
+    }
+  }
+  expect(assessExecution(shell("x", { targets: loopback(47_499) }), context())).toMatchObject({ kind: "escalation" });
+  expect(assessExecution(shell("x", { targets: loopback(47_728) }), context())).toMatchObject({ kind: "escalation" });
+  const write = (path: string) => assessExecution(shell("x", { targets: { network: [], write: [{ path, kind: "file" }] } }), context("request-approval", { chiliHome: "/Users/me/.chili" }));
+  for (const path of ["/Users/me/.chili/chili.sqlite", "/Users/me/.chili/chili.sqlite-wal", "/Users/me/.chili/config.toml.lock", "/Users/me/.chili/run/leases/x.json",
+    "/Users/me/.codex/auth.json", "/Users/me/.agents/skills/x/SKILL.md", "/elsewhere/.chili/settings.json"]) {
+    expect(write(path)).toMatchObject({ kind: "refused", refusal: "not_authorizable" });
+  }
+  // Memory stays approvable (decision §2); other paths outside the workspace are ordinary escalations.
+  expect(write("/Users/me/.chili/memory/notes.md")).toMatchObject({ kind: "escalation" });
+  expect(write("/tmp/out")).toMatchObject({ kind: "escalation" });
+});
+
 test("delegation caps D make out-of-scope increments not authorizable instead of approvable", () => {
   const narrow: ExecutionDelegation = { writeScope: ["src"], network: ["loopback:tcp:3000:connect"] };
   expect(assessExecution(shell("x", { targets: loopback(3000), delegation: narrow }), context())).toMatchObject({ kind: "escalation" });
@@ -171,4 +191,14 @@ test("Full Access refuses general Bash when any read, write, network or extra-wr
   }
   expect(assessExecution(shell("ls", { delegation: { read: ["*"], network: ["*"], extraWrite: ["*"], writeScope: ["*"], executeScope: ["ls"] } }), context("full-access")))
     .toMatchObject({ kind: "sandboxed" });
+});
+
+test("decisions §8: a macOS listen request is an ordinary escalation (card or reviewer) with the decided grant text", () => {
+  const macos = { ...capabilities, features: { ...capabilities.features, loopbackListen: "supported" as const } };
+  for (const profile of ["request-approval", "auto-review"] as const) {
+    expect(assessExecution(shell("bun run dev", { targets: loopback(5173, { operation: "listen" }) }), context(profile, { capabilities: macos }))).toMatchObject({
+      kind: "escalation", grants: [{ kind: "loopback", label: "启动开发服务器并监听 5173 端口；如果服务绑定所有网卡，局域网设备也可能访问" }] });
+  }
+  // A backend that did not pass its listen probe still refuses before any card.
+  expect(assessExecution(shell("bun run dev", { targets: loopback(5173, { operation: "listen" }) }), context())).toMatchObject({ kind: "refused", refusal: "unsupported_target" });
 });

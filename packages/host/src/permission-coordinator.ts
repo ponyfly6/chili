@@ -23,6 +23,7 @@ import {
   AGENT_METADATA_DIRECTORIES,
   canonicalAbsoluteResourcePath,
   delegatedTargetsRefusal,
+  protectedStateRefusal,
   envCardLines,
   redactToolInputEnv,
   withObjectIdentities,
@@ -80,6 +81,8 @@ export interface PermissionCoordinatorOptions {
   capabilities?: (options?: { writeRoots?: readonly SandboxWriteTarget[]; workspaceRoot?: string }) => Promise<SandboxCapabilities | undefined>;
   /** Loopback ports the Host itself listens on (egress proxies, runtime HTTP). */
   hostOwnedPorts?: () => Iterable<number>;
+  /** `CHILI_HOME`: its state is never opened by a write approval (chili-home-protection.ts). */
+  chiliHome?: string;
   /** A managed egress proxy can open leases for `internet` / `lan` increments. */
   egressAvailable?: () => boolean;
   hardDeny?: HardDenyContext;
@@ -93,6 +96,45 @@ export interface PermissionCoordinatorOptions {
   corrections?: DenialCorrectionStore;
   correctionKeys?: ActionKeyer;
   createId?: (prefix: string) => string;
+  /** How long a reclaim waits for process trees beyond a new boundary (default 15 s). */
+  reclaimTimeoutMs?: number;
+}
+
+interface RunningLaunch {
+  rootSessionId: SessionId;
+  profile: RuntimePermissionProfileId;
+  controller: AbortController;
+  settled: Promise<void>;
+  loopbackPorts: readonly number[];
+  sessionLoopback: boolean;
+  /** Closes the launch's proxy lease and forwarding at once (a timed-out reclaim). */
+  forceClose: (() => void)[];
+  /** A reclaim was ordered but the tree has not ended yet: every later tightening of the root retries it. */
+  pendingCleanup: boolean;
+}
+
+/**
+ * A tightening is durable but its reclaim did not finish (design §2.2 step 5):
+ * some step failed or a tree did not stop in time. The session is marked
+ * "tightening incomplete"; retrying the same change continues the reclaim.
+ */
+export class PermissionTighteningIncompleteError extends Error {
+  override readonly name = "PermissionTighteningIncompleteError";
+  constructor(readonly causes: readonly unknown[]) {
+    super(`The permission change is recorded, but tightening is incomplete: ${causes.map((cause) => cause instanceof Error ? cause.message : String(cause)).join("; ")} Retry the same change to continue the cleanup.`);
+  }
+}
+
+/**
+ * Runs every reclaim step of a permission change, each even when another fails
+ * (MCP servers, foreground and background Bash, proxy leases and forwarding),
+ * and reports all failures together as an incomplete tightening.
+ */
+export async function runReclaimSteps(steps: readonly (() => unknown)[]): Promise<void> {
+  const results = await Promise.allSettled(steps.map((step) => Promise.resolve().then(step)));
+  const errors = results.flatMap((result) => result.status === "rejected"
+    ? result.reason instanceof PermissionTighteningIncompleteError ? [...result.reason.causes] : [result.reason] : []);
+  if (errors.length) throw new PermissionTighteningIncompleteError(errors);
 }
 
 export type HumanResolution =
@@ -121,8 +163,7 @@ export class PermissionCoordinator {
   private readonly memory = new Map<SessionId, Map<string, RememberedAction>>();
   private readonly pendingInterruptions = new Map<string, Error>();
   private readonly delegatedTurns = new Map<string, TurnId>();
-  private readonly launches = new Set<{ rootSessionId: SessionId; profile: RuntimePermissionProfileId; controller: AbortController;
-    settled: Promise<void>; loopbackPorts: readonly number[]; sessionLoopback: boolean }>();
+  private readonly launches = new Set<RunningLaunch>();
   private readonly pendingLoopback = new Map<string, { permit: ExecutionPermit; ports: readonly number[] }>();
   private readonly hardDeny: HardDenyContext;
 
@@ -168,6 +209,7 @@ export class PermissionCoordinator {
     const breadth = profile !== "full-access" && request.plan?.action.shell
       ? await workspaceBreadth(request.plan.action.workspaceRoot, this.hardDeny) : undefined;
     let assessment = assessExecution(request, { profile, hardDeny: this.hardDeny, hostOwnedPorts,
+      ...(this.options.chiliHome ? { chiliHome: this.options.chiliHome } : {}),
       egressAvailable: this.options.egressAvailable?.() ?? false, ...(capabilities ? { capabilities } : {}),
       ...(breadth ? { workspaceBreadth: breadth } : {}) });
     if (assessment.kind === "escalation" && !request.plan?.action.shell && assessment.requested.write.length) {
@@ -183,6 +225,9 @@ export class PermissionCoordinator {
         const metadata = canonical.map((target) => relative(workspace, target.path).split(sep)[0]).find((first) =>
           first !== undefined && (AGENT_METADATA_DIRECTORIES as readonly string[]).includes(first));
         if (metadata) return { kind: "refused", refusal: "not_authorizable", reason: `Writes cannot open protected agent metadata (${metadata}).` };
+        // Nor Chili's own state or any agent metadata directory, wherever a symlink leads (design §4.1, §6.2).
+        const state = canonical.map((target) => protectedStateRefusal(target.path, { workspace, ...(this.options.chiliHome ? { chiliHome: this.options.chiliHome } : {}) })).find(Boolean);
+        if (state) return { kind: "refused", refusal: "not_authorizable", reason: `Writes cannot open ${state}.` };
       }
       // Bind each target to its current object identity.
       const write = await withObjectIdentities(assessment.requested.write);
@@ -281,20 +326,27 @@ export class PermissionCoordinator {
    * Registers a running command so a later tightening can end it (design §2.2
    * step 5). The returned signal aborts the launch; call `end` when it settles.
    */
-  beginLaunch(input: { rootSessionId: SessionId; profile: RuntimePermissionProfileId; rootTurnId?: TurnId; permitId?: string }): { signal: AbortSignal; end(): void; useSessionLoopback(): void } {
+  beginLaunch(input: { rootSessionId: SessionId; profile: RuntimePermissionProfileId; rootTurnId?: TurnId; permitId?: string }): {
+    signal: AbortSignal; end(): void; useSessionLoopback(): void; onForceClose(close: () => void): void } {
     const controller = new AbortController();
     let settle!: () => void;
     const settled = new Promise<void>((resolve) => { settle = resolve; });
     // The permit's loopback ports now belong to this process tree until it has ended.
     const pending = input.permitId ? this.pendingLoopback.get(input.permitId) : undefined;
     if (input.permitId) this.pendingLoopback.delete(input.permitId);
-    const launch = { rootSessionId: input.rootSessionId, profile: input.profile, controller, settled, loopbackPorts: pending?.ports ?? [],
-      sessionLoopback: false };
+    const launch: RunningLaunch = { rootSessionId: input.rootSessionId, profile: input.profile, controller, settled, loopbackPorts: pending?.ports ?? [],
+      sessionLoopback: false, forceClose: [], pendingCleanup: false };
     this.launches.add(launch);
     // A running process keeps its root turn alive for the breaker and turn guards.
     const leave = input.rootTurnId ? this.activity.enter(input.rootSessionId, input.rootTurnId) : () => undefined;
     return { signal: controller.signal, end: () => { this.launches.delete(launch); leave(); settle(); },
-      useSessionLoopback: () => { launch.sessionLoopback = true; } };
+      useSessionLoopback: () => { launch.sessionLoopback = true; },
+      onForceClose: (close) => { launch.forceClose.push(close); } };
+  }
+
+  /** Process trees of a root a reclaim ordered but that have not ended yet. */
+  pendingCleanup(rootSessionId: SessionId): number {
+    return [...this.launches].filter((launch) => launch.rootSessionId === rootSessionId && launch.pendingCleanup).length;
   }
 
   /** Marks a gate operation of this plan's root turn as in flight until the returned function runs. */
@@ -305,24 +357,41 @@ export class PermissionCoordinator {
   /**
    * After a root's mode change is durable: unused permits of the old version are
    * revoked (they would also fail their revision check at spawn), and when Full
-   * Access is left every process tree launched under it in that root is ended.
-   * Resolves only after those launches have settled.
+   * Access is left (or session loopback is turned off) every process tree launched
+   * under it in that root is ended. Every step runs even when an earlier one fails;
+   * resolves only after those launches have settled. On timeout their proxy leases
+   * and forwarding are cut at once, the trees stay recorded for cleanup, and a
+   * later tightening of the root (the retry) continues with them.
    */
   async permissionModeChanged(change: { rootSessionId: SessionId; previous: RuntimePermissionProfileId; next: RuntimePermissionProfileId;
     loopback?: { previous: boolean; next: boolean } }): Promise<void> {
+    const errors: unknown[] = [];
+    const attempt = (step: () => void): void => { try { step(); } catch (error) { errors.push(error); } };
     const loopbackOff = change.loopback?.previous === true && !change.loopback.next;
-    this.permits.revokeRoot(change.rootSessionId, "the permission mode changed");
+    attempt(() => this.permits.revokeRoot(change.rootSessionId, "the permission mode changed"));
     const ending = [...this.launches].filter((launch) => launch.rootSessionId === change.rootSessionId
-      && ((change.next !== "full-access" && launch.profile === "full-access") || (loopbackOff && launch.sessionLoopback)));
+      && (launch.pendingCleanup || (change.next !== "full-access" && launch.profile === "full-access") || (loopbackOff && launch.sessionLoopback)));
     const reason = new Error(loopbackOff && ending.every((launch) => launch.sessionLoopback)
       ? "Stopped: session loopback was turned off for this conversation, so commands that could reach local services were ended."
       : "Stopped: this conversation left Full Access, so commands started without the sandbox were ended.");
-    for (const launch of ending) launch.controller.abort(reason);
+    for (const launch of ending) {
+      launch.pendingCleanup = true;
+      attempt(() => launch.controller.abort(reason));
+    }
     // Reported done only once those trees have ended and their forwarding is closed.
-    await Promise.race([
-      Promise.all(ending.map((launch) => launch.settled)),
-      new Promise<void>((_resolve, reject) => setTimeout(() => reject(new Error("Commands beyond the new boundary did not stop within 15 s; the change is recorded but cleanup is unconfirmed.")), 15_000).unref?.()),
+    const timeoutMs = this.options.reclaimTimeoutMs ?? 15_000;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timedOut = await Promise.race([
+      Promise.all(ending.map((launch) => launch.settled)).then(() => false),
+      new Promise<boolean>((resolve) => { timer = setTimeout(() => resolve(true), timeoutMs); timer.unref?.(); }),
     ]);
+    clearTimeout(timer);
+    const remaining = timedOut ? ending.filter((launch) => this.launches.has(launch)) : [];
+    for (const launch of remaining) for (const close of launch.forceClose) attempt(close);
+    if (remaining.length) {
+      errors.push(new Error(`${remaining.length} command tree(s) did not stop within ${Math.round(timeoutMs / 1000)} s; their proxy leases and forwarding were closed and they remain recorded for cleanup.`));
+    }
+    if (errors.length) throw new PermissionTighteningIncompleteError(errors);
   }
 
 

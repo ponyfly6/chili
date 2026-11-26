@@ -1,6 +1,7 @@
 import type { PermissionWriteCondition, RuntimePermissionDefaults, RuntimeSandboxBackendStatus, RuntimeSessionLoopbackScope, RuntimeSessionPermissions, RuntimePermissionProfileId, RuntimePermissionUpdateOptions, SessionId } from "@chili/protocol";
-import { parsePermissionWriteCondition, SESSION_LOOPBACK_MACOS_NOTE, timestampNow } from "@chili/protocol";
+import { parsePermissionWriteCondition, timestampNow } from "@chili/protocol";
 import { SessionAccessError, SessionInputConflictError, type ObservableEventStore, type SqliteEventStore } from "@chili/store";
+import { chiliReservedPortKind } from "@chili/tools";
 import { assertSupportedPermissionProfile, runtimePermissionConfig, type ReviewSettings } from "./approval.js";
 import {
   consumeMigrationNotice, currentDefaults, initializePermissionDefaults, snapshotOf, updatePermissionDefaults,
@@ -15,13 +16,28 @@ export interface PermissionModeChange {
   loopback?: { previous: boolean; next: boolean };
 }
 
-/** What session loopback opens on a sandbox backend: macOS cannot confine a listener to loopback yet. */
+/** What session loopback opens on a sandbox backend: connections to local services only (decisions §8). */
 export function sessionLoopbackScope(backend: Pick<RuntimeSandboxBackendStatus, "backend" | "available"> | undefined): RuntimeSessionLoopbackScope | undefined {
   if (!backend?.available) return undefined;
-  if (backend.backend === "macos-seatbelt") return { connect: true, listen: false, note: SESSION_LOOPBACK_MACOS_NOTE };
+  // Decisions §8: connections only, the same on every platform.
+  if (backend.backend === "macos-seatbelt") return { connect: true, listen: false };
   // Decisions §8: the switch only connects on every platform; listening is a per-command request.
   if (backend.backend === "linux-bwrap") return { connect: true, listen: false };
   return undefined;
+}
+
+/** Chili listeners outside the reserved ranges, which commands started before them could reach (design §5, N4). */
+export function sessionLoopbackPortWarning(ports: readonly number[]): string {
+  return `Chili 服务端口 ${ports.slice(0, 8).join("、")}${ports.length > 8 ? " 等" : ""} 不在保留端口范围内：在它启动之前已运行的命令仍可能连接它。不指定端口即可使用保留端口。`;
+}
+
+/**
+ * Why restricted Bash is off when the Host has no sandbox backend. Windows is not
+ * accepted this round (decisions §8): its first two modes keep Bash off, and every
+ * client adds that the user can switch to Full Access (`bashDisabledNoticeText`).
+ */
+export function noSandboxBackendReason(platform: NodeJS.Platform = process.platform): string {
+  return platform === "win32" ? "Windows 沙箱尚未验收" : "这台机器没有可用的沙箱后端";
 }
 
 export interface HostPermissionProfileControl {
@@ -54,11 +70,39 @@ export async function createPermissionProfileControl(chiliHome: string, store: S
     onChanged?: (change?: PermissionModeChange) => Promise<void>;
     /** Probes the restricted-mode Bash backend; omitted when the host has none to report. */
     backendStatus?: () => Promise<RuntimeSandboxBackendStatus>;
+    /** Every port Chili listens on; ports outside the reserved ranges are a session loopback warning. */
+    hostOwnedPorts?: () => Iterable<number>;
   } = {}) {
   await initializePermissionDefaults(chiliHome, { priorInstall: install.priorInstall === true });
   const defaults = () => currentDefaults(chiliHome);
   /** The tightening (process cleanup) of each root's latest mode change, while it runs. */
   const changesInFlight = new Map<SessionId, Promise<void>>();
+  /** Roots whose latest change is durable but whose reclaim did not finish ("tightening incomplete"). */
+  const incomplete = new Map<SessionId, { change: PermissionModeChange; reason: string }>();
+  /**
+   * Runs (or continues) a root's reclaim; success only once every step is confirmed.
+   * A failure marks the root incomplete and rejects; retrying continues the reclaim.
+   */
+  const tighten = (rootSessionId: SessionId, change: PermissionModeChange): Promise<void> => {
+    // Chained: each change's reclaim runs after the previous one settled.
+    const prior = changesInFlight.get(rootSessionId) ?? Promise.resolve();
+    const change$ = prior.catch(() => undefined).then(() => install.onChanged?.(change)).then(
+      () => { incomplete.delete(rootSessionId); },
+      (error: unknown) => {
+        incomplete.set(rootSessionId, { change, reason: error instanceof Error ? error.message : String(error) });
+        throw error;
+      });
+    changesInFlight.set(rootSessionId, change$);
+    void change$.finally(() => { if (changesInFlight.get(rootSessionId) === change$) changesInFlight.delete(rootSessionId); }).catch(() => undefined);
+    return change$;
+  };
+  /** A retried request: wait for the running reclaim, or continue an incomplete one. */
+  const continueTightening = async (rootSessionId: SessionId): Promise<void> => {
+    const running = changesInFlight.get(rootSessionId);
+    if (running) { await running; return; }
+    const pending = incomplete.get(rootSessionId);
+    if (pending) await tighten(rootSessionId, pending.change);
+  };
   // Cached so the synchronous defaults read can report the last probe.
   let backend: RuntimeSandboxBackendStatus | undefined;
   let probing: Promise<RuntimeSandboxBackendStatus | undefined> | undefined;
@@ -104,11 +148,14 @@ export async function createPermissionProfileControl(chiliHome: string, store: S
   }
 
   const sessionConfig = (event: Pick<Awaited<ReturnType<typeof ensure>>, "snapshot" | "sessionId" | "revision">): RuntimeSessionPermissions => {
-    const scope = sessionLoopbackScope(backend);
+    const base = sessionLoopbackScope(backend);
+    const outside = base ? [...new Set(install.hostOwnedPorts?.() ?? [])].filter((port) => !chiliReservedPortKind(port)).sort((a, b) => a - b) : [];
+    const scope = base && outside.length ? { ...base, warning: sessionLoopbackPortWarning(outside) } : base;
     return withBackend({
       ...runtimePermissionConfig(event.snapshot), rootSessionId: event.sessionId, revision: event.revision,
       classifier: event.snapshot.classifier, globalRevision: defaults().globalRevision,
       allowSessionLoopback: event.snapshot.allowSessionLoopback === true, ...(scope ? { sessionLoopback: scope } : {}),
+      ...(incomplete.has(event.sessionId) ? { tighteningIncomplete: incomplete.get(event.sessionId)!.reason.slice(0, 1_000) } : {}),
     });
   };
 
@@ -135,8 +182,9 @@ export async function createPermissionProfileControl(chiliHome: string, store: S
       return prior;
     };
     const receipt = replay();
-    // A retried request reports success only after the original change's tightening completed.
-    if (receipt) { await changesInFlight.get(rootSessionId); return sessionConfig(receipt); }
+    // A retried request reports success only after the original change's tightening completed;
+    // when it is incomplete, the retry continues it.
+    if (receipt) { await continueTightening(rootSessionId); return sessionConfig(receipt); }
     const { allowSessionLoopback: _previous, ...base } = current.snapshot;
     const snapshot = { ...base, profile, ...(loopback ? { allowSessionLoopback: true } : {}) };
     const payload = { sessionId: rootSessionId, sessionOnly: true as const, mode: profile, source: "session" as const,
@@ -147,14 +195,13 @@ export async function createPermissionProfileControl(chiliHome: string, store: S
       if (!(error instanceof SessionInputConflictError)) throw error;
       const prior = replay();
       if (!prior) throw error;
-      await changesInFlight.get(rootSessionId);
+      await continueTightening(rootSessionId);
       return sessionConfig(prior);
     }
     // Awaited: a tightening is only reported after processes beyond the new boundary are gone.
-    const change$ = Promise.resolve(install.onChanged?.({ rootSessionId, previous: current.snapshot.profile, next: profile,
-      loopback: { previous: current.snapshot.allowSessionLoopback === true, next: loopback } }));
-    changesInFlight.set(rootSessionId, change$);
-    try { await change$; } finally { if (changesInFlight.get(rootSessionId) === change$) changesInFlight.delete(rootSessionId); }
+    // A newer change supersedes an incomplete one; the coordinator still retries the trees it left.
+    await tighten(rootSessionId, { rootSessionId, previous: current.snapshot.profile, next: profile,
+      loopback: { previous: current.snapshot.allowSessionLoopback === true, next: loopback } });
     return sessionConfig(payload);
   }
 

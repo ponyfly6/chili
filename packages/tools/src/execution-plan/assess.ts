@@ -4,6 +4,8 @@ import type { PermissionTargets, PlanRefusalKind, SandboxCapabilities, SandboxGr
 import { EMPTY_PERMISSION_TARGETS } from "../sandbox/contract.js";
 import type { ToolReviewRequest } from "../types.js";
 import { AGENT_METADATA_DIRECTORIES } from "../git-topology/topology.js";
+import { protectedStateRefusal } from "../chili-home-protection.js";
+import { chiliOwnedPortRefusal } from "./reserved-ports.js";
 import { detectHardDeny, type HardDenyContext } from "./hard-deny.js";
 import type { ExecutionDelegation, ExecutionPlan } from "./plan.js";
 import { networkTargetKey, permissionGrantSummaries } from "./targets.js";
@@ -39,6 +41,8 @@ export interface ExecutionAssessmentContext {
   hostOwnedPorts?: ReadonlySet<number>;
   /** A managed egress grant can be opened for `internet` targets (design §5.1). */
   egressAvailable?: boolean;
+  /** `CHILI_HOME`: its state is never opened by a write increment (chili-home-protection.ts). */
+  chiliHome?: string;
   /**
    * Host-verified breadth of the workspace by object identity (realpath + dev/ino,
    * covering firmlinks and bind mounts). Without it a path comparison is used.
@@ -138,6 +142,9 @@ export function assessExecution(request: ToolReviewRequest, context: ExecutionAs
     // a classifier score or a correction (design §4.1), for direct tools exactly as for Bash.
     const metadata = write.map((target) => metadataSegment(target.path, workspace)).find(Boolean);
     if (metadata) return { kind: "refused", refusal: "not_authorizable", reason: `Writes cannot open protected agent metadata (${metadata}).` };
+    // Nor Chili's state or agent metadata elsewhere (the coordinator checks the canonical paths again).
+    const state = write.map((target) => protectedStateRefusal(target.path, { workspace, ...(context.chiliHome ? { chiliHome: context.chiliHome } : {}) })).find(Boolean);
+    if (state) return { kind: "refused", refusal: "not_authorizable", reason: `Writes cannot open ${state}.` };
     // Direct writes beyond a delegated cap are as unauthorizable as Bash increments (design §2.1).
     const delegated = plan ? delegatedTargetsRefusal(requested, plan.authority.delegation, workspace) : undefined;
     if (delegated) return { kind: "refused", refusal: "not_authorizable", reason: delegated };
@@ -187,9 +194,11 @@ function assessShell(request: ToolReviewRequest, plan: ExecutionPlan | undefined
   const requested = plan?.authority.requested ?? EMPTY_PERMISSION_TARGETS;
   const delegated = plan ? delegatedTargetsRefusal(requested, plan.authority.delegation, plan.action.workspaceRoot) : undefined;
   if (delegated) return { kind: "refused", refusal: "not_authorizable", reason: delegated };
-  const hostPort = requested.network.find((target) => target.kind === "loopback" && context.hostOwnedPorts?.has(target.port));
-  if (hostPort && hostPort.kind === "loopback") {
-    return { kind: "refused", refusal: "not_authorizable", reason: `localhost:${hostPort.port} belongs to Chili itself (for example a managed egress proxy); commands cannot be granted access to it.` };
+  // Chili's reserved ranges (default runtime port, control and egress pools) whether or not they listen now,
+  // and every other listener Chili registered (design §5, N4).
+  for (const target of requested.network) {
+    const owned = target.kind === "loopback" ? chiliOwnedPortRefusal(target.port, context.hostOwnedPorts) : undefined;
+    if (owned) return { kind: "refused", refusal: "not_authorizable", reason: owned };
   }
   const unsupported = unsupportedTarget(requested, capabilities, context.egressAvailable === true);
   if (unsupported) return { kind: "refused", refusal: "unsupported_target", reason: unsupported };
@@ -198,12 +207,15 @@ function assessShell(request: ToolReviewRequest, plan: ExecutionPlan | undefined
     if (segment) {
       return { kind: "refused", refusal: "not_authorizable", reason: `Write increments cannot open protected agent metadata (${segment}).` };
     }
+    // Chili's state and agent metadata anywhere: a grant can cover them, never open them (design §4.1, §6.2).
+    const state = protectedStateRefusal(target.path, { workspace: plan?.action.workspaceRoot ?? request.cwd, ...(context.chiliHome ? { chiliHome: context.chiliHome } : {}) });
+    if (state) return { kind: "refused", refusal: "not_authorizable", reason: `Write increments cannot open ${state}.` };
   }
   return {
     kind: "escalation",
     reason: plan?.authority.justification ?? "Bash requested permissions beyond the sandbox.",
     requested,
-    grants: permissionGrantSummaries(requested),
+    grants: permissionGrantSummaries(requested, capabilities ? { backend: capabilities.backend } : {}),
   };
 }
 

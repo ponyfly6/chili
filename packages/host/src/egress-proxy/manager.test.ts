@@ -701,3 +701,53 @@ describe("diagnostics", () => {
     expect(grant.grants[0]?.kind).toBe("internet");
   });
 });
+
+describe("the egress port pool", () => {
+  test("proxies listen only inside the pool, and a full pool refuses with a clear error (4th review §2)", async () => {
+    const { createServer } = await import("node:net");
+    // Two adjacent free ports form a tiny pool; the manager fills it, then refuses.
+    const probe = createServer();
+    const start = await new Promise<number>((resolve) => probe.listen(0, "127.0.0.1", () => resolve((probe.address() as { port: number }).port)));
+    await new Promise<void>((resolve) => probe.close(() => resolve()));
+    const manager = createEgressProxyManager({ resolver: async () => [], sshTool: null, portPool: { start, size: 1 } });
+    try {
+      const grant = await manager.openGrant({ leaseId: "lease-pool-1" });
+      expect(grant.port).toBe(start);
+      const refused = await manager.openGrant({ leaseId: "lease-pool-2" }).catch((error: unknown) => error);
+      expect(refused).toBeInstanceOf(EgressProxyError);
+      expect((refused as Error).message).toContain(`could not allocate a proxy port in the egress pool ${start}-${start}`);
+      // The port comes back to the pool when its lease closes.
+      await grant.close();
+      expect((await manager.openGrant({ leaseId: "lease-pool-3" })).port).toBe(start);
+    } finally { await manager.close(); }
+    // A pool port another process holds is skipped, never shared.
+    const holder = createServer();
+    await new Promise<void>((resolve) => holder.listen(start, "127.0.0.1", () => resolve()));
+    const blocked = createEgressProxyManager({ resolver: async () => [], sshTool: null, portPool: { start, size: 1 } });
+    try {
+      await expect(blocked.openGrant({ leaseId: "lease-pool-4" })).rejects.toThrow("could not allocate a proxy port in the egress pool");
+    } finally { await blocked.close(); holder.close(); }
+  });
+
+  test("a severed lease drops its connections and refuses new ones but keeps its port until it closes", async () => {
+    const { createServer, connect } = await import("node:net");
+    const probe = createServer();
+    const start = await new Promise<number>((resolve) => probe.listen(0, "127.0.0.1", () => resolve((probe.address() as { port: number }).port)));
+    await new Promise<void>((resolve) => probe.close(() => resolve()));
+    const manager = createEgressProxyManager({ resolver: async () => [], sshTool: null, portPool: { start, size: 1 } });
+    try {
+      const grant = await manager.openGrant({ leaseId: "lease-sever" });
+      const socket = connect(grant.port, "127.0.0.1");
+      await new Promise<void>((resolve) => socket.once("connect", () => resolve()));
+      for (let attempt = 0; attempt < 50 && grant.activeConnections() === 0; attempt++) await Bun.sleep(10);
+      expect(grant.activeConnections()).toBe(1);
+      const closed = new Promise<void>((resolve) => socket.once("close", () => resolve()));
+      grant.sever();
+      await closed;
+      expect(grant.activeConnections()).toBe(0);
+      // Still bound: no other lease can take the port while the old tree may run.
+      expect(grant.closed).toBe(false);
+      await expect(manager.openGrant({ leaseId: "lease-other" })).rejects.toThrow("could not allocate");
+    } finally { await manager.close(); }
+  });
+});
