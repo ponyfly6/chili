@@ -18,7 +18,7 @@ export interface SeatbeltProfileInput {
   protectedAncestors: readonly string[];
   network: {
     tcpConnect: readonly number[];
-    /** Only emitted in the opt-in port-scoped listen mode; see backend.ts. */
+    /** Approved listen ports (port-scoped: Seatbelt cannot confine them to loopback; see backend.ts). */
     tcpListen: readonly number[];
     unixSockets: readonly string[];
     egressProxyPort?: number;
@@ -103,7 +103,7 @@ export function compileSeatbeltProfile(input: SeatbeltProfileInput): CompiledSea
   for (const port of unique(input.network.tcpListen)) {
     networkLines.push(`(allow network-bind (local tcp "localhost:${assertPort(port)}"))`);
     networkLines.push(`(allow network-inbound (local tcp "localhost:${port}"))`);
-    grants.push({ kind: "loopback", label: `允许本命令监听 TCP 端口 ${port}（macOS 无法限定为回环：局域网主机也可能连入）` });
+    grants.push({ kind: "loopback", label: `启动开发服务器并监听 ${port} 端口；如果服务绑定所有网卡，局域网设备也可能访问` });
   }
   for (const path of unique(input.network.unixSockets)) {
     // Exactly this socket, never its directory (design §5 / §8.2).
