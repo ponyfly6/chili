@@ -508,7 +508,7 @@ export async function createChiliHost(options: ChiliHostOptions): Promise<ChiliH
     });
     // Restricted plans start fixed rg/Git helpers only through the backend; without one they are refused.
     const helperLauncher = (grant: ExecutionGrant) => sandboxBackend
-      ? createSandboxedHelperLauncher({ backend: sandboxBackend, grant, hostState: () => chiliStatePaths(chiliHome) })
+      ? createSandboxedHelperLauncher({ backend: sandboxBackend, grant, hostState: () => chiliStatePaths(chiliHome), chiliHome })
       : unavailableHelperLauncher;
     const reviewModule = createExecutionReviewModule({
       classifier,
@@ -537,6 +537,7 @@ export async function createChiliHost(options: ChiliHostOptions): Promise<ChiliH
       leases: processLeases,
       hostOwnedPorts: allHostOwnedPorts,
       hostState: () => chiliStatePaths(chiliHome),
+      chiliHome,
       ...(sandboxBackend ? { backend: sandboxBackend } : {}),
       settings: (sessionId) => permissions.settings(sessionId),
       launches: permissionCoordinator,
@@ -629,7 +630,7 @@ export async function createChiliHost(options: ChiliHostOptions): Promise<ChiliH
       permissionBinding,
       helperLauncher,
       // Direct file tools enforce the same CHILI_HOME list as the OS sandbox.
-      protectedState: () => chiliHomeProtectedObjects(chiliHome),
+      protectedState: (scope) => chiliHomeProtectedObjects(chiliHome, scope),
       lifecycle: hooks.toolLifecycle,
       policyResolver: combinedChildToolPolicyResolver,
       snapshotProvider,
@@ -714,7 +715,7 @@ export async function createChiliHost(options: ChiliHostOptions): Promise<ChiliH
       permissionBinding,
       helperLauncher,
       // Direct file tools enforce the same CHILI_HOME list as the OS sandbox.
-      protectedState: () => chiliHomeProtectedObjects(chiliHome),
+      protectedState: (scope) => chiliHomeProtectedObjects(chiliHome, scope),
       lifecycle: hooks.toolLifecycle,
       policyResolver: rootToolPolicyResolver,
       snapshotProvider,
@@ -841,7 +842,8 @@ export async function createChiliHost(options: ChiliHostOptions): Promise<ChiliH
             try {
               const policy = await compileMcpSandboxPolicy(session, targets, launchCwd, signal, delegation, { ...base,
                 egressProxy: { port: lease.port, leaseId, mode: lease.mode, lanTargets: lan.map((target) => `${target.address}:${target.port}`) } });
-              return { policy, env: lease.env, release: () => lease.close() };
+              // A tree that has not confirmed its end gets its forwarding cut while the port stays reserved.
+              return { policy, env: lease.env, release: () => lease.close(), sever: () => lease.sever() };
             } catch (error) {
               await lease.close().catch(() => undefined);
               throw error;

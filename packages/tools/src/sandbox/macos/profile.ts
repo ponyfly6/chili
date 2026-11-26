@@ -10,8 +10,8 @@ export interface SeatbeltProfileInput {
   privateTmp?: string;
   /** Every spelling of each deny-read path. */
   denyRead: readonly string[];
-  /** Existing protected objects (every spelling). */
-  protectedExisting: readonly { path: string; kind: "file" | "tree" }[];
+  /** Existing protected objects (every spelling); a tree's `except` paths keep their access. */
+  protectedExisting: readonly { path: string; kind: "file" | "tree"; except?: readonly string[] }[];
   /** Paths whose creation is refused: the topmost missing ancestor of each absent object. */
   protectedAbsent: readonly string[];
   /** Directories that must not be renamed, deleted or replaced. */
@@ -134,6 +134,14 @@ export function compileSeatbeltProfile(input: SeatbeltProfileInput): CompiledSea
   }
   for (const object of uniqueBy(input.protectedExisting, (o) => `${o.kind}:${o.path}`)) {
     const p = param("PROTECTED", object.path);
+    if (object.kind === "tree" && object.except?.length) {
+      // The whole tree except these subtrees (CHILI_HOME's memory/): the root itself, then every path below
+      // that is not inside an exception.
+      const kept = unique(object.except).map((path) => `(require-not (subpath ${param("PROTECTED_EXCEPT", path)}))`).join(" ");
+      denies.push(`(deny file-write* (literal ${p}))`);
+      denies.push(`(deny file-write* (require-all (subpath ${p}) ${kept}))`);
+      continue;
+    }
     denies.push(object.kind === "tree" ? `(deny file-write* (literal ${p}) (subpath ${p}))` : `(deny file-write* (literal ${p}))`);
   }
   for (const path of unique(input.protectedAbsent)) {

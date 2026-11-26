@@ -155,12 +155,13 @@ export function normalizePolicy(policy: SandboxPolicy, listen: "refuse" | "port-
       );
     }
   }
-  const protectedExisting: { path: string; kind: "file" | "tree" }[] = [];
+  const protectedExisting: { path: string; kind: "file" | "tree"; except?: readonly string[] }[] = [];
   const protectedAbsent: string[] = [];
   for (const object of filesystem.protectedObjects) {
     const canonical = canonicalizeLoosely(object.path);
     if (exists(canonical)) {
-      for (const path of pathSpellings(object.path)) protectedExisting.push({ path, kind: object.kind });
+      const except = object.kind === "tree" && object.except?.length ? object.except.flatMap((path) => pathSpellings(path)) : undefined;
+      for (const path of pathSpellings(object.path)) protectedExisting.push({ path, kind: object.kind, ...(except ? { except } : {}) });
     } else {
       protectedAbsent.push(topmostMissing(canonical));
     }

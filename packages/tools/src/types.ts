@@ -349,8 +349,11 @@ export interface ToolExecutorOptions {
   permissionBinding?: (sessionId: SessionId) => Promise<ExecutionPermissionBinding>;
   /** Host launcher for a call's fixed `rg`/Git helpers, compiled from its permit (restricted modes). */
   helperLauncher?: (grant: ExecutionGrant) => HelperProcessLauncher | undefined;
-  /** Chili's own state under `CHILI_HOME` (`chiliHomeProtectedObjects`), read for each call. */
-  protectedState?: () => readonly SandboxProtectedObject[];
+  /**
+   * Chili's own state under `CHILI_HOME` (`chiliHomeProtectedObjects`), read for each call with the
+   * call's tree write roots (inside one, the whole of CHILI_HOME except memory/ is protected).
+   */
+  protectedState?: (scope: { writeRoots: readonly string[] }) => readonly SandboxProtectedObject[];
 }
 
 export interface ExecuteToolInput {

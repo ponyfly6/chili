@@ -103,12 +103,14 @@ test("no write approval lifts the workspace's agent metadata or Chili's state, a
     // Memory, and same-named directories outside the workspace, are ordinary: the grant covers them.
     for (const path of [join(chiliHome, "memory"), join(other, ".codex"), join(other, ".chili"), join(root, ".agents")]) expect(protectedPaths).not.toContain(path);
     // MCP declarations: refused outright, whoever confirms them.
-    for (const path of [join(workspace, ".agents"), join(workspace, "nested", ".codex", "config.toml"), join(chiliHome, "chili.sqlite")]) {
+    for (const path of [join(workspace, ".agents"), join(chiliHome, "chili.sqlite")]) {
       await expect(compileMcpSandboxPolicy({}, { network: [], write: [{ path, kind: "file" }] }, workspace, new AbortController().signal, undefined,
         { hostState: state, chiliHome })).rejects.toThrow("no approval can open it");
     }
     expect(mcpPermissionLimitsRefusal({ network: [], write: [{ path: join(chiliHome, "memory", "notes.md"), kind: "file" }] }, { hostState: state, chiliHome })).toBeUndefined();
     expect(mcpPermissionLimitsRefusal({ network: [], write: [{ path: join(other, ".codex", "auth.json"), kind: "file" }] }, { hostState: state, chiliHome, workspace })).toBeUndefined();
+    // A nested same-named directory is ordinary workspace content (round 5 §5).
+    expect(mcpPermissionLimitsRefusal({ network: [], write: [{ path: join(workspace, "nested", ".codex", "config.toml"), kind: "file" }] }, { hostState: state, chiliHome, workspace })).toBeUndefined();
     expect(mcpPermissionLimitsRefusal({ network: [], write: [{ path: join(chiliHome, "chili.sqlite-wal"), kind: "file" }] }, { hostState: state, chiliHome }))
       .toContain("Chili's own state");
   } finally { await rm(root, { recursive: true, force: true }); }

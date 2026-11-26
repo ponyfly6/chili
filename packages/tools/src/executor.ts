@@ -375,6 +375,11 @@ export class ToolExecutor {
           context.directWriteAuthority = grant.profile === "full-access"
             ? { unrestricted: true }
             : { approvedWrites: grant.approved.write.map((target) => ({ ...target })) };
+          // The workspace and every approved tree are this call's write roots for CHILI_HOME's protection.
+          if (this.options.protectedState) {
+            context.protectedState = this.options.protectedState({ writeRoots: [grant.plan.action.workspaceRoot, input.cwd,
+              ...grant.approved.write.filter((target) => target.kind === "tree").map((target) => target.path)] });
+          }
           // Restricted plans start their rg/Git helpers through the sandbox backend too, and
           // never on the host: without a backend launcher the helper is refused.
           if (grant.profile !== "full-access") {
@@ -1049,7 +1054,7 @@ export class ToolExecutor {
       signal: input.signal ?? new AbortController().signal,
       cwd: input.cwd,
       fileReads: this.fileReads.forSession(input.sessionId),
-      ...(this.options.protectedState ? { protectedState: this.options.protectedState() } : {}),
+      ...(this.options.protectedState ? { protectedState: this.options.protectedState({ writeRoots: [input.cwd] }) } : {}),
       ...(executionPolicy ? { executionPolicy } : {}),
       ...(callerToolPolicy ? { callerToolPolicy: structuredClone(callerToolPolicy) } : {}),
       ...(assertCurrentAuthorization ? { assertCurrentAuthorization } : {}),

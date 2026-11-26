@@ -21,6 +21,8 @@ interface Run {
   pid?: number;
   cwd?: string;
   cleanup?: Promise<void>;
+  /** Cleanups that did not confirm the group's end; a retry escalates to SIGKILL. */
+  failedCleanups?: number;
 }
 
 /** A host-owned control socket, separate from the server's protocol stdin. */
@@ -174,8 +176,11 @@ export class McpStdioGuardianOwner {
 
   private cleanup(id: string, run: Run): Promise<void> {
     if (run.cleanup) return run.cleanup;
-    run.cleanup = (async () => {
+    const retry = (run.failedCleanups ?? 0) > 0;
+    const cleanup = run.cleanup = (async () => {
       if (run.pid) {
+        // A retry after an unconfirmed end escalates: the whole process group is killed outright.
+        if (retry) { try { process.kill(-run.pid, "SIGKILL"); } catch { /* Already gone. */ } }
         const deadline = Date.now() + 5_000;
         while (groupMayBeAlive(run.pid)) {
           if (Date.now() >= deadline) throw new Error("MCP process group has not confirmed cleanup");
@@ -185,7 +190,12 @@ export class McpStdioGuardianOwner {
       }
       this.runs.delete(id);
     })();
-    return run.cleanup;
+    // A timed-out or failed cleanup is never reused: the next revoke (a retried tightening) runs it again.
+    cleanup.catch(() => {
+      run.failedCleanups = (run.failedCleanups ?? 0) + 1;
+      if (run.cleanup === cleanup) delete run.cleanup;
+    });
+    return cleanup;
   }
 }
 

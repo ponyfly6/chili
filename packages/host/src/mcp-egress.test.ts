@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { mkdtemp, mkdir, realpath, rm } from "node:fs/promises";
-import { createServer } from "node:net";
+import { connect, createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -164,9 +164,62 @@ test("the trust confirmation never accepts a server declaring Chili's reserved p
   try {
     const { servers } = await host.mcp.list({ cwd });
     const enabled = Object.fromEntries(servers.map((entry) => [entry.name, entry.enabled]));
-    expect(enabled).toEqual({ proxyPool: false, controlPool: false, store: false, metadata: false, nested: false, fine: true, userCodex: true });
+    // A nested same-named directory is ordinary workspace content (round 5 §5).
+    expect(enabled).toEqual({ proxyPool: false, controlPool: false, store: false, metadata: false, nested: true, fine: true, userCodex: true });
   } finally {
     await host.close();
     await rm(root, { recursive: true, force: true });
   }
 });
+
+test.skipIf(process.platform === "win32")("an MCP server whose tree has not confirmed its end keeps its proxy port reserved with forwarding cut, until the retry confirms it (round 5 §3, §4)", async () => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "chili-mcp-lease-hold-")));
+  const cwd = join(root, "workspace");
+  const chiliHome = join(root, "home");
+  const listener = createServer((socket) => socket.end());
+  const launches: SandboxLaunchRequest[] = [];
+  await mkdir(cwd, { recursive: true });
+  await mkdir(chiliHome, { recursive: true });
+  await new Promise<void>((ok, fail) => listener.once("error", fail).listen(0, "127.0.0.1", ok));
+  const address = listener.address();
+  if (!address || typeof address === "string") throw new Error("Missing test endpoint");
+  const fixture = fileURLToPath(new URL("../../mcp/src/fixtures/stdio-permission-server.mjs", import.meta.url));
+  await Bun.write(join(chiliHome, "mcp.json"), JSON.stringify({ web: { command: process.execPath,
+    args: [fixture, join(root, "outside"), String(address.port)], cwd, permissions: { network: [{ kind: "internet", purpose: "docs search" }] } } }));
+  const host = await createChiliHost({ cwd, chiliHome, model: "fake", permissionProfile: "auto-review", mcpConnectMode: "manual",
+    staleTurnRecoveryIntervalMs: false, sandboxBackend: recordingBackend(launches) });
+  let guardian: number | undefined;
+  try {
+    const { sessionId } = await host.service.createSession();
+    expect((await host.mcp.connect!("web", { cwd, sessionId }))?.status).toBe("running");
+    const port = launches.at(-1)!.policy.network.egressProxy!.port;
+    // The server's guardian is its parent: freeze it so the stop cannot be confirmed.
+    const observed = JSON.parse((await Bun.file(join(cwd, "observed.jsonl")).text()).trim().split("\n").at(-1)!) as { pid: number };
+    guardian = Number(Bun.spawnSync(["ps", "-o", "ppid=", "-p", String(observed.pid)]).stdout.toString().trim());
+    process.kill(guardian, "SIGSTOP");
+    const current = await host.permissions.getSession(sessionId);
+    const condition = { expectedRevision: current.revision, idempotencyKey: "mcp-lease-hold" };
+    const failed = await host.permissions.setSession(sessionId, "request-approval", condition).catch((error: unknown) => error);
+    expect((failed as Error).name).toBe("PermissionTighteningIncompleteError");
+    // The port stays Chili's (no other lease can get it) but forwards nothing any more.
+    expect(hostOwnedPorts({ chiliHome })).toContain(port);
+    const refused = await new Promise<boolean>((resolve) => {
+      const socket = connect(port, "127.0.0.1");
+      socket.once("data", () => resolve(false));
+      socket.once("close", () => resolve(true));
+      socket.once("error", () => resolve(true));
+      socket.once("connect", () => socket.write("CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n"));
+    });
+    expect(refused).toBe(true);
+    // The retry runs the stop again (killing the frozen group), then releases the port.
+    const retried = await host.permissions.setSession(sessionId, "request-approval", condition);
+    expect(retried.tighteningIncomplete).toBeUndefined();
+    for (let attempt = 0; attempt < 100 && hostOwnedPorts({ chiliHome }).includes(port); attempt++) await Bun.sleep(20);
+    expect(hostOwnedPorts({ chiliHome })).not.toContain(port);
+  } finally {
+    if (guardian) { try { process.kill(guardian, "SIGKILL"); } catch { /* Already gone. */ } }
+    await host.close();
+    listener.close();
+    await rm(root, { recursive: true, force: true });
+  }
+}, 45_000);

@@ -1,4 +1,4 @@
-import { existsSync, readdirSync } from "node:fs";
+import { existsSync, lstatSync, readdirSync, realpathSync } from "node:fs";
 import { isAbsolute, join, relative, sep } from "node:path";
 import { AGENT_METADATA_DIRECTORIES } from "./git-topology/topology.js";
 import type { SandboxProtectedObject } from "./sandbox/contract.js";
@@ -31,34 +31,62 @@ export function chiliHomeStateNames(): string[] {
   ])].sort();
 }
 
-/** Every protected object under `chiliHome`: existing top-level entries except Memory, plus the known names. */
-export function chiliHomeProtectedObjects(chiliHome: string): SandboxProtectedObject[] {
+/**
+ * Every protected object under `chiliHome`.
+ *
+ * - Outside every write root: the existing top-level entries except Memory, plus
+ *   the known names before they exist (nothing else under it is writable anyway).
+ * - Inside a write root (`writeRoots`, tree roots): the whole of `CHILI_HOME`
+ *   except `memory/`, so a link cannot be replaced and a temp file Chili creates
+ *   after the launch cannot be written (4th review §6); plus where its top-level
+ *   symlinks lead, so writing through a link is refused too.
+ */
+export function chiliHomeProtectedObjects(chiliHome: string, options: { writeRoots?: readonly string[] } = {}): SandboxProtectedObject[] {
+  const home = canonical(chiliHome);
   let entries: string[] = [];
-  try { entries = readdirSync(chiliHome); } catch { /* Not created yet: the known names still apply. */ }
+  try { entries = readdirSync(home); } catch { /* Not created yet: the known names still apply. */ }
+  if (options.writeRoots?.some((root) => sameOrInside(canonical(root), home))) {
+    const linked = entries.filter((name) => name !== MEMORY).flatMap((name) => {
+      const path = join(home, name);
+      try { return lstatSync(path).isSymbolicLink() ? [realpathSync(path)] : []; } catch { return []; }
+    }).filter((target) => !sameOrInside(home, target));
+    return [
+      { path: home, kind: "tree", reason: "agent-metadata", except: [join(home, MEMORY)], ...(existsSync(home) ? {} : { absent: true }) },
+      ...linked.map((path) => ({ path, kind: "tree" as const, reason: "agent-metadata" as const })),
+    ];
+  }
   return [...new Set([...entries, ...chiliHomeStateNames()])].filter((name) => name !== MEMORY).sort().map((name) => {
-    const path = join(chiliHome, name);
+    const path = join(home, name);
     return { path, kind: "tree" as const, reason: "agent-metadata" as const, ...(existsSync(path) ? {} : { absent: true }) };
   });
 }
 
+/** `realpath` of the path, or of its nearest existing ancestor plus the rest. */
+function canonical(path: string): string {
+  try { return realpathSync(path); } catch {
+    const parent = join(path, "..");
+    return parent === path ? path : join(canonical(parent), relative(parent, path));
+  }
+}
+
 /**
  * Why `path` (canonical, absolute) can never be opened by a write approval, or
- * `undefined`: inside Chili's state, or inside the workspace's own agent metadata
- * (`.chili`, `.agents`, `.codex`, also nested inside the workspace). Outside the
- * workspace these names are ordinary files that an approval may open, such as
- * `~/.codex` or `~/.agents/skills` (decisions: writes outside the workspace run
- * after approval). Memory under `CHILI_HOME` is the one exception to the state.
+ * `undefined`: inside Chili's state, or inside the workspace root's own agent
+ * metadata (`<workspace>/.chili`, `.agents`, `.codex`). Same-named directories
+ * nested deeper in the workspace are ordinary workspace content, and outside it
+ * ordinary files an approval may open, such as `~/.codex` or `~/.agents/skills`.
+ * Memory under `CHILI_HOME` is the one exception to the state.
  */
 export function protectedStateRefusal(path: string, options: { chiliHome?: string; state?: readonly SandboxProtectedObject[]; workspace?: string } = {}): string | undefined {
   // Memory stays approvable (decision §2), also when CHILI_HOME is the default `~/.chili`.
   if (options.chiliHome && sameOrInside(join(options.chiliHome, MEMORY), path)) return undefined;
   const state = options.state ?? (options.chiliHome ? chiliHomeProtectedObjects(options.chiliHome) : []);
-  const object = state.find((candidate) => sameOrInside(candidate.path, path));
+  const object = state.find((candidate) => sameOrInside(candidate.path, path) && !candidate.except?.some((kept) => sameOrInside(kept, path)));
   if (object) return `Chili's own state (${object.path})`;
-  // The workspace's own metadata, top-level or nested; outside the workspace these names are ordinary.
+  // Only the workspace root's own metadata, exactly what the sandbox protects (Git topology).
   if (options.workspace && sameOrInside(options.workspace, path)) {
-    const segment = relative(options.workspace, path).split(/[\\/]/u).find((part) => (AGENT_METADATA_DIRECTORIES as readonly string[]).includes(part));
-    if (segment) return `agent metadata (${segment})`;
+    const first = relative(options.workspace, path).split(/[\\/]/u)[0];
+    if (first && (AGENT_METADATA_DIRECTORIES as readonly string[]).includes(first)) return `agent metadata (${first})`;
   }
   return undefined;
 }

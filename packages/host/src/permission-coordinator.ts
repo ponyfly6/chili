@@ -225,7 +225,7 @@ export class PermissionCoordinator {
         const metadata = canonical.map((target) => relative(workspace, target.path).split(sep)[0]).find((first) =>
           first !== undefined && (AGENT_METADATA_DIRECTORIES as readonly string[]).includes(first));
         if (metadata) return { kind: "refused", refusal: "not_authorizable", reason: `Writes cannot open protected agent metadata (${metadata}).` };
-        // Nor Chili's own state or nested workspace metadata, wherever a symlink leads (design §4.1, §6.2).
+        // Nor Chili's own state, wherever a symlink leads (design §4.1, §6.2).
         const state = canonical.map((target) => protectedStateRefusal(target.path, { workspace, ...(this.options.chiliHome ? { chiliHome: this.options.chiliHome } : {}) })).find(Boolean);
         if (state) return { kind: "refused", refusal: "not_authorizable", reason: `Writes cannot open ${state}.` };
       }
@@ -375,6 +375,8 @@ export class PermissionCoordinator {
       ? "Stopped: session loopback was turned off for this conversation, so commands that could reach local services were ended."
       : "Stopped: this conversation left Full Access, so commands started without the sandbox were ended.");
     for (const launch of ending) {
+      // A tree left from an earlier unconfirmed reclaim: kill it and cut its forwarding again now.
+      if (launch.pendingCleanup) for (const close of launch.forceClose) attempt(close);
       launch.pendingCleanup = true;
       attempt(() => launch.controller.abort(reason));
     }

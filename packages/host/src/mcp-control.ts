@@ -926,11 +926,19 @@ class HostMcpRuntimeImpl implements HostMcpRuntime, RuntimeMcpControlService, Mc
         { done: false, run: () => wrapped.revoke() },
         { done: false, run: () => launch.cleanup() },
       ];
+      const [, treeEnded, release] = steps as [unknown, { done: boolean }, { done: boolean }];
+      const sever = (launch as { sever?: () => void }).sever;
       const closeAll = async (): Promise<void> => {
         stopWatch?.();
         const errors: unknown[] = [];
         for (const step of steps) {
           if (step.done) continue;
+          // Until the tree has confirmed its end, its egress lease is cut but keeps its port (like Bash):
+          // releasing it now could hand the port to another lease the old tree may still reach.
+          if (step === release && !treeEnded.done) {
+            try { sever?.(); } catch (error) { errors.push(error); }
+            continue;
+          }
           try { await step.run(); step.done = true; } catch (error) { errors.push(error); }
         }
         if (errors.length) {

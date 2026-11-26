@@ -145,16 +145,20 @@ Windows 需要 DPAPI，各端成本不同。如果以后要收紧，较省事的
   - `.git` 指针文件、`commondir`、反向 `gitdir`，以及 `worktrees/` 和 `modules/`。
   - 实际生效的 hooks：默认 hooks 目录、`core.hooksPath`（相对路径按每个 worktree 根解析）、
     `.husky/`，以及 lefthook、pre-commit 等转发入口。
-- 工作区自己的 `.chili`、`.agents`、`.codex` 默认写保护，包括工作区内嵌套的同名目录。
-  任何写入授权都不能打开它们：Bash 写增量、MCP `permissions`、直接写工具和会话回环都一样，
-  精确批准它本身也不行，写增量落在其中按 `not_authorizable` 拒绝。工作区外的同名目录
+- 工作区根目录下的 `.chili`、`.agents`、`.codex` 默认写保护。任何写入授权都不能打开它们：
+  Bash 写增量、MCP `permissions`、直接写工具和会话回环都一样，精确批准它本身也不行，
+  写增量落在其中按 `not_authorizable` 拒绝。工作区内嵌套的同名目录（例如 `packages/app/.codex`）
+  是普通的工作区内容，直接写工具和 Bash 一样在沙箱内直接执行；工作区外的同名目录
   （例如 `~/.codex`、`~/.agents/skills`）按普通的区外写处理，批准后可以写。
-- Chili 自己的状态（`<CHILI_HOME>` 下除 `memory/` 外的所有条目）对所有写入授权都受保护，
-  直接写工具和沙箱共用同一份清单（`packages/tools/src/chili-home-protection.ts`）。
-  已知的名字即使还不存在也预先禁止创建：`bin/`、`run/`、`auth.json`、`mcp.json`、
-  `config.toml`、`review-settings.json` 等配置文件及其 `.tmp`、`.lock`、`.coord.sqlite`，
-  以及 `chili.sqlite` 及其 `-wal`、`-shm`、`-journal`。授权根覆盖这些对象时保护仍然有效，
-  Seatbelt 把它们放在所有授权之后，作为最终否决。
+- Chili 自己的状态（`<CHILI_HOME>` 下除 `memory/` 外的一切）对所有写入授权都受保护，
+  直接写工具和沙箱共用同一套判定（`packages/tools/src/chili-home-protection.ts`）。
+  - `CHILI_HOME` 在所有写根之外时，保护现有条目和已知名字，已知名字即使还不存在也预先禁止创建：
+    `bin/`、`run/`、`auth.json`、`mcp.json`、`config.toml`、`review-settings.json` 等配置文件
+    及其 `.tmp`、`.lock`、`.coord.sqlite`，以及 `chili.sqlite` 及其 `-wal`、`-shm`、`-journal`。
+  - `CHILI_HOME` 落在工作区或任何写根之内时，整个目录（除 `memory/`）作为一棵受保护树：
+    macOS 用 subpath 否决并排除 `memory/`，Linux 用只读挂载，再把 `memory/` 单独挂成可写；
+    顶层符号链接指向的对象也一并保护。这样链接本身不能被替换，启动后才新建的设置临时文件也写不了。
+  - 授权根覆盖这些对象时保护仍然有效，Seatbelt 把它们放在所有授权之后，作为最终否决。
 - 受保护对象的祖先目录禁止改名和删除，防止先 `mv .git x` 再重建目录来绕过保护。
 - 尚不存在的受保护对象会被预先禁止创建。
 - 批准某个精确的 Git 控制文件，只打开这一个对象和它的 `.lock`，其他控制对象仍受保护。
@@ -231,7 +235,7 @@ Windows 需要 DPAPI，各端成本不同。如果以后要收紧，较省事的
 | --- | --- |
 | 超出子 Agent 的委派上限 | `not_authorizable` |
 | 回环目标指向 Chili 的保留端口（4777、控制端口池 47500–47599、出口代理池 47600–47727，无论当前是否在监听）或 Chili 自己登记的其他监听端口 | `not_authorizable` |
-| 写增量落在工作区的 `.chili`、`.agents`、`.codex` 内（含嵌套的同名目录），或落在 Chili 的状态上 | `not_authorizable` |
+| 写增量落在工作区根目录的 `.chili`、`.agents`、`.codex` 内，或落在 Chili 的状态上 | `not_authorizable` |
 | 后端做不到，或写根超出硬链接扫描上限 | `unsupported_target` / `backend_unavailable` |
 
 申请会说明「实际开放了什么」，卡片和审批模型看到的是同一份说明。
@@ -417,7 +421,7 @@ Host 在执行前算出这次调用的写增量，并绑定每个目标当前的
 - 沙箱基线与 Bash 相同：可写工作区，默认断网。
 - 服务需要的额外权限，在用户配置的服务条目里用 `permissions` 声明，目前只能声明
   回环、Unix socket 和写路径。声明 `internet` 或 `lan` 的服务会被拒绝启动。
-- 声明了 Chili 保留端口、或写目标包含工作区的 `.chili`、`.agents`、`.codex` 或 Chili 状态的服务，
+- 声明了 Chili 保留端口、或写目标包含工作区根目录的 `.chili`、`.agents`、`.codex` 或 Chili 状态的服务，
   在信任确认阶段就被停用（`mcp_permissions_not_authorizable`），谁确认都不能启用；启动时还会再查一次。
 - 服务启动时疑似缺少网络权限的，界面会收到 `mcp_network_permission_missing` 诊断。
 - 连接池按根会话、档位、委派、服务身份和配置隔离。完全访问会话启动的连接不会借给受限会话。
@@ -593,6 +597,34 @@ Host 启动时探测后端，桌面输入框会显示「Bash 已停用：原因�
 - 本地 MCP stdio 在 Windows 上任何档位都不可用。
 - `native/windows-sandbox/` 已有 Git Bash 定位、WSL 启动拦截、Job Object 等部件，
   通过验收后才会启用。
+
+## 已知限制与残余风险
+
+**macOS（Seatbelt）**
+- 单文件授权：运行期间外部进程新建一个文件替换已批准的对象，这个新对象仍能被写；从替换发生到
+  监视器检测并终止进程树之间，也可能有少量写入落地（`packages/tools/src/sandbox/macos/grant-identity.ts` 的 `watchGrants`）。
+- 会话回环：Seatbelt 的 `localhost` 也匹配本机自己的局域网地址，所以打开会话回环后，命令能连到
+  绑定在本机网卡地址上的服务，Chili 自己的端口除外（`packages/tools/src/sandbox/macos/profile.ts` 的会话回环规则）。
+- 进程回收：后代如果先用 SIGKILL 杀掉启动器和监视进程，再 `setsid` 脱离，就可能残留并继续运行或监听
+  （`packages/tools/src/sandbox/macos/reaper.ts`）。
+
+**所有平台**
+- 控制端口：用户显式指定、在保留端口之外的控制或运行时端口（例如 `chili serve --port 8080`），
+  在它启动之前已运行的会话回环命令仍可能连到。Chili 只给出警告，没有令牌保护
+  （`packages/core/src/host-owned-ports.ts` 的 `outOfPoolPortWarning`、会话权限的 `sessionLoopback.warning`）。
+- 公网与局域网授权只经 Chili 的出口代理生效，只认代理的客户端才能用；直接建立 socket 的程序仍然连不出去
+  （`packages/host/src/egress-proxy/`、`packages/tools/src/execution-plan/assess.ts` 的 `unsupportedTarget`）。
+- 第二道启用门在工作区所在的卷上探测；如果 `.chili` 指向另一卷，那一卷的行为没有被测到
+  （`packages/tools/src/sandbox/gate.ts`）。
+
+**Linux（bwrap）**
+- Git 指针和配置文件（`commondir`、`gitdir`、`config.worktree`、include 文件）不能预先占位，
+  只能在进程树结束后隔离到 `<CHILI_HOME>/run/quarantine/`。从被创建到被隔离之间，用户在宿主上运行的 Git
+  仍可能读到它；Host 崩溃或清理失败时会遗留（`packages/host/src/git-pointer-quarantine.ts`）。
+
+**Windows**
+- 本轮未验收。前两档 Bash 停用，提示可以切换到完全访问；本地 MCP stdio 不可用
+  （`packages/host/src/session-permissions.ts` 的 `noSandboxBackendReason`）。
 
 ## 审查记录
 
