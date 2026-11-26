@@ -84,13 +84,18 @@ export interface HostBashRunnerOptions {
  * set as host launches (`process.ts` normalizeEnv), then the call's overrides.
  * Host credentials such as provider API keys are never inherited.
  */
-export function sandboxCommandEnv(overrides: Readonly<Record<string, string>> | undefined): Record<string, string> {
+export function sandboxCommandEnv(overrides: Readonly<Record<string, string | undefined>> | undefined): Record<string, string> {
   const env: Record<string, string> = { GIT_TERMINAL_PROMPT: "0" };
   for (const key of ["PATH", "HOME", "SHELL", "LANG", "LC_ALL", "TERM"] as const) {
     const value = process.env[key];
     if (value !== undefined) env[key] = value;
   }
-  return { ...env, ...overrides };
+  // `undefined` means "unset" (the fixed Git helper clears GIT_DIR and friends); backends only take strings.
+  for (const [key, value] of Object.entries(overrides ?? {})) {
+    if (value === undefined) delete env[key];
+    else env[key] = value;
+  }
+  return env;
 }
 
 /** No backend on this machine: the restricted modes refuse fixed helpers instead of starting them on the host. */
@@ -121,7 +126,7 @@ export function createSandboxedHelperLauncher(options: {
       });
       const prepared = await options.backend.prepareLaunch({
         argv: [helper.command, ...helper.args], cwd: helper.options.cwd, workspaceRoot,
-        env: sandboxCommandEnv(helper.options.env as Record<string, string> | undefined), policy,
+        env: sandboxCommandEnv(helper.options.env as Record<string, string | undefined> | undefined), policy,
         ...(helper.options.signal ? { signal: helper.options.signal } : {}),
       });
       try {
