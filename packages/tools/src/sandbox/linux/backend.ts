@@ -163,11 +163,12 @@ export function readsWhenPresent(object: SandboxProtectedObject): boolean {
 
 /** The read-when-present files of this policy that are absent now, inside a write root, with an existing parent. */
 async function absentFilesToWatch(policy: SandboxPolicy): Promise<string[]> {
-  const inRoot = (path: string): boolean => policy.filesystem.writeRoots.some((root) => root.kind === "tree"
-    ? path.startsWith(`${root.path}/`) : path === root.path);
+  const inRoot = (path: string): boolean => policy.filesystem.writeRoots.some((root) => root.kind === "tree" && path.startsWith(`${root.path}/`));
+  // An exact grant opens that object (the helper lifts its protection): creating it was approved.
+  const granted = new Set(policy.filesystem.writeRoots.filter((root) => root.origin === "grant").map((root) => root.path));
   const watched: string[] = [];
   for (const object of policy.filesystem.protectedObjects) {
-    if (!readsWhenPresent(object) || !inRoot(object.path)) continue;
+    if (!readsWhenPresent(object) || granted.has(object.path) || !inRoot(object.path)) continue;
     const exists = async (path: string) => lstat(path).then(() => true, () => false);
     if (!await exists(object.path) && await exists(dirname(object.path))) watched.push(object.path);
   }

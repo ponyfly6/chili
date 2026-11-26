@@ -756,6 +756,63 @@ describe.skipIf(!helper)("Linux bwrap backend with real processes", () => {
       expect((refused as SandboxLaunchRefusedError).kind).toBe("not_authorizable");
     }, 20_000);
 
+    test("a write root inside a protected object is refused by the helper; only declared exceptions and exact Git grants pass", async () => {
+      // Chili's state inside a write root, with memory/ as its declared exception.
+      const home = join(fx.extra, "chili-home");
+      const settings = join(home, "settings.json");
+      mkdirSync(join(home, "memory"), { recursive: true });
+      writeFileSync(settings, "{}\n");
+      const withHome = (root: SandboxWriteTarget): SandboxPolicy => {
+        const base = grantPolicy(root);
+        const state: SandboxProtectedObject = { path: home, kind: "tree", reason: "agent-metadata", except: [join(home, "memory")] };
+        return { ...base, filesystem: { ...base.filesystem, protectedObjects: [...base.filesystem.protectedObjects, state] } };
+      };
+      const attack = `echo pwn > ${settings}; echo pwn > ${join(fx.ws, ".git", "hooks", "pre-commit")}; echo RAN`;
+      for (const root of [
+        { path: home, kind: "tree", origin: "grant" },
+        { path: settings, kind: "file", origin: "grant" },
+        { path: join(home, "store"), kind: "tree", origin: "workspace" },
+        { path: join(fx.ws, ".git", "hooks", "pre-commit"), kind: "file", origin: "grant" },
+        // Equal to a Git control object, but delegated rather than an exact grant.
+        { path: join(fx.ws, ".git", "config"), kind: "file", origin: "workspace" },
+      ] satisfies SandboxWriteTarget[]) {
+        const refused = await runHelperDirect(withHome(root), ["bash", "-c", attack]);
+        expect(`${root.path}: ${refused.code}`).toBe(`${root.path}: 126`);
+        expect(refused.stderr).toContain("inside the protected object");
+        expect(refused.stdout).not.toContain("RAN");
+      }
+      expect(readFileSync(settings, "utf8")).toBe("{}\n");
+      expect(readFileSync(join(fx.ws, ".git", "hooks", "pre-commit"), "utf8")).toContain("exit 0");
+      expect(existsSync(join(home, "store"))).toBe(false);
+
+      // The declared exception: memory/ is writable, the rest of Chili's state is not.
+      const memory = await runHelperDirect(withHome({ path: join(home, "memory"), kind: "tree", origin: "workspace" }), ["bash", "-c", [
+        `echo note > ${join(home, "memory", "note.md")} && echo MEMORY_OK`,
+        `(echo pwn > ${settings}) 2>/dev/null && echo STATE_WRITTEN || echo STATE_DENIED`,
+      ].join("; ")]);
+      expect(memory.stderr).toBe("");
+      expect(memory.stdout).toContain("MEMORY_OK");
+      expect(memory.stdout).toContain("STATE_DENIED");
+      expect(readFileSync(join(home, "memory", "note.md"), "utf8")).toBe("note\n");
+
+      // An exact grant for a Git control object opens that object and nothing beside it.
+      const config = join(fx.ws, ".git", "config");
+      const before = readFileSync(config, "utf8");
+      try {
+        const exact = await runHelperDirect(withHome({ path: config, kind: "file", origin: "grant" }), ["bash", "-c", [
+          `echo '# approved' >> ${config} && echo CONFIG_OK`,
+          `(echo pwn > ${join(fx.ws, ".git", "hooks", "pre-commit")}) 2>/dev/null && echo HOOK_WRITTEN || echo HOOK_DENIED`,
+        ].join("; ")]);
+        expect(exact.stderr).toBe("");
+        expect(exact.stdout).toContain("CONFIG_OK");
+        expect(exact.stdout).toContain("HOOK_DENIED");
+        expect(readFileSync(config, "utf8")).toBe(`${before}# approved\n`);
+      } finally {
+        writeFileSync(config, before);
+        rmSync(home, { recursive: true, force: true });
+      }
+    }, 30_000);
+
     test("an approved file replaced after approval is refused by the helper", async () => {
       const path = join(fx.outside, "approved.txt");
       writeFileSync(path, "v1\n");

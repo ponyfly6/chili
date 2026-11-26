@@ -209,18 +209,60 @@ pub fn plan(policy: &SandboxPolicy, cwd: &Path, options: &MountOptions) -> Resul
     }
 }
 
+/// Defense in depth: a write root inside (or equal to) a protected object would
+/// be mounted writable over that object's read-only mount. The policy compiler
+/// should never produce one; if it does, refuse the launch. Allowed: paths
+/// inside a protected tree's declared exceptions (CHILI_HOME's `memory/`),
+/// and a grant for exactly a Git control object (core lifts that protection).
+fn refuse_roots_inside_protected(policy: &SandboxPolicy) -> Result<()> {
+    let fs = &policy.filesystem;
+    for root in &fs.write_roots {
+        let path = normalized_absolute(&root.path, "write root")?;
+        for object in &fs.protected_objects {
+            let protected = normalized_absolute(&object.path, "protected object")?;
+            // For a file, anything below it could only exist if it were a directory: refused too.
+            if !path.starts_with(&protected) {
+                continue;
+            }
+            // An exception counts only strictly inside its own tree.
+            let excepted = object.kind == TargetKind::Tree && object.except.iter().any(|kept| {
+                normalized_absolute(kept, "protected exception").is_ok_and(|kept| kept != protected && kept.starts_with(&protected) && path.starts_with(kept))
+            });
+            let reason = object.reason.as_deref().unwrap_or("protected");
+            let exact_git_grant = path == protected && root.is_grant() && matches!(reason, "git-control" | "git-pointer" | "git-hooks");
+            if excepted || exact_git_grant {
+                continue;
+            }
+            return Err(Error::policy(format!(
+                "write root {} lies inside the protected object {} ({reason}); refusing to start",
+                path.display(),
+                protected.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
 fn plan_with(policy: &SandboxPolicy, cwd: &Path, options: &MountOptions, created: &mut Vec<Created>) -> Result<MountPlan> {
+    refuse_roots_inside_protected(policy)?;
     let fs = &policy.filesystem;
     if !fs.read_all {
         return Err(Error::unsupported("filesystem.readAll=false is not supported (phase one is whole-disk read)".into()));
     }
+    // An exact grant for a Git control object opens that object, as core does (design §4.1);
+    // the check above has refused every other protected object at a granted path.
+    let granted: HashSet<PathBuf> = fs.write_roots.iter().filter(|root| root.is_grant())
+        .filter_map(|root| normalized_absolute(&root.path, "write root").ok()).collect();
+    let protected_objects: Vec<&crate::policy::ProtectedObject> = fs.protected_objects.iter()
+        .filter(|object| !normalized_absolute(&object.path, "protected object").is_ok_and(|path| granted.contains(&path)))
+        .collect();
 
     // A root inside another tree root (and not inside a protected tree) is already
     // writable once its protection is lifted: mounting it separately would turn
     // Git's lock-and-rename into EEXIST/EBUSY. It is still kind- and identity-checked.
     let tree_roots: Vec<PathBuf> = fs.write_roots.iter().filter(|root| root.kind == TargetKind::Tree)
         .filter_map(|root| normalized_absolute(&root.path, "write root").ok()).collect();
-    let protected_trees_in_policy: Vec<PathBuf> = fs.protected_objects.iter().filter(|object| object.kind == TargetKind::Tree)
+    let protected_trees_in_policy: Vec<PathBuf> = protected_objects.iter().filter(|object| object.kind == TargetKind::Tree)
         .filter_map(|object| normalized_absolute(&object.path, "protected object").ok()).collect();
     let mut resolved = Vec::new();
     for root in &fs.write_roots {
@@ -250,7 +292,7 @@ fn plan_with(policy: &SandboxPolicy, cwd: &Path, options: &MountOptions, created
     let mut placeholders: Vec<Registration> = Vec::new();
     let mut ancestors_for: Vec<(PathBuf, PathBuf)> = Vec::new(); // (object, write root)
 
-    for object in &fs.protected_objects {
+    for object in protected_objects {
         let path = normalized_absolute(&object.path, "protected object")?;
         let Some(root) = containing_root(&roots, &path) else { continue }; // already read-only
         let root_path = root.path.clone();
@@ -476,8 +518,7 @@ mod tests {
         let policy = crate::policy::parse(&format!(
             r#"{{"filesystem":{{"readAll":true,"writeRoots":[
                 {{"path":"{w}","kind":"tree","origin":"workspace"}},{{"path":"{w}/.git","kind":"tree","origin":"git"}},
-                {{"path":"{w}/.git/config","kind":"file","origin":"grant"}},{{"path":"{w}/.git/config.lock","kind":"file","origin":"grant"}},
-                {{"path":"{w}/.git/hooks/pre-commit","kind":"file","origin":"grant"}}],
+                {{"path":"{w}/.git/config","kind":"file","origin":"grant"}},{{"path":"{w}/.git/config.lock","kind":"file","origin":"grant"}}],
               "protectedObjects":[{{"path":"{w}/.git/hooks","kind":"tree","reason":"git-hooks"}}]}},"network":{{}}}}"#
         ))
         .unwrap();
@@ -488,11 +529,57 @@ mod tests {
         assert!(index("--bind", format!("{w}/.git/config")).is_none(), "covered by the workspace root: no file mount (rename would be EBUSY)");
         assert!(!ws.join(".git/config.lock").exists(), "a covered pending grant is not pre-created (Git's O_EXCL lock must work)");
         assert!(plan.created.is_empty());
-        // Inside a protected tree a grant still needs its own mount, on top of the tree's read-only one.
-        let tree = index("--ro-bind", format!("{w}/.git/hooks")).expect("hooks stay read-only");
-        let hook = index("--bind", format!("{w}/.git/hooks/pre-commit")).expect("the approved hook is writable");
-        assert!(hook > tree);
+        assert!(index("--ro-bind", format!("{w}/.git/hooks")).is_some(), "hooks stay read-only");
         crate::placeholders::release(plan.placeholders);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    fn plan_for(json: String) -> Result<MountPlan> {
+        let policy = crate::policy::parse(&json).unwrap();
+        let options = MountOptions { mount_proc: true, disable_userns: false, mask_wsl: false, hardlink_prescan: false, helper_exe: None, argv: Vec::new() };
+        plan(&policy, Path::new("/"), &options)
+    }
+
+    #[test]
+    fn write_roots_inside_protected_objects_are_refused() {
+        let base = std::env::temp_dir().join(format!("chili-mounts-inside-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        for dir in ["ws/.chili/sub", "ws/state/chili/memory", "ws/.git/hooks"] {
+            std::fs::create_dir_all(base.join(dir)).unwrap();
+        }
+        std::fs::write(base.join("ws/.git/config"), "[core]\n").unwrap();
+        let ws = std::fs::canonicalize(base.join("ws")).unwrap();
+        let w = ws.display();
+        let policy = |roots: &str, objects: &str| format!(r#"{{"filesystem":{{"readAll":true,"writeRoots":[{{"path":"{w}","kind":"tree","origin":"workspace"}},{roots}],"protectedObjects":[{objects}]}},"network":{{}}}}"#);
+        let chili = format!(r#"{{"path":"{w}/.chili","kind":"tree","reason":"agent-metadata"}}"#);
+        let home = format!(r#"{{"path":"{w}/state/chili","kind":"tree","reason":"agent-metadata","except":["{w}/state/chili/memory"]}}"#);
+        let hooks = format!(r#"{{"path":"{w}/.git/hooks","kind":"tree","reason":"git-hooks"}}"#);
+        let config = format!(r#"{{"path":"{w}/.git/config","kind":"file","reason":"git-control"}}"#);
+
+        // A delegated root inside the workspace's .chili, the CHILI_HOME tree, or a hooks directory: refused.
+        for (root, object) in [
+            (format!(r#"{{"path":"{w}/.chili/sub","kind":"tree","origin":"workspace"}}"#), chili.clone()),
+            (format!(r#"{{"path":"{w}/state/chili","kind":"tree","origin":"grant"}}"#), home.clone()),
+            (format!(r#"{{"path":"{w}/.git/hooks/pre-commit","kind":"file","origin":"grant"}}"#), hooks.clone()),
+            // Equal to a Git control object but not an exact grant (a delegated workspace root): refused.
+            (format!(r#"{{"path":"{w}/.git/config","kind":"file","origin":"workspace"}}"#), config.clone()),
+        ] {
+            let error = plan_for(policy(&root, &object)).err().expect("refused");
+            assert!(matches!(error, Error::Policy(_)) && error.to_string().contains("inside the protected object"), "{error}");
+        }
+        // An "exception" that is not strictly inside its tree does not count.
+        let bogus = format!(r#"{{"path":"{w}/state/chili","kind":"tree","reason":"agent-metadata","except":["{w}/state/chili","{w}"]}}"#);
+        let error = plan_for(policy(&format!(r#"{{"path":"{w}/state/chili","kind":"tree","origin":"grant"}}"#), &bogus)).err().expect("refused");
+        assert!(matches!(error, Error::Policy(_)), "{error}");
+        // A second, non-Git protection at a granted Git path is never lifted.
+        let alias = format!(r#"{config},{{"path":"{w}/.git/config","kind":"file","reason":"hardlink-alias"}}"#);
+        assert!(plan_for(policy(&format!(r#"{{"path":"{w}/.git/config","kind":"file","origin":"grant"}}"#), &alias)).is_err());
+        // The declared exception and an exact Git control grant are fine.
+        assert!(plan_for(policy(&format!(r#"{{"path":"{w}/state/chili/memory","kind":"tree","origin":"workspace"}}"#), &home)).is_ok());
+        let opened = plan_for(policy(&format!(r#"{{"path":"{w}/.git/config","kind":"file","origin":"grant"}}"#), &config)).expect("exact grant");
+        // The grant opens that object: no read-only mount of it remains.
+        assert!(!opened.args.windows(2).any(|pair| pair[0] == "--ro-bind" && pair[1] == OsString::from(format!("{w}/.git/config"))), "{:?}", opened.args);
+        crate::placeholders::release(opened.placeholders);
         let _ = std::fs::remove_dir_all(&base);
     }
 }

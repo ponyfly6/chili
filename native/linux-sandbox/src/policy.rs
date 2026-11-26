@@ -66,6 +66,9 @@ pub struct ProtectedObject {
     pub absent: Option<bool>,
     #[serde(default)]
     pub reason: Option<String>,
+    /// Trees only: paths inside that keep their access (CHILI_HOME's `memory/`).
+    #[serde(default)]
+    pub except: Vec<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
