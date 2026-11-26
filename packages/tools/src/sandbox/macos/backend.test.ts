@@ -12,10 +12,10 @@ import { networkInterfaces, tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, test } from "bun:test";
 import { runProcess } from "../../process.js";
-import { SandboxLaunchRefusedError, type SandboxGrantViolation, type SandboxObjectIdentity, type SandboxPolicy } from "../contract.js";
+import { SandboxLaunchRefusedError, type SandboxBackend, type SandboxGrantViolation, type SandboxObjectIdentity, type SandboxPolicy } from "../contract.js";
 import { createMemoryProbeCache } from "../probe-cache.js";
 import { createMacOsSeatbeltBackend } from "./backend.js";
-import { allExited } from "./probe.js";
+import { allExited, probeMacOsSeatbelt } from "./probe.js";
 import { SEATBELT_BASE_POLICY } from "./base-policy.js";
 
 const suite = process.platform === "darwin" && existsSync("/usr/bin/sandbox-exec") ? describe : describe.skip;
@@ -558,8 +558,9 @@ suite("probe", () => {
       available: true,
       features: {
         readAll: "supported", writeRoots: "supported", protectedObjects: "supported", hardlinkPrescan: "supported",
-        runtimeHardlinkBlock: "supported", offlineByDefault: "supported", loopbackConnect: "partial", loopbackListen: "unsupported",
-        unixSocketPath: "supported", lan: "unsupported", internetViaProxy: "supported", processTree: "supported",
+        // Required (sandbox/gate.ts) TCP connect is fully supported; UDP, listen and LAN are optional and refused.
+        runtimeHardlinkBlock: "supported", offlineByDefault: "supported", loopbackConnect: "supported", loopbackListen: "unsupported",
+        loopbackUdp: "unsupported", unixSocketPath: "supported", lan: "unsupported", internetViaProxy: "supported", processTree: "supported",
       },
     });
     expect(capabilities.version).toContain("macos-seatbelt/1");
@@ -567,5 +568,49 @@ suite("probe", () => {
     const started = Date.now();
     expect(await probed.probe()).toEqual(capabilities);
     expect(Date.now() - started).toBeLessThan(200);
+  }, 30_000);
+
+  test("second gate: probes on the workspace volume, caches per volume and leaves no fixture behind", async () => {
+    const cache = createMemoryProbeCache();
+    const probed = createMacOsSeatbeltBackend({ probeCache: cache });
+    const workspace = realpathSync(mkdtempSync(join(tmpdir(), "chili-sb-volume-")));
+    try {
+      const capabilities = await probed.probe({ workspaceRoot: workspace });
+      expect(capabilities.available).toBe(true);
+      expect(capabilities.features.hardlinkPrescan).toBe("supported");
+      expect(capabilities.features.runtimeHardlinkBlock).toBe("supported");
+      const volumeKey = `${capabilities.version} volume-${statSync(workspace).dev}`;
+      expect(cache.get(volumeKey)).toEqual(capabilities);
+      // The probe's private directory under the workspace's .chili/ (and .chili itself, which it created) is gone.
+      expect(existsSync(join(workspace, ".chili"))).toBe(false);
+    } finally {
+      rmSync(workspace, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  test("second gate: a probe that does not finish in time leaves restricted Bash unavailable", async () => {
+    const stuck: SandboxBackend = {
+      id: "macos-seatbelt",
+      probe: (options) => probeMacOsSeatbelt(stuck, { cache: createMemoryProbeCache(), listen: "refuse", deadlineMs: 50 }, options),
+      prepareLaunch: () => new Promise(() => undefined),
+    };
+    const capabilities = await stuck.probe();
+    expect(capabilities.available).toBe(false);
+    expect(capabilities.disabledReason).toContain("did not finish");
+    expect(Object.values(capabilities.features).every((status) => status === "unknown")).toBe(true);
+  }, 10_000);
+
+  test("second gate: a negative case that fails disables restricted Bash (required feature not supported)", async () => {
+    const real = createMacOsSeatbeltBackend();
+    // A broken launcher that drops the protected objects: the probe's negative case must catch it.
+    const broken: SandboxBackend = {
+      id: "macos-seatbelt",
+      probe: (options) => probeMacOsSeatbelt(broken, { cache: createMemoryProbeCache(), listen: "refuse" }, options),
+      prepareLaunch: (request) => real.prepareLaunch({ ...request, policy: { ...request.policy, filesystem: { ...request.policy.filesystem, protectedObjects: [] } } }),
+    };
+    const capabilities = await broken.probe();
+    expect(capabilities.features.protectedObjects).toBe("unsupported");
+    expect(capabilities.available).toBe(false);
+    expect(capabilities.disabledReason).toContain("protectedObjects=unsupported");
   }, 30_000);
 });

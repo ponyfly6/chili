@@ -26,6 +26,7 @@ export * from "./builtins/code-mode.js";
 export * from "./file-read-state.js";
 export * from "./macos-seatbelt.js";
 export * from "./sandbox/contract.js";
+export * from "./sandbox/gate.js";
 export * from "./sandbox/windows/index.js";
 export { createMacOsSeatbeltBackend, MACOS_SEATBELT_BACKEND_VERSION, type MacOsSeatbeltBackendOptions } from "./sandbox/macos/backend.js";
 export { scanWriteRootHardlinks, HardlinkScanError, DEFAULT_HARDLINK_SCAN_LIMITS, type HardlinkScanInput, type HardlinkScanResult, type HardlinkScanLimits } from "./sandbox/hardlinks.js";

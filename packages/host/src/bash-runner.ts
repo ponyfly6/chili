@@ -113,7 +113,9 @@ export function createSandboxedHelperLauncher(options: {
   backend: SandboxBackend; grant: ExecutionGrant; tempRoot?: string; hostState?: () => readonly string[];
 }): HelperProcessLauncher {
   return async (helper) => {
-    const capabilities = await options.backend.probe(helper.options.signal ? { signal: helper.options.signal } : {});
+    // Second gate: probed on the volume of this workspace (cached per volume).
+    const capabilities = await options.backend.probe({ workspaceRoot: options.grant.plan.action.workspaceRoot,
+      ...(helper.options.signal ? { signal: helper.options.signal } : {}) });
     if (!capabilities.available) throw new Error(`The ${helper.command} helper is unavailable: no usable sandbox (${capabilities.disabledReason ?? "probe failed"}).`);
     const workspaceRoot = await realpath(options.grant.plan.action.workspaceRoot);
     const privateTmp = await realpath(await mkdtemp(join(options.tempRoot ?? tmpdir(), "chili-helper-")));
@@ -213,7 +215,7 @@ export function createHostBashRunner(options: HostBashRunnerOptions): BashRunner
       }
 
       const sandbox = backend();
-      const capabilities = sandbox ? await sandbox.probe({ signal: request.signal }) : undefined;
+      const capabilities = sandbox ? await sandbox.probe({ signal: request.signal, workspaceRoot: request.workspaceRoot }) : undefined;
       if (!sandbox || !capabilities?.available) {
         throw new Error(`Bash is unavailable: no usable shell sandbox on this machine${capabilities?.disabledReason ? ` (${capabilities.disabledReason})` : ""}. Switch this session to Full Access to run shell commands directly.`);
       }

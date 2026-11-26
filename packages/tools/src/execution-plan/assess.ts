@@ -281,7 +281,8 @@ export function delegatedTargetsRefusal(requested: PermissionTargets, delegation
 function unsupportedTarget(requested: PermissionTargets, capabilities: SandboxCapabilities, egressAvailable: boolean): string | undefined {
   const feature = (target: SandboxNetworkTarget): keyof SandboxCapabilities["features"] => {
     switch (target.kind) {
-      case "loopback": return target.operation === "listen" ? "loopbackListen" : "loopbackConnect";
+      // UDP is its own optional feature; a backend that does not report it cannot grant UDP (sandbox/gate.ts).
+      case "loopback": return target.protocol === "udp" ? "loopbackUdp" : target.operation === "listen" ? "loopbackListen" : "loopbackConnect";
       case "unix_socket": return "unixSocketPath";
       case "lan": return "lan";
       case "internet": return "internetViaProxy";
@@ -290,7 +291,7 @@ function unsupportedTarget(requested: PermissionTargets, capabilities: SandboxCa
   for (const target of requested.network) {
     // LAN targets go through the managed egress proxy when the backend can reach it (TCP connect, proxy-aware clients).
     const viaProxy = target.kind === "lan" && egressAvailable && capabilities.features.internetViaProxy === "supported";
-    const status = viaProxy ? "partial" : capabilities.features[feature(target)];
+    const status = viaProxy ? "partial" : capabilities.features[feature(target)] ?? "unsupported";
     // `partial` means TCP connect only (Seatbelt cannot confine UDP to localhost; LAN goes through the proxy).
     const ok = status === "supported"
       || (status === "partial" && (target.kind === "loopback" || target.kind === "lan") && target.operation === "connect" && target.protocol === "tcp");

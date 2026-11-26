@@ -51,7 +51,7 @@ export async function prepareMcpStdioLaunch(
   if (session.profile === "full-access" && !session.restrictedDelegation) {
     return { executable: server.command, args: server.args, env, cwd, cleanup: async () => {} };
   }
-  const capabilities = await sandbox?.backend.probe({ signal });
+  const capabilities = await sandbox?.backend.probe({ signal, workspaceRoot: workspace });
   signal.throwIfAborted();
   if (!sandbox || !capabilities?.available) {
     throw new Error(`MCP stdio sandbox unavailable: ${capabilities?.disabledReason ?? "no verified backend"}. Switch to full-access to run on the host.`);

@@ -1,35 +1,55 @@
 import { spawn, spawnSync } from "node:child_process";
-import { existsSync, linkSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, linkSync, mkdirSync, mkdtempSync, realpathSync, rmdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createServer, type Server } from "node:net";
 import { release, tmpdir } from "node:os";
 import { join } from "node:path";
-import type { SandboxBackend, SandboxCapabilities, SandboxFeatureStatus, SandboxPolicy, SandboxWriteTarget } from "../contract.js";
+import type { SandboxBackend, SandboxCapabilities, SandboxFeatureStatus, SandboxPolicy, SandboxProbeOptions } from "../contract.js";
+import { applySandboxEnablementRule, SANDBOX_PROBE_DEADLINE_MS, unknownSandboxFeatures, withSandboxProbeDeadline } from "../gate.js";
 import { HardlinkScanError, scanWriteRootHardlinks, type HardlinkScanLimits } from "../hardlinks.js";
 import { cachedProbe, type SandboxProbeCache } from "../probe-cache.js";
 import { MACOS_SANDBOX_EXEC, MACOS_SEATBELT_BACKEND_VERSION } from "./constants.js";
 
 type Features = SandboxCapabilities["features"];
-const MANDATORY: readonly (keyof Features)[] = [
-  "readAll", "writeRoots", "protectedObjects", "hardlinkPrescan", "runtimeHardlinkBlock", "offlineByDefault", "processTree",
-];
 const LAUNCH_TIMEOUT_MS = 8_000;
 
 export interface MacOsProbeSettings {
   cache: SandboxProbeCache;
   listen: "refuse" | "port-scoped";
   hardlinkScanLimits?: Partial<HardlinkScanLimits>;
+  /** Whole-probe deadline (default `SANDBOX_PROBE_DEADLINE_MS`). */
+  deadlineMs?: number;
 }
 
+/**
+ * Functional probe (design §8.2, second gate in §11 and sandbox/gate.ts). The
+ * file cases run on the volume that holds `workspaceRoot` (in a private
+ * directory under its `.chili/`), so hard links, write roots and protected
+ * objects are proven where the commands will really write; sockets and the
+ * private temp directory stay on the system temp volume, as in real launches.
+ * Results are cached per OS build, backend version and volume.
+ */
 export async function probeMacOsSeatbelt(
   backend: SandboxBackend,
   settings: MacOsProbeSettings,
-  options: { signal?: AbortSignal; writeRoots?: readonly SandboxWriteTarget[] } = {},
+  options: SandboxProbeOptions = {},
 ): Promise<SandboxCapabilities> {
   if (process.platform !== "darwin" || !existsSync(MACOS_SANDBOX_EXEC)) {
     return unavailable("unknown", "macOS Seatbelt (/usr/bin/sandbox-exec) is not available on this host.");
   }
   const version = `${MACOS_SEATBELT_BACKEND_VERSION} darwin-${release()} build-${osBuild()} listen-${settings.listen}`;
-  const base = await cachedProbe(settings.cache, version, () => runProbe(backend, version, settings, options.signal));
+  let volume: { dev: number; base: string } | undefined;
+  if (options.workspaceRoot) {
+    try {
+      const root = realpathSync.native(options.workspaceRoot);
+      volume = { dev: statSync(root).dev, base: join(root, ".chili") };
+    } catch (error) {
+      return unavailable("unknown", `Seatbelt probe cannot inspect the workspace ${options.workspaceRoot}: ${error instanceof Error ? error.message : String(error)}`, version);
+    }
+  }
+  const key = volume ? `${version} volume-${volume.dev}` : version;
+  const base = await cachedProbe(settings.cache, key, () => withSandboxProbeDeadline("macos-seatbelt", version,
+    settings.deadlineMs ?? SANDBOX_PROBE_DEADLINE_MS, options.signal,
+    (signal) => runProbe(backend, version, settings, signal, volume?.base)));
   if (!base.available || !options.writeRoots?.length) return base;
   try {
     await scanWriteRootHardlinks({
@@ -58,12 +78,19 @@ interface ProbeListeners {
   close(): Promise<void>;
 }
 
-async function runProbe(backend: SandboxBackend, version: string, settings: MacOsProbeSettings, signal?: AbortSignal): Promise<SandboxCapabilities> {
+async function runProbe(backend: SandboxBackend, version: string, settings: MacOsProbeSettings, signal?: AbortSignal, volumeBase?: string): Promise<SandboxCapabilities> {
+  // Sockets and the private temp directory live on the temp volume (socket paths must stay short).
   const root = realpathSync.native(mkdtempSync(join(tmpdir(), "chili-sb-probe-")));
+  let fsRoot: string | undefined;
+  let createdVolumeBase: string | undefined;
   let listeners: ProbeListeners | undefined;
   try {
-    const ws = join(root, "ws");
-    const outside = join(root, "outside");
+    // Only the directory this probe creates is removed again (a Host already keeps .chili there).
+    if (volumeBase) createdVolumeBase = mkdirSync(volumeBase, { recursive: true });
+    // Write roots, outside files and hard links on the workspace volume (or the temp volume without one).
+    fsRoot = volumeBase ? realpathSync.native(mkdtempSync(join(volumeBase, "sandbox-probe-"))) : root;
+    const ws = join(fsRoot, "ws");
+    const outside = join(fsRoot, "outside");
     const temp = join(root, "tmp");
     for (const path of [ws, outside, temp, join(root, "s")]) mkdirSync(path);
     writeFileSync(join(outside, "target"), "target\n");
@@ -135,34 +162,38 @@ async function runProbe(backend: SandboxBackend, version: string, settings: MacO
       hardlinkPrescan: status(scanFound && o.has("PRE_DENIED")),
       runtimeHardlinkBlock: status(o.has("HL_DENIED")),
       offlineByDefault: status(o.has("NET_DENIED") && o.has("UDP_DENIED") && o.has("UNIX_DENIED") && o.has("LISTEN_DENIED") && offlineReceived.size === 0),
-      loopbackConnect: tcpGranted ? "partial" : "unsupported",
+      // TCP connect to exactly the granted port (the adjacent port stayed closed).
+      loopbackConnect: status(tcpGranted),
       loopbackListen: settings.listen === "port-scoped" ? "partial" : "unsupported",
+      loopbackUdp: "unsupported",
       unixSocketPath: status(g.has("UNIX_GRANTED_OK") && g.has("UNIX_SIBLING_DENIED") && (listeners.received.get("unix:granted") ?? 0) > 0 && !listeners.received.has("unix:sibling")),
       lan: "unsupported",
       internetViaProxy: tcpGranted ? "supported" : "unsupported",
       processTree: status(treeReclaimed && (hasPerl ? offline.pids.length >= 2 : offline.pids.length >= 1)),
     };
-    const failed = MANDATORY.filter((feature) => features[feature] !== "supported");
-    return {
+    return applySandboxEnablementRule({
       backend: "macos-seatbelt",
       version,
-      available: failed.length === 0,
-      ...(failed.length ? { disabledReason: `Seatbelt probe failed: ${failed.join(", ")}${offline.ok ? "" : ` (${offline.error})`}` } : {}),
+      available: offline.ok && granted.ok,
+      ...(offline.ok && granted.ok ? {} : { disabledReason: `Seatbelt probe launch failed (${offline.error ?? granted.error})` }),
       features,
       featureNotes: {
-        loopbackConnect: "TCP only; UDP grants are refused because sending needs an ephemeral bind on every interface.",
+        loopbackConnect: "TCP connect to the granted port only.",
+        loopbackUdp: "UDP grants are refused because sending needs an ephemeral bind on every interface.",
         loopbackListen: settings.listen === "port-scoped"
           ? "Port-scoped: the process may bind every interface on the granted port."
           : "Refused: Seatbelt cannot confine a listener to loopback.",
         lan: "Seatbelt network filters only distinguish localhost from all hosts.",
         ...(hasPerl ? {} : { processTree: "Verified for process-group changes only; /usr/bin/perl is unavailable for the setsid case." }),
       },
-    };
+    });
   } catch (error) {
     return unavailable("unknown", `Seatbelt probe failed: ${error instanceof Error ? error.message : String(error)}`, version);
   } finally {
     await listeners?.close();
     rmSync(root, { recursive: true, force: true });
+    if (fsRoot && fsRoot !== root) rmSync(fsRoot, { recursive: true, force: true });
+    if (createdVolumeBase) try { rmdirSync(createdVolumeBase); } catch { /* not empty or gone */ }
   }
 }
 
@@ -237,15 +268,5 @@ export async function allExited(pids: readonly number[], timeoutMs: number): Pro
 }
 
 function unavailable(build: string, reason: string, version = `${MACOS_SEATBELT_BACKEND_VERSION} ${build}`): SandboxCapabilities {
-  return {
-    backend: "macos-seatbelt",
-    version,
-    available: false,
-    disabledReason: reason,
-    features: {
-      readAll: "unknown", writeRoots: "unknown", protectedObjects: "unknown", hardlinkPrescan: "unknown",
-      runtimeHardlinkBlock: "unknown", offlineByDefault: "unknown", loopbackConnect: "unknown", loopbackListen: "unknown",
-      unixSocketPath: "unknown", lan: "unknown", internetViaProxy: "unknown", processTree: "unknown",
-    },
-  };
+  return { backend: "macos-seatbelt", version, available: false, disabledReason: reason, features: unknownSandboxFeatures() };
 }

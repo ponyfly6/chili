@@ -237,9 +237,20 @@ describe.skipIf(!helper)("Linux bwrap backend with real processes", () => {
     if (!capabilities.available) console.error(JSON.stringify(capabilities, null, 2));
     expect(capabilities.available).toBe(true);
     for (const [feature, value] of Object.entries(capabilities.features)) {
-      expect(`${feature}=${value}`).toBe(`${feature}=${feature === "lan" ? "unsupported" : "supported"}`);
+      expect(`${feature}=${value}`).toBe(`${feature}=${feature === "lan" || feature === "loopbackUdp" ? "unsupported" : "supported"}`);
     }
     expect(capabilities.version).toContain("linux-bwrap/");
+    // Descendants in another process group and session were observed alive, then gone on the host.
+    expect(capabilities.linux?.checks?.treeDescendantsReclaimed).toBe(true);
+  }, 30_000);
+
+  test("second gate: the probe runs its file cases on the workspace volume and leaves nothing behind", async () => {
+    const onVolume = await backend.probe({ workspaceRoot: fx.ws });
+    expect(onVolume.available).toBe(true);
+    expect(onVolume.linux?.checks?.prelinkedDenied).toBe(true);
+    expect(onVolume.linux?.checks?.runtimeLinkExdev).toBe(true);
+    // The private fixture directory under the workspace's .chili/ is removed again.
+    expect(existsSync(join(fx.ws, ".chili")) ? readdirSync(join(fx.ws, ".chili")).filter((name) => name.startsWith("sandbox-probe-")) : []).toEqual([]);
   }, 30_000);
 
   test("F1: whole-disk read including fake credentials; writes only in the write roots and private /tmp", async () => {

@@ -440,7 +440,7 @@ export async function createChiliHost(options: ChiliHostOptions): Promise<ChiliH
     permissionBackendStatus = async () => {
       if (!sandboxBackend) return { backend: "none", available: false, disabledReason: "这台机器没有可用的沙箱后端" };
       if (!scopedStatus || Date.now() - scopedStatus.at >= 30_000) {
-        const entry = { at: Date.now(), status: sandboxBackend.probe({ writeRoots: statusWriteRoots }).then((capabilities) => ({
+        const entry = { at: Date.now(), status: sandboxBackend.probe({ writeRoots: statusWriteRoots, workspaceRoot: cwd }).then((capabilities) => ({
           backend: capabilities.backend, available: capabilities.available,
           ...(capabilities.disabledReason ? { disabledReason: capabilities.disabledReason } : {}) })) };
         scopedStatus = entry;

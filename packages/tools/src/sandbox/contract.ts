@@ -123,8 +123,14 @@ export interface SandboxCapabilities {
     hardlinkPrescan: SandboxFeatureStatus;
     runtimeHardlinkBlock: SandboxFeatureStatus;
     offlineByDefault: SandboxFeatureStatus;
+    /** TCP connect to one approved loopback port (required, see sandbox/gate.ts). */
     loopbackConnect: SandboxFeatureStatus;
     loopbackListen: SandboxFeatureStatus;
+    /**
+     * UDP to an approved loopback port (optional). Absent means `unsupported`:
+     * UDP loopback targets are then refused as `unsupported_target` before any card.
+     */
+    loopbackUdp?: SandboxFeatureStatus;
     unixSocketPath: SandboxFeatureStatus;
     lan: SandboxFeatureStatus;
     internetViaProxy: SandboxFeatureStatus;
@@ -174,13 +180,22 @@ export interface SandboxGrantViolation {
   reason: string;
 }
 
+export interface SandboxProbeOptions {
+  signal?: AbortSignal;
+  writeRoots?: readonly SandboxWriteTarget[];
+  workspaceRoot?: string;
+}
+
 export interface SandboxBackend {
   readonly id: SandboxBackendId;
   /**
    * `writeRoots` additionally checks workspace-specific preconditions (for
    * example the hard-link scan limit) and reports them through `available`.
+   * `workspaceRoot` runs the functional file cases on the volume that holds
+   * this workspace (second enablement gate, sandbox/gate.ts); results are
+   * cached per volume.
    */
-  probe(options?: { signal?: AbortSignal; writeRoots?: readonly SandboxWriteTarget[] }): Promise<SandboxCapabilities>;
+  probe(options?: SandboxProbeOptions): Promise<SandboxCapabilities>;
   prepareLaunch(request: SandboxLaunchRequest): Promise<PreparedSandboxLaunch>;
 }
 
