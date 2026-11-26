@@ -77,6 +77,9 @@ export {
 } from "./local-networks.js";
 export {
   createEgressProxyManager,
+  EGRESS_PROXY_PORT_POOL,
+  egressProxyPoolPorts,
+  type EgressPortPool,
   EgressProxyError,
   type EgressProxyGrant,
   type EgressProxyGrantInfo,

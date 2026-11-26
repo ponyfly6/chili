@@ -136,6 +136,10 @@ export function normalizePolicy(policy: SandboxPolicy, listen: "refuse" | "port-
   }
   const tcpConnect: number[] = [];
   const tcpListen: number[] = [];
+  if (network.sessionLoopback?.listen) {
+    throw new SandboxLaunchRefusedError("unsupported_target",
+      "macOS Seatbelt cannot confine listeners to loopback, so session loopback here covers connections only.");
+  }
   for (const grant of network.loopback) {
     if (grant.protocol !== "tcp") {
       throw new SandboxLaunchRefusedError(
@@ -177,12 +181,14 @@ export function normalizePolicy(policy: SandboxPolicy, listen: "refuse" | "port-
       tcpConnect,
       tcpListen,
       unixSockets: network.unixSockets.map((path) => canonicalizeLoosely(path)),
+      ...(network.sessionLoopback?.connect ? { sessionLoopbackConnect: { excludePorts: network.sessionLoopback.excludePorts } } : {}),
       ...(network.egressProxy ? { egressProxyPort: network.egressProxy.port,
         ...(network.egressProxy.mode ? { egressMode: network.egressProxy.mode } : {}),
         ...(network.egressProxy.lanTargets?.length ? { egressLanTargets: network.egressProxy.lanTargets } : {}) } : {}),
     },
   };
-  const offline = tcpConnect.length === 0 && tcpListen.length === 0 && network.unixSockets.length === 0 && !network.egressProxy;
+  const offline = tcpConnect.length === 0 && tcpListen.length === 0 && network.unixSockets.length === 0 && !network.egressProxy
+    && !network.sessionLoopback?.connect;
   return { input, offline };
 }
 

@@ -40,6 +40,7 @@ export type TuiCommandResult =
   | { type: "agent_action"; action: "stop" | "resume"; agentId: string }
   | { type: "process_stop"; target: string }
   | { type: "correct_denied_call"; callId: string }
+  | { type: "session_loopback"; action: "on" | "off" | "status" }
   | { type: "confirm"; title: string; result: TuiCommandResult };
 
 export type McpTuiCommandResult =

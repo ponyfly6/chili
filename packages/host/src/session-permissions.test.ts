@@ -241,3 +241,34 @@ test("a host without any sandbox backend reports restricted Bash as unavailable"
     } finally { await host.close(); }
   });
 });
+
+test("session loopback is a CAS-fenced change of one root only, never a default and never forked", async () => {
+  await fixture(async (options) => {
+    const { fakeSandboxBackend } = await import("./permission-testing.js");
+    const host = await createChiliHost({ ...options, sandboxBackend: fakeSandboxBackend() });
+    try {
+      const a = (await host.service.createSession({ permissionProfile: "auto-review" })).sessionId;
+      const b = (await host.service.createSession({ permissionProfile: "auto-review" })).sessionId;
+      const initial = await host.permissions.getSession(a);
+      expect(initial.allowSessionLoopback).toBe(false);
+      const condition = { expectedRevision: initial.revision!, idempotencyKey: "loopback-on" };
+      const [first, retry] = await Promise.all([host.permissions.setSessionLoopback(a, true, condition), host.permissions.setSessionLoopback(a, true, condition)]);
+      expect(first).toEqual(retry);
+      expect(first).toMatchObject({ allowSessionLoopback: true, profile: "auto-review", revision: initial.revision! + 1,
+        sessionLoopback: { connect: true, listen: false, note: "macOS 上暂不包含监听端口" } });
+      // The same key for another change, or a stale revision, is refused.
+      await expect(host.permissions.setSessionLoopback(a, false, condition)).rejects.toThrow("idempotency");
+      await expect(host.permissions.setSessionLoopback(a, false, { ...condition, idempotencyKey: "stale" })).rejects.toThrow("revision");
+      expect((await host.permissions.getSession(b)).allowSessionLoopback).toBe(false);
+      expect(host.permissions.get()).not.toHaveProperty("allowSessionLoopback");
+      expect((await host.permissions.settings(a)).allowSessionLoopback).toBe(true);
+      // A mode change keeps it; a fork does not inherit it.
+      const moved = await host.permissions.setSession(a, "request-approval", { expectedRevision: first.revision!, idempotencyKey: "mode" });
+      expect(moved).toMatchObject({ profile: "request-approval", allowSessionLoopback: true });
+      const fork = (await host.service.forkSession({ sessionId: a })).id;
+      expect(await host.permissions.getSession(fork)).toMatchObject({ profile: "request-approval", allowSessionLoopback: false });
+      const off = await host.permissions.setSessionLoopback(a, false, { expectedRevision: moved.revision!, idempotencyKey: "off" });
+      expect(off.allowSessionLoopback).toBe(false);
+    } finally { await host.close(); }
+  });
+});

@@ -3195,6 +3195,12 @@ function statusPageModel(input: StatusPageInput): StatusPageModel {
   return { rows, text: rows.map((row) => row.text).join("\n") };
 }
 
+function sessionLoopbackStatusText(config: ChatRuntimeState["permissionConfig"]): string {
+  if (!config) return "Session loopback: unknown (no permission settings loaded).";
+  const note = config.sessionLoopback?.note ? `; ${config.sessionLoopback.note}` : "";
+  return config.allowSessionLoopback ? `会话回环：已打开${note}` : `会话回环：关闭${config.sessionLoopback ? note : "（这台机器的沙箱不支持）"}`;
+}
+
 /** The session's permission mode and, in the restricted modes, whether Bash has a sandbox backend. */
 function permissionStatusRows(runtime: ChatRuntimeState): StatusPageRow[] {
   const current = runtime.permissionConfig?.profiles.find((profile) => profile.current);
@@ -3203,6 +3209,7 @@ function permissionStatusRows(runtime: ChatRuntimeState): StatusPageRow[] {
   const backend = runtime.permissionConfig?.backendCapabilities;
   return [
     { key: "status:permissions", text: `permissions: ${current.label}`, tone: "text" },
+    ...(current.id !== "full-access" ? [{ key: "status:loopback", text: `session loopback: ${runtime.permissionConfig?.allowSessionLoopback ? "on" : "off"}`, tone: "text" as const }] : []),
     ...(notice ? [{ key: "status:bash", text: notice, tone: "error" as const }]
       : backend && current.id !== "full-access" ? [{ key: "status:bash", text: `bash sandbox: ${backend.backend}`, tone: "text" as const }] : []),
   ];
@@ -3559,6 +3566,24 @@ async function applyCommandResult(
   }
   if (result.type === "process_stop") {
     await stopProcessesFromCommand(result.target, ctx, runtime, actions.appendLocalItem);
+    return;
+  }
+  if (result.type === "session_loopback") {
+    const config = runtime.permissionConfig;
+    if (result.action === "status" || !runtime.setSessionLoopback) {
+      if (!runtime.setSessionLoopback && result.action !== "status") actions.appendLocalItem("error", "Session loopback is unavailable in this runtime.");
+      else actions.appendLocalItem("info", sessionLoopbackStatusText(config));
+      return;
+    }
+    if (result.action === "on" && config && !config.sessionLoopback) {
+      actions.appendLocalItem("error", "Session loopback needs a working sandbox backend on this host.");
+      return;
+    }
+    if (await runtime.setSessionLoopback(result.action === "on")) {
+      actions.appendLocalItem("info", result.action === "on"
+        ? `会话回环已打开：本会话的命令可连接本机回环上的服务${config?.sessionLoopback?.note ? `（${config.sessionLoopback.note}）` : ""}。`
+        : "会话回环已关闭，依赖它的命令已停止。");
+    }
     return;
   }
   if (result.type === "correct_denied_call") {

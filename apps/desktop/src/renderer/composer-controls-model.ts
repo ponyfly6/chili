@@ -1,4 +1,4 @@
-import { bashDisabledNoticeText, FULL_ACCESS_CONFIRMATION_TEXT, type ModelSelection, type ReasoningLevel, type RuntimeModelDescriptor, type RuntimePermissionConfig, type RuntimePermissionProfileId, type ServiceTier } from "@chili/protocol";
+import { bashDisabledNoticeText, FULL_ACCESS_CONFIRMATION_TEXT, SESSION_LOOPBACK_CONFIRMATION_TEXT, type ModelSelection, type ReasoningLevel, type RuntimeModelDescriptor, type RuntimePermissionConfig, type RuntimePermissionProfileId, type ServiceTier } from "@chili/protocol";
 import { modelFromKey, modelKey } from "./task-console-model.js";
 
 /** The single primary composer button either sends a draft or stops the running turn. */
@@ -76,6 +76,23 @@ export function needsFullAccessConfirmation(current: RuntimePermissionProfileId 
 }
 
 export const FULL_ACCESS_WARNING = FULL_ACCESS_CONFIRMATION_TEXT;
+export const SESSION_LOOPBACK_WARNING = SESSION_LOOPBACK_CONFIRMATION_TEXT;
+
+/**
+ * The session loopback switch next to the composer (design §5, N4): only for a
+ * saved root conversation in a restricted mode, on a backend that supports it.
+ */
+export function sessionLoopbackChip(
+  config: Pick<RuntimePermissionConfig, "allowSessionLoopback" | "sessionLoopback" | "rootSessionId"> | undefined,
+  profile: RuntimePermissionProfileId | undefined,
+): { on: boolean; label: string; title: string } | undefined {
+  if (!config?.rootSessionId || !config.sessionLoopback || !profile || profile === "full-access") return undefined;
+  const on = config.allowSessionLoopback === true;
+  const note = config.sessionLoopback.note ? `（${config.sessionLoopback.note}）` : "";
+  return { on, label: on ? "会话回环：开" : "会话回环", title: on
+    ? `本会话的命令可连接本机回环上的服务${note}。点击关闭，并停止依赖它的命令。`
+    : `允许本会话的命令连接本机回环上的服务${note}` };
+}
 
 /**
  * Restricted modes run Bash only inside a probed OS sandbox (design §8). When

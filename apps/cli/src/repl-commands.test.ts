@@ -22,6 +22,7 @@ function context(calls: string[], sessionId = currentSessionId): CliReplCommandC
     addMemory: async (cwd, input) => { calls.push(`memory-add:${cwd}:${input}`); },
     runPromptCommand: async (id, commandId, args) => { calls.push(`prompt:${id}:${commandId}:${args}`); },
     approveOnce: async (id, callId) => { calls.push(`approve-once:${id}:${callId}`); },
+    sessionLoopback: async (id, action) => { calls.push(`loopback:${id}:${action}`); },
   };
 }
 
@@ -173,4 +174,12 @@ test("runtime prompt leaves dispatch by canonical command ID and current session
 test("/app exit returns a structured exit result", async () => {
   const result = await dispatchCliReplCommand(createCliReplCommandRegistry(), context([]), "/app exit");
   expect(result).toEqual({ status: "exit" });
+});
+
+test("/loopback turns session loopback on or off for the active conversation, status by default", async () => {
+  const calls: string[] = [];
+  const registry = createCliReplCommandRegistry();
+  for (const input of ["/loopback", "/loopback on", "/loopback off"]) expect((await dispatchCliReplCommand(registry, context(calls), input)).status).toBe("handled");
+  expect((await dispatchCliReplCommand(registry, context(calls), "/loopback maybe")).status).toBe("error");
+  expect(calls).toEqual(["loopback:session_current:status", "loopback:session_current:on", "loopback:session_current:off"]);
 });

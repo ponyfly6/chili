@@ -108,3 +108,5 @@
 .composer-thumbnail:hover button, .composer-thumbnail:focus-within button { opacity: 1; pointer-events: auto; }
 .composer-thumbnail .icon { width: 15px; height: 15px; }
 @media (hover: none) { .composer-thumbnail button { opacity: 1; pointer-events: auto; } }
+
+.session-loopback-chip.is-on { border-color: color-mix(in srgb, var(--accent) 55%, var(--line)); background: var(--accent-soft); color: var(--text); }

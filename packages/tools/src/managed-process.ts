@@ -63,6 +63,8 @@ interface ManagedProcessEntry {
   output?: ProcessOutputSnapshot;
   result?: BashRunResult;
   error?: string;
+  /** Ended by the Host because its permissions were tightened. */
+  reclaimed?: boolean;
 }
 
 /** Owns non-interactive commands for one harness lifetime, including their cleanup. */
@@ -227,7 +229,9 @@ export class ManagedProcessManager {
         },
       });
     } catch (error) {
-      if (!entry.controller.signal.aborted) entry.error = normalizePersistedError(error).message;
+      // A Host reclaim (tightened permissions) is a stop, not a failure; its reason is kept.
+      if (error instanceof Error && error.name === "ProcessReclaimedError") { entry.reclaimed = true; entry.error = error.message; }
+      else if (!entry.controller.signal.aborted) entry.error = normalizePersistedError(error).message;
     }
     try {
       entry.output = await entry.capture.finish();
@@ -235,13 +239,13 @@ export class ManagedProcessManager {
       entry.error ??= normalizePersistedError(error).message;
       entry.output = emptyOutput();
     }
-    entry.info.status = entry.controller.signal.aborted ? "stopped" : entry.error !== undefined ? "failed" : "exited";
+    entry.info.status = entry.controller.signal.aborted || entry.reclaimed ? "stopped" : entry.error !== undefined ? "failed" : "exited";
     entry.info.finishedAt = Date.now();
     const { sessionId } = entry.owner;
     const { processId, status, finishedAt } = entry.info;
     this.options.onEvent?.({ type: "process.settled", id: randomUUID(), sessionId, time: finishedAt as TimestampMs,
       payload: settledProcess(entry, status) });
-    if (status !== "stopped" && this.options.onNotice) {
+    if ((status !== "stopped" || entry.reclaimed) && this.options.onNotice) {
       try { await this.options.onNotice(sessionId, processId, processNoticeText(entry), entry.noticeToolPolicy); }
       catch (error) { this.options.onNoticeError?.(error); }
     }

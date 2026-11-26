@@ -6,7 +6,7 @@ import {
   type CommandCompletionInput,
   type CommandSuggestion,
 } from "@chili/commands";
-import type { RuntimeCommandCatalog, RuntimeMcpAddServerRequest, RuntimeMcpAuthRequest, RuntimeMcpTransport } from "@chili/protocol";
+import { SESSION_LOOPBACK_CONFIRMATION_TEXT, type RuntimeCommandCatalog, type RuntimeMcpAddServerRequest, type RuntimeMcpAuthRequest, type RuntimeMcpTransport } from "@chili/protocol";
 import type { SkillSettingsScope, SkillSummary } from "@chili/skills";
 import {
   REASONING_LEVELS,
@@ -30,6 +30,21 @@ export function createTuiCommandRegistry(runtimeCatalog?: RuntimeCommandCatalog)
     theme: { run: () => ({ type: "open_theme_picker" }) },
     permissions: { run: () => ({ type: "open_permissions_picker" }) },
     "approve-once": { complete: correctableCompletions, run: (context, input) => approveOnceResult(context, input.raw) },
+    loopback: {
+      complete: choiceCompletions("general", [
+        ["on", "Let this conversation's commands reach local services"],
+        ["off", "Close local services again and stop commands that used them"],
+        ["status", "Show whether session loopback is on"],
+      ]),
+      run: (_context, input) => {
+        const action = input.raw.trim().toLowerCase() || "status";
+        if (action !== "on" && action !== "off" && action !== "status") return localError("Usage: /loopback on|off|status");
+        // Turning it on is confirmed with the exact consequence (design §5, N4).
+        return action === "on"
+          ? confirm(`打开会话回环？${SESSION_LOOPBACK_CONFIRMATION_TEXT}`, { type: "session_loopback", action })
+          : { type: "session_loopback", action };
+      },
+    },
     rename: {
       run: (_context, input) => input.raw.trim()
         ? { type: "rename_session", title: input.raw.trim().replace(/\s+/g, " ") }

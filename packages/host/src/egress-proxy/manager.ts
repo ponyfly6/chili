@@ -63,6 +63,22 @@ export interface EgressProxyManagerOptions {
    * a command loopback access to another Host's lease. Returns the release.
    */
   registerPort?: (port: number) => () => void;
+  /**
+   * Ports a proxy may listen on. Session loopback (design §5, N4) opens every
+   * loopback port except Chili's own, so proxies live in this fixed pool that
+   * such commands can never reach, even for a proxy opened after they start.
+   * Default `EGRESS_PROXY_PORT_POOL`; `null` keeps ephemeral ports (tests).
+   */
+  portPool?: EgressPortPool | null;
+}
+
+export interface EgressPortPool { start: number; size: number }
+
+/** Loopback ports reserved for managed egress proxies. */
+export const EGRESS_PROXY_PORT_POOL: EgressPortPool = Object.freeze({ start: 47_600, size: 128 });
+
+export function egressProxyPoolPorts(pool: EgressPortPool = EGRESS_PROXY_PORT_POOL): number[] {
+  return Array.from({ length: pool.size }, (_, index) => pool.start + index);
 }
 
 interface OpenGrantBase {
@@ -273,11 +289,20 @@ export function createEgressProxyManager(options: EgressProxyManagerOptions = {}
   }
 
   /** Listens on a fresh loopback port that is not an active loopback grant; the port is reserved while listening. */
+  const pool = options.portPool === null ? undefined : options.portPool ?? EGRESS_PROXY_PORT_POOL;
   async function allocate(): Promise<{ server: Server; port: number }> {
-    for (let attempt = 0; attempt < MAX_PORT_ATTEMPTS; attempt += 1) {
+    // Pool ports in random order (a busy one is skipped); without a pool, ephemeral ports.
+    const candidates = pool ? shuffle(egressProxyPoolPorts(pool).filter((port) => !listeningPorts.has(port))) : [];
+    const attempts = pool ? candidates.length : MAX_PORT_ATTEMPTS;
+    for (let attempt = 0; attempt < attempts; attempt += 1) {
       const server = createServer({ allowHalfOpen: true });
       server.on("error", () => {});
-      const port = await listen(server);
+      let port: number;
+      try { port = await listen(server, pool ? candidates[attempt]! : 0); }
+      catch (error) {
+        if (pool) continue;
+        throw error;
+      }
       listeningPorts.add(port);
       try { portReleases.set(port, options.registerPort?.(port) ?? (() => undefined)); }
       catch (error) {
@@ -294,7 +319,9 @@ export function createEgressProxyManager(options: EgressProxyManagerOptions = {}
       if (!conflict) return { server, port };
       await release(server, port);
     }
-    throw new EgressProxyError("could not allocate a proxy port outside the active loopback grants");
+    throw new EgressProxyError(pool
+      ? `could not allocate a proxy port in the egress pool ${pool.start}-${pool.start + pool.size - 1}`
+      : "could not allocate a proxy port outside the active loopback grants");
   }
 
   async function release(server: Server, port: number): Promise<void> {
@@ -348,11 +375,19 @@ export function createEgressProxyManager(options: EgressProxyManagerOptions = {}
   };
 }
 
-function listen(server: Server): Promise<number> {
+function shuffle<T>(items: T[]): T[] {
+  for (let index = items.length - 1; index > 0; index -= 1) {
+    const other = Math.floor(Math.random() * (index + 1));
+    [items[index], items[other]] = [items[other]!, items[index]!];
+  }
+  return items;
+}
+
+function listen(server: Server, port = 0): Promise<number> {
   return new Promise((resolve, reject) => {
     const onError = (error: Error) => reject(new EgressProxyError("failed to listen on loopback", { cause: error }));
     server.once("error", onError);
-    server.listen({ host: LISTEN_HOST, port: 0, exclusive: true }, () => {
+    server.listen({ host: LISTEN_HOST, port, exclusive: true }, () => {
       server.off("error", onError);
       resolve((server.address() as AddressInfo).port);
     });

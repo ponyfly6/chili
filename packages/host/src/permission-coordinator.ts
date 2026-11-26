@@ -121,7 +121,7 @@ export class PermissionCoordinator {
   private readonly pendingInterruptions = new Map<string, Error>();
   private readonly delegatedTurns = new Map<string, TurnId>();
   private readonly launches = new Set<{ rootSessionId: SessionId; profile: RuntimePermissionProfileId; controller: AbortController;
-    settled: Promise<void>; loopbackPorts: readonly number[] }>();
+    settled: Promise<void>; loopbackPorts: readonly number[]; sessionLoopback: boolean }>();
   private readonly pendingLoopback = new Map<string, { permit: ExecutionPermit; ports: readonly number[] }>();
   private readonly hardDeny: HardDenyContext;
 
@@ -278,18 +278,20 @@ export class PermissionCoordinator {
    * Registers a running command so a later tightening can end it (design §2.2
    * step 5). The returned signal aborts the launch; call `end` when it settles.
    */
-  beginLaunch(input: { rootSessionId: SessionId; profile: RuntimePermissionProfileId; rootTurnId?: TurnId; permitId?: string }): { signal: AbortSignal; end(): void } {
+  beginLaunch(input: { rootSessionId: SessionId; profile: RuntimePermissionProfileId; rootTurnId?: TurnId; permitId?: string }): { signal: AbortSignal; end(): void; useSessionLoopback(): void } {
     const controller = new AbortController();
     let settle!: () => void;
     const settled = new Promise<void>((resolve) => { settle = resolve; });
     // The permit's loopback ports now belong to this process tree until it has ended.
     const pending = input.permitId ? this.pendingLoopback.get(input.permitId) : undefined;
     if (input.permitId) this.pendingLoopback.delete(input.permitId);
-    const launch = { rootSessionId: input.rootSessionId, profile: input.profile, controller, settled, loopbackPorts: pending?.ports ?? [] };
+    const launch = { rootSessionId: input.rootSessionId, profile: input.profile, controller, settled, loopbackPorts: pending?.ports ?? [],
+      sessionLoopback: false };
     this.launches.add(launch);
     // A running process keeps its root turn alive for the breaker and turn guards.
     const leave = input.rootTurnId ? this.activity.enter(input.rootSessionId, input.rootTurnId) : () => undefined;
-    return { signal: controller.signal, end: () => { this.launches.delete(launch); leave(); settle(); } };
+    return { signal: controller.signal, end: () => { this.launches.delete(launch); leave(); settle(); },
+      useSessionLoopback: () => { launch.sessionLoopback = true; } };
   }
 
   /** Marks a gate operation of this plan's root turn as in flight until the returned function runs. */
@@ -303,17 +305,23 @@ export class PermissionCoordinator {
    * Access is left every process tree launched under it in that root is ended.
    * Resolves only after those launches have settled.
    */
-  async permissionModeChanged(change: { rootSessionId: SessionId; previous: RuntimePermissionProfileId; next: RuntimePermissionProfileId }): Promise<void> {
+  async permissionModeChanged(change: { rootSessionId: SessionId; previous: RuntimePermissionProfileId; next: RuntimePermissionProfileId;
+    loopback?: { previous: boolean; next: boolean } }): Promise<void> {
+    const loopbackOff = change.loopback?.previous === true && !change.loopback.next;
     this.permits.revokeRoot(change.rootSessionId, "the permission mode changed");
-    if (change.next === "full-access") return;
-    const reason = new Error(`Stopped: this conversation left Full Access, so commands started without the sandbox were ended.`);
-    const ending = [...this.launches].filter((launch) => launch.rootSessionId === change.rootSessionId && launch.profile === "full-access");
+    const ending = [...this.launches].filter((launch) => launch.rootSessionId === change.rootSessionId
+      && ((change.next !== "full-access" && launch.profile === "full-access") || (loopbackOff && launch.sessionLoopback)));
+    const reason = new Error(loopbackOff && ending.every((launch) => launch.sessionLoopback)
+      ? "Stopped: session loopback was turned off for this conversation, so commands that could reach local services were ended."
+      : "Stopped: this conversation left Full Access, so commands started without the sandbox were ended.");
     for (const launch of ending) launch.controller.abort(reason);
+    // Reported done only once those trees have ended and their forwarding is closed.
     await Promise.race([
       Promise.all(ending.map((launch) => launch.settled)),
-      new Promise<void>((_resolve, reject) => setTimeout(() => reject(new Error("Commands started in Full Access did not stop within 15 s; the mode change is recorded but cleanup is unconfirmed.")), 15_000).unref?.()),
+      new Promise<void>((_resolve, reject) => setTimeout(() => reject(new Error("Commands beyond the new boundary did not stop within 15 s; the change is recorded but cleanup is unconfirmed.")), 15_000).unref?.()),
     ]);
   }
+
 
   /** A call the complete review model explicitly denied: the only kind the user may correct (design §6.2). */
   recordModelDenial(plan: ExecutionPlan, increments: PermissionTargets): void {

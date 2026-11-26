@@ -82,6 +82,8 @@ export interface ChatRuntimeState extends RuntimeEventsState {
   authMcpServer?: (server: string, request?: RuntimeMcpAuthRequest) => Promise<RuntimeMcpAuthResponse | undefined>;
   logoutMcpServer?: (server: string) => Promise<RuntimeMcpLogoutResponse | undefined>;
   setRuntimePermissionProfile?: (profile: RuntimePermissionProfileId) => Promise<boolean>;
+  /** Session loopback of the current root conversation (design §5, N4). */
+  setSessionLoopback?: (enabled: boolean) => Promise<boolean>;
   startNewSession: () => Promise<void>;
   listSessions: () => Promise<RuntimeSessionSummary[]>;
   resumeSession: (session: Pick<RuntimeSessionSummary, "id">) => Promise<boolean>;
@@ -986,6 +988,29 @@ export function useChatRuntime(input: UseChatRuntimeInput): ChatRuntimeState {
     }
   }, [client, ensureSession, permissionConfig, captureSessionRequestScope, isSessionRequestScopeCurrent, options.baseUrl, withAbort]);
 
+  const setSessionLoopback = useCallback(async (enabled: boolean): Promise<boolean> => {
+    try {
+      const updated = await withAbort(async (signal) => {
+        const { sessionId } = await ensureSession(signal);
+        const scope = captureSessionRequestScope(sessionId);
+        if (!isSessionRequestScopeCurrent(scope)) return false;
+        const current = permissionConfig?.rootSessionId === sessionId ? permissionConfig : await client.getSessionPermissions({ sessionId, signal });
+        if (current.revision === undefined) throw new Error("Upgrade the runtime before changing session permissions.");
+        // Off returns only after commands that relied on it have been stopped.
+        const config = await client.setSessionPermissions({ sessionId, allowSessionLoopback: enabled, expectedRevision: current.revision, idempotencyKey: crypto.randomUUID(), signal });
+        if (signal.aborted || !isSessionRequestScopeCurrent(scope)) return false;
+        setPermissionConfig(config);
+        return true;
+      });
+      if (!updated) return false;
+      setChatFeedback({ status: "success", message: enabled ? "session loopback on" : "session loopback off" });
+      return true;
+    } catch (error) {
+      if (!isAbortError(error)) setChatFeedback({ status: "error", message: runtimeErrorMessage(error, options.baseUrl) });
+      return false;
+    }
+  }, [client, ensureSession, permissionConfig, captureSessionRequestScope, isSessionRequestScopeCurrent, options.baseUrl, withAbort]);
+
   const interruptActiveSession = useCallback(async () => {
     if (!activeSessionId) return;
     setChatFeedback({ status: "pending", message: "interrupting session" });
@@ -1249,12 +1274,13 @@ export function useChatRuntime(input: UseChatRuntimeInput): ChatRuntimeState {
     authMcpServer,
     logoutMcpServer,
     setRuntimePermissionProfile,
+    setSessionLoopback,
     startNewSession,
     listSessions,
     resumeSession,
     renameSession,
     interruptActiveSession,
-  }), [activeSessionId, canSubmit, chatFeedback, chatView, interruptActiveSession, modelCandidates, modelConfig, delegationConfig, permissionConfig, commandList, mcpStatus, refreshModelConfig, refreshDelegationConfig, refreshPermissionConfig, reloadCommands, refreshMcpStatus, getMcpServer, reloadMcp, addMcpServer, removeMcpServer, listMcpTools, authMcpServer, logoutMcpServer, setRuntimeModel, setRuntimePermissionProfile, setRuntimeReasoning, setRuntimeServiceTier, setRuntimeDelegationPolicy, startNewSession, listSessions, resumeSession, renameSession, submitCommand, submitPrompt, eventRuntime, stopAgent, resumeAgent, stopProcesses, resolveApproval, correctDeniedCall]);
+  }), [activeSessionId, canSubmit, chatFeedback, chatView, interruptActiveSession, modelCandidates, modelConfig, delegationConfig, permissionConfig, commandList, mcpStatus, refreshModelConfig, refreshDelegationConfig, refreshPermissionConfig, reloadCommands, refreshMcpStatus, getMcpServer, reloadMcp, addMcpServer, removeMcpServer, listMcpTools, authMcpServer, logoutMcpServer, setRuntimeModel, setRuntimePermissionProfile, setSessionLoopback, setRuntimeReasoning, setRuntimeServiceTier, setRuntimeDelegationPolicy, startNewSession, listSessions, resumeSession, renameSession, submitCommand, submitPrompt, eventRuntime, stopAgent, resumeAgent, stopProcesses, resolveApproval, correctDeniedCall]);
 }
 
 function upsertMcpServer(current: RuntimeMcpStatusResponse | undefined, server: RuntimeMcpServerDescriptor): RuntimeMcpStatusResponse {

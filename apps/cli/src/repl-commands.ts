@@ -37,6 +37,8 @@ export interface CliReplCommandContext {
   runPromptCommand(sessionId: SessionId, commandId: string, args: string): Promise<void>;
   /** Approve once an action the automatic reviewer denied; the latest one without a call id (design §6.2). */
   approveOnce(sessionId: SessionId, callId: string): Promise<void>;
+  /** Session loopback of this root conversation (design §5, N4); `on` is confirmed first. */
+  sessionLoopback(sessionId: SessionId, action: "on" | "off" | "status"): Promise<void>;
 }
 
 export interface CliReplDispatchResult {
@@ -60,7 +62,8 @@ type CliReplCommandAction =
   | { type: "memory_show"; scope: string }
   | { type: "memory_add"; input: string }
   | { type: "prompt"; commandId: string; args: string }
-  | { type: "approve_once"; callId: string };
+  | { type: "approve_once"; callId: string }
+  | { type: "session_loopback"; action: "on" | "off" | "status" };
 
 export type CliReplCommandRegistry = CommandRegistry<CliReplCommandContext, CliReplCommandAction>;
 
@@ -68,6 +71,7 @@ export function createCliReplCommandRegistry(runtimeCatalog?: RuntimeCommandCata
   const builtins = bindBuiltinCommands<CliReplCommandContext, CliReplCommandAction>({
     help: { run: () => ({ type: "help" }) },
     "approve-once": { run: (_context, input) => ({ type: "approve_once", callId: input.raw.trim() }) },
+    loopback: { run: (_context, input) => ({ type: "session_loopback", action: parseValue(input.raw.trim().toLowerCase() || "status", ["on", "off", "status"] as const, "loopback") }) },
     "model.select": { run: (_context, input) => ({ type: "set_model", selection: parseModelSelection(input.raw) }) },
     "model.service": { run: (_context, input) => ({
       type: "set_service_tier",
@@ -185,6 +189,9 @@ async function executeAction(
       break;
     case "approve_once":
       await context.approveOnce(context.sessionId, action.callId);
+      break;
+    case "session_loopback":
+      await context.sessionLoopback(context.sessionId, action.action);
       break;
   }
   return { status: "handled" };

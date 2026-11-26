@@ -832,6 +832,16 @@ export class DesktopControlService {
         return config;
       });
     }
+    if (request.type === "permissions.session-loopback.set") {
+      return this.withWorkspaceActor(async () => {
+        const lease = this.captureClientLease();
+        // Off resolves only after the commands that relied on it have been stopped.
+        const config = await lease.client.setSessionPermissions({ sessionId: request.sessionId as SessionId, allowSessionLoopback: request.enabled,
+          expectedRevision: request.expectedRevision, idempotencyKey: request.idempotencyKey ?? crypto.randomUUID(), signal: lease.signal });
+        this.assertClientLease(lease);
+        return config;
+      });
+    }
     if (request.type === "session.delegation.get") {
       const lease = this.captureClientLease();
       const config = await lease.client.getDelegationConfig({
