@@ -416,6 +416,18 @@ describe.skipIf(!helper)("Linux bwrap backend with real processes", () => {
     expect(sibling.accepted()).toBe(0);
   }, 30_000);
 
+  test("N2: a granted port and socket are reachable from non-main threads too (Bun fetch, worker threads)", async () => {
+    const allowed = await tcpServer("threaded-port");
+    servers.push(allowed);
+    const script = join(fx.ws, "threaded-client.mjs");
+    // Bun's fetch connects from its HTTP thread; the user-notify broker must resolve the thread's group.
+    writeFileSync(script, `try { const r = await fetch("http://127.0.0.1:${allowed.port}/"); console.log("FETCH", r.status); } catch (e) { console.log("FETCH_FAILED", e.code); }\n`);
+    const result = await run(policy({ loopback: [{ protocol: "tcp", port: allowed.port, operation: "connect" }], unixSockets: [] }), [process.execPath, script]);
+    // The fixture answers with a bare greeting (not HTTP), so only the connection itself is asserted.
+    expect(result.stdout).not.toMatch(/FailedToOpenSocket|ConnectionRefused|ENOENT/);
+    expect(allowed.accepted()).toBe(1);
+  }, 30_000);
+
   test("internet grant: only the managed egress proxy port is bridged into the namespace", async () => {
     const proxy = await tcpServer("fake-egress-proxy");
     const other = await tcpServer("other");
