@@ -313,7 +313,8 @@ test("internet and LAN increments open one egress lease per launch, route the en
   const egress = { async openGrant(request: unknown) {
     const record = { request, closed: false };
     opened.push(record);
-    return { port: 45_000 + opened.length, env: { HTTPS_PROXY: `http://127.0.0.1:${45_000 + opened.length}` }, grants: [{ kind: "internet" as const, label: "via proxy" }],
+    const mode = (request as { mode?: string }).mode === "lan" ? "lan" as const : "internet" as const;
+    return { port: 45_000 + opened.length, env: { HTTPS_PROXY: `http://127.0.0.1:${45_000 + opened.length}` }, grants: [{ kind: mode, label: "via proxy" }],
       async close() { record.closed = true; } };
   } };
   const launches: Array<{ env: Readonly<Record<string, string>>; egressProxy: unknown; lan: unknown }> = [];
@@ -332,8 +333,11 @@ test("internet and LAN increments open one egress lease per launch, route the en
   expect(launches[0]).toMatchObject({ env: { HTTPS_PROXY: "http://127.0.0.1:45001" }, egressProxy: { port: 45_001 }, lan: [] });
   expect(closedDuringRun).toBe(false);
   expect(opened[0]!.closed).toBe(true);
-  await run({ network: [{ kind: "lan", address: "10.0.0.9", protocol: "tcp", port: 22, operation: "connect" }], write: [] });
+  const lanOnly = await run({ network: [{ kind: "lan", address: "10.0.0.9", protocol: "tcp", port: 22, operation: "connect" }], write: [] });
   expect(opened[1]!.request).toMatchObject({ mode: "lan", targets: [{ address: "10.0.0.9", port: 22 }] });
+  // The sandbox learns the lease's mode and LAN targets; nothing calls a LAN-only lease public internet.
+  expect(launches[1]!.egressProxy).toMatchObject({ mode: "lan", lanTargets: ["10.0.0.9:22"] });
+  expect((lanOnly.grants ?? []).some((grant) => grant.kind === "internet")).toBe(false);
   // No grant: no lease, and an inherited or overridden proxy setting never provides an exit.
   await run({ network: [], write: [] }, { HTTPS_PROXY: "http://127.0.0.1:9", MODE: "ci" });
   expect(opened).toHaveLength(2);

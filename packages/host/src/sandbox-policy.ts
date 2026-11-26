@@ -37,7 +37,7 @@ export interface CompileSandboxPolicyInput {
    * increments (design §5.1). The sandbox may then reach only this proxy port;
    * LAN targets are enforced by the proxy, not by the backend.
    */
-  egressProxy?: { port: number; leaseId: string };
+  egressProxy?: { port: number; leaseId: string; mode?: "internet" | "lan"; lanTargets?: readonly string[] };
   /**
    * Chili's own state (`CHILI_HOME`: settings, store, `run/` leases and ports).
    * Always protected, like `.chili`: no launch or approval may change it, even

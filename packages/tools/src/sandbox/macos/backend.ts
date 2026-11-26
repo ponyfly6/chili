@@ -177,7 +177,9 @@ export function normalizePolicy(policy: SandboxPolicy, listen: "refuse" | "port-
       tcpConnect,
       tcpListen,
       unixSockets: network.unixSockets.map((path) => canonicalizeLoosely(path)),
-      ...(network.egressProxy ? { egressProxyPort: network.egressProxy.port } : {}),
+      ...(network.egressProxy ? { egressProxyPort: network.egressProxy.port,
+        ...(network.egressProxy.mode ? { egressMode: network.egressProxy.mode } : {}),
+        ...(network.egressProxy.lanTargets?.length ? { egressLanTargets: network.egressProxy.lanTargets } : {}) } : {}),
     },
   };
   const offline = tcpConnect.length === 0 && tcpListen.length === 0 && network.unixSockets.length === 0 && !network.egressProxy;

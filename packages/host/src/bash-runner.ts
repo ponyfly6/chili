@@ -41,6 +41,8 @@ export interface EgressLeaseProvider {
     | { leaseId: string; mode?: "internet"; lanTargets?: readonly { address: string; port: number }[]; noProxy?: readonly string[] }
     | { leaseId: string; mode: "lan"; targets: readonly { address: string; port: number }[]; noProxy?: readonly string[] }): Promise<{
     port: number; env: Readonly<Record<string, string>>; grants: readonly SandboxGrantSummary[];
+    /** What the lease lets through (the managed manager always reports it). */
+    mode?: "internet" | "lan";
     /** Stops accepting new connections; existing ones stay until `close`. */
     freeze?(): void;
     close(): Promise<void>;
@@ -236,7 +238,8 @@ export function createHostBashRunner(options: HostBashRunnerOptions): BashRunner
           approved: grant.approved, workspaceRoot, privateTmp, readOnly: request.readOnly === true,
           ...(executionPolicy ? { executionPolicy } : {}),
           ...(hasDenials ? { resourceDenials: denials } : {}),
-          ...(lease ? { egressProxy: { port: lease.port, leaseId } } : {}),
+          ...(lease ? { egressProxy: { port: lease.port, leaseId, mode: leaseMode(grant),
+            lanTargets: grant.approved.network.flatMap((target) => target.kind === "lan" ? [`${target.address}:${target.port}`] : []) } } : {}),
           ...(options.hostState ? { hostState: options.hostState() } : {}),
         });
         const commandEnv = lease ? applyEgressProxyEnv(sandboxCommandEnv(request.env), lease) : stripInheritedProxyEnv(sandboxCommandEnv(request.env));
@@ -305,7 +308,9 @@ export function createHostBashRunner(options: HostBashRunnerOptions): BashRunner
           ...result,
           sandbox: prepared.backend,
           readOnly: request.readOnly === true,
-          ...(prepared.grants.length || lease?.grants.length ? { grants: mergeGrants(prepared.grants, lease?.grants ?? []) } : {}),
+          // A LAN-only lease is never described as public internet, whatever label a backend used.
+          ...(prepared.grants.length || lease?.grants.length ? { grants: mergeGrants(
+            leaseMode(grant) === "lan" ? prepared.grants.filter((item) => item.kind !== "internet") : prepared.grants, lease?.grants ?? []) } : {}),
           ...(denial ? { denial } : {}),
           ...(notices.length ? { notices } : {}),
         };
@@ -332,6 +337,10 @@ function leaseSummary(grant: ExecutionGrant, leaseId: string, backend: string): 
   return { leaseId, rootSessionId: grant.plan.identity.rootSessionId, actorSessionId: grant.plan.identity.actorSessionId,
     profile: grant.profile, source, ...(scope ? { scope } : {}), backend: backend.slice(0, 64), grants,
     label: [authority, ...grants].join(" · ").slice(0, 2_048) };
+}
+
+function leaseMode(grant: ExecutionGrant): "internet" | "lan" {
+  return grant.approved.network.some((target) => target.kind === "internet") ? "internet" : "lan";
 }
 
 /** Opens the managed egress lease an approved plan needs, or none. */
