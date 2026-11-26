@@ -11,6 +11,10 @@
     "./testing": {
       "types": "./dist/testing.d.ts",
       "default": "./dist/testing.js"
+    },
+    "./host-owned-ports": {
+      "types": "./dist/host-owned-ports.d.ts",
+      "default": "./dist/host-owned-ports.js"
     }
   },
   "dependencies": {

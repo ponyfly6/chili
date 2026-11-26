@@ -1,7 +1,7 @@
 import { mkdirSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { defaultChiliHome } from "@chili/providers";
-import { CHILI_CONTROL_PORT_POOL, CHILI_DEFAULT_RUNTIME_PORT, CHILI_RESERVED_PORTS_TEXT, chiliPoolPorts, chiliReservedPortKind, type ChiliPortPool } from "@chili/tools";
+import { CHILI_CONTROL_PORT_POOL, CHILI_DEFAULT_RUNTIME_PORT, CHILI_RESERVED_PORTS_TEXT, chiliPoolPorts, chiliReservedPortKind, type ChiliPortPool } from "@chili/tools/reserved-ports";
 
 /**
  * Loopback ports Chili itself listens on — runtime HTTP and control servers,

@@ -7,6 +7,10 @@
     ".": {
       "types": "./dist/index.d.ts",
       "default": "./dist/index.js"
+    },
+    "./reserved-ports": {
+      "types": "./dist/execution-plan/reserved-ports.d.ts",
+      "default": "./dist/execution-plan/reserved-ports.js"
     }
   },
   "dependencies": {

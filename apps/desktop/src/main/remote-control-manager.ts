@@ -1,4 +1,4 @@
-import { reserveHostOwnedPort } from "@chili/host";
+import { reserveHostOwnedPort } from "@chili/host/host-owned-ports";
 import { disposePrivateControlTlsMaterial, PrivateControlHttpsError, PrivateControlHttpsHost } from "@chili/remote-control";
 import type { DesktopState } from "../shared/contracts.js";
 import type { ChiliRemoteDesktopApi, RemoteDesktopRequest, RemoteDesktopSetupState, RemoteDesktopState } from "../shared/remote-control-contracts.js";

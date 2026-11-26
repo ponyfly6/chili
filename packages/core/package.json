@@ -7,6 +7,10 @@
     ".": {
       "types": "./dist/index.d.ts",
       "default": "./dist/index.js"
+    },
+    "./host-owned-ports": {
+      "types": "./dist/host-owned-ports.d.ts",
+      "default": "./dist/host-owned-ports.js"
     }
   },
   "dependencies": {
