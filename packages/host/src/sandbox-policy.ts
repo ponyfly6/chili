@@ -150,7 +150,8 @@ export async function compileMcpSandboxPolicy(
   session: { restrictedDelegation?: boolean }, targets: PermissionTargets, workspace: string, signal: AbortSignal,
   /** The starting actor's delegation caps `D`; a child's server is bound by them, not by the root's. */
   delegation?: ExecutionDelegation,
-  options: { hostOwnedPorts?: Iterable<number>; hostState?: readonly string[] } = {},
+  options: { hostOwnedPorts?: Iterable<number>; hostState?: readonly string[];
+    egressProxy?: { port: number; leaseId: string; mode?: "internet" | "lan"; lanTargets?: readonly string[] } } = {},
 ): Promise<SandboxPolicy> {
   signal.throwIfAborted();
   const parsed = parsePermissionTargets(targets);
@@ -166,8 +167,9 @@ export async function compileMcpSandboxPolicy(
   if (session.restrictedDelegation && !delegation && parsed.value.network.length + parsed.value.write.length > 0) {
     throw new Error("A delegated Agent cannot start an MCP server that declares extra permissions.");
   }
-  if (parsed.value.network.some((target) => target.kind === "internet" || target.kind === "lan")) {
-    throw new Error("MCP servers cannot be granted internet or LAN access by this sandbox yet.");
+  // Internet and LAN targets are served by the managed egress lease the caller opened for this server.
+  if (parsed.value.network.some((target) => target.kind === "internet" || target.kind === "lan") && !options.egressProxy) {
+    throw new Error("This MCP server declares internet or LAN access, which needs Chili's managed egress proxy; it is not running.");
   }
   // Chili's own listeners (runtime HTTP, control, remote control, egress proxies) are never an MCP target.
   const owned = new Set(options.hostOwnedPorts ?? []);
@@ -178,6 +180,7 @@ export async function compileMcpSandboxPolicy(
   const write = canonicalWrites;
   return compileSandboxPolicy({ approved: { network: parsed.value.network, write }, workspaceRoot,
     ...(options.hostState ? { hostState: options.hostState } : {}),
+    ...(options.egressProxy ? { egressProxy: options.egressProxy } : {}),
     ...(isNarrowWriteDelegation(delegation) ? { executionPolicy: { writeScope: [...delegation!.writeScope!], executeScope: ["*"] } } : {}) });
 }
 

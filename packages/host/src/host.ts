@@ -799,9 +799,27 @@ export async function createChiliHost(options: ChiliHostOptions): Promise<ChiliH
       ...(options.mcpSandbox ? { sandbox: options.mcpSandbox }
         : sandboxBackend ? { sandbox: { backend: sandboxBackend,
           // A sub-agent's local server is bound by that sub-agent's delegation, not the root's.
-          compilePolicy: async (session, targets, launchCwd, signal) => compileMcpSandboxPolicy(session, targets, launchCwd, signal,
-            session.actorSessionId ? await resolveSessionDelegation(eventStore, session.actorSessionId as SessionId) : undefined,
-            { hostOwnedPorts: allHostOwnedPorts(), hostState: chiliStatePaths(chiliHome) }) } } : {}),
+          compilePolicy: async (session, targets, launchCwd, signal) => {
+            const delegation = session.actorSessionId ? await resolveSessionDelegation(eventStore, session.actorSessionId as SessionId) : undefined;
+            const internet = targets.network.some((target) => target.kind === "internet");
+            const lan = targets.network.flatMap((target) => target.kind === "lan" ? [{ address: target.address, port: target.port }] : []);
+            const base = { hostOwnedPorts: allHostOwnedPorts(), hostState: chiliStatePaths(chiliHome) };
+            if (!internet && !lan.length) return compileMcpSandboxPolicy(session, targets, launchCwd, signal, delegation, base);
+            // Declared internet/LAN: one managed egress lease for this server process, closed after its tree ends (design §5.1, §7.2).
+            const leaseId = `lease_mcp_${createId("mcp").replace(/[^A-Za-z0-9_-]/g, "")}`;
+            const noProxy = targets.network.flatMap((target) => target.kind === "loopback" ? [`localhost:${target.port}`, `127.0.0.1:${target.port}`] : []);
+            const lease = internet
+              ? await egress.openGrant({ leaseId, mode: "internet", ...(lan.length ? { lanTargets: lan } : {}), ...(noProxy.length ? { noProxy } : {}) })
+              : await egress.openGrant({ leaseId, mode: "lan", targets: lan, ...(noProxy.length ? { noProxy } : {}) });
+            try {
+              const policy = await compileMcpSandboxPolicy(session, targets, launchCwd, signal, delegation, { ...base,
+                egressProxy: { port: lease.port, leaseId, mode: lease.mode, lanTargets: lan.map((target) => `${target.address}:${target.port}`) } });
+              return { policy, env: lease.env, release: () => lease.close() };
+            } catch (error) {
+              await lease.close().catch(() => undefined);
+              throw error;
+            }
+          } } } : {}),
       resolveSession: options.resolveMcpSession ?? (async (actor) => {
         const ancestry = await resolveAgentAncestry(eventStore, actor);
         const session = await eventStore.session(actor);

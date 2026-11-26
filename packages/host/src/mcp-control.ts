@@ -71,7 +71,7 @@ import type {
   TimestampMs,
 } from "@chili/protocol";
 import type { RuntimeMcpControlService } from "@chili/protocol";
-import { type DeferredUserInputQueue, validateStructuredToolData } from "@chili/tools";
+import { type DeferredUserInputQueue, type PermissionTargets, validateStructuredToolData } from "@chili/tools";
 import type {
   HumanApprovalBroker,
   HumanApprovalRequest,
@@ -1293,7 +1293,7 @@ function enforceProjectMcpTrustPolicy(
       diagnostics.push({
         severity: "warning",
         code: "project_stdio_requires_user_approval",
-        message: `Project MCP server "${server.name}" requires user confirmation of its command and permissions. Declared permissions: ${JSON.stringify(server.permissions ?? { network: [], write: [] })}. Set trusted_project_identity in user configuration to ${identity}.`,
+        message: `Project MCP server "${server.name}" requires user confirmation of its command and permissions. Declared permissions: ${mcpPermissionStatements(server.permissions)}. Set trusted_project_identity in user configuration to ${identity}.`,
         path: `servers.${server.name}`,
         source: server.source,
       });
@@ -2569,4 +2569,20 @@ function invokeObserved(operation: () => void): Promise<void> {
   } catch (error) {
     return Promise.reject(error);
   }
+}
+
+/** What a server's declared permissions let it do, as the user confirms them (design §7.2). */
+export function mcpPermissionStatements(permissions: PermissionTargets | undefined): string {
+  const statements = [
+    ...(permissions?.network ?? []).map((target) => {
+      switch (target.kind) {
+        case "internet": return "此服务可访问任意公网地址（经代理）";
+        case "lan": return `此服务可经代理${target.operation === "connect" ? "连接" : "监听"}局域网 ${target.address}:${target.port}/${target.protocol.toUpperCase()}`;
+        case "loopback": return `此服务可${target.operation === "connect" ? "连接" : "监听"} localhost:${target.port}/${target.protocol.toUpperCase()}`;
+        case "unix_socket": return `此服务可连接 Unix socket ${target.path}`;
+      }
+    }),
+    ...(permissions?.write ?? []).map((target) => `此服务可写入${target.kind === "tree" ? "目录" : "文件"} ${target.path}`),
+  ];
+  return statements.length ? statements.join("；") : "无额外权限（离线，仅工作区）";
 }
