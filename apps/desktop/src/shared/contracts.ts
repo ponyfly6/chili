@@ -245,6 +245,8 @@ type DesktopOperation =
   | { type: "permissions.notice.consume" }
   | { type: "permissions.get" }
   | ({ type: "permissions.set"; sessionId?: string; expectedRevision?: number; idempotencyKey?: string; profile: RuntimePermissionProfileId } & RuntimePermissionUpdateOptions)
+  /** Session loopback of one root conversation (design §5, N4). */
+  | { type: "permissions.session-loopback.set"; sessionId: string; enabled: boolean; expectedRevision: number; idempotencyKey?: string }
   | { type: "session.delegation.get"; sessionId: string }
   | { type: "session.delegation.set"; sessionId: string; policy: DelegationPolicy }
   | { type: "mcp.status"; sessionId?: string }
@@ -340,6 +342,7 @@ export interface DesktopResponseMap {
   "permissions.notice.consume": boolean;
   "permissions.get": RuntimePermissionConfig;
   "permissions.set": RuntimePermissionConfig;
+  "permissions.session-loopback.set": RuntimePermissionConfig;
   "session.delegation.get": RuntimeDelegationConfig;
   "session.delegation.set": RuntimeDelegationConfig;
   "mcp.status": RuntimeMcpStatusResponse;
@@ -513,6 +516,15 @@ function parseDesktopOperation(value: unknown): DesktopOperation {
       type,
       sessionId: requireIdentifier(record.sessionId, "sessionId"),
       serviceTier: requireServiceTier(record.serviceTier, "serviceTier"),
+    };
+  }
+  if (type === "permissions.session-loopback.set") {
+    return {
+      type,
+      sessionId: requireIdentifier(record.sessionId, "sessionId"),
+      enabled: requireBoolean(record.enabled, "enabled"),
+      expectedRevision: requireNonNegativeInteger(record.expectedRevision, "expectedRevision"),
+      ...(record.idempotencyKey !== undefined ? { idempotencyKey: requireIdentifier(record.idempotencyKey, "idempotencyKey") } : {}),
     };
   }
   if (type === "permissions.set") {
@@ -841,7 +853,7 @@ export function parseDesktopResponse<Request extends DesktopRequest>(
     response = parseRuntimeModelConfig(value, "model config");
   } else if (request.type === "permissions.notice.consume") {
     response = requireBoolean(value, "migration notice");
-  } else if (request.type === "permissions.get" || request.type === "permissions.set") {
+  } else if (request.type === "permissions.get" || request.type === "permissions.set" || request.type === "permissions.session-loopback.set") {
     response = parseRuntimePermissionConfig(value, "permission config");
   } else if (request.type === "session.delegation.get" || request.type === "session.delegation.set") {
     response = parseRuntimeDelegationConfig(value, "delegation config");
@@ -1459,6 +1471,7 @@ function requestKeys(type: string): readonly string[] {
   if (type === "session.reasoning.set") return ["type", "sessionId", "reasoningLevel"];
   if (type === "session.service-tier.set") return ["type", "sessionId", "serviceTier"];
   if (type === "permissions.set") return ["type", "profile", "reviewInstructions", "reviewerModel", "sessionId", "expectedRevision", "idempotencyKey", "classifier"];
+  if (type === "permissions.session-loopback.set") return ["type", "sessionId", "enabled", "expectedRevision", "idempotencyKey"];
   if (type === "session.delegation.set") return ["type", "sessionId", "policy"];
   if (type === "mcp.status" || type === "mcp.reload") return ["type", "sessionId"];
   if (type === "mcp.connect" || type === "mcp.disconnect") return ["type", "server", "sessionId"];

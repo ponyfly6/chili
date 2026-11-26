@@ -162,17 +162,17 @@ function git(args: string[]): string {
   return execFileSync("git", args, { cwd: workspace, encoding: "utf8", env: { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" } });
 }
 
-async function toolResults(): Promise<ToolResultPart[]> {
-  const messages: Message[] = await host!.store.messages(sessionId);
+async function toolResults(target: SessionId = sessionId): Promise<ToolResultPart[]> {
+  const messages: Message[] = await host!.store.messages(target);
   return messages.flatMap((message) => message.parts.filter((part): part is ToolResultPart => part.type === "tool_result"));
 }
 
-async function run(calls: unknown[]): Promise<{ results: ToolResultPart[]; status: string; error?: string }> {
-  const before = (await toolResults()).length;
-  const outcome = await host!.service.submitPrompt({ sessionId, text: `${SCRIPT}${JSON.stringify(calls)}` });
+async function run(calls: unknown[], target: SessionId = sessionId): Promise<{ results: ToolResultPart[]; status: string; error?: string }> {
+  const before = (await toolResults(target)).length;
+  const outcome = await host!.service.submitPrompt({ sessionId: target, text: `${SCRIPT}${JSON.stringify(calls)}` });
   await host!.service.waitForIdle();
   return {
-    results: (await toolResults()).slice(before),
+    results: (await toolResults(target)).slice(before),
     status: outcome.status,
     ...("error" in outcome && outcome.error ? { error: outcome.error.message } : {}),
   };
@@ -213,7 +213,7 @@ try {
   server = startRuntimeHttpServer({ service: host.service, store: host.store, agents: host.agents, approvals: host.approvals });
   const client = new HttpRuntimeClient({ baseUrl: server.url });
   await new Promise<void>((attached, failed) => {
-    client.attachApprovalClient({ rootSessionId: sessionId, kind: "smoke", signal: clientShutdown.signal, onAttached: attached }).catch(failed);
+    client.attachApprovalClient({ interactive: true, rootSessionId: sessionId, kind: "smoke", signal: clientShutdown.signal, onAttached: attached }).catch(failed);
   });
   const humanClient = runFakeHumanClient(client);
   humanClient.catch((error: unknown) => console.error("[smoke:permission-modes] fake client failed", error));
@@ -407,6 +407,32 @@ try {
       assert.equal(reviewerCalls, reviewsBefore);
     });
   }
+
+  // ---------------- 5. Session loopback (N4, connect) ----------------
+  await step("auto-review: session loopback lets only this conversation connect to local services, never Chili's own port", async () => {
+    await setMode("auto-review");
+    const other = (await host!.service.createSession({ permissionProfile: "auto-review" })).sessionId;
+    const current = await host!.permissions.getSession(sessionId);
+    await host!.permissions.setSessionLoopback(sessionId, true, { expectedRevision: current.revision!, idempotencyKey: crypto.randomUUID() });
+    const reviewsBefore = reviewerCalls;
+    const approvalsBefore = approvals.length;
+    const hitsBefore = hits;
+    const runtimePort = new URL(server!.url).port;
+    const { results } = await run([{ command: curl(port) }, { command: `${curl(Number(runtimePort))} || echo chili-port-blocked` }]);
+    assert.match(structured(results[0]).stdout ?? "", /service-ok/, results[0]?.output);
+    assert.match(structured(results[1]).stdout ?? "", /chili-port-blocked/, "Chili's own runtime port stays closed");
+    assert.equal(hits, hitsBefore + 1);
+    const otherRun = await run([{ command: `${curl(port)} || echo other-blocked` }], other);
+    assert.match(structured(otherRun.results[0]).stdout ?? "", /other-blocked/, "another conversation is unaffected");
+    assert.equal(hits, hitsBefore + 1);
+    assert.equal(reviewerCalls, reviewsBefore, "no review: nothing beyond the session's boundary was asked for");
+    assert.equal(approvals.length, approvalsBefore);
+    const on = await host!.permissions.getSession(sessionId);
+    await host!.permissions.setSessionLoopback(sessionId, false, { expectedRevision: on.revision!, idempotencyKey: crypto.randomUUID() });
+    const off = await run([{ command: `${curl(port)} || echo closed-again` }]);
+    assert.match(structured(off.results[0]).stdout ?? "", /closed-again/);
+    assert.equal(hits, hitsBefore + 1);
+  });
 } finally {
   clientShutdown.abort();
   await server?.close().catch(() => undefined);

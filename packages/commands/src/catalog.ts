@@ -34,6 +34,7 @@ export const BUILTIN_COMMAND_IDS = [
   "processes.list",
   "processes.stop",
   "approve-once",
+  "loopback",
   "memory",
   "memory.show",
   "memory.add",
@@ -192,6 +193,11 @@ const BUILTIN_COMMAND_SPECS: readonly BuiltinCommandSpec[] = [
   leaf("approve-once", "approve-once", "Approve once", "Approve once an action the automatic reviewer denied", "general", {
     argumentMode: "optional",
     argumentHint: "[call-id]",
+  }),
+  leaf("loopback", "loopback", "Session loopback", "Let this conversation's commands reach local services", "general", {
+    argumentMode: "optional",
+    argumentHint: "[on|off|status]",
+    selectionMode: "complete",
   }),
   parent("memory", "memory", "Memory", "Inspect and write Memory Markdown files", "memory", [
     leaf("memory.show", "show", "Show memory", "Read personal and current-project Memory Markdown files", "memory", {

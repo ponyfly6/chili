@@ -75,6 +75,7 @@ export function createElectronTransport(api: ChiliDesktopApi, projectId?: string
     consumePermissionMigrationNotice: () => invoke({ type: "permissions.notice.consume" }),
     permissionConfig: () => invoke({ type: "permissions.get" }),
     setPermission: (profile, options) => invoke({ type: "permissions.set", profile, ...options }),
+    setSessionLoopback: (sessionId, enabled, condition) => invoke({ type: "permissions.session-loopback.set", sessionId, enabled, ...condition }),
     setDelegation: (sessionId, policy) => invoke({ type: "session.delegation.set", sessionId, policy }),
     reloadMcp: (sessionId) => invoke({ type: "mcp.reload", ...(sessionId ? { sessionId } : {}) }),
     connectMcp: (server, sessionId) => invoke({ type: "mcp.connect", server, ...(sessionId ? { sessionId } : {}) }),
