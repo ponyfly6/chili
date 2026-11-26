@@ -90,11 +90,15 @@ export function compileSeatbeltProfile(input: SeatbeltProfileInput): CompiledSea
     networkLines.push("(allow network-outbound)");
     networkLines.push('(deny network-outbound (remote ip "*:*"))');
     networkLines.push("(deny network-outbound (remote unix-socket))");
+    // Kernel-control connects (AF_SYSTEM, e.g. com.apple.network.statistics) are the other outbound kind
+    // the unfiltered allow would admit. system-socket is never allowed, so socket() already fails; this
+    // keeps that true even if it ever is. (require-not form would defeat the port excludes below.)
+    networkLines.push('(deny network-outbound (control-name-prefix ""))');
     networkLines.push('(allow network-outbound (remote tcp "localhost:*"))');
     for (const port of unique(input.network.sessionLoopbackConnect.excludePorts)) {
       networkLines.push(`(deny network-outbound (remote tcp "localhost:${assertPort(port)}"))`);
     }
-    grants.push({ kind: "loopback", label: "会话回环：此命令及其子进程可连接本机回环上的任意 TCP 端口（Chili 自有端口除外；macOS 上暂不包含监听端口）" });
+    grants.push({ kind: "loopback", label: "会话回环：此命令及其子进程可连接本机回环上的服务（Chili 自有端口除外；只放行连接本机服务；启动监听需另行申请）" });
   }
   for (const port of unique(input.network.tcpConnect)) {
     networkLines.push(`(allow network-outbound (remote tcp "localhost:${assertPort(port)}"))`);
