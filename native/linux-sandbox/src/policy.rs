@@ -133,6 +133,18 @@ pub struct NetworkPolicy {
     pub lan: Vec<LanGrant>,
     #[serde(default)]
     pub egress_proxy: Option<EgressProxyGrant>,
+    /// Session loopback switch (contract `SandboxSessionLoopback`, design §5 N4).
+    #[serde(default)]
+    pub session_loopback: Option<SessionLoopback>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionLoopback {
+    pub connect: bool,
+    pub listen: bool,
+    #[serde(default)]
+    pub exclude_ports: Vec<u16>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -150,15 +162,26 @@ pub struct NetworkPlan {
     pub listen_ports: BTreeSet<u16>,
     /// Approved Unix socket paths (host view, canonical).
     pub unix_sockets: Vec<PathBuf>,
+    /// Session loopback: TCP to any loopback port outside `excluded_ports`.
+    pub session_connect: bool,
+    /// Session loopback: listen on any loopback port outside `excluded_ports`.
+    pub session_listen: bool,
+    /// Chili's own ports and the egress proxy pool; never reachable through session loopback.
+    pub excluded_ports: BTreeSet<u16>,
 }
 
 impl NetworkPlan {
     pub fn is_offline(&self) -> bool {
-        self.connect_ports.is_empty() && self.listen_ports.is_empty() && self.unix_sockets.is_empty()
+        self.connect_ports.is_empty() && self.listen_ports.is_empty() && self.unix_sockets.is_empty() && !self.session_connect && !self.session_listen
     }
 
     pub fn inet_allowed(&self) -> bool {
-        !self.connect_ports.is_empty() || !self.listen_ports.is_empty()
+        !self.connect_ports.is_empty() || !self.listen_ports.is_empty() || self.session_connect || self.session_listen
+    }
+
+    /// The command may bind and listen (explicit listen grants or session loopback listen).
+    pub fn listening(&self) -> bool {
+        !self.listen_ports.is_empty() || self.session_listen
     }
 }
 
@@ -215,6 +238,11 @@ impl SandboxPolicy {
             }
             plan.connect_ports.insert(proxy.port);
         }
+        if let Some(session) = &self.network.session_loopback {
+            plan.session_connect = session.connect;
+            plan.session_listen = session.listen;
+            plan.excluded_ports = session.exclude_ports.iter().copied().collect();
+        }
         for raw in &self.network.unix_sockets {
             let path = normalized_absolute(raw, "unix socket path")?;
             if path.as_os_str().len() >= 108 {
@@ -268,6 +296,17 @@ mod tests {
         assert_eq!(roots[0].identity, Some(ObjectIdentity::Existing { dev: 66306, ino: 1234, kind: "file".into() }));
         assert!(matches!(&roots[1].identity, Some(ObjectIdentity::Pending { remaining, .. }) if remaining == &["c", "d"]));
         assert!(roots[0].is_grant() && !roots[2].is_grant() && roots[2].identity.is_none());
+    }
+
+    #[test]
+    fn compiles_session_loopback() {
+        let policy = parse(
+            r#"{"filesystem":{"readAll":true,"writeRoots":[]},"network":{"sessionLoopback":{"connect":true,"listen":true,"excludePorts":[47600,47601,8123]}}}"#,
+        )
+        .unwrap();
+        let plan = policy.network_plan().unwrap();
+        assert!(plan.session_connect && plan.session_listen && plan.listening() && plan.inet_allowed() && !plan.is_offline());
+        assert!(plan.excluded_ports.contains(&8123) && plan.connect_ports.is_empty());
     }
 
     #[test]
