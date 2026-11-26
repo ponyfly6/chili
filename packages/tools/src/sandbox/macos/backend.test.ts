@@ -481,6 +481,33 @@ suite("single-file grants stay bound to the approved object", () => {
     }
   }, 30_000);
 
+  test("case 2c: an older file renamed onto the approved name during the run is detected and ends the whole tree", async () => {
+    const f = grantFixture();
+    const prepared = await backend.prepareLaunch({
+      argv: ["/bin/bash", "-c", `for i in $(seq 1 60); do echo W$i >> "${f.approved}" 2>/dev/null; sleep 0.1; done; echo finished`],
+      cwd: f.ws, env: { PATH: "/usr/bin:/bin" }, policy: f.grantPolicy,
+    });
+    const replacement = new AbortController();
+    const violations: SandboxGrantViolation[] = [];
+    const stop = prepared.watchGrantedObjects!((violation) => { violations.push(violation); replacement.abort(); });
+    const started = Date.now();
+    const outcome = runProcess(prepared.executable, prepared.args, { cwd: prepared.cwd, env: prepared.env, timeoutMs: 20_000, maxOutputBytes: 65_536, signal: replacement.signal })
+      .then((result) => result, (error: unknown) => error);
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    // Single-link regular file, same type and link count: only dev+ino and its birthtime give it away.
+    const victim = join(f.outside, "victim.txt");
+    renameSync(f.other, victim);
+    renameSync(victim, f.approved);
+    const settled = await outcome;
+    stop();
+    await prepared.cleanup();
+    expect(violations).toHaveLength(1);
+    expect(violations[0]!.reason).toContain("created before the command started");
+    expect(Date.now() - started).toBeLessThan(3_000);
+    expect(JSON.stringify(settled)).not.toContain("finished");
+    expect(readFileSync(f.approved, "utf8").split("\n").filter((line) => line.startsWith("W")).length).toBeLessThan(5);
+  }, 30_000);
+
   test("case 2b: a swap outside the sandbox during the run is detected and ends the whole tree", async () => {
     const f = grantFixture();
     const prepared = await backend.prepareLaunch({
