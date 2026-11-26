@@ -112,6 +112,24 @@ pub fn claim(path: &Path, kind: PlaceholderKind) -> Result<Claim> {
         .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW)
         .open(dir.join(lock_name(path)))
         .map_err(|err| Error::io("open placeholder lock", err))?;
+    // Other sandboxes holding this lock shared means the path's state is fixed until they all exit:
+    // share it instead of waiting for them. A blocking exclusive lock here made every launch in a
+    // workspace wait for any long-running sandbox there (an MCP stdio server, a background dev server).
+    if !flock(&lock, libc::LOCK_EX | libc::LOCK_NB) {
+        if !flock(&lock, libc::LOCK_SH) {
+            return Err(Error::last_os("lock placeholder"));
+        }
+        let exists = std::fs::symlink_metadata(path).is_ok();
+        if read_marker(&mut lock) && (!exists || looks_like_placeholder(path, kind)) {
+            // A placeholder its creator marked (bubblewrap may still be creating the mount target).
+            return Ok(Claim::Placeholder(Registration { path: path.to_path_buf(), kind, lock }));
+        }
+        if exists {
+            return Ok(Claim::Exists);
+        }
+        // Absent and unmarked: only the exclusive path may mark a new placeholder (otherwise nobody
+        // would remove it afterwards). Rare; wait for the holders as before.
+    }
     if !flock(&lock, libc::LOCK_EX) {
         return Err(Error::last_os("lock placeholder"));
     }
@@ -158,5 +176,29 @@ pub fn release(registrations: Vec<Registration>) {
             // Something real now lives there (created by the host meanwhile).
             write_marker(&mut registration.lock, false);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_second_claim_shares_a_held_placeholder_instead_of_waiting() {
+        let dir = std::env::temp_dir().join(format!("chili-placeholder-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("commondir");
+        let _ = std::fs::remove_file(&path);
+        let first = match claim(&path, PlaceholderKind::File).expect("first claim") {
+            Claim::Placeholder(registration) => registration,
+            Claim::Exists => panic!("an absent object must get a placeholder"),
+        };
+        let (done, wait) = std::sync::mpsc::channel();
+        let shared = path.clone();
+        std::thread::spawn(move || { let _ = done.send(matches!(claim(&shared, PlaceholderKind::File), Ok(Claim::Placeholder(_)))); });
+        let second = wait.recv_timeout(std::time::Duration::from_secs(2)).expect("the second claim must not wait for the first sandbox");
+        assert!(second, "the second claim shares the placeholder");
+        release(vec![first]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

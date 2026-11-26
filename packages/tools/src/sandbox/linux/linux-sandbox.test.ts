@@ -439,6 +439,20 @@ describe.skipIf(!helper)("Linux bwrap backend with real processes", () => {
     expect(allowed.accepted()).toBe(1);
   }, 30_000);
 
+  test("a long-running sandbox (MCP server, dev server) does not hold up the next launch in the same workspace", async () => {
+    // Absent protected objects get placeholders whose locks every running sandbox holds shared.
+    const long = run(policy(), ["bash", "-c", "sleep 4"]);
+    await Bun.sleep(500);
+    const started = Date.now();
+    const quick = await run(policy(), ["bash", "-c", "echo second-launch"]);
+    const elapsed = Date.now() - started;
+    expect(quick.stdout).toContain("second-launch");
+    expect(elapsed).toBeLessThan(2_500);
+    await long;
+    // Once both are gone the placeholders are removed again.
+    expect(existsSync(join(fx.ws, ".chili"))).toBe(false);
+  }, 30_000);
+
   test("internet grant: only the managed egress proxy port is bridged into the namespace", async () => {
     const proxy = await tcpServer("fake-egress-proxy");
     const other = await tcpServer("other");
