@@ -70,6 +70,11 @@ export interface ApprovedDirectWrite extends SandboxWriteTarget {
 export interface ClassifyDirectWritesOptions {
   topology?: GitTopology;
   topologyOptions?: Omit<ResolveGitTopologyOptions, "workspace">;
+  /**
+   * Chili's own state under `CHILI_HOME` (`chiliHomeProtectedObjects`): the same
+   * list the OS sandbox enforces, protected wherever it lies.
+   */
+  protectedState?: readonly SandboxProtectedObject[];
 }
 
 export async function classifyDirectWriteTargets(
@@ -77,7 +82,9 @@ export async function classifyDirectWriteTargets(
   requests: readonly DirectWriteRequest[],
   options: ClassifyDirectWritesOptions = {},
 ): Promise<DirectWritePlan> {
-  const topology = options.topology ?? await resolveGitTopology({ workspace: workspaceInput, ...options.topologyOptions });
+  const resolved = options.topology ?? await resolveGitTopology({ workspace: workspaceInput, ...options.topologyOptions });
+  const topology = options.protectedState?.length
+    ? { ...resolved, protectedObjects: [...resolved.protectedObjects, ...options.protectedState] } : resolved;
   const workspace = topology.workspace;
   const targets: ClassifiedDirectWrite[] = [];
   for (const request of requests) {
@@ -200,8 +207,10 @@ export function directWriteRefusal(
   const approvals = authority?.approvedWrites ?? [];
   if (target.classification === "protected") {
     // Only an exact approval of the protected object itself opens it; tree
-    // grants, aliases and outside-workspace increments never do (§4.1).
-    if (!(target.protection?.via === "path" && approvals.some((grant) => grant.kind === "file" && grant.path === target.canonicalPath && identityMatches(grant, target)))) {
+    // grants, aliases and outside-workspace increments never do (§4.1). Agent
+    // metadata and Chili's state are never opened, not even by an exact approval.
+    if (target.protection?.reason === "agent-metadata" || !(target.protection?.via === "path"
+      && approvals.some((grant) => grant.kind === "file" && grant.path === target.canonicalPath && identityMatches(grant, target)))) {
       return `Path points to protected workspace metadata: ${target.requestedPath}`;
     }
   }
@@ -226,10 +235,10 @@ export function directWriteRefusal(
 
 /** Classify and authorize every target of one call before any lock or effect; refusals reject the whole call. */
 export async function planDirectWrites(
-  context: Pick<ChiliToolExecutionContext, "cwd" | "directWriteAuthority">,
+  context: Pick<ChiliToolExecutionContext, "cwd" | "directWriteAuthority" | "protectedState">,
   requests: readonly DirectWriteRequest[],
 ): Promise<DirectWritePlan> {
-  const plan = await classifyDirectWriteTargets(context.cwd, requests);
+  const plan = await classifyDirectWriteTargets(context.cwd, requests, context.protectedState ? { protectedState: context.protectedState } : {});
   assertDirectWritesAuthorized(plan, context.directWriteAuthority);
   return plan;
 }
@@ -241,11 +250,12 @@ export async function planDirectWrites(
  * follow a replaced file; earlier changes by the same batch are exempt.
  */
 export async function recheckDirectWrite(
-  context: Pick<ChiliToolExecutionContext, "cwd" | "directWriteAuthority">,
+  context: Pick<ChiliToolExecutionContext, "cwd" | "directWriteAuthority" | "protectedState">,
   before: ClassifiedDirectWrite,
   options: { compareIdentity?: boolean } = {},
 ): Promise<ClassifiedDirectWrite> {
-  const plan = await classifyDirectWriteTargets(context.cwd, [{ path: before.requestedPath, role: before.role }]);
+  const plan = await classifyDirectWriteTargets(context.cwd, [{ path: before.requestedPath, role: before.role }],
+    context.protectedState ? { protectedState: context.protectedState } : {});
   const after = plan.targets[0]!;
   const refusal = directWriteRefusal(plan, after, context.directWriteAuthority);
   if (refusal) throw new ToolResourceError(refusal);

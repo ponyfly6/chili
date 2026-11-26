@@ -272,3 +272,23 @@ test("session loopback is a CAS-fenced change of one root only, never a default 
     } finally { await host.close(); }
   });
 });
+
+test("session loopback warns about Chili listeners outside the reserved ranges (4th review §1)", async () => {
+  await fixture(async (options) => {
+    const { fakeSandboxBackend } = await import("./permission-testing.js");
+    const owned = new Set([4777, 47_510, 47_650]);
+    const host = await createChiliHost({ ...options, sandboxBackend: fakeSandboxBackend(), hostOwnedPorts: () => owned });
+    try {
+      const a = (await host.service.createSession({ permissionProfile: "auto-review" })).sessionId;
+      const initial = await host.permissions.getSession(a);
+      const on = await host.permissions.setSessionLoopback(a, true, { expectedRevision: initial.revision!, idempotencyKey: "on" });
+      // Only reserved ports: nothing to warn about.
+      expect(on.sessionLoopback?.warning).toBeUndefined();
+      // A user-chosen serve port outside the pools is named, so the user knows earlier commands could reach it.
+      owned.add(8080);
+      const warned = await host.permissions.getSession(a);
+      expect(warned.sessionLoopback?.warning).toContain("8080");
+      expect(warned.sessionLoopback?.warning).not.toContain("4777");
+    } finally { await host.close(); }
+  });
+});

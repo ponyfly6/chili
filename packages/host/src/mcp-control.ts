@@ -86,6 +86,7 @@ import type {
 } from "@chili/tools";
 import type { PromptCommandControl, PromptCommandRunResult } from "@chili/commands";
 import { elicitMcpInput, type McpElicitationContext } from "./mcp-elicitation.js";
+import { chiliStatePaths, mcpPermissionLimitsRefusal } from "./sandbox-policy.js";
 
 export interface HostMcpRuntimeOptions {
   cwd: string;
@@ -163,6 +164,8 @@ class HostMcpRuntimeImpl implements HostMcpRuntime, RuntimeMcpControlService, Mc
   private readonly projectScopes = new Map<string, Promise<McpManagerScope>>();
   private readonly liveScopes = new Set<McpManagerScope>();
   private readonly activeDisconnects = new Map<McpManagerScope, Promise<void>>();
+  /** Local server closes that failed part-way: the next invalidation retries the remaining steps. */
+  private readonly unfinishedCloses = new Set<() => Promise<void>>();
   private readonly persistentMutations = new Set<Promise<void>>();
   private readonly eventPublications = new Set<Promise<void>>();
   private lifecycle: HostMcpRuntimeLifecycle = "open";
@@ -662,11 +665,27 @@ class HostMcpRuntimeImpl implements HostMcpRuntime, RuntimeMcpControlService, Mc
       if (live) draining.push(this.disconnectScope(live));
       else draining.push(entry.pending.then((scope) => this.disconnectScope(scope), () => {}));
     }
-    await Promise.all(draining);
+    // Every scope is drained even when another fails.
+    const results = await Promise.allSettled(draining);
+    const errors = results.flatMap((result) => result.status === "rejected" ? [result.reason] : []);
+    if (errors.length === 1) throw errors[0];
+    if (errors.length) throw new AggregateError(errors, errors.map((error) => error instanceof Error ? error.message : String(error)).join("; "));
   }
 
+  /**
+   * Ends every session-scoped local server (a permission change). Every server is
+   * attempted even when another fails; failures are collected, and servers whose
+   * close failed earlier are retried here, so a retried change continues the reclaim.
+   */
   async invalidateSessionConnections(): Promise<void> {
-    await Promise.all([...this.localScopes.keys()].map((actor) => this.releaseSession(actor, false)));
+    const results = await Promise.allSettled([
+      ...[...this.localScopes.keys()].map((actor) => this.releaseSession(actor, false)),
+      // A scope whose disconnect failed is inactive but still live.
+      ...[...this.liveScopes].filter((scope) => !scope.active && scope.kind === "local").map((scope) => this.disconnectScope(scope)),
+      ...[...this.unfinishedCloses].map((close) => close()),
+    ]);
+    const errors = results.flatMap((result) => result.status === "rejected" ? [result.reason] : []);
+    if (errors.length) throw new AggregateError(errors, `Some MCP servers did not stop: ${errors.map((error) => error instanceof Error ? error.message : String(error)).join("; ")}`);
   }
 
   private async invalidateProjectScopes(): Promise<void> {
@@ -899,13 +918,29 @@ class HostMcpRuntimeImpl implements HostMcpRuntime, RuntimeMcpControlService, Mc
       const close = client.close.bind(client);
       let closing: Promise<void> | undefined;
       let stopWatch: (() => void) | undefined;
-      client.close = () => closing ??= (async () => {
+      // Every step runs even when an earlier one fails: the client, the guardian's process tree,
+      // and the launch (its egress lease and sandbox state). A failed step makes the close
+      // retryable; a retry runs only the steps that have not succeeded yet.
+      const steps: { done: boolean; run: () => Promise<void> }[] = [
+        { done: false, run: () => close() },
+        { done: false, run: () => wrapped.revoke() },
+        { done: false, run: () => launch.cleanup() },
+      ];
+      const closeAll = async (): Promise<void> => {
         stopWatch?.();
-        try { await close(); } finally {
-          await wrapped.revoke();
-          await launch.cleanup();
+        const errors: unknown[] = [];
+        for (const step of steps) {
+          if (step.done) continue;
+          try { await step.run(); step.done = true; } catch (error) { errors.push(error); }
         }
-      })();
+        if (errors.length) {
+          this.unfinishedCloses.add(closeAll);
+          closing = undefined;
+          throw new AggregateError(errors, `MCP server "${server.name}" did not stop cleanly: ${errors.map((error) => error instanceof Error ? error.message : String(error)).join("; ")}`);
+        }
+        this.unfinishedCloses.delete(closeAll);
+      };
+      client.close = () => closing ??= closeAll();
       // A path-authorized object replaced outside the sandbox ends the server's whole tree (design §2.1).
       const watch = (launch as { watchGrantedObjects?: (onViolation: (violation: { path: string; reason: string }) => void) => () => void }).watchGrantedObjects;
       stopWatch = watch?.call(launch, (violation) => {
@@ -1244,9 +1279,10 @@ async function loadUserMcpConfig(chiliHome: string): Promise<LoadedMcpConfig> {
   const errors: RuntimeMcpReloadError[] = [];
   const userRaw = await readJsonIfExists(userMcpConfigPath(chiliHome), errors);
   const parsed = parseMcpConfig(userRaw);
+  const diagnostics = [...parsed.diagnostics];
   return {
-    config: parsed.config,
-    diagnostics: parsed.diagnostics,
+    config: enforceMcpPermissionLimits(parsed.config, diagnostics, chiliHome),
+    diagnostics,
     errors,
   };
 }
@@ -1270,10 +1306,31 @@ async function loadProjectMcpConfig(cwd: string, chiliHome: string): Promise<Loa
     if (server.type === "stdio") server.cwd = resolve(cwd, server.cwd ?? ".");
   }
   return {
-    config: enforceProjectMcpTrustPolicy(config, diagnostics, explicitlyTrustedUserServers(userRaw)),
+    config: enforceProjectMcpTrustPolicy(enforceMcpPermissionLimits(config, diagnostics, chiliHome), diagnostics, explicitlyTrustedUserServers(userRaw)),
     diagnostics,
     errors,
   };
+}
+
+/**
+ * The trust confirmation can never accept a server whose `permissions` name one of
+ * Chili's reserved loopback ports or a write into agent metadata or Chili's state:
+ * such a server is disabled with an error, whoever trusts it (design §5, §7.2).
+ */
+function enforceMcpPermissionLimits(config: McpConfig, diagnostics: McpDiagnostic[], chiliHome: string): McpConfig {
+  const servers: Record<string, McpServerConfig> = Object.create(null);
+  for (const [name, server] of Object.entries(config.servers)) {
+    const refusal = server.permissions ? mcpPermissionLimitsRefusal({ network: server.permissions.network,
+      write: server.permissions.write.map((target) => ({ ...target, path: resolve(target.path) })) }, { chiliHome, hostState: chiliStatePaths(chiliHome) }) : undefined;
+    if (refusal && server.enabled) {
+      diagnostics.push({ severity: "error", code: "mcp_permissions_not_authorizable", message: `MCP server "${server.name}" was disabled: ${refusal}`,
+        path: `servers.${server.name}.permissions`, source: server.source });
+      servers[name] = { ...server, enabled: false };
+      continue;
+    }
+    servers[name] = server;
+  }
+  return { servers };
 }
 
 function enforceProjectMcpTrustPolicy(

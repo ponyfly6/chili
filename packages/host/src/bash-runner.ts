@@ -4,6 +4,7 @@ import { join, resolve } from "node:path";
 import type { ProcessLeaseSummary, RuntimePermissionProfileId, SessionId, TurnId } from "@chili/protocol";
 import {
   bashArguments,
+  chiliReservedPorts,
   createUnsandboxedBashRunner,
   diagnoseSandboxDenial,
   isNarrowWriteDelegation,
@@ -27,7 +28,6 @@ import {
 } from "@chili/tools";
 import { assertApprovedWriteTargetsCurrent, compileSandboxPolicy, dangerousGitConfig, gitConfigChanges, gitConfigWriteTargets } from "./sandbox-policy.js";
 import { applyEgressProxyEnv, stripInheritedProxyEnv } from "./egress-proxy/env.js";
-import { egressProxyPoolPorts } from "./egress-proxy/manager.js";
 import type { ProcessLeaseRecords } from "./process-leases.js";
 
 export interface ShellPermissionSettings {
@@ -48,6 +48,8 @@ export interface EgressLeaseProvider {
     mode?: "internet" | "lan";
     /** Stops accepting new connections; existing ones stay until `close`. */
     freeze?(): void;
+    /** Freezes and drops every connection, keeping the port bound until `close` (a timed-out reclaim). */
+    sever?(): void;
     close(): Promise<void>;
   }>;
 }
@@ -78,6 +80,8 @@ export interface HostBashRunnerOptions {
     signal: AbortSignal; end(): void;
     /** Marks the launch as depending on session loopback: turning it off reclaims this tree. */
     useSessionLoopback?(): void;
+    /** What a timed-out reclaim closes at once: this launch's proxy lease and forwarding (design §5.2). */
+    onForceClose?(close: () => void): void;
   } };
   /** Ports session loopback never opens: Chili's own listeners, read at each launch. */
   hostOwnedPorts?: () => Iterable<number>;
@@ -163,7 +167,7 @@ export function createHostBashRunner(options: HostBashRunnerOptions): BashRunner
         rootTurnId: registered.plan.identity.rootTurnId, permitId: registered.permitId });
       try {
         return await runPermitted(launch ? { ...input, signal: AbortSignal.any([input.signal, launch.signal]) } : input,
-          () => launch?.useSessionLoopback?.());
+          () => launch?.useSessionLoopback?.(), (close) => launch?.onForceClose?.(close));
       } catch (error) {
         // The Host reclaimed this tree (a tightened mode or session loopback turned off): a stop, with its reason.
         if (launch?.signal.aborted && !input.signal.aborted) {
@@ -185,11 +189,13 @@ export function createHostBashRunner(options: HostBashRunnerOptions): BashRunner
     if (network !== undefined && !network.includes("*") && !network.includes("loopback")) return undefined;
     const listen = backendId === "linux-bwrap";
     if (backendId !== "macos-seatbelt" && !listen) return undefined;
-    const excludePorts = [...new Set([...(options.hostOwnedPorts?.() ?? []), ...egressProxyPoolPorts()])].sort((left, right) => left - right);
+    // Chili's reserved ranges always (a listener may start after this command), plus every other registered listener.
+    const excludePorts = [...new Set([...(options.hostOwnedPorts?.() ?? []), ...chiliReservedPorts()])].sort((left, right) => left - right);
     return { connect: true, listen, excludePorts };
   }
 
-  async function runPermitted(request: BashRunRequest, markSessionLoopback: () => void = () => undefined): Promise<BashRunResult> {
+  async function runPermitted(request: BashRunRequest, markSessionLoopback: () => void = () => undefined,
+    onForceClose: (close: () => void) => void = () => undefined): Promise<BashRunResult> {
       const permit = request.permit;
       if (!permit) throw new Error("Bash requires a Host execution permit; this call was not admitted by the Host execution gate.");
       const binding: ExecutionPermitBinding = {
@@ -265,6 +271,9 @@ export function createHostBashRunner(options: HostBashRunnerOptions): BashRunner
       try {
         lease = await openEgressLease(options.egress, grant, leaseId);
         if (request.signal.aborted) freeze();
+        // A reclaim that times out cuts this lease's forwarding at once; the port is released when the tree ends.
+        const opened = lease;
+        if (opened) onForceClose(() => { if (opened.sever) opened.sever(); else opened.freeze?.(); });
         const executionPolicy = request.executionPolicy ?? grant.plan.authority.executionPolicy;
         const policy = await compileSandboxPolicy({
           approved: grant.approved, workspaceRoot, privateTmp, readOnly: request.readOnly === true,

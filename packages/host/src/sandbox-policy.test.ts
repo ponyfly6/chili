@@ -3,7 +3,7 @@ import { execFileSync } from "node:child_process";
 import { mkdir, mkdtemp, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { chiliStatePaths, compileMcpSandboxPolicy, compileSandboxPolicy, dangerousGitConfig, gitConfigChanges, gitConfigWriteTargets } from "./sandbox-policy.js";
+import { chiliStatePaths, compileMcpSandboxPolicy, compileSandboxPolicy, dangerousGitConfig, gitConfigChanges, gitConfigWriteTargets, mcpPermissionLimitsRefusal } from "./sandbox-policy.js";
 
 async function repository() {
   const root = await realpath(await mkdtemp(join(tmpdir(), "chili-policy-")));
@@ -71,9 +71,44 @@ test("Chili's own state stays protected inside a write root, even against an app
     const policy = await compileSandboxPolicy({ workspaceRoot: workspace, hostState: state,
       approved: { network: [], write: [{ path: lease, kind: "file" }] } });
     expect(policy.filesystem.protectedObjects).toContainEqual({ path: join(chiliHome, "run"), kind: "tree", reason: "agent-metadata" });
-    expect(policy.filesystem.protectedObjects).toContainEqual({ path: join(chiliHome, "review-settings.json"), kind: "tree", reason: "agent-metadata" });
+    expect(policy.filesystem.protectedObjects).toContainEqual({ path: join(chiliHome, "review-settings.json"), kind: "tree", reason: "agent-metadata", absent: true });
+    // Absent objects are denied before they exist (4th review §5): the binary directory, config files with
+    // their temp, lock and lock-database companions, the store's SQLite companions, and all of run/.
+    for (const name of ["bin", "mcp.json", "config.toml", "config.toml.tmp", "mcp.json.lock", "review-settings.json.coord.sqlite",
+      "auth.json.lock", "chili.sqlite", "chili.sqlite-wal", "chili.sqlite-shm", "chili.sqlite-journal"]) {
+      expect(policy.filesystem.protectedObjects).toContainEqual({ path: join(chiliHome, name), kind: "tree", reason: "agent-metadata", absent: true });
+    }
+    expect(policy.filesystem.protectedObjects).toContainEqual({ path: join(chiliHome, "auth.json"), kind: "tree", reason: "agent-metadata" });
     const mcp = await compileMcpSandboxPolicy({}, { network: [], write: [] }, workspace, new AbortController().signal, undefined, { hostState: state });
     expect(mcp.filesystem.protectedObjects).toContainEqual({ path: join(chiliHome, "run"), kind: "tree", reason: "agent-metadata" });
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
+
+test("no write approval lifts agent metadata or Chili's state, also when a grant root covers them (4th review §4)", async () => {
+  const { root, workspace } = await repository();
+  try {
+    const chiliHome = join(root, "chili-home");
+    await mkdir(join(chiliHome, "memory"), { recursive: true });
+    await mkdir(join(workspace, ".agents"), { recursive: true });
+    const other = join(root, "other");
+    await mkdir(join(other, ".codex"), { recursive: true });
+    const state = chiliStatePaths(chiliHome);
+    // An exact approval of `.agents` itself, a tree grant over the repository's parent (which covers the workspace
+    // metadata and CHILI_HOME) and a tree grant over another directory with its own `.codex`.
+    const policy = await compileSandboxPolicy({ workspaceRoot: workspace, hostState: state, approved: { network: [], write: [
+      { path: join(workspace, ".agents"), kind: "tree" }, { path: root, kind: "tree" }, { path: other, kind: "tree" }] } });
+    const protectedPaths = policy.filesystem.protectedObjects.map((object) => object.path);
+    expect(protectedPaths).toEqual(expect.arrayContaining([join(workspace, ".agents"), join(workspace, ".chili"), join(workspace, ".codex"),
+      join(chiliHome, "chili.sqlite"), join(chiliHome, "config.toml"), join(other, ".codex"), join(other, ".chili"), join(root, ".agents")]));
+    expect(protectedPaths).not.toContain(join(chiliHome, "memory"));
+    // MCP declarations: refused outright, whoever confirms them.
+    for (const path of [join(workspace, ".agents"), join(chiliHome, "chili.sqlite"), join(other, ".codex", "auth.json")]) {
+      await expect(compileMcpSandboxPolicy({}, { network: [], write: [{ path, kind: "file" }] }, workspace, new AbortController().signal, undefined,
+        { hostState: state, chiliHome })).rejects.toThrow("no approval can open it");
+    }
+    expect(mcpPermissionLimitsRefusal({ network: [], write: [{ path: join(chiliHome, "memory", "notes.md"), kind: "file" }] }, { hostState: state, chiliHome })).toBeUndefined();
+    expect(mcpPermissionLimitsRefusal({ network: [], write: [{ path: join(chiliHome, "chili.sqlite-wal"), kind: "file" }] }, { hostState: state, chiliHome }))
+      .toContain("Chili's own state");
   } finally { await rm(root, { recursive: true, force: true }); }
 });
 
@@ -138,7 +173,14 @@ test("an MCP server declaring a Host-owned loopback port is refused with the rea
   try {
     const targets = { network: [{ kind: "loopback" as const, protocol: "tcp" as const, port: 4777, operation: "connect" as const }], write: [] };
     await expect(compileMcpSandboxPolicy({}, targets, workspace, new AbortController().signal, undefined, { hostOwnedPorts: [4777, 51_000] }))
-      .rejects.toThrow("loopback port 4777, which Chili itself listens on");
+      .rejects.toThrow("loopback port 4777, which it cannot be granted");
+    // The reserved pools are refused whether or not anything listens there now (4th review §2), and so is
+    // any other port a Chili listener registered.
+    for (const port of [47_500, 47_599, 47_600, 47_727, 51_000]) {
+      const declared = { network: [{ kind: "loopback" as const, protocol: "tcp" as const, port, operation: "connect" as const }], write: [] };
+      await expect(compileMcpSandboxPolicy({}, declared, workspace, new AbortController().signal, undefined, { hostOwnedPorts: [51_000] }))
+        .rejects.toThrow(`loopback port ${port}`);
+    }
     const other = { network: [{ kind: "loopback" as const, protocol: "tcp" as const, port: 5432, operation: "connect" as const }], write: [] };
     expect((await compileMcpSandboxPolicy({}, other, workspace, new AbortController().signal, undefined, { hostOwnedPorts: [4777] })).network.loopback)
       .toEqual([{ protocol: "tcp", port: 5432, operation: "connect" }]);

@@ -300,6 +300,7 @@ async function serve(input: {
     port: input.port,
   });
   console.log(`[server] ${server.url}`);
+  if (server.warning) console.warn(`[server] warning: ${server.warning}`);
   console.log("Press Ctrl+C to stop.");
 
   await waitForServeShutdown({

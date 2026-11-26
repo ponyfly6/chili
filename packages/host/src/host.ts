@@ -101,9 +101,10 @@ import { createEgressProxyManager, type EgressProxyManagerOptions } from "./egre
 import { HostClassifier, type DecisionsFetch } from "./classifier/host-classifier.js";
 import { ProcessLeaseRecords, processLeaseDirectory } from "./process-leases.js";
 import { resolveClassifierApiKey } from "./classifier/credentials.js";
-import { PermissionCoordinator, type DenialCorrectionStore } from "./permission-coordinator.js";
+import { PermissionCoordinator, runReclaimSteps, type DenialCorrectionStore } from "./permission-coordinator.js";
 import { createPlanIdentityResolver, resolveSessionDelegation } from "./plan-identity.js";
 import { chiliStatePaths, compileMcpSandboxPolicy } from "./sandbox-policy.js";
+import { chiliHomeProtectedObjects } from "@chili/tools";
 import { loadHostConfig, type HostAgentConfig } from "./config.js";
 import { resolveAgentAncestry } from "./agent-expansion.js";
 import { createIdFactory } from "./id.js";
@@ -171,6 +172,8 @@ export interface ChiliHostOptions {
    * proxies); loopback increments to them are never authorizable.
    */
   hostOwnedPorts?: () => Iterable<number>;
+  /** How long a tightening waits for process trees beyond the new boundary (default 15 s; tests shorten it). */
+  permissionReclaimTimeoutMs?: number;
   /** Managed egress proxy options (tests inject a resolver/connector/address policy). */
   egressProxy?: EgressProxyManagerOptions;
   modelRouter?: ModelRouter;
@@ -378,15 +381,20 @@ export async function createChiliHost(options: ChiliHostOptions): Promise<ChiliH
     let mcpRuntime: HostMcpRuntime | undefined;
     // Assigned once the sandbox backend exists below; probes before that report nothing.
     let permissionBackendStatus: (() => Promise<RuntimeSandboxBackendStatus>) | undefined;
+    // Assigned once the egress manager exists below.
+    let hostPortsForWarnings: (() => Iterable<number>) | undefined;
     const permissions = await createPermissionProfileControl(chiliHome, sqliteStore, eventStore, options.permissionProfile, {
       priorInstall,
       backendStatus: () => permissionBackendStatus ? permissionBackendStatus() : Promise.reject(new Error("Sandbox backend is not ready")),
+      hostOwnedPorts: () => hostPortsForWarnings?.() ?? [],
       // Pools are partitioned by session authority; a mode change must not reuse old stdio servers.
-      onChanged: async (change) => {
-        await mcpRuntime?.invalidateSessionConnections();
+      // Every reclaim step runs even when another fails (MCP servers, foreground and background Bash, proxy
+      // leases and forwarding); any failure reports the tightening as incomplete, and a retry continues it.
+      onChanged: (change) => runReclaimSteps([
+        () => mcpRuntime?.invalidateSessionConnections(),
         // Tightening: block old permits, then end process trees beyond the new boundary before reporting.
-        if (change) await permissionCoordinator.permissionModeChanged(change);
-      },
+        ...(change ? [() => permissionCoordinator.permissionModeChanged(change)] : []),
+      ]),
     });
     const modelHooks: ModelLifecycleHooks = {
       ...(options.modules?.some((module) => module.model?.started) ? {
@@ -425,6 +433,7 @@ export async function createChiliHost(options: ChiliHostOptions): Promise<ChiliH
     /** Every port Chili listens on, across processes sharing this CHILI_HOME (and the default one). */
     const allHostOwnedPorts = (): number[] => [...new Set([...registeredHostOwnedPorts({ chiliHome }), ...registeredHostOwnedPorts(),
       ...(options.hostOwnedPorts?.() ?? []), ...egress.reservedPorts()])];
+    hostPortsForWarnings = allHostOwnedPorts;
     initializationDrains.push(() => egress.close());
     const sandboxBackend = options.sandboxBackend === null ? undefined
       : options.sandboxBackend ?? (process.platform === "darwin" ? createMacOsSeatbeltBackend()
@@ -478,8 +487,10 @@ export async function createChiliHost(options: ChiliHostOptions): Promise<ChiliH
       capabilities: async (probe) => sandboxBackend ? await sandboxBackend.probe(probe) : undefined,
       // Every proxy port is Chili's own: a loopback grant must never borrow a lease.
       hostOwnedPorts: allHostOwnedPorts,
+      chiliHome,
       egressAvailable: () => true,
       createId,
+      ...(options.permissionReclaimTimeoutMs ? { reclaimTimeoutMs: options.permissionReclaimTimeoutMs } : {}),
       onDenyWithFeedback: ({ rootSessionId, feedback }) => {
         // Persisted as the root session's next input once the interrupted turn settles.
         service.submitPromptAsync({ sessionId: rootSessionId, text: feedback, mode: "queue", inputSource: "approval:feedback" });
@@ -615,6 +626,8 @@ export async function createChiliHost(options: ChiliHostOptions): Promise<ChiliH
       resolvePlanIdentity,
       permissionBinding,
       helperLauncher,
+      // Direct file tools enforce the same CHILI_HOME list as the OS sandbox.
+      protectedState: () => chiliHomeProtectedObjects(chiliHome),
       lifecycle: hooks.toolLifecycle,
       policyResolver: combinedChildToolPolicyResolver,
       snapshotProvider,
@@ -698,6 +711,8 @@ export async function createChiliHost(options: ChiliHostOptions): Promise<ChiliH
       resolvePlanIdentity,
       permissionBinding,
       helperLauncher,
+      // Direct file tools enforce the same CHILI_HOME list as the OS sandbox.
+      protectedState: () => chiliHomeProtectedObjects(chiliHome),
       lifecycle: hooks.toolLifecycle,
       policyResolver: rootToolPolicyResolver,
       snapshotProvider,
@@ -813,7 +828,7 @@ export async function createChiliHost(options: ChiliHostOptions): Promise<ChiliH
             const delegation = session.actorSessionId ? await resolveSessionDelegation(eventStore, session.actorSessionId as SessionId) : undefined;
             const internet = targets.network.some((target) => target.kind === "internet");
             const lan = targets.network.flatMap((target) => target.kind === "lan" ? [{ address: target.address, port: target.port }] : []);
-            const base = { hostOwnedPorts: allHostOwnedPorts(), hostState: chiliStatePaths(chiliHome) };
+            const base = { hostOwnedPorts: allHostOwnedPorts(), hostState: chiliStatePaths(chiliHome), chiliHome };
             if (!internet && !lan.length) return compileMcpSandboxPolicy(session, targets, launchCwd, signal, delegation, base);
             // Declared internet/LAN: one managed egress lease for this server process, closed after its tree ends (design §5.1, §7.2).
             const leaseId = `lease_mcp_${createId("mcp").replace(/[^A-Za-z0-9_-]/g, "")}`;

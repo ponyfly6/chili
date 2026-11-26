@@ -1,6 +1,7 @@
 import { mkdirSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { defaultChiliHome } from "@chili/providers";
+import { CHILI_CONTROL_PORT_POOL, CHILI_DEFAULT_RUNTIME_PORT, CHILI_RESERVED_PORTS_TEXT, chiliPoolPorts, chiliReservedPortKind, type ChiliPortPool } from "@chili/tools";
 
 /**
  * Loopback ports Chili itself listens on — runtime HTTP and control servers,
@@ -14,8 +15,29 @@ import { defaultChiliHome } from "@chili/providers";
  * process has exited; a process removes its own entries on release and exit.
  */
 
-/** `chili serve` listens here unless told otherwise; it is Chili's even when idle. */
-export const CHILI_DEFAULT_RUNTIME_PORT = 4777;
+// `chili serve` listens on 4777 unless told otherwise; it is Chili's even when idle (reserved-ports.ts).
+export { CHILI_CONTROL_PORT_POOL, CHILI_DEFAULT_RUNTIME_PORT, chiliReservedPortKind };
+
+/**
+ * Binds a Chili listener on a control-pool port (design §5, N4): session loopback
+ * never opens the pool, so commands cannot reach a server that starts after
+ * them. `bind` throws when the port is busy; a full pool is a clear error.
+ */
+export function bindInControlPortPool<T>(bind: (port: number) => T, pool: ChiliPortPool = CHILI_CONTROL_PORT_POOL): T {
+  const ports = chiliPoolPorts(pool);
+  // Random start, then in order: concurrent servers rarely race for one port.
+  const offset = Math.floor(Math.random() * ports.length);
+  for (let index = 0; index < ports.length; index += 1) {
+    try { return bind(ports[(offset + index) % ports.length]!); } catch { /* Busy: try the next port. */ }
+  }
+  throw new Error(`No free port in Chili's control port pool ${pool.start}–${pool.start + pool.size - 1}: stop another Chili server, or pass an explicit port.`);
+}
+
+/** Shown when a user picks a listener port outside Chili's reserved ranges (design §5, N4). */
+export function outOfPoolPortWarning(port: number): string | undefined {
+  if (chiliReservedPortKind(port)) return undefined;
+  return `Port ${port} is outside Chili's reserved ports (${CHILI_RESERVED_PORTS_TEXT}). Commands in a conversation with session loopback on that started before this server could connect to it; leave the port unset to use the control pool.`;
+}
 
 const local = new Map<number, number>();
 const files = new Set<string>();

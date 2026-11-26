@@ -169,6 +169,12 @@ export interface RuntimeSessionLoopbackScope {
   listen: boolean;
   /** Shown next to the switch, e.g. that macOS does not include listening ports yet. */
   note?: string;
+  /**
+   * Chili listeners on ports outside its reserved ranges (a user-chosen serve or
+   * remote-control port): commands that started before such a listener could
+   * reach it. Clients show it next to the switch.
+   */
+  warning?: string;
 }
 
 /** The confirmation every client shows before turning session loopback on. */
@@ -211,6 +217,11 @@ export interface RuntimePermissionDefaults extends RuntimeVersionedPermissions {
 
 export interface RuntimeSessionPermissions extends RuntimeVersionedPermissions {
   rootSessionId: SessionId;
+  /**
+   * The latest change is recorded but its reclaim did not finish (a step failed
+   * or a process tree did not stop in time); retrying the same change continues it.
+   */
+  tighteningIncomplete?: string;
 }
 
 export interface RuntimePermissionUpdateOptions {

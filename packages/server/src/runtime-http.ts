@@ -32,7 +32,7 @@ import {
 import { createHash, timingSafeEqual } from "node:crypto";
 import { realpath } from "node:fs/promises";
 import { basename, dirname, resolve } from "node:path";
-import { RuntimeSessionNotFoundError, reserveHostOwnedPort } from "@chili/core";
+import { bindInControlPortPool, outOfPoolPortWarning, RuntimeSessionNotFoundError, reserveHostOwnedPort } from "@chili/core";
 import type { ForkSessionInput, ChiliEvent, EventEnvelope, DelegationPolicy, RuntimeInterruptResult, RuntimeDelegationConfig, RuntimeModelConfig, RuntimeModelDescriptor, RuntimeMcpAddServerRequest, RuntimeMcpControlService, RuntimeMcpScopeInput, RuntimeMcpAuthRequest, RuntimeMcpListResponse, RuntimeMcpServerDescriptor, RuntimeMcpStatusResponse, RuntimeMcpTransport, MessageImageContent, RuntimePermissionConfig, RuntimePermissionProfileId, RuntimePermissionUpdateOptions, RuntimePromptAccepted, RuntimePromptResult, RuntimeSessionRef, RuntimeTurnResult, RuntimeSkillMention, ModelSelection, ReasoningLevel, ServiceTier, SessionId, PendingUserInputRequest, UserInputAnswers, UserInputId } from "@chili/protocol";
 import type { AgentControlService, RuntimeBackgroundErrorHandler, SubmitPromptInput, SubmitPromptResult } from "@chili/core";
 import { SessionInputConflictError } from "@chili/store";
@@ -154,13 +154,18 @@ export interface PermissionProfileControl {
 
 export interface StartRuntimeHttpServerOptions extends RuntimeHttpHandlerOptions {
   hostname?: string;
+  /** Unset or 0: a free port in Chili's control port pool, which session loopback never opens. */
   port?: number;
+  /** Tests only: a different control pool. */
+  controlPortPool?: { start: number; size: number };
   idleTimeout?: number;
   tls?: Bun.TLSOptions | Bun.TLSOptions[];
 }
 
 export interface RuntimeHttpServer {
   url: string;
+  /** Set when an explicit port lies outside Chili's reserved ranges; callers show it (design §5, N4). */
+  warning?: string;
   close(): Promise<void>;
 }
 
@@ -881,9 +886,9 @@ export function startRuntimeHttpServer(options: StartRuntimeHttpServerOptions): 
   assertRuntimeHttpServerAuthentication(options.hostname, options.authToken, options.tls);
   const handler = createRuntimeHttpHandler(options);
   const protectLoopbackHost = isLoopbackBindHostname(options.hostname ?? "127.0.0.1");
-  const transport = startNodeHttpTransport({
+  const start = (port: number) => startNodeHttpTransport({
     hostname: options.hostname ?? "127.0.0.1",
-    port: options.port ?? 0,
+    port,
     idleTimeout: options.idleTimeout ?? 255,
     stallTimeoutMs: positiveIntegerOrDefault(options.eventStreamStallTimeoutMs, 30_000),
     ...(options.tls !== undefined ? { tls: options.tls } : {}),
@@ -898,10 +903,15 @@ export function startRuntimeHttpServer(options: StartRuntimeHttpServerOptions): 
       return handler(request);
     },
   });
+  const explicit = options.port !== undefined && options.port !== 0;
+  const transport = explicit ? start(options.port!) : bindInControlPortPool(start, options.controlPortPool);
+  const port = Number(new URL(transport.url).port);
   // Sandboxed commands must never be granted a loopback connection to this control server.
-  const release = reserveHostOwnedPort(Number(new URL(transport.url).port));
+  const release = reserveHostOwnedPort(port);
+  const warning = explicit ? outOfPoolPortWarning(port) : undefined;
   return {
     get url() { return transport.url; },
+    ...(warning ? { warning } : {}),
     async close() {
       try { await transport.close(); } finally { release(); }
     },
@@ -2341,6 +2351,8 @@ function toHttpError(error: unknown): HttpError {
   if (
     err.name === "RuntimeServiceClosedError"
     || err.name === "RuntimeEventWindowCapacityError"
+    // Recorded, but the reclaim is unconfirmed: retrying the same request continues it.
+    || err.name === "PermissionTighteningIncompleteError"
   ) {
     return { status: 503, message: err.message };
   }

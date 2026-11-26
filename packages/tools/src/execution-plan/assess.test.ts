@@ -61,6 +61,26 @@ test("refusals happen before any card: hard denials, missing backends, unsupport
     .toMatchObject({ kind: "refused", refusal: "not_authorizable" });
 });
 
+test("Chili's reserved ports and state are never authorizable, whether or not anything listens now (4th review §2, §4)", () => {
+  // The default runtime port, the control pool and the egress pool, with no Host-owned port registered at all.
+  for (const port of [4777, 47_500, 47_599, 47_600, 47_727]) {
+    for (const operation of ["connect", "listen"]) {
+      expect(assessExecution(shell("x", { targets: loopback(port, { operation }) }), context("auto-review", { capabilities: { ...capabilities, features: { ...capabilities.features, loopbackListen: "supported" } } })))
+        .toMatchObject({ kind: "refused", refusal: "not_authorizable", reason: expect.stringContaining("reserved for Chili") });
+    }
+  }
+  expect(assessExecution(shell("x", { targets: loopback(47_499) }), context())).toMatchObject({ kind: "escalation" });
+  expect(assessExecution(shell("x", { targets: loopback(47_728) }), context())).toMatchObject({ kind: "escalation" });
+  const write = (path: string) => assessExecution(shell("x", { targets: { network: [], write: [{ path, kind: "file" }] } }), context("request-approval", { chiliHome: "/Users/me/.chili" }));
+  for (const path of ["/Users/me/.chili/chili.sqlite", "/Users/me/.chili/chili.sqlite-wal", "/Users/me/.chili/config.toml.lock", "/Users/me/.chili/run/leases/x.json",
+    "/Users/me/.codex/auth.json", "/Users/me/.agents/skills/x/SKILL.md", "/elsewhere/.chili/settings.json"]) {
+    expect(write(path)).toMatchObject({ kind: "refused", refusal: "not_authorizable" });
+  }
+  // Memory stays approvable (decision §2); other paths outside the workspace are ordinary escalations.
+  expect(write("/Users/me/.chili/memory/notes.md")).toMatchObject({ kind: "escalation" });
+  expect(write("/tmp/out")).toMatchObject({ kind: "escalation" });
+});
+
 test("delegation caps D make out-of-scope increments not authorizable instead of approvable", () => {
   const narrow: ExecutionDelegation = { writeScope: ["src"], network: ["loopback:tcp:3000:connect"] };
   expect(assessExecution(shell("x", { targets: loopback(3000), delegation: narrow }), context())).toMatchObject({ kind: "escalation" });

@@ -7,5 +7,6 @@ export * from "./hard-deny.js";
 export * from "./identity.js";
 export * from "./permit.js";
 export * from "./plan.js";
+export * from "./reserved-ports.js";
 export * from "./secrets.js";
 export * from "./targets.js";

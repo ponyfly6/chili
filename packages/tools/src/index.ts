@@ -1,5 +1,6 @@
 export * from "./resource-policy.js";
 export * from "./git-topology/index.js";
+export * from "./chili-home-protection.js";
 export * from "./structured-data.js";
 export * from "./builtins/activate-skill.js";
 export * from "./builtins/agent.js";
