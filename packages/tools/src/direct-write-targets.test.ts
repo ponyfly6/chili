@@ -239,8 +239,11 @@ test("a CHILI_HOME inside a write root is protected as a whole, except memory/: 
   // Memory stays writable.
   await write.execute({ filePath: join(chiliHome, "memory", "notes.md"), content: "ok\n" }, withState());
   expect(await readFile(join(chiliHome, "memory", "notes.md"), "utf8")).toBe("ok\n");
-  // Outside every write root the list stays as before.
-  expect(chiliHomeProtectedObjects(chiliHome).some((object) => object.path === chiliHome || object.except)).toBe(false);
+  // Round 6 §1: the same whole tree wherever CHILI_HOME lies, so approvals, direct writes and the sandbox agree.
+  expect(chiliHomeProtectedObjects(chiliHome)).toEqual(state);
+  await expect(write.execute({ filePath: join(chiliHome, "brand-new.json"), content: "x\n" },
+    { ...context(workspace, { approvedWrites: [{ path: join(chiliHome, "brand-new.json"), kind: "file" }] }), protectedState: chiliHomeProtectedObjects(chiliHome) }))
+    .rejects.toThrow("protected workspace metadata");
 });
 
 test("classification reports roles, display paths and object identities", async () => {

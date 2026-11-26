@@ -5,6 +5,8 @@ import {
   blockingSandboxFeatures,
   OPTIONAL_SANDBOX_FEATURES,
   REQUIRED_SANDBOX_FEATURES,
+  sandboxProbeVolumes,
+  weakerSandboxCapabilities,
   withSandboxProbeDeadline,
 } from "./gate.js";
 
@@ -57,4 +59,27 @@ test("a probe past its deadline is aborted and reported unavailable with unknown
   expect(Object.values(result.features).every((status) => status === "unknown")).toBe(true);
   expect(aborted).toBe(true);
   expect(await withSandboxProbeDeadline("linux-bwrap", "v", 1_000, undefined, async () => supported)).toBe(supported);
+});
+
+test("the second gate probes the workspace volume, and .chili's volume too when it lies elsewhere (round 6 §4)", async () => {
+  const { mkdtemp, mkdir, realpath, rm, symlink } = await import("node:fs/promises");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const root = await realpath(await mkdtemp(join(tmpdir(), "chili-gate-volumes-")));
+  try {
+    const same = join(root, "same");
+    await mkdir(join(same, ".chili"), { recursive: true });
+    expect(sandboxProbeVolumes(same).bases).toEqual([join(same, ".chili")]);
+    // `.chili` resolving to another volume (devfs here): the workspace volume is probed in a transient directory too.
+    const other = join(root, "other");
+    await mkdir(other);
+    await symlink("/dev", join(other, ".chili"));
+    const volumes = sandboxProbeVolumes(other);
+    expect(volumes.bases).toEqual([join(other, ".chili-sandbox-probe"), join(other, ".chili")]);
+    expect(volumes.key).toContain("+");
+  } finally { await rm(root, { recursive: true, force: true }); }
+  // Two probes combine to the weaker one.
+  const partial = { ...supported, features: { ...supported.features, loopbackListen: "unsupported" as const } };
+  expect(weakerSandboxCapabilities(supported, partial).features.loopbackListen).toBe("unsupported");
+  expect(weakerSandboxCapabilities(supported, { ...supported, available: false, disabledReason: "x" }).available).toBe(false);
 });

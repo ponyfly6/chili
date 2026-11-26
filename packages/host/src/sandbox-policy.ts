@@ -146,11 +146,18 @@ export async function compileSandboxPolicy(input: CompileSandboxPolicyInput): Pr
     writeRoots.push({ path: target.path, kind: target.kind, origin: "grant", ...(target.identity ? { identity: target.identity } : {}) });
   }
   for (const path of lockCompanions) writeRoots.push({ path, kind: "file", origin: "grant" });
+  // A write root inside a protected object would reopen it where a nested mount overrides a read-only
+  // parent (Linux): every such root, delegated or approved, is dropped here; the execution gate already
+  // refused an explicit request for it as not authorizable (`protectedWriteTargetRefusal`). Only an
+  // exception of its tree (memory/) and an exactly approved Git control object, which is no longer
+  // protected, stay (round 6 §2).
+  // Verified Git working data (index, refs, … of this worktree) is the topology's own carve-out and stays.
+  const kept = writeRoots.filter((root) => root.origin === "git" || !protectedContainer(protectedObjects, root.path));
   return {
     filesystem: {
       readAll: true,
       denyRead: [...new Set(input.resourceDenials?.readPaths ?? [])],
-      writeRoots: dedupeRoots(writeRoots),
+      writeRoots: dedupeRoots(kept),
       ...(input.privateTmp ? { privateTmp: input.privateTmp } : {}),
       protectedObjects: dedupeObjects(protectedObjects),
       protectedAncestors: [...new Set([workspace, ...topology.protectedAncestors])].sort(),
@@ -181,7 +188,8 @@ export function mcpPermissionLimitsRefusal(targets: PermissionTargets,
     const refusal = chiliOwnedPortRefusal(target.port, owned);
     if (refusal) return `This MCP server declares loopback port ${target.port}, which it cannot be granted: ${refusal} Use a different port.`;
   }
-  const state = options.hostState?.map((path) => ({ path, kind: "tree" as const, reason: "agent-metadata" as const }));
+  // With CHILI_HOME the whole tree except memory/ (chiliHomeProtectedObjects); a bare path list is the fallback.
+  const state = options.chiliHome ? undefined : options.hostState?.map((path) => ({ path, kind: "tree" as const, reason: "agent-metadata" as const }));
   for (const target of targets.write) {
     const refusal = protectedStateRefusal(target.path, { ...(options.chiliHome ? { chiliHome: options.chiliHome } : {}), ...(state ? { state } : {}),
       ...(options.workspace ? { workspace: options.workspace } : {}) });
@@ -265,6 +273,38 @@ function dedupeObjects(objects: readonly SandboxProtectedObject[]): SandboxProte
     if (!existing || (object.kind === "tree" && (existing.kind !== "tree" || !object.except?.length))) map.set(object.path, object);
   }
   return [...map.values()];
+}
+
+/** The protected object that contains `path` (a tree, or the very file), unless an exception of its tree keeps it. */
+function protectedContainer(objects: readonly SandboxProtectedObject[], path: string): SandboxProtectedObject | undefined {
+  return objects.find((object) => (object.kind === "tree" ? inside(object.path, path) : object.path === path)
+    && !object.except?.some((kept) => inside(kept, path)));
+}
+
+/**
+ * Why an explicitly requested write lies inside a protected object, or `undefined`
+ * (round 6 §2): agent metadata at the workspace root, CHILI_HOME, Git control
+ * objects. An exactly approved Git control object itself is not protected any more
+ * (the topology's own exact-object rule), and CHILI_HOME's memory/ stays open.
+ */
+export async function protectedWriteTargetRefusal(workspaceRoot: string, writes: readonly { path: string; kind: "file" | "tree" }[],
+  chiliHome?: string): Promise<string | undefined> {
+  if (!writes.length) return undefined;
+  const topology = await resolveGitTopology({ workspace: workspaceRoot });
+  // An unverifiable boundary refuses the launch itself (compileSandboxPolicy).
+  if (!topology.ok) return undefined;
+  const approved = new Set(writes.map((target) => `${target.kind}:${target.path}`));
+  const objects = [
+    ...topology.protectedObjects.filter((object) => object.reason === "hardlink-alias" || object.reason === "explicit-deny"
+      || object.reason === "agent-metadata" || !approved.has(`${object.kind}:${object.path}`)
+        && !(object.kind === "file" && object.path.endsWith(".lock") && approved.has(`file:${object.path.slice(0, -".lock".length)}`))),
+    ...(chiliHome ? chiliHomeProtectedObjects(chiliHome) : []),
+  ];
+  for (const target of writes) {
+    const shield = protectedContainer(objects, target.path);
+    if (shield) return `The write ${target.path} lies inside the protected ${shield.path} (${shield.reason}); no approval can open it.`;
+  }
+  return undefined;
 }
 
 function inside(root: string, path: string): boolean {

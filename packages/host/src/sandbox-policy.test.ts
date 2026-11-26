@@ -3,7 +3,8 @@ import { execFileSync } from "node:child_process";
 import { mkdir, mkdtemp, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { chiliStatePaths, compileMcpSandboxPolicy, compileSandboxPolicy, dangerousGitConfig, gitConfigChanges, gitConfigWriteTargets, mcpPermissionLimitsRefusal } from "./sandbox-policy.js";
+import { chiliHomeProtectedObjects, protectedStateRefusal } from "@chili/tools";
+import { chiliStatePaths, compileMcpSandboxPolicy, compileSandboxPolicy, dangerousGitConfig, gitConfigChanges, gitConfigWriteTargets, mcpPermissionLimitsRefusal, protectedWriteTargetRefusal } from "./sandbox-policy.js";
 
 async function repository() {
   const root = await realpath(await mkdtemp(join(tmpdir(), "chili-policy-")));
@@ -55,32 +56,66 @@ test("approving an exact Git control file opens it and its lock companion only, 
   } finally { await rm(root, { recursive: true, force: true }); }
 });
 
-test("Chili's own state stays protected inside a write root, even against an approval", async () => {
+test("Chili's own state stays protected inside a write root, even against an approval (round 6 §1, §2)", async () => {
   const { root, workspace } = await repository();
   try {
     const chiliHome = join(workspace, "chili-home");
     await mkdir(join(chiliHome, "run", "leases"), { recursive: true });
     await mkdir(join(chiliHome, "memory"), { recursive: true });
-    const { writeFile } = await import("node:fs/promises");
+    const { writeFile, symlink } = await import("node:fs/promises");
     await writeFile(join(chiliHome, "auth.json"), "{}");
+    await writeFile(join(root, "outside.toml"), "x");
+    // Top-level links: one leading outside CHILI_HOME, one dangling, one into memory/.
+    await symlink(join(root, "outside.toml"), join(chiliHome, "config.toml"));
+    await symlink(join(root, "missing.json"), join(chiliHome, "mcp.json"));
+    await symlink(join(chiliHome, "memory", "notes.md"), join(chiliHome, "review-settings.json"));
     const lease = join(chiliHome, "run", "leases", "1-lease_x.json");
-    const state = chiliStatePaths(chiliHome);
-    // Every state entry, also known files that do not exist yet; Memory stays approvable (decision §2).
-    expect(state).toEqual(expect.arrayContaining([join(chiliHome, "run"), join(chiliHome, "auth.json"), join(chiliHome, "review-settings.json")]));
-    expect(state).not.toContain(join(chiliHome, "memory"));
-    const policy = await compileSandboxPolicy({ workspaceRoot: workspace, hostState: state,
+    // The whole tree except memory/, wherever CHILI_HOME is; a link outside protects its target too.
+    const objects = chiliHomeProtectedObjects(chiliHome);
+    expect(objects).toEqual([
+      { path: chiliHome, kind: "tree", reason: "agent-metadata", except: [join(chiliHome, "memory")] },
+      { path: join(root, "outside.toml"), kind: "tree", reason: "agent-metadata" },
+    ]);
+    expect(chiliHomeProtectedObjects(chiliHome, { writeRoots: [] })).toEqual(objects);
+    const policy = await compileSandboxPolicy({ workspaceRoot: workspace, chiliHome,
       approved: { network: [], write: [{ path: lease, kind: "file" }] } });
-    expect(policy.filesystem.protectedObjects).toContainEqual({ path: join(chiliHome, "run"), kind: "tree", reason: "agent-metadata" });
-    expect(policy.filesystem.protectedObjects).toContainEqual({ path: join(chiliHome, "review-settings.json"), kind: "tree", reason: "agent-metadata", absent: true });
-    // Absent objects are denied before they exist (4th review §5): the binary directory, config files with
-    // their temp, lock and lock-database companions, the store's SQLite companions, and all of run/.
-    for (const name of ["bin", "mcp.json", "config.toml", "config.toml.tmp", "mcp.json.lock", "review-settings.json.coord.sqlite",
-      "auth.json.lock", "chili.sqlite", "chili.sqlite-wal", "chili.sqlite-shm", "chili.sqlite-journal"]) {
-      expect(policy.filesystem.protectedObjects).toContainEqual({ path: join(chiliHome, name), kind: "tree", reason: "agent-metadata", absent: true });
+    expect(policy.filesystem.protectedObjects).toEqual(expect.arrayContaining(objects));
+    // The approved lease file inside the tree is no write root at all (it could reopen the tree on Linux) ...
+    expect(policy.filesystem.writeRoots.map((target) => target.path)).not.toContain(lease);
+    // ... while memory/ is its own write root over the read-only tree.
+    expect(policy.filesystem.writeRoots).toContainEqual({ path: join(chiliHome, "memory"), kind: "tree", origin: "workspace" });
+    // The execution gate refuses such an explicit request before any card (round 6 §2).
+    expect(await protectedWriteTargetRefusal(workspace, [{ path: lease, kind: "file" }], chiliHome)).toContain("no approval can open it");
+    expect(await protectedWriteTargetRefusal(workspace, [{ path: join(chiliHome, "memory", "x.md"), kind: "file" }], chiliHome)).toBeUndefined();
+    // Links: the dangling link and the link into memory/ are protected as paths by the tree; memory/ stays Memory.
+    for (const path of [join(chiliHome, "mcp.json"), join(chiliHome, "review-settings.json")]) {
+      expect(protectedStateRefusal(path, { chiliHome })).toContain("Chili's own state");
     }
-    expect(policy.filesystem.protectedObjects).toContainEqual({ path: join(chiliHome, "auth.json"), kind: "tree", reason: "agent-metadata" });
-    const mcp = await compileMcpSandboxPolicy({}, { network: [], write: [] }, workspace, new AbortController().signal, undefined, { hostState: state });
-    expect(mcp.filesystem.protectedObjects).toContainEqual({ path: join(chiliHome, "run"), kind: "tree", reason: "agent-metadata" });
+    expect(protectedStateRefusal(join(chiliHome, "memory", "notes.md"), { chiliHome })).toBeUndefined();
+    expect(protectedStateRefusal(join(root, "outside.toml"), { chiliHome })).toContain("Chili's own state");
+    const mcp = await compileMcpSandboxPolicy({}, { network: [], write: [] }, workspace, new AbortController().signal, undefined, { chiliHome });
+    expect(mcp.filesystem.protectedObjects).toEqual(expect.arrayContaining(objects));
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
+
+test("write roots inside protected objects are dropped, delegated ones too; explicit ones are not authorizable (round 6 §2)", async () => {
+  const { root, workspace } = await repository();
+  try {
+    await mkdir(join(workspace, ".codex", "skills"), { recursive: true });
+    await mkdir(join(workspace, ".git", "hooks"), { recursive: true });
+    const policy = await compileSandboxPolicy({ workspaceRoot: workspace, approved: { network: [], write: [] },
+      executionPolicy: { writeScope: [".codex/skills", "src"], executeScope: ["*"] } });
+    expect(policy.filesystem.writeRoots.map((target) => target.path)).toEqual([join(workspace, "src")]);
+    const hook = join(workspace, ".git", "hooks", "pre-commit");
+    const approvedInside = await compileSandboxPolicy({ workspaceRoot: workspace, approved: { network: [], write: [{ path: hook, kind: "file" }] } });
+    expect(approvedInside.filesystem.writeRoots.map((target) => target.path)).not.toContain(hook);
+    expect(await protectedWriteTargetRefusal(workspace, [{ path: hook, kind: "file" }])).toContain("no approval can open it");
+    expect(await protectedWriteTargetRefusal(workspace, [{ path: join(workspace, ".codex", "skills"), kind: "tree" }])).toContain("no approval can open it");
+    // An exactly approved Git control object is itself no longer protected, and stays a write root.
+    const config = join(workspace, ".git", "config");
+    expect(await protectedWriteTargetRefusal(workspace, [{ path: config, kind: "file" }])).toBeUndefined();
+    const exact = await compileSandboxPolicy({ workspaceRoot: workspace, approved: { network: [], write: [{ path: config, kind: "file" }] } });
+    expect(exact.filesystem.writeRoots.map((target) => target.path)).toContain(config);
   } finally { await rm(root, { recursive: true, force: true }); }
 });
 
@@ -95,11 +130,12 @@ test("no write approval lifts the workspace's agent metadata or Chili's state, a
     const state = chiliStatePaths(chiliHome);
     // An exact approval of `.agents` itself, a tree grant over the repository's parent (which covers the workspace
     // metadata and CHILI_HOME) and a tree grant over another directory with its own `.codex`.
-    const policy = await compileSandboxPolicy({ workspaceRoot: workspace, hostState: state, approved: { network: [], write: [
+    const policy = await compileSandboxPolicy({ workspaceRoot: workspace, chiliHome, approved: { network: [], write: [
       { path: join(workspace, ".agents"), kind: "tree" }, { path: root, kind: "tree" }, { path: other, kind: "tree" }] } });
     const protectedPaths = policy.filesystem.protectedObjects.map((object) => object.path);
-    expect(protectedPaths).toEqual(expect.arrayContaining([join(workspace, ".agents"), join(workspace, ".chili"), join(workspace, ".codex"),
-      join(chiliHome, "chili.sqlite"), join(chiliHome, "config.toml")]));
+    expect(protectedPaths).toEqual(expect.arrayContaining([join(workspace, ".agents"), join(workspace, ".chili"), join(workspace, ".codex"), chiliHome]));
+    // The approved `.agents` itself is no write root (it lies inside a protected object).
+    expect(policy.filesystem.writeRoots.map((target) => target.path)).not.toContain(join(workspace, ".agents"));
     // Memory, and same-named directories outside the workspace, are ordinary: the grant covers them.
     for (const path of [join(chiliHome, "memory"), join(other, ".codex"), join(other, ".chili"), join(root, ".agents")]) expect(protectedPaths).not.toContain(path);
     // MCP declarations: refused outright, whoever confirms them.

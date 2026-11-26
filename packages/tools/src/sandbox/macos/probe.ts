@@ -4,7 +4,7 @@ import { createServer, type Server } from "node:net";
 import { release, tmpdir } from "node:os";
 import { join } from "node:path";
 import type { SandboxBackend, SandboxCapabilities, SandboxFeatureStatus, SandboxPolicy, SandboxProbeOptions } from "../contract.js";
-import { applySandboxEnablementRule, SANDBOX_PROBE_DEADLINE_MS, unknownSandboxFeatures, withSandboxProbeDeadline } from "../gate.js";
+import { applySandboxEnablementRule, SANDBOX_PROBE_DEADLINE_MS, sandboxProbeVolumes, unknownSandboxFeatures, weakerSandboxCapabilities, withSandboxProbeDeadline } from "../gate.js";
 import { HardlinkScanError, scanWriteRootHardlinks, type HardlinkScanLimits } from "../hardlinks.js";
 import { cachedProbe, type SandboxProbeCache } from "../probe-cache.js";
 import { MACOS_SANDBOX_EXEC, MACOS_SEATBELT_BACKEND_VERSION } from "./constants.js";
@@ -37,19 +37,26 @@ export async function probeMacOsSeatbelt(
     return unavailable("unknown", "macOS Seatbelt (/usr/bin/sandbox-exec) is not available on this host.");
   }
   const version = `${MACOS_SEATBELT_BACKEND_VERSION} darwin-${release()} build-${osBuild()} listen-${settings.listen}`;
-  let volume: { dev: number; base: string } | undefined;
+  let volumes: { key: string; bases: string[] } | undefined;
   if (options.workspaceRoot) {
     try {
-      const root = realpathSync.native(options.workspaceRoot);
-      volume = { dev: statSync(root).dev, base: join(root, ".chili") };
+      volumes = sandboxProbeVolumes(options.workspaceRoot);
     } catch (error) {
       return unavailable("unknown", `Seatbelt probe cannot inspect the workspace ${options.workspaceRoot}: ${error instanceof Error ? error.message : String(error)}`, version);
     }
   }
-  const key = volume ? `${version} volume-${volume.dev}` : version;
+  const key = volumes ? `${version} ${volumes.key}` : version;
+  // The workspace volume always, and `.chili`'s volume too when it lies elsewhere.
   const base = await cachedProbe(settings.cache, key, () => withSandboxProbeDeadline("macos-seatbelt", version,
-    settings.deadlineMs ?? SANDBOX_PROBE_DEADLINE_MS, options.signal,
-    (signal) => runProbe(backend, version, settings, signal, volume?.base)));
+    settings.deadlineMs ?? SANDBOX_PROBE_DEADLINE_MS, options.signal, async (signal) => {
+      let combined: SandboxCapabilities | undefined;
+      for (const volumeBase of volumes?.bases ?? [undefined]) {
+        const result = await runProbe(backend, version, settings, signal, volumeBase);
+        combined = combined ? weakerSandboxCapabilities(combined, result) : result;
+        if (!combined.available) break;
+      }
+      return combined!;
+    }));
   if (!base.available || !options.writeRoots?.length) return base;
   try {
     await scanWriteRootHardlinks({

@@ -87,6 +87,7 @@ import type {
 import type { PromptCommandControl, PromptCommandRunResult } from "@chili/commands";
 import { elicitMcpInput, type McpElicitationContext } from "./mcp-elicitation.js";
 import { chiliStatePaths, mcpPermissionLimitsRefusal } from "./sandbox-policy.js";
+import { quarantineCreatedGitObjects, quarantineNotice } from "./git-pointer-quarantine.js";
 
 export interface HostMcpRuntimeOptions {
   cwd: string;
@@ -114,6 +115,8 @@ export interface HostMcpRuntime {
     target: { server: string; tool: string; identity: string }, signal: AbortSignal): Promise<HumanApprovalOutcome>;
   releaseSession(sessionId: SessionId, ending?: boolean): Promise<void>;
   invalidateSessionConnections(): Promise<void>;
+  /** Process groups of local servers whose end is not confirmed (after `close`, those it could not stop). */
+  unconfirmedProcessGroups(): number[];
   close(): Promise<void>;
 }
 
@@ -160,6 +163,7 @@ class HostMcpRuntimeImpl implements HostMcpRuntime, RuntimeMcpControlService, Mc
   private userScope: McpManagerScope | undefined;
   readonly sessionApprovals = new McpSessionApprovals();
   private stdioGuardian: Promise<McpStdioGuardianOwner> | undefined;
+  private stdioGuardianOwner: McpStdioGuardianOwner | undefined;
   private readonly localScopes = new Map<SessionId, { key: string; root: string; generation: symbol; pending: Promise<McpManagerScope> }>();
   private readonly projectScopes = new Map<string, Promise<McpManagerScope>>();
   private readonly liveScopes = new Set<McpManagerScope>();
@@ -677,6 +681,10 @@ class HostMcpRuntimeImpl implements HostMcpRuntime, RuntimeMcpControlService, Mc
    * attempted even when another fails; failures are collected, and servers whose
    * close failed earlier are retried here, so a retried change continues the reclaim.
    */
+  unconfirmedProcessGroups(): number[] {
+    return this.stdioGuardianOwner?.liveGroups() ?? [];
+  }
+
   async invalidateSessionConnections(): Promise<void> {
     const results = await Promise.allSettled([
       ...[...this.localScopes.keys()].map((actor) => this.releaseSession(actor, false)),
@@ -892,6 +900,7 @@ class HostMcpRuntimeImpl implements HostMcpRuntime, RuntimeMcpControlService, Mc
         throw error;
       });
       const owner = await this.stdioGuardian;
+      this.stdioGuardianOwner = owner;
       signal.throwIfAborted();
       let denied = false;
       const wrapped = owner.wrap({ command: launch.executable, args: [...launch.args], env: launch.env, cwd: launch.cwd },
@@ -921,12 +930,26 @@ class HostMcpRuntimeImpl implements HostMcpRuntime, RuntimeMcpControlService, Mc
       // Every step runs even when an earlier one fails: the client, the guardian's process tree,
       // and the launch (its egress lease and sandbox state). A failed step makes the close
       // retryable; a retry runs only the steps that have not succeeded yet.
+      // Linux cannot pre-block Git pointer files; once the server's tree has ended, what it created at
+      // the watched paths is quarantined like after Bash (defect D5, round 6 §4).
+      const watched = (launch as { watchAbsentAfterExit?: readonly string[] }).watchAbsentAfterExit ?? [];
+      const quarantine = async (): Promise<void> => {
+        if (!watched.length) return;
+        const moved = await quarantineCreatedGitObjects(watched, { directory: join(this.options.chiliHome, "run", "quarantine"), workspaceRoot: scope.cwd! });
+        for (const object of moved) {
+          const diagnostic = { severity: "warning" as const, code: "mcp_git_pointer_quarantined", path: `servers.${server.name}`, source: server.source,
+            message: quarantineNotice(object) };
+          scope.diagnostics = appendMcpDiagnostic(scope.diagnostics, diagnostic);
+          this.publishDiagnostic(diagnostic);
+        }
+      };
       const steps: { done: boolean; run: () => Promise<void> }[] = [
         { done: false, run: () => close() },
         { done: false, run: () => wrapped.revoke() },
+        { done: false, run: quarantine },
         { done: false, run: () => launch.cleanup() },
       ];
-      const [, treeEnded, release] = steps as [unknown, { done: boolean }, { done: boolean }];
+      const [, treeEnded, quarantined, release] = steps as [unknown, { done: boolean }, { done: boolean }, { done: boolean }];
       const sever = (launch as { sever?: () => void }).sever;
       const closeAll = async (): Promise<void> => {
         stopWatch?.();
@@ -935,6 +958,7 @@ class HostMcpRuntimeImpl implements HostMcpRuntime, RuntimeMcpControlService, Mc
           if (step.done) continue;
           // Until the tree has confirmed its end, its egress lease is cut but keeps its port (like Bash):
           // releasing it now could hand the port to another lease the old tree may still reach.
+          if (step === quarantined && !treeEnded.done) continue;
           if (step === release && !treeEnded.done) {
             try { sever?.(); } catch (error) { errors.push(error); }
             continue;

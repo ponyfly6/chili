@@ -39,7 +39,7 @@ export interface RunProcessOptions {
    * Receives, once the command started, a way to kill its whole tree again. A
    * Host whose reclaim did not confirm the end retries with it (design §2.2).
    */
-  onTreeHandle?: (handle: { kill(): void }) => void;
+  onTreeHandle?: (handle: { kill(): void; group?: number }) => void;
 }
 
 export interface RunProcessLifecycleEvent {
@@ -190,7 +190,7 @@ export async function runProcess(
     options.signal?.removeEventListener("abort", abortStartup);
   }
   if (childPid) publishProcessLifecycle({ type: "started", pid: childPid });
-  options.onTreeHandle?.({ kill: () => {
+  options.onTreeHandle?.({ ...(process.platform !== "win32" && child.pid !== undefined ? { group: child.pid } : {}), kill: () => {
     if (guarded) guarded.stop();
     // The whole group, also when the shell itself already exited and only descendants remain.
     if (process.platform !== "win32" && child.pid !== undefined) { try { process.kill(-child.pid, "SIGKILL"); } catch { /* Gone. */ } }

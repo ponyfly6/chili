@@ -20,6 +20,8 @@
  * `runtimeHardlinkBlock` is required as well: design §4.2 disables restricted
  * Bash when new aliases cannot be controlled at run time.
  */
+import { existsSync, realpathSync, statSync } from "node:fs";
+import { join } from "node:path";
 import type { SandboxBackendId, SandboxCapabilities, SandboxFeatureStatus } from "./contract.js";
 
 type Feature = keyof SandboxCapabilities["features"];
@@ -120,4 +122,35 @@ export async function withSandboxProbeDeadline(
     if (timer) clearTimeout(timer);
     outer?.removeEventListener("abort", abort);
   }
+}
+
+/**
+ * The private probe directories of a workspace's second gate, one per volume:
+ * the workspace's own volume (under its `.chili/`), and, when `.chili` resolves
+ * to another volume, that volume as well. The workspace volume is then probed in
+ * a transient `.chili-sandbox-probe/` directory at the workspace root, which the
+ * probe removes again. `key` names the volumes for the probe cache.
+ */
+export function sandboxProbeVolumes(workspaceRoot: string): { key: string; bases: string[] } {
+  const root = realpathSync.native(workspaceRoot);
+  const workspaceDev = statSync(root).dev;
+  const chili = join(root, ".chili");
+  const chiliDev = existsSync(chili) ? statSync(realpathSync.native(chili)).dev : workspaceDev;
+  if (chiliDev === workspaceDev) return { key: `volume-${workspaceDev}`, bases: [chili] };
+  return { key: `volume-${workspaceDev}+${chiliDev}`, bases: [join(root, ".chili-sandbox-probe"), chili] };
+}
+
+const STATUS_RANK: Record<SandboxFeatureStatus, number> = { supported: 3, partial: 2, unknown: 1, unsupported: 0 };
+
+/** Two probes of one backend (two volumes) combined: available only if both are, each feature at its weaker status. */
+export function weakerSandboxCapabilities(left: SandboxCapabilities, right: SandboxCapabilities): SandboxCapabilities {
+  if (!left.available) return left;
+  if (!right.available) return right;
+  const features = { ...left.features };
+  for (const key of Object.keys(features) as (keyof SandboxCapabilities["features"])[]) {
+    const mine = features[key];
+    const other = right.features[key];
+    if (other !== undefined && (mine === undefined || STATUS_RANK[other] < STATUS_RANK[mine])) features[key] = other;
+  }
+  return { ...left, features };
 }
