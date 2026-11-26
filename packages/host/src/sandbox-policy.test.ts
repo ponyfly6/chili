@@ -84,7 +84,7 @@ test("Chili's own state stays protected inside a write root, even against an app
   } finally { await rm(root, { recursive: true, force: true }); }
 });
 
-test("no write approval lifts agent metadata or Chili's state, also when a grant root covers them (4th review §4)", async () => {
+test("no write approval lifts the workspace's agent metadata or Chili's state, also when a grant root covers them (4th review §4)", async () => {
   const { root, workspace } = await repository();
   try {
     const chiliHome = join(root, "chili-home");
@@ -99,14 +99,16 @@ test("no write approval lifts agent metadata or Chili's state, also when a grant
       { path: join(workspace, ".agents"), kind: "tree" }, { path: root, kind: "tree" }, { path: other, kind: "tree" }] } });
     const protectedPaths = policy.filesystem.protectedObjects.map((object) => object.path);
     expect(protectedPaths).toEqual(expect.arrayContaining([join(workspace, ".agents"), join(workspace, ".chili"), join(workspace, ".codex"),
-      join(chiliHome, "chili.sqlite"), join(chiliHome, "config.toml"), join(other, ".codex"), join(other, ".chili"), join(root, ".agents")]));
-    expect(protectedPaths).not.toContain(join(chiliHome, "memory"));
+      join(chiliHome, "chili.sqlite"), join(chiliHome, "config.toml")]));
+    // Memory, and same-named directories outside the workspace, are ordinary: the grant covers them.
+    for (const path of [join(chiliHome, "memory"), join(other, ".codex"), join(other, ".chili"), join(root, ".agents")]) expect(protectedPaths).not.toContain(path);
     // MCP declarations: refused outright, whoever confirms them.
-    for (const path of [join(workspace, ".agents"), join(chiliHome, "chili.sqlite"), join(other, ".codex", "auth.json")]) {
+    for (const path of [join(workspace, ".agents"), join(workspace, "nested", ".codex", "config.toml"), join(chiliHome, "chili.sqlite")]) {
       await expect(compileMcpSandboxPolicy({}, { network: [], write: [{ path, kind: "file" }] }, workspace, new AbortController().signal, undefined,
         { hostState: state, chiliHome })).rejects.toThrow("no approval can open it");
     }
     expect(mcpPermissionLimitsRefusal({ network: [], write: [{ path: join(chiliHome, "memory", "notes.md"), kind: "file" }] }, { hostState: state, chiliHome })).toBeUndefined();
+    expect(mcpPermissionLimitsRefusal({ network: [], write: [{ path: join(other, ".codex", "auth.json"), kind: "file" }] }, { hostState: state, chiliHome, workspace })).toBeUndefined();
     expect(mcpPermissionLimitsRefusal({ network: [], write: [{ path: join(chiliHome, "chili.sqlite-wal"), kind: "file" }] }, { hostState: state, chiliHome }))
       .toContain("Chili's own state");
   } finally { await rm(root, { recursive: true, force: true }); }

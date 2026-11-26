@@ -79,13 +79,16 @@ test("Chili's reserved ports and state are never authorizable, whether or not an
   expect(assessExecution(shell("x", { targets: loopback(47_499) }), context())).toMatchObject({ kind: "escalation" });
   expect(assessExecution(shell("x", { targets: loopback(47_728) }), context())).toMatchObject({ kind: "escalation" });
   const write = (path: string) => assessExecution(shell("x", { targets: { network: [], write: [{ path, kind: "file" }] } }), context("request-approval", { chiliHome: "/Users/me/.chili" }));
+  // CHILI_HOME state and the workspace's own metadata, top-level or nested.
   for (const path of ["/Users/me/.chili/chili.sqlite", "/Users/me/.chili/chili.sqlite-wal", "/Users/me/.chili/config.toml.lock", "/Users/me/.chili/run/leases/x.json",
-    "/Users/me/.codex/auth.json", "/Users/me/.agents/skills/x/SKILL.md", "/elsewhere/.chili/settings.json"]) {
+    "/repo/.agents/skills/x/SKILL.md", "/repo/packages/app/.codex/config.toml", "/repo/nested/.chili/state.json"]) {
     expect(write(path)).toMatchObject({ kind: "refused", refusal: "not_authorizable" });
   }
-  // Memory stays approvable (decision §2); other paths outside the workspace are ordinary escalations.
-  expect(write("/Users/me/.chili/memory/notes.md")).toMatchObject({ kind: "escalation" });
-  expect(write("/tmp/out")).toMatchObject({ kind: "escalation" });
+  // Memory stays approvable (decision §2). Outside the workspace these names are ordinary files: writing
+  // ~/.codex or ~/.agents/skills runs after approval like any other out-of-workspace write.
+  for (const path of ["/Users/me/.chili/memory/notes.md", "/tmp/out", "/Users/me/.codex/config.toml", "/Users/me/.agents/skills/x/SKILL.md", "/elsewhere/.chili/settings.json"]) {
+    expect(write(path)).toMatchObject({ kind: "escalation" });
+  }
 });
 
 test("delegation caps D make out-of-scope increments not authorizable instead of approvable", () => {

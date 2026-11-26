@@ -201,7 +201,7 @@ macOsTest("approved increments open exactly one loopback port, one Unix socket a
   }
 });
 
-macOsTest("a tree grant covering CHILI_HOME and agent metadata never opens them: the protections are the final veto (4th review §4, §5)", async () => {
+macOsTest("a tree grant covering CHILI_HOME and the workspace's agent metadata never opens them: the protections are the final veto (4th review §4, §5)", async () => {
   const root = await realpath(await mkdtemp(join(tmpdir(), "chili-runner-state-")));
   try {
     const workspace = join(root, "workspace");
@@ -216,10 +216,12 @@ macOsTest("a tree grant covering CHILI_HOME and agent metadata never opens them:
     // another directory with its own `.codex`.
     const approved: PermissionTargets = { network: [], write: [{ path: root, kind: "tree" }, { path: join(root, "other"), kind: "tree" }] };
     const attempts = ["chili.sqlite-wal", "mcp.json", "mcp.json.lock", "review-settings.json.coord.sqlite", "auth.json.tmp", "run/leases/x.json", "bin/helper"]
-      .map((name) => join(chiliHome, name)).concat(join(workspace, ".agents", "x"), join(workspace, ".chili", "x"), join(root, "other", ".codex", "auth.json"), join(root, ".agents"));
+      .map((name) => join(chiliHome, name)).concat(join(workspace, ".agents", "x"), join(workspace, ".chili", "x"));
     const command = [...attempts.map((path) => `(mkdir -p '${join(path, "..")}' 2>/dev/null; printf forged > '${path}') 2>/dev/null`),
       `(printf forged > '${join(chiliHome, "config.toml")}') 2>/dev/null`, `(mv '${join(chiliHome, "config.toml")}' '${join(root, "moved")}') 2>/dev/null`,
-      `printf ok > '${join(chiliHome, "memory", "notes.md")}'`, `printf ok > '${join(root, "other", "plain.txt")}'`].join("; ");
+      `printf ok > '${join(chiliHome, "memory", "notes.md")}'`, `printf ok > '${join(root, "other", "plain.txt")}'`,
+      // Outside the workspace `.codex` and `.agents` are ordinary files under the grant (~/.codex, ~/.agents/skills).
+      `printf ok > '${join(root, "other", ".codex", "config.toml")}'`, `mkdir -p '${join(root, ".agents", "skills")}' && printf ok > '${join(root, ".agents", "skills", "x.md")}'`].join("; ");
     const result = await runner.run({ ...request(workspace, command), permit: issueTestPermit(permits, { command, cwd: workspace, approved }) });
     expect(result.exitCode).toBe(0);
     for (const path of attempts) await expect(readFile(path, "utf8")).rejects.toThrow();
@@ -227,6 +229,8 @@ macOsTest("a tree grant covering CHILI_HOME and agent metadata never opens them:
     // Memory and ordinary paths under the same grant stay writable.
     expect(await readFile(join(chiliHome, "memory", "notes.md"), "utf8")).toBe("ok");
     expect(await readFile(join(root, "other", "plain.txt"), "utf8")).toBe("ok");
+    expect(await readFile(join(root, "other", ".codex", "config.toml"), "utf8")).toBe("ok");
+    expect(await readFile(join(root, ".agents", "skills", "x.md"), "utf8")).toBe("ok");
   } finally { await rm(root, { recursive: true, force: true }); }
 });
 

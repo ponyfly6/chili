@@ -43,10 +43,11 @@ export function chiliHomeProtectedObjects(chiliHome: string): SandboxProtectedOb
 
 /**
  * Why `path` (canonical, absolute) can never be opened by a write approval, or
- * `undefined`: inside Chili's state, or inside any `.chili`, `.agents` or `.codex`
- * directory outside the workspace (design §4.1: increments outside the workspace
- * never open agent metadata either), or the workspace's own top-level ones.
- * Memory under `CHILI_HOME` is the one exception.
+ * `undefined`: inside Chili's state, or inside the workspace's own agent metadata
+ * (`.chili`, `.agents`, `.codex`, also nested inside the workspace). Outside the
+ * workspace these names are ordinary files that an approval may open, such as
+ * `~/.codex` or `~/.agents/skills` (decisions: writes outside the workspace run
+ * after approval). Memory under `CHILI_HOME` is the one exception to the state.
  */
 export function protectedStateRefusal(path: string, options: { chiliHome?: string; state?: readonly SandboxProtectedObject[]; workspace?: string } = {}): string | undefined {
   // Memory stays approvable (decision §2), also when CHILI_HOME is the default `~/.chili`.
@@ -54,14 +55,11 @@ export function protectedStateRefusal(path: string, options: { chiliHome?: strin
   const state = options.state ?? (options.chiliHome ? chiliHomeProtectedObjects(options.chiliHome) : []);
   const object = state.find((candidate) => sameOrInside(candidate.path, path));
   if (object) return `Chili's own state (${object.path})`;
-  // Inside the workspace only its own top-level metadata is protected (the Git topology); nested
-  // directories of the same name stay ordinary workspace content there.
+  // The workspace's own metadata, top-level or nested; outside the workspace these names are ordinary.
   if (options.workspace && sameOrInside(options.workspace, path)) {
-    const first = relative(options.workspace, path).split(/[\\/]/u)[0];
-    return first && (AGENT_METADATA_DIRECTORIES as readonly string[]).includes(first) ? `agent metadata (${first})` : undefined;
+    const segment = relative(options.workspace, path).split(/[\\/]/u).find((part) => (AGENT_METADATA_DIRECTORIES as readonly string[]).includes(part));
+    if (segment) return `agent metadata (${segment})`;
   }
-  const segment = path.split(/[\\/]/u).find((part) => (AGENT_METADATA_DIRECTORIES as readonly string[]).includes(part));
-  if (segment) return `agent metadata (${segment})`;
   return undefined;
 }
 
