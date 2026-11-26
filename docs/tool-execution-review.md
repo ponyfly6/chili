@@ -153,7 +153,8 @@
 - 扫描超出条目数或时间上限时，这个工作区的受限 Bash 显示为不可用。
 - 运行中新建的链接也会被阻止：macOS 由内核拒绝从只读源 `link()` 进写根，
   Linux 由跨挂载点 `link()` 的 `EXDEV` 拒绝。
-- 直接写工具拒绝原地覆盖多链接文件（`packages/tools/src/workspace-path.ts`）。
+- 直接写工具不原地改写文件：先在同目录写临时文件，再原子替换目录项，
+  所以多链接文件在工作区外的其他名字保持原内容（`packages/tools/src/file-mutation.ts`）。
 - 共享的扫描逻辑在 `packages/tools/src/sandbox/hardlinks.ts`。
 
 **网络默认断开。** 公网、局域网、本机 IPv4/IPv6 回环和路径型 Unix socket 都连不上。
@@ -272,7 +273,8 @@ Host 在执行前算出这次调用的写增量，并绑定每个目标当前的
   cwd 和工作区；全部 env 覆盖；申请的增量和目标的对象身份；发起者及其委派链。
 - 不规范化空白和引号，不做前缀匹配，也不包含每次都会变的 `callId`。
 - 记忆挂在根会话下，同时绑定发起者和当时的 revision。
-- 档位或个人默认一变，记忆就不再命中。会话结束、归档、删除，或 Host 重启，记忆都会清空。
+- 根会话切换档位（revision 递增），或审查说明、审查模型、分类器设置变化（`globalRevision` 递增）后，
+  记忆不再命中。会话结束、归档、删除，或 Host 重启，记忆都会清空。
 - 每次命中仍然签发一张独立的一次性许可。
 
 ## 模型审批（帮我批准）
@@ -398,7 +400,7 @@ Host 在执行前算出这次调用的写增量，并绑定每个目标当前的
   回环、Unix socket 和写路径。声明 `internet` 或 `lan` 的服务会被拒绝启动。
 - 服务启动时疑似缺少网络权限的，界面会收到 `mcp_network_permission_missing` 诊断。
 - 连接池按根会话、档位、委派、服务身份和配置隔离。完全访问会话启动的连接不会借给受限会话。
-- 完全访问下，stdio 服务直接在宿主上启动；有窄委派的子 Agent 除外。
+- 完全访问下，stdio 服务直接在宿主上启动；带委派策略的子 Agent 启动的服务除外，仍进沙箱。
 - 远端 MCP 的 HTTP 由 Host 发出，按上面的审批规则处理。
 
 ## 子 Agent
@@ -459,9 +461,9 @@ Host 在执行前算出这次调用的写增量，并绑定每个目标当前的
 2. `<CHILI_HOME>/.env.local`。
 3. 源码开发模式下，Chili 源码根目录的 `.env.local`（按 `import.meta` 定位）。
 
-任务的 cwd 不在查找路径里。不过从其他目录用 `bun run` 启动源码 CLI 时，Bun 会先自动加载
-该目录的 `.env.local`；这时应使用 `bun --no-env-file`。发布 CLI 和桌面 sidecar
-编译时已关闭 Bun 的 dotenv 自动加载。
+任务的 cwd 不在查找路径里。不过在其他目录直接用 `bun` 运行源码 CLI 时，Bun 会先把该目录的
+`.env.local` 载入进程环境，它就排在了第一位；这时应加 `--no-env-file`。发布 CLI 和桌面 sidecar
+编译时已关闭 Bun 的 dotenv 自动加载，桌面源码 sidecar 也以 `--no-env-file` 启动。
 
 密钥只附加到固定的官方端点，不跟随重定向，也不会出现在工具 env、MCP env、日志、事件或界面里。
 但沙箱整盘可读，工具进程仍能自己读取 `.env.local` 文件。
@@ -502,7 +504,7 @@ Host 启动时探测后端，桌面输入框会显示「Bash 已停用：原因�
     目录授权只在启动前核对。
 - 进程树回收：沙箱内的启动器在结束时向同一沙箱内的所有进程发 `SIGKILL`。
   已知缺口：后代如果先杀掉启动器和监视进程，再用 `setsid` 脱离，就可能残留。
-- 探测结果按系统版本缓存在进程内存中，没有 TTL。
+- 可用的探测结果按系统版本缓存在进程内存中，没有 TTL；不可用的结果不缓存。
 
 **Linux（bwrap + seccomp，`packages/tools/src/sandbox/linux/`、`native/linux-sandbox/`）。**
 
@@ -567,8 +569,9 @@ Host 启动时探测后端，桌面输入框会显示「Bash 已停用：原因�
 `extension`、`user` 或 `infrastructure`。客户端据此判断是否提供纠正按钮，只有 `model` 可以纠正。
 进程事件中的 `leaseSummary` 记录后台进程的授权。
 
-开启分类器后，Host 追加一条 `metadata: { reviewObservation: true, review }` 的观测记录，
-不改变审查结论（字段定义见 `packages/host/src/classifier/policy.ts`）：
+帮我批准档的越界调用（分类器关闭时记为 `skipReason: "disabled"`），以及开启分类器后的
+其他调用，还会追加一条 `metadata: { reviewObservation: true, review }` 的观测记录。
+它不改变审查结论，字段定义见 `packages/host/src/classifier/policy.ts`：
 
 ```ts
 review.classifierEligible?: boolean;
