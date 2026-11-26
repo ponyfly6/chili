@@ -34,3 +34,5 @@ try {
 } finally {
   isolated.cleanup();
 }
+// The report is written and every Host closed; do not wait for stray handles of killed fixtures.
+process.exit(process.exitCode ?? 0);
