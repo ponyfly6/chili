@@ -781,6 +781,8 @@ const RUNTIME_EVENT_TYPES = [
   "tool.call_finished",
   "approval.requested",
   "approval.resolved",
+  "approval.correction_recorded",
+  "approval.correction_closed",
   "user_input.requested",
   "user_input.resolved",
   "user_input.cancelled",
@@ -1278,6 +1280,19 @@ function validateRuntimeEventPayload(
       parseRuntimeEnum(payload.decision, HUMAN_APPROVAL_ACTIONS, `${path}.decision`);
       optionalEventString(payload.feedback, `${path}.feedback`);
       validateApprovalResolvedExtension(payload, path);
+      return;
+    case "approval.correction_recorded":
+      parseRuntimeIdentifier(payload.approvalId, `${path}.approvalId`);
+      matchingEventSessionId(payload.rootSessionId, envelopeSessionId, `${path}.rootSessionId`);
+      parseRuntimeIdentifier(payload.actorSessionId, `${path}.actorSessionId`);
+      parseRuntimeIdentifier(payload.deniedCallId, `${path}.deniedCallId`);
+      parseRuntimeString(payload.toolName, `${path}.toolName`, { maxChars: 256 });
+      return;
+    case "approval.correction_closed":
+      parseRuntimeIdentifier(payload.approvalId, `${path}.approvalId`);
+      parseRuntimeIdentifier(payload.deniedCallId, `${path}.deniedCallId`);
+      parseRuntimeEnum(payload.reason, ["consumed", "withdrawn", "expired"] as const, `${path}.reason`);
+      optionalEventIdentifier(payload.callId, `${path}.callId`);
       return;
     case "user_input.requested":
       parseRuntimeIdentifier(payload.inputId, `${path}.inputId`);

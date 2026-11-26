@@ -70,8 +70,18 @@ export interface HumanApprovalClosedNotice {
  */
 export interface ApprovalClientRegistration {
   rootSessionId: SessionId;
-  /** Diagnostic only, e.g. "cli", "tui", "sdk". */
+  /** The UI type, e.g. "cli", "tui", "desktop". */
   kind?: string;
+  /**
+   * The client shows cards to a person who can decide. Only such clients make
+   * request-approval cards decidable; a background connection never does.
+   */
+  interactive: boolean;
+  /**
+   * Remote clients must prove liveness: without a `heartbeat` within this many
+   * milliseconds the client stops counting as interactive (it is detached).
+   */
+  heartbeatTimeoutMs?: number;
   /** In-process clients receive cards directly; remote clients read the event stream. */
   onRequest?(approval: PendingHumanApproval): void;
   onClosed?(notice: HumanApprovalClosedNotice): void;
@@ -80,6 +90,8 @@ export interface ApprovalClientRegistration {
 export interface ApprovalClientHandle {
   readonly id: string;
   detach(): void;
+  /** Liveness proof of a remote client; false once it was detached (attach again). */
+  heartbeat(): boolean;
 }
 
 export interface ResolveHumanApprovalInput {
@@ -148,6 +160,7 @@ export class DeferredApprovalQueue implements HumanApprovalBroker {
   private readonly settled = new Map<string, SettledApproval>();
   private readonly clients = new Map<SessionId, Map<string, ApprovalClientRegistration>>();
   private readonly graceTimers = new Map<SessionId, ReturnType<typeof setTimeout>>();
+  private readonly heartbeats = new Map<string, () => boolean>();
   private readonly createId: (prefix: string) => string;
   private readonly now: () => number;
   private readonly maxPending: number;
@@ -165,9 +178,14 @@ export class DeferredApprovalQueue implements HumanApprovalBroker {
     this.settledHistory = positiveInteger(options.settledHistory ?? DEFAULT_SETTLED_HISTORY, "settledHistory");
   }
 
-  /** True when at least one interactive client is attached to this root conversation. */
+  /** True when at least one live, interactive client is attached to this root conversation. */
   hasInteractiveClient(rootSessionId: SessionId): boolean {
-    return (this.clients.get(rootSessionId)?.size ?? 0) > 0;
+    return [...(this.clients.get(rootSessionId)?.values() ?? [])].some((registration) => registration.interactive === true);
+  }
+
+  /** Liveness proof of a remote client by id; false when no such client is attached (it must attach again). */
+  heartbeatClient(input: { rootSessionId: SessionId; clientId: string }): boolean {
+    return this.heartbeats.get(`${input.rootSessionId}\0${input.clientId}`)?.() ?? false;
   }
 
   attachClient(registration: ApprovalClientRegistration): ApprovalClientHandle {
@@ -177,26 +195,42 @@ export class DeferredApprovalQueue implements HumanApprovalBroker {
     let roots = this.clients.get(rootSessionId);
     if (!roots) this.clients.set(rootSessionId, roots = new Map());
     roots.set(id, registration);
-    this.cancelGrace(rootSessionId);
-    for (const entry of this.entries.values()) {
-      if (entry.state === "pending" && entry.approval.rootSessionId === rootSessionId) {
-        notify(() => registration.onRequest?.(cloneApproval(entry.approval)));
+    const interactive = registration.interactive === true;
+    if (interactive) {
+      this.cancelGrace(rootSessionId);
+      for (const entry of this.entries.values()) {
+        if (entry.state === "pending" && entry.approval.rootSessionId === rootSessionId) {
+          notify(() => registration.onRequest?.(cloneApproval(entry.approval)));
+        }
       }
     }
     let attached = true;
-    return {
-      id,
-      detach: () => {
-        if (!attached) return;
-        attached = false;
-        const current = this.clients.get(rootSessionId);
-        current?.delete(id);
-        if (current && current.size === 0) {
-          this.clients.delete(rootSessionId);
-          this.scheduleGrace(rootSessionId);
-        }
-      },
+    let liveness: ReturnType<typeof setTimeout> | undefined;
+    const detach = (): void => {
+      if (!attached) return;
+      attached = false;
+      if (liveness) clearTimeout(liveness);
+      this.heartbeats.delete(`${rootSessionId}\0${id}`);
+      const current = this.clients.get(rootSessionId);
+      current?.delete(id);
+      if (current && current.size === 0) this.clients.delete(rootSessionId);
+      // Pending cards close once no live interactive client can decide them.
+      if (!this.hasInteractiveClient(rootSessionId)) this.scheduleGrace(rootSessionId);
     };
+    const timeout = registration.heartbeatTimeoutMs;
+    const beat = (): boolean => {
+      if (!attached) return false;
+      if (timeout !== undefined) {
+        if (liveness) clearTimeout(liveness);
+        // A silent client stops counting as interactive: it is detached like a closed connection.
+        liveness = setTimeout(detach, Math.max(1, timeout));
+        (liveness as { unref?: () => void }).unref?.();
+      }
+      return true;
+    };
+    beat();
+    this.heartbeats.set(`${rootSessionId}\0${id}`, beat);
+    return { id, detach, heartbeat: beat };
   }
 
   /** Decidable approvals, oldest first. */

@@ -419,6 +419,7 @@ export class DesktopControlService {
   }
 
   observeEvent(event: ChiliEvent, sidecarGeneration: number): void {
+    this.approvalPresence.observe(event);
     if (this.closing) return;
     const sessionId = event.sessionId;
     if (!sessionId) return;

@@ -450,8 +450,13 @@ export interface ResolveApprovalRequest {
 
 export interface AttachApprovalClientRequest {
   rootSessionId: SessionId;
-  /** Diagnostic client kind, e.g. "tui". */
-  kind?: string;
+  /** The UI that shows the cards, e.g. "tui", "desktop". */
+  kind: string;
+  /**
+   * The caller shows cards to a person who can decide them. A background
+   * client must not attach: it would make cards wait for nobody.
+   */
+  interactive: true;
   /** Detaches when aborted; the returned promise then resolves. */
   signal: AbortSignal;
   /** Called once the host has registered this client. */
@@ -867,7 +872,8 @@ export class HttpRuntimeClient implements RuntimeClient {
 
   async attachApprovalClient(input: AttachApprovalClientRequest): Promise<void> {
     const url = this.url(`sessions/${encodeURIComponent(input.rootSessionId)}/approvals/attach`);
-    if (input.kind) url.searchParams.set("kind", input.kind);
+    url.searchParams.set("kind", input.kind);
+    url.searchParams.set("interactive", "true");
     const headers: Record<string, string> = { accept: "text/event-stream" };
     if (this.#authorization) headers.authorization = this.#authorization;
     let response: Response;
@@ -882,17 +888,32 @@ export class HttpRuntimeClient implements RuntimeClient {
     const decoder = new TextDecoder();
     let buffer = "";
     let attached = false;
+    let heartbeat: ReturnType<typeof setInterval> | undefined;
     // Detach promptly even when the transport does not propagate the abort to reads.
     const detach = (): void => { void reader.cancel().catch(() => {}); };
     input.signal.addEventListener("abort", detach, { once: true });
     if (input.signal.aborted) detach();
+    // Liveness: the Host stops counting a silent client as interactive. A gone client re-attaches (the caller retries).
+    const startHeartbeat = (clientId: string, intervalMs: number): void => {
+      const path = `sessions/${encodeURIComponent(input.rootSessionId)}/approvals/clients/${encodeURIComponent(clientId)}/heartbeat`;
+      heartbeat = setInterval(() => {
+        void this.post(path, {}, input.signal, undefined, true).catch((error: unknown) => {
+          if (error instanceof RuntimeHttpError && error.status === 404) detach();
+        });
+      }, Math.max(5, intervalMs));
+      (heartbeat as { unref?: () => void }).unref?.();
+    };
     try {
       while (true) {
         const chunk = await reader.read();
         if (chunk.done) return;
         buffer = (buffer + decoder.decode(chunk.value, { stream: true })).slice(-4_096);
-        if (!attached && /(?:^|\n)event: attached\n/u.test(buffer)) {
+        const frame = !attached ? /(?:^|\n)event: attached\ndata: ([^\n]*)\n/u.exec(buffer) : null;
+        if (frame) {
           attached = true;
+          let announced: { clientId?: unknown; heartbeatMs?: unknown } = {};
+          try { announced = JSON.parse(frame[1]!) as typeof announced; } catch { /* An older Host sends no heartbeat contract. */ }
+          if (typeof announced.clientId === "string" && typeof announced.heartbeatMs === "number") startHeartbeat(announced.clientId, announced.heartbeatMs);
           input.onAttached?.();
         }
       }
@@ -900,6 +921,7 @@ export class HttpRuntimeClient implements RuntimeClient {
       if (input.signal.aborted) return;
       throw error;
     } finally {
+      if (heartbeat) clearInterval(heartbeat);
       input.signal.removeEventListener("abort", detach);
       try { await reader.cancel(); } catch { /* already closed */ }
       reader.releaseLock();

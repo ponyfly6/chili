@@ -97,7 +97,7 @@ test("attachApprovalClient reports attachment and ends quietly when aborted", as
   const client = new HttpRuntimeClient({
     baseUrl: "http://runtime.test",
     fetch: (async (input: string | URL | Request) => {
-      expect(String(input)).toBe("http://runtime.test/sessions/session_root/approvals/attach?kind=tui");
+      expect(String(input)).toBe("http://runtime.test/sessions/session_root/approvals/attach?kind=tui&interactive=true");
       const body = new ReadableStream<Uint8Array>({
         start(controller) { controller.enqueue(new TextEncoder().encode("event: attached\ndata: {}\n\n")); },
         cancel() { cancelled = true; },
@@ -107,7 +107,7 @@ test("attachApprovalClient reports attachment and ends quietly when aborted", as
   });
   const controller = new AbortController();
   let attached = 0;
-  const holding = client.attachApprovalClient({ rootSessionId: root, kind: "tui", signal: controller.signal, onAttached: () => { attached += 1; controller.abort(); } });
+  const holding = client.attachApprovalClient({ interactive: true, rootSessionId: root, kind: "tui", signal: controller.signal, onAttached: () => { attached += 1; controller.abort(); } });
   await holding;
   expect(attached).toBe(1);
   expect(cancelled).toBe(true);

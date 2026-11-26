@@ -1,4 +1,4 @@
-import { mkdtemp, realpath, rm } from "node:fs/promises";
+import { lstat, mkdtemp, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import type { ProcessLeaseSummary, RuntimePermissionProfileId, SessionId, TurnId } from "@chili/protocol";
@@ -25,7 +25,7 @@ import {
   type SandboxGrantSummary,
   type ToolResourceDenials,
 } from "@chili/tools";
-import { assertApprovedWriteTargetsCurrent, compileSandboxPolicy } from "./sandbox-policy.js";
+import { assertApprovedWriteTargetsCurrent, compileSandboxPolicy, dangerousGitConfig, gitConfigChanges, gitConfigWriteTargets } from "./sandbox-policy.js";
 import { applyEgressProxyEnv, stripInheritedProxyEnv } from "./egress-proxy/env.js";
 import type { ProcessLeaseRecords } from "./process-leases.js";
 
@@ -41,6 +41,8 @@ export interface EgressLeaseProvider {
     | { leaseId: string; mode?: "internet"; lanTargets?: readonly { address: string; port: number }[]; noProxy?: readonly string[] }
     | { leaseId: string; mode: "lan"; targets: readonly { address: string; port: number }[]; noProxy?: readonly string[] }): Promise<{
     port: number; env: Readonly<Record<string, string>>; grants: readonly SandboxGrantSummary[];
+    /** What the lease lets through (the managed manager always reports it). */
+    mode?: "internet" | "lan";
     /** Stops accepting new connections; existing ones stay until `close`. */
     freeze?(): void;
     close(): Promise<void>;
@@ -69,9 +71,11 @@ export interface HostBashRunnerOptions {
    */
   egress?: EgressLeaseProvider;
   /** Running-launch registry; a tightening mode change ends launches beyond the new boundary. */
-  launches?: { beginLaunch(input: { rootSessionId: SessionId; profile: RuntimePermissionProfileId; rootTurnId?: TurnId }): { signal: AbortSignal; end(): void } };
+  launches?: { beginLaunch(input: { rootSessionId: SessionId; profile: RuntimePermissionProfileId; rootTurnId?: TurnId; permitId?: string }): { signal: AbortSignal; end(): void } };
   /** Durable lease records, so a restarted Host can release what a crashed one left (design §5.2). */
   leases?: ProcessLeaseRecords;
+  /** Chili's own state under `CHILI_HOME`, protected in every launch (read at each launch). */
+  hostState?: () => readonly string[];
   resolveResourceDenials?: (request: BashRunRequest) => Promise<ToolResourceDenials | undefined> | ToolResourceDenials | undefined;
 }
 
@@ -101,7 +105,7 @@ export const unavailableHelperLauncher: HelperProcessLauncher = async (helper) =
  * workspace and Git working data like an in-sandbox Bash command.
  */
 export function createSandboxedHelperLauncher(options: {
-  backend: SandboxBackend; grant: ExecutionGrant; tempRoot?: string;
+  backend: SandboxBackend; grant: ExecutionGrant; tempRoot?: string; hostState?: () => readonly string[];
 }): HelperProcessLauncher {
   return async (helper) => {
     const capabilities = await options.backend.probe(helper.options.signal ? { signal: helper.options.signal } : {});
@@ -113,6 +117,7 @@ export function createSandboxedHelperLauncher(options: {
       const policy = await compileSandboxPolicy({
         approved: EMPTY_PERMISSION_TARGETS, workspaceRoot, privateTmp, readOnly: helper.purpose !== "git",
         ...(executionPolicy ? { executionPolicy } : {}),
+        ...(options.hostState ? { hostState: options.hostState() } : {}),
       });
       const prepared = await options.backend.prepareLaunch({
         argv: [helper.command, ...helper.args], cwd: helper.options.cwd, workspaceRoot,
@@ -146,7 +151,7 @@ export function createHostBashRunner(options: HostBashRunnerOptions): BashRunner
       if (!permit) throw new Error("Bash requires a Host execution permit; this call was not admitted by the Host execution gate.");
       const registered = options.permits.inspect(permit);
       const launch = options.launches?.beginLaunch({ rootSessionId: registered.plan.identity.rootSessionId, profile: registered.profile,
-        rootTurnId: registered.plan.identity.rootTurnId });
+        rootTurnId: registered.plan.identity.rootTurnId, permitId: registered.permitId });
       try {
         return await runPermitted(launch ? { ...input, signal: AbortSignal.any([input.signal, launch.signal]) } : input);
       } finally {
@@ -210,8 +215,10 @@ export function createHostBashRunner(options: HostBashRunnerOptions): BashRunner
       const workspaceRoot = await realpath(resolve(request.workspaceRoot));
       const privateTmp = await realpath(await mkdtemp(join(options.tempRoot ?? tmpdir(), "chili-sandbox-")));
       const leaseId = request.leaseId ?? `lease_${grant.permitId.replace(/^permit_/, "")}`;
+      const tmpStat = await lstat(privateTmp);
+      // The record names the exact directory this Host created, so a restart deletes only that object.
       const releaseRecord = options.leases?.open({ leaseId, rootSessionId: grant.plan.identity.rootSessionId,
-        actorSessionId: grant.plan.identity.actorSessionId, privateTmp });
+        actorSessionId: grant.plan.identity.actorSessionId, privateTmp, privateTmpIdentity: { dev: tmpStat.dev, ino: tmpStat.ino } });
       // A proxy lease for public-internet / LAN increments; it lives exactly as long as this process tree.
       let lease: Awaited<ReturnType<EgressLeaseProvider["openGrant"]>> | undefined;
       // Reclaim order (design §5.2): 1 freeze new connections, 2 end the tree, 3 close forwarding, 4 release.
@@ -231,7 +238,9 @@ export function createHostBashRunner(options: HostBashRunnerOptions): BashRunner
           approved: grant.approved, workspaceRoot, privateTmp, readOnly: request.readOnly === true,
           ...(executionPolicy ? { executionPolicy } : {}),
           ...(hasDenials ? { resourceDenials: denials } : {}),
-          ...(lease ? { egressProxy: { port: lease.port, leaseId } } : {}),
+          ...(lease ? { egressProxy: { port: lease.port, leaseId, mode: leaseMode(grant),
+            lanTargets: grant.approved.network.flatMap((target) => target.kind === "lan" ? [`${target.address}:${target.port}`] : []) } } : {}),
+          ...(options.hostState ? { hostState: options.hostState() } : {}),
         });
         const commandEnv = lease ? applyEgressProxyEnv(sandboxCommandEnv(request.env), lease) : stripInheritedProxyEnv(sandboxCommandEnv(request.env));
         let prepared: Awaited<ReturnType<SandboxBackend["prepareLaunch"]>>;
@@ -250,6 +259,9 @@ export function createHostBashRunner(options: HostBashRunnerOptions): BashRunner
           throw error;
         }
         let result: BashRunResult;
+        // A Git config increment may move hooks or include files: compare the dangerous keys around the tree.
+        const configWrites = await gitConfigWriteTargets(workspaceRoot, grant.approved.write).catch(() => []);
+        const configBefore = configWrites.length ? await dangerousGitConfig(workspaceRoot).catch(() => undefined) : undefined;
         request.onLease?.(leaseSummary(grant, leaseId, prepared.backend));
         let stopWatch: (() => void) | undefined;
         try {
@@ -281,6 +293,14 @@ export function createHostBashRunner(options: HostBashRunnerOptions): BashRunner
           await closeForwarding();
           await prepared.cleanup();
         }
+        const notices: string[] = [];
+        if (configBefore) {
+          const changed = gitConfigChanges(configBefore, await dangerousGitConfig(workspaceRoot).catch(() => new Map<string, string>()));
+          if (changed.length) {
+            notices.push(`This command changed Git configuration that can move hooks, include other files or run programs: ${changed.join(", ")}. `
+              + "Check that these changes were intended; later commands are protected by the new Git layout.");
+          }
+        }
         const denial = result.denial ?? diagnoseSandboxDenial({
           exitCode: result.exitCode, stdout: result.stdout, stderr: result.stderr, granted: grant.approved, command: request.command, cwd: request.cwd,
         });
@@ -288,8 +308,11 @@ export function createHostBashRunner(options: HostBashRunnerOptions): BashRunner
           ...result,
           sandbox: prepared.backend,
           readOnly: request.readOnly === true,
-          ...(prepared.grants.length || lease?.grants.length ? { grants: mergeGrants(prepared.grants, lease?.grants ?? []) } : {}),
+          // A LAN-only lease is never described as public internet, whatever label a backend used.
+          ...(prepared.grants.length || lease?.grants.length ? { grants: mergeGrants(
+            leaseMode(grant) === "lan" ? prepared.grants.filter((item) => item.kind !== "internet") : prepared.grants, lease?.grants ?? []) } : {}),
           ...(denial ? { denial } : {}),
+          ...(notices.length ? { notices } : {}),
         };
       } finally {
         request.signal.removeEventListener("abort", freeze);
@@ -314,6 +337,10 @@ function leaseSummary(grant: ExecutionGrant, leaseId: string, backend: string): 
   return { leaseId, rootSessionId: grant.plan.identity.rootSessionId, actorSessionId: grant.plan.identity.actorSessionId,
     profile: grant.profile, source, ...(scope ? { scope } : {}), backend: backend.slice(0, 64), grants,
     label: [authority, ...grants].join(" · ").slice(0, 2_048) };
+}
+
+function leaseMode(grant: ExecutionGrant): "internet" | "lan" {
+  return grant.approved.network.some((target) => target.kind === "internet") ? "internet" : "lan";
 }
 
 /** Opens the managed egress lease an approved plan needs, or none. */

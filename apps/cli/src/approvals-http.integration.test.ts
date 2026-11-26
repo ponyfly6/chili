@@ -55,7 +55,7 @@ async function fixture(): Promise<Fixture> {
       const abort = new AbortController();
       cleanup.push(() => abort.abort());
       let attached = false;
-      void client.attachApprovalClient({ rootSessionId: root, kind: "test", signal: abort.signal, onAttached: () => { attached = true; } });
+      void client.attachApprovalClient({ interactive: true, rootSessionId: root, kind: "test", signal: abort.signal, onAttached: () => { attached = true; } });
       for (let attempt = 0; attempt < 400 && !attached; attempt++) await Bun.sleep(5);
       if (!attached) throw new Error("presence did not attach");
       return abort;

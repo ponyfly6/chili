@@ -57,6 +57,12 @@ export interface EgressProxyManagerOptions {
    * them, so a loopback grant can never double as a proxy grant.
    */
   avoidPorts?: () => Iterable<number>;
+  /**
+   * Publishes a proxy port to every Chili process (the cross-process Host-owned
+   * port registry) from the moment it listens until it closes, so no Host grants
+   * a command loopback access to another Host's lease. Returns the release.
+   */
+  registerPort?: (port: number) => () => void;
 }
 
 interface OpenGrantBase {
@@ -130,6 +136,12 @@ export function createEgressProxyManager(options: EgressProxyManagerOptions = {}
   const open = new Map<string, GrantRuntime>();
   const reservedLeases = new Set<string>();
   const listeningPorts = new Set<number>();
+  const portReleases = new Map<number, () => void>();
+  const unregister = (port: number): void => {
+    const releasePort = portReleases.get(port);
+    portReleases.delete(port);
+    try { releasePort?.(); } catch { /* A stale registry entry is pruned once this process exits. */ }
+  };
   let closed = false;
 
   class GrantRuntime implements EgressProxyGrant {
@@ -163,6 +175,7 @@ export function createEgressProxyManager(options: EgressProxyManagerOptions = {}
         policy,
         dnsSlots,
         connect,
+        frozen: () => this.#frozen || this.closed,
         onClosed: (record, connection) => {
           if (connection) this.#connections.delete(connection);
           this.#remember(record);
@@ -197,6 +210,7 @@ export function createEgressProxyManager(options: EgressProxyManagerOptions = {}
       for (const connection of [...this.#connections]) connection.close("grant_closed");
       await stopped;
       listeningPorts.delete(this.port);
+      unregister(this.port);
       open.delete(this.leaseId);
     }
 
@@ -265,6 +279,11 @@ export function createEgressProxyManager(options: EgressProxyManagerOptions = {}
       server.on("error", () => {});
       const port = await listen(server);
       listeningPorts.add(port);
+      try { portReleases.set(port, options.registerPort?.(port) ?? (() => undefined)); }
+      catch (error) {
+        await release(server, port);
+        throw new EgressProxyError("registerPort() failed", { cause: error });
+      }
       let conflict: boolean;
       try {
         conflict = new Set(options.avoidPorts?.() ?? []).has(port);
@@ -281,6 +300,7 @@ export function createEgressProxyManager(options: EgressProxyManagerOptions = {}
   async function release(server: Server, port: number): Promise<void> {
     await closeServer(server);
     listeningPorts.delete(port);
+    unregister(port);
   }
 
   return {

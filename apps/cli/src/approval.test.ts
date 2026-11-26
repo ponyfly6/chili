@@ -46,7 +46,7 @@ test("the card shows root, actor, exact action, cwd, foreground/background, purp
   const card = formatCliApprovalCard(pending());
   for (const fact of [
     "根会话：session_root", "发起者：根 Agent", "动作（bash）：", "  curl -sf http://localhost:3000/health", "目录：/repo",
-    "运行方式：前台", "目的：集成测试需要连接本机已启动的测试服务", "  - 可连接 localhost:3000/tcp", "有效期：仅限这次调用及其子进程",
+    "运行方式：前台", "目的：集成测试需要连接本机已启动的测试服务", "  - 可连接 localhost:3000/tcp", "有效期：仅本次：这次调用及其子进程；选「本会话…」：本会话内完全相同的命令和权限不再询问",
     "[1] 仅本次  [2] 本会话内同一命令、同一权限不再询问  [3] 拒绝  [4] 拒绝并说明怎么改",
   ]) expect(card).toContain(fact);
 
@@ -57,7 +57,7 @@ test("the card shows root, actor, exact action, cwd, foreground/background, purp
   }));
   expect(child).toContain("发起者：子 Agent tester (/root/tester)（会话 session_child）");
   expect(child).toContain("运行方式：后台进程");
-  expect(child).toContain("有效期：仅限这个后台进程树，进程结束即失效");
+  expect(child).toContain("有效期：仅本次：这个后台进程树，进程结束即失效");
   expect(child).toContain("注意：公网授权允许该命令及其子进程访问任意公网地址，域名仅作说明。");
   expect(child).toContain("  printf '\\x1b[2J'\n  rm -f out\\u{202e}.txt");
   expect(child).not.toContain("\u001b");

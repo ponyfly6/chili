@@ -41,6 +41,8 @@ import {
 } from "./sqlite-journal-policy.js";
 import type {
   ApprovalRow,
+  BeginDenialCorrectionResult,
+  DenialCorrectionRow,
   EventAppendOptions,
   EventCommitAwareStore,
   EventMirror,
@@ -628,6 +630,7 @@ export class SqliteEventStore
         const statement = this.db.query(`delete from ${table} where session_id = ?`);
         for (const id of ids) statement.run(id);
       }
+      for (const id of ids) this.db.query("delete from denial_corrections where root_session_id = ? or actor_session_id = ?").run(id, id);
       for (const id of ids) this.db.query("delete from session_host_owners where root_session_id = ?").run(id);
       for (const id of ids) this.db.query("insert or ignore into deleted_sessions(session_id) values (?)").run(id);
       for (const id of ids) this.db.query("delete from sessions where id = ?").run(id);
@@ -1202,6 +1205,128 @@ export class SqliteEventStore
     const rows = this.db.query<Record<string, unknown>, any>(sql).all(...params);
 
     return rows.map((row) => approvalFromRow(row));
+  }
+
+  /** A random key shared by every Host on this store, created once (e.g. correction fingerprints). */
+  hostSecret(name: string): Uint8Array {
+    this.runWithWriteRetry(() => this.db.query("insert or ignore into host_secrets(name, value) values (?, ?)")
+      .run(name, crypto.getRandomValues(new Uint8Array(32))));
+    const row = this.db.query<{ value: Uint8Array }, [string]>("select value from host_secrets where name = ?").get(name);
+    if (!row) throw new Error(`Host secret ${name} is missing`);
+    return new Uint8Array(row.value);
+  }
+
+  /** Records a complete-model denial the user may correct (design §6.2). Idempotent per call. */
+  recordModelDenial(input: { rootSessionId: SessionId; deniedCallId: ToolCallId; actorSessionId: SessionId; toolName: string;
+    summary: string; fingerprint: string; time: number }): void {
+    this.runWithWriteRetry(() => this.db.query(`insert or ignore into denial_corrections
+      (root_session_id, denied_call_id, actor_session_id, tool_name, summary, fingerprint, status, created_at)
+      values (?, ?, ?, ?, ?, ?, 'denied', ?)`).run(input.rootSessionId, input.deniedCallId, input.actorSessionId,
+      input.toolName, input.summary.slice(0, 4_000), input.fingerprint, input.time));
+  }
+
+  denialCorrection(rootSessionId: SessionId, deniedCallId: ToolCallId): DenialCorrectionRow | undefined {
+    const row = this.db.query<Record<string, unknown>, [string, string]>(
+      "select * from denial_corrections where root_session_id = ? and denied_call_id = ?").get(rootSessionId, deniedCallId);
+    return row ? denialCorrectionFromRow(row) : undefined;
+  }
+
+  /** Model denials of a root conversation not corrected yet, oldest first. */
+  correctableDenials(rootSessionId: SessionId): DenialCorrectionRow[] {
+    return this.db.query<Record<string, unknown>, [string]>(
+      "select * from denial_corrections where root_session_id = ? and status in ('denied', 'expired') order by created_at, rowid")
+      .all(rootSessionId).map(denialCorrectionFromRow);
+  }
+
+  /**
+   * The user approves one denied action once: in one transaction the denial
+   * gets its one-time approval and `approval.correction_recorded` is written.
+   * A retried click with the same key, or a second denial of the same still
+   * unused action, replays instead of approving twice.
+   */
+  beginDenialCorrection(input: { rootSessionId: SessionId; deniedCallId: ToolCallId; approvalId: ApprovalId;
+    idempotencyKey?: string; time: number }): BeginDenialCorrectionResult {
+    const begin = this.db.transaction((): BeginDenialCorrectionResult => {
+      const raw = this.db.query<Record<string, unknown>, [string, string]>(
+        "select * from denial_corrections where root_session_id = ? and denied_call_id = ?").get(input.rootSessionId, input.deniedCallId);
+      if (!raw) return { status: "not_found", events: [] };
+      const current = denialCorrectionFromRow(raw);
+      if (current.status === "pending") return { status: "replayed", row: current, events: [] };
+      if (current.status === "consumed") {
+        // A retried click (same key) gets its original outcome even after the approval was used.
+        return input.idempotencyKey !== undefined && raw.idempotency_key === input.idempotencyKey
+          ? { status: "replayed", row: current, events: [] } : { status: "used", events: [] };
+      }
+      const sharing = this.db.query<Record<string, unknown>, [string, string]>(
+        "select * from denial_corrections where root_session_id = ? and fingerprint = ? and status = 'pending' limit 1").get(input.rootSessionId, String(raw.fingerprint));
+      if (sharing) return { status: "replayed", row: denialCorrectionFromRow(sharing), events: [] };
+      this.db.query(`update denial_corrections set status = 'pending', approval_id = ?, idempotency_key = ?, corrected_at = ?,
+          note_session_id = null, note_input_id = null
+        where root_session_id = ? and denied_call_id = ? and status in ('denied', 'expired')`).run(input.approvalId, input.idempotencyKey ?? null,
+        input.time, input.rootSessionId, input.deniedCallId);
+      const events = this.writeTransactionEvents([{ id: crypto.randomUUID(), type: "approval.correction_recorded", sessionId: input.rootSessionId,
+        time: input.time as TimestampMs, payload: { approvalId: input.approvalId, rootSessionId: input.rootSessionId,
+          actorSessionId: current.actorSessionId, deniedCallId: input.deniedCallId, toolName: current.toolName } }]);
+      return { status: "corrected", row: this.denialCorrection(input.rootSessionId, input.deniedCallId)!, events };
+    });
+    return this.runWithWriteRetry(() => begin.immediate());
+  }
+
+  /** Binds a pending correction to the trusted note input that delivers it to the actor. */
+  attachCorrectionNote(input: { rootSessionId: SessionId; approvalId: ApprovalId; noteSessionId: SessionId; noteInputId: string }): void {
+    this.runWithWriteRetry(() => this.db.query(`update denial_corrections set note_session_id = ?, note_input_id = ?
+      where root_session_id = ? and approval_id = ? and status = 'pending'`).run(input.noteSessionId, input.noteInputId, input.rootSessionId, input.approvalId));
+  }
+
+  /** Undoes an unused correction whose note could not be delivered. */
+  withdrawDenialCorrection(input: { rootSessionId: SessionId; approvalId: ApprovalId; time: number }): RuntimeEvent[] {
+    const withdraw = this.db.transaction((): RuntimeEvent[] => {
+      const row = this.db.query<{ denied_call_id: string }, [string, string]>(`update denial_corrections
+        set status = 'denied', approval_id = null, idempotency_key = null, corrected_at = null, note_session_id = null, note_input_id = null
+        where root_session_id = ? and approval_id = ? and status = 'pending' returning denied_call_id`).get(input.rootSessionId, input.approvalId);
+      if (!row) return [];
+      return this.writeTransactionEvents([{ id: crypto.randomUUID(), type: "approval.correction_closed", sessionId: input.rootSessionId,
+        time: input.time as TimestampMs, payload: { approvalId: input.approvalId, deniedCallId: row.denied_call_id as ToolCallId, reason: "withdrawn" } }]);
+    });
+    return this.runWithWriteRetry(() => withdraw.immediate());
+  }
+
+  /**
+   * Atomically consumes the unused correction of this exact action and actor:
+   * exactly one caller across every Host on this store wins. It is bound to the
+   * evidence after the correction (design §6.2): only a call made while the
+   * actor executes its note input may use it, and new human input (in the
+   * actor's or the root conversation) or the end of that execution voids it.
+   */
+  consumeDenialCorrection(input: { rootSessionId: SessionId; actorSessionId: SessionId; fingerprint: string; callId: ToolCallId;
+    time: number }): { status: "consumed" | "expired"; row: DenialCorrectionRow; events: RuntimeEvent[] } | undefined {
+    const consume = this.db.transaction(() => {
+      const raw = this.db.query<Record<string, unknown>, [string, string, string]>(`select * from denial_corrections
+        where root_session_id = ? and fingerprint = ? and actor_session_id = ? and status = 'pending' order by corrected_at, rowid limit 1`)
+        .get(input.rootSessionId, input.fingerprint, input.actorSessionId);
+      if (!raw || !raw.note_input_id) return undefined;
+      const note = this.db.query<{ accepted_at: number; state: string }, [string, string]>(
+        "select accepted_at, state from session_inputs where input_id = ? and session_id = ?").get(String(raw.note_input_id), input.actorSessionId);
+      const humanAfter = note ? this.db.query<{ found: number }, [string, string, number]>(`select 1 as found from session_inputs
+        where session_id in (?, ?) and accepted_at > ? and source not like 'agent%' and source not like 'notice:%'
+          and source <> 'approval:correction' limit 1`).get(input.rootSessionId, input.actorSessionId, note.accepted_at) : null;
+      const close = (reason: "consumed" | "expired") => {
+        const row = this.db.query<Record<string, unknown>, [string, string | null, number, string, string]>(`update denial_corrections
+          set status = ?, consumed_by_call_id = ?, consumed_at = ? where root_session_id = ? and denied_call_id = ? and status = 'pending'
+          returning *`).get(reason, reason === "consumed" ? input.callId : null, input.time, input.rootSessionId, String(raw.denied_call_id));
+        if (!row) return undefined;
+        const closed = denialCorrectionFromRow(row);
+        const events = this.writeTransactionEvents([{ id: crypto.randomUUID(), type: "approval.correction_closed", sessionId: input.rootSessionId,
+          time: input.time as TimestampMs, payload: { approvalId: closed.approvalId!, deniedCallId: closed.deniedCallId, reason,
+            ...(reason === "consumed" ? { callId: input.callId } : {}) } }]);
+        return { status: reason, row: closed, events };
+      };
+      if (!note || humanAfter || note.state === "settled") return close("expired");
+      // Still queued: the actor has not seen the note yet, so this call is not its answer.
+      if (note.state !== "claimed") return undefined;
+      return close("consumed");
+    });
+    return this.runWithWriteRetry(() => consume.immediate());
   }
 
   async approval(approvalId: string): Promise<ApprovalRow | undefined> {
@@ -2155,4 +2280,22 @@ function toolDisplaySubject(input: unknown): string | null {
     if (typeof value[key] === "string" && value[key].trim()) return value[key].trim().slice(0, 240).replace(/\s+/g, " ");
   }
   return null;
+}
+
+function denialCorrectionFromRow(row: Record<string, unknown>): DenialCorrectionRow {
+  return {
+    rootSessionId: row.root_session_id as SessionId,
+    deniedCallId: row.denied_call_id as ToolCallId,
+    actorSessionId: row.actor_session_id as SessionId,
+    toolName: String(row.tool_name),
+    summary: String(row.summary),
+    status: row.status as DenialCorrectionRow["status"],
+    ...(row.approval_id ? { approvalId: row.approval_id as ApprovalId } : {}),
+    ...(row.consumed_by_call_id ? { consumedByCallId: row.consumed_by_call_id as ToolCallId } : {}),
+    ...(row.note_session_id ? { noteSessionId: row.note_session_id as SessionId } : {}),
+    ...(row.note_input_id ? { noteInputId: String(row.note_input_id) } : {}),
+    createdAt: Number(row.created_at),
+    ...(row.corrected_at != null ? { correctedAt: Number(row.corrected_at) } : {}),
+    ...(row.consumed_at != null ? { consumedAt: Number(row.consumed_at) } : {}),
+  };
 }

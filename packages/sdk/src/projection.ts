@@ -131,6 +131,8 @@ export interface RuntimeToolCallView {
   reviewDenialReason?: string;
   /** Persisted origin of the denial; only `model` is correctable (design §6.2). */
   reviewDenialSource?: ToolReviewDenialSource;
+  /** The user's one-time correction of this denial, once recorded. */
+  correction?: "pending" | "consumed" | "expired";
   metadata?: Record<string, unknown>;
   liveOutput?: RuntimeToolOutputDelta[];
 }
@@ -289,6 +291,8 @@ export interface ChatToolCallRow {
    * denials, extension vetoes and review failures are never correctable.
    */
   correctable?: true;
+  /** `pending`: approved once and waiting for the identical call; `consumed`: used; `expired`: voided, correctable again. */
+  correction?: "pending" | "consumed" | "expired";
 }
 
 export interface ChatApprovalRow {
@@ -753,6 +757,18 @@ export function applyRuntimeEvent(view: ChiliRuntimeView, inputEvent: EventEnvel
       view.approvals[approval.id] = approval;
       assignTranscriptOrder(view, "approval", approval.id);
       linkApprovalToSession(view, approval, event.time, event.id);
+      break;
+    }
+    case "approval.correction_recorded":
+    case "approval.correction_closed": {
+      // The denied call's correction state: approved once (pending), used, or voided (correctable again).
+      const deniedCall = view.toolCalls[event.payload.deniedCallId];
+      if (deniedCall) {
+        const state = event.type === "approval.correction_recorded" ? "pending"
+          : event.payload.reason === "consumed" ? "consumed" : event.payload.reason === "expired" ? "expired" : undefined;
+        if (state) deniedCall.correction = state;
+        else delete deniedCall.correction;
+      }
       break;
     }
     case "approval.resolved": {
@@ -1266,7 +1282,8 @@ function chatToolCallRow(
   assignOptional(row, "approvalId", pendingApproval?.id ?? latestApproval?.id);
   assignOptional(row, "approvalStatus", pendingApproval?.status ?? latestApproval?.status);
   assignOptional(row, "approvalDecision", latestApproval?.decision);
-  if (isModelReviewDenial(toolCall)) row.correctable = true;
+  if (isModelReviewDenial(toolCall) && (toolCall.correction === undefined || toolCall.correction === "expired")) row.correctable = true;
+  assignOptional(row, "correction", toolCall.correction);
   return row;
 }
 

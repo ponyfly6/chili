@@ -11,6 +11,7 @@ import type {
   ToolCallStatus,
   TurnId,
   ApprovalCard,
+  ApprovalId,
   ApprovalClosureReason,
   ApprovalDecisionAction,
   ApprovalScope,
@@ -130,6 +131,31 @@ export interface ToolCallRow {
   startedAt: number;
   updatedAt: number;
 }
+
+/** A model denial and its one-time correction (design §6.2). The fingerprint never leaves the store. */
+export interface DenialCorrectionRow {
+  rootSessionId: SessionId;
+  deniedCallId: ToolCallId;
+  actorSessionId: SessionId;
+  toolName: string;
+  /** Display-safe action summary for the note (env values already masked). */
+  summary: string;
+  /** `expired`: new human input arrived, or its turn ended, before it was used; it can be corrected again. */
+  status: "denied" | "pending" | "consumed" | "expired";
+  approvalId?: ApprovalId;
+  consumedByCallId?: ToolCallId;
+  /** The trusted note input; only a call in the turn it starts can use the correction. */
+  noteSessionId?: SessionId;
+  noteInputId?: string;
+  createdAt: number;
+  correctedAt?: number;
+  consumedAt?: number;
+}
+
+export type BeginDenialCorrectionResult =
+  | { status: "corrected"; row: DenialCorrectionRow; events: RuntimeEvent[] }
+  | { status: "replayed"; row: DenialCorrectionRow; events: RuntimeEvent[] }
+  | { status: "not_found" | "used"; events: RuntimeEvent[] };
 
 export interface ApprovalRow {
   id: string;

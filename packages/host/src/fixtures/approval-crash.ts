@@ -7,7 +7,7 @@ import { createChiliHost } from "../host.js";
 const cwd = process.argv[2]!;
 const host = await createChiliHost({ cwd, chiliHome: process.argv[3]!, model: "fake", mcpConnectMode: "manual", staleTurnRecoveryIntervalMs: false });
 const session = await host.service.createSession();
-host.approvals.attachClient({ rootSessionId: session.sessionId, kind: "fixture" });
+host.approvals.attachClient({ interactive: true, rootSessionId: session.sessionId, kind: "fixture" });
 await host.service.withSessionOperation(session.sessionId, async () => {
   const outcome = host.approvals.request({
     approvalId: "approval_crash",

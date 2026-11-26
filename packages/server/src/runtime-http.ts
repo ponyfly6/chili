@@ -109,6 +109,8 @@ export interface RuntimeHttpHandlerOptions {
   approvals?: RuntimeApprovalController;
   /** Presence stream keepalive interval; defaults to 15 s. */
   approvalPresenceHeartbeatMs?: number;
+  /** A remote approval client without a heartbeat for this long stops counting as interactive; defaults to 45 s. */
+  approvalClientTimeoutMs?: number;
   /** Approve once an automatic-review denial (design §6.2); the correct route needs it. */
   corrections?: RuntimeCorrectionController;
   permissions?: PermissionProfileControl;
@@ -783,16 +785,31 @@ export function createRuntimeHttpHandler(options: RuntimeHttpHandlerOptions): (r
 
       if (route.name === "attachApprovals") {
         if (!options.approvals) return jsonError(501, "No approval controller is configured");
-        rejectUnknownQueryParameters(url, ["kind"]);
+        rejectUnknownQueryParameters(url, ["kind", "interactive"]);
         await options.service.assertSessionTurnAllowed(route.sessionId);
         const kind = url.searchParams.get("kind");
+        // Only a client that shows cards to a person (and says which UI it is) may decide approvals.
+        if (url.searchParams.get("interactive") !== "true" || !kind) {
+          return jsonError(400, "Approval presence needs interactive=true and a UI kind; a background client cannot decide approvals.");
+        }
         return approvalPresenceResponse({
           controller: options.approvals,
           rootSessionId: route.sessionId,
           request,
-          ...(kind ? { kind: parseRuntimeIdentifier(kind, "kind") } : {}),
+          kind: parseRuntimeIdentifier(kind, "kind"),
           ...(options.approvalPresenceHeartbeatMs ? { heartbeatMs: options.approvalPresenceHeartbeatMs } : {}),
+          ...(options.approvalClientTimeoutMs ? { clientTimeoutMs: options.approvalClientTimeoutMs } : {}),
         });
+      }
+
+      if (route.name === "approvalClientHeartbeat") {
+        if (!options.approvals?.heartbeatClient) return jsonError(501, "No approval controller is configured");
+        await options.service.assertSessionTurnAllowed(route.sessionId);
+        const clientId = parseRuntimeIdentifier(route.clientId, "clientId");
+        await readJson<unknown>(request, []);
+        return options.approvals.heartbeatClient({ rootSessionId: route.sessionId, clientId })
+          ? new Response(null, { status: 204 })
+          : jsonError(404, "This approval client is no longer attached; attach again.");
       }
 
       if (route.name === "resolveUserInput") {
@@ -1084,6 +1101,7 @@ type Route =
   | { name: "listPendingApprovals" }
   | { name: "resolveApproval"; sessionId: SessionId; approvalId: string }
   | { name: "attachApprovals"; sessionId: SessionId }
+  | { name: "approvalClientHeartbeat"; sessionId: SessionId; clientId: string }
   | { name: "correctDeniedCall"; sessionId: SessionId; callId: string }
   | { name: "resolveUserInput"; inputId: string }
   | { name: "notFound" };
@@ -1315,6 +1333,12 @@ function routeRequest(method: string, pathname: string): Route {
       sessionId: requestSessionId(decodeURIComponent(correctRoute[1] ?? "")),
       callId: decodeURIComponent(correctRoute[2] ?? ""),
     };
+  }
+  const heartbeatRoute = /^\/sessions\/([^/]+)\/approvals\/clients\/([^/]+)\/heartbeat$/.exec(path);
+  if (heartbeatRoute) {
+    if (method !== "POST") return { name: "notFound" };
+    return { name: "approvalClientHeartbeat", sessionId: requestSessionId(decodeURIComponent(heartbeatRoute[1] ?? "")),
+      clientId: decodeURIComponent(heartbeatRoute[2] ?? "") };
   }
   const attachApprovalsRoute = /^\/sessions\/([^/]+)\/approvals\/attach$/.exec(path);
   if (attachApprovalsRoute) {

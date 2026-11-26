@@ -77,6 +77,8 @@ export interface BashRunResult extends RunProcessResult {
   denial?: BashDenial;
   /** What the backend actually opened for this launch. */
   grants?: readonly SandboxGrantSummary[];
+  /** Host warnings for the user and the model about what this launch changed (e.g. Git config keys). */
+  notices?: readonly string[];
 }
 
 export interface BashRunner {
@@ -446,7 +448,9 @@ export function createBashTool(options: BashToolOptions = {}): ChiliToolDefiniti
       const commandOutput = outputSnapshot.truncated
         ? formatTruncatedCommandOutput(outputSnapshot, result, timeoutMs)
         : formatCommandOutput(result, timeoutMs);
-      const output = denial ? `${commandOutput}${commandOutput ? "\n\n" : ""}[sandbox] ${denial.hint}` : commandOutput;
+      const withDenial = denial ? `${commandOutput}${commandOutput ? "\n\n" : ""}[sandbox] ${denial.hint}` : commandOutput;
+      const notices = (result.notices ?? []).filter((notice) => typeof notice === "string" && notice).slice(0, 4);
+      const output = notices.length ? `${withDenial}${withDenial ? "\n\n" : ""}${notices.map((notice) => `[host] ${notice.slice(0, 2_000)}`).join("\n")}` : withDenial;
 
       return {
         title: result.timedOut ? `timed out after ${timeoutMs}ms` : `exit ${result.exitCode ?? "signal"}`,

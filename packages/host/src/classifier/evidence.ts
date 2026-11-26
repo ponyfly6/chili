@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { redactEnvDeep } from "@chili/tools";
+import { redactReviewEvidence } from "@chili/tools";
 import type { ClassifierCredential } from "./credentials.js";
 import { RULE_VERSION } from "./policy.js";
 
@@ -62,11 +62,14 @@ function entry(event: EvidenceEvent): string {
   const { seq, messageId, partId, source, content } = event;
   const trust = source === "human_user" || source === "human_answer" ? "human"
     : source === "approval" || source === "delegation" ? "host_record" : "untrusted";
-  // Credential-like env override values are masked wherever they appear in evidence.
-  const primary = { seq, messageId, partId, source, trust, content: canonical(redactEnvDeep(content)) };
+  // Credentials (env values, credential-named fields, token shapes in any text) are masked wherever they appear.
+  const primary = { seq, messageId, partId, source, trust, content: canonical(redactReviewEvidence(content)) };
   return JSON.stringify(event.repositoryExpansion === undefined ? primary : [primary, {
-    seq, messageId, partId, source: "repository", trust: "untrusted", content: event.repositoryExpansion,
+    seq, messageId, partId, source: "repository", trust: "untrusted", content: redactReviewEvidence(event.repositoryExpansion),
   }]);
+}
+function rawText(event: EvidenceEvent): string {
+  return `${JSON.stringify(event.content) ?? ""}\n${event.repositoryExpansion ?? ""}`;
 }
 interface StoredEntry {
   source: EvidenceSource;
@@ -104,7 +107,8 @@ export class ClassifierEvidence {
         if (seq === this.#cursor.seq && messageId === this.#cursor.messageId && partId === this.#cursor.partId &&
             this.#lastDigest === digest) continue;
         if (!Number.isSafeInteger(seq) || seq <= this.#cursor.seq) throw new Error("Invalid evidence sequence");
-        if (this.credential?.appearsIn(text)) throw new Error("Protected evidence");
+        // The Host's own key is checked on the unmasked content: echoing it makes the journal unusable.
+        if (this.credential?.appearsIn(text) || this.credential?.appearsIn(rawText(event))) throw new Error("Protected evidence");
         const item = message("user", text);
         this.#entries.push({ seq, source, ...(messageId === undefined ? {} : { messageId }), item,
           bytes: Buffer.byteLength(JSON.stringify(item)) + 1 });
@@ -121,11 +125,13 @@ export class ClassifierEvidence {
     let actionText: string;
     try {
       actionText = JSON.stringify({ source: "prepared_action", toolName: action.toolName,
-        parameters: canonical(redactEnvDeep(action.parameters)), permissionDelta: canonical(action.permissionDelta) });
+        parameters: canonical(redactReviewEvidence(action.parameters)), permissionDelta: canonical(redactReviewEvidence(action.permissionDelta)) });
     } catch {
       return { ready: false, skipReason: "incomplete_evidence" };
     }
-    if (!action.toolName || this.credential?.appearsIn(actionText)) return { ready: false, skipReason: "incomplete_evidence" };
+    if (!action.toolName || this.credential?.appearsIn(actionText) || this.credential?.appearsIn(JSON.stringify(action))) {
+      return { ready: false, skipReason: "incomplete_evidence" };
+    }
     const last = message("user", actionText);
     const fixed = (omittedThroughSeq: number) => {
       const prefix = [this.#prefix];

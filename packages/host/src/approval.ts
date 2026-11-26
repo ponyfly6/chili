@@ -1,4 +1,4 @@
-import { ClassifierScoreExpiredError, redactEnv, redactToolInputEnv, type ExecutionAssessment, type ExecutionPlan } from "@chili/tools";
+import { ClassifierScoreExpiredError, redactEnv, redactReviewEvidence, redactToolInputEnv, type ExecutionAssessment, type ExecutionPlan } from "@chili/tools";
 import { classifierEligibility, readClassifierSettings, revalidateScore, reviewWithClassifier, type ClassifierMetadata, type ReviewerMetadata } from "./classifier/index.js";
 import { eligibilityFor, type HostClassifier } from "./classifier/host-classifier.js";
 import { PermissionCoordinator } from "./permission-coordinator.js";
@@ -91,12 +91,12 @@ export function reviewPromptFragment(settings: Omit<ReviewSettings, "revision">)
     content: settings.profile === "full-access"
       ? "Tool execution mode: Full Access. Chili's sandbox, hard denials and permission review are off: tools and Bash run directly with the user's operating-system permissions. Continue following the user's task and any delegated scope."
       : settings.profile === "request-approval"
-        ? `Tool execution mode: Request Approval. ${SANDBOXED_MODE_NOTE} Calls beyond the sandbox (bash with sandbox_permissions="require_escalated", MCP tools, skills, writes to protected or outside paths) pause until the user decides. Do not ask for approval in chat; request it through the tool parameters with a clear justification. If the user denies an action, do not retry it unchanged.`
+        ? `Tool execution mode: Request Approval. ${SANDBOXED_MODE_NOTE} Calls beyond the sandbox (bash with sandbox_permissions="require_escalated", MCP tools whose approval mode asks for review, writes outside the workspace or to Git control files) pause until the user decides. Do not ask for approval in chat; request it through the tool parameters with a clear justification. If the user denies an action, do not retry it unchanged.`
         : `Tool execution mode: Auto-review. ${SANDBOXED_MODE_NOTE} Calls beyond the sandbox are reviewed by an independent model; do not request permission or invoke a reviewer yourself. If review denies an action, ask the user if it is still needed before pursuing that outcome. Current user review instructions (they apply to actions beyond the sandbox):\n${settings.reviewInstructions}`,
   };
 }
 
-const SANDBOXED_MODE_NOTE = "Reads, workspace edits, local tests and local git add/commit/stash run directly inside Chili's OS sandbox without approval; Bash has no network there (not even localhost or Unix sockets).";
+const SANDBOXED_MODE_NOTE = "Reads, workspace edits, local tests, local git add/commit/stash, activate_skill and present_file run directly inside Chili's OS sandbox without approval; Bash has no network there (not even localhost or Unix sockets). Agent metadata (.chili, .agents, .codex) is never writable.";
 
 export const EXECUTION_REVIEW_MODULE_ID = "chili.execution-review";
 
@@ -234,10 +234,12 @@ async function runFullReview(options: HostExecutionGateOptions, request: ToolRev
       // null means the issuing task used the shared router's own default.
       const taskSelection = request.modelSelection === undefined ? sessionSelection : request.modelSelection;
       const selection = settings.reviewerModel ?? taskSelection;
-      // Credential-like env values are masked for the reviewer; the plan's digest still covers them.
+      // Credentials (env values, credential-named arguments, header/token shapes in any text) are masked
+      // for the reviewer by the same rule as classifier evidence; the plan's digest still covers them.
       const { plan, fullReviewOnly: _route, ...unmasked } = request;
-      const action = { ...unmasked, input: redactToolInputEnv(unmasked.input) };
-      const payload = JSON.stringify({ action, permissionRequest: permissionRequestSummary(plan, assessment), evidence: context.evidence });
+      const action = redactReviewEvidence({ ...unmasked, input: redactToolInputEnv(unmasked.input) });
+      const payload = JSON.stringify({ action, permissionRequest: redactReviewEvidence(permissionRequestSummary(plan, assessment)),
+        evidence: redactReviewEvidence(context.evidence) });
       const inputBytes = Buffer.byteLength(payload) + Buffer.byteLength(settings.reviewInstructions) + Buffer.byteLength(REVIEWER_SYSTEM_INSTRUCTIONS);
       if (inputBytes > (options.maxInputBytes ?? 200_000)) {
         throw new ToolReviewError(`Automatic review input is too large (${inputBytes} bytes); the complete action cannot be reviewed. Split this operation into smaller calls.`);

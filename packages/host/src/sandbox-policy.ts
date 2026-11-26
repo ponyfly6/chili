@@ -1,5 +1,6 @@
+import { readdirSync } from "node:fs";
 import { realpath } from "node:fs/promises";
-import { isAbsolute, relative, sep } from "node:path";
+import { isAbsolute, join, relative, sep } from "node:path";
 import {
   canonicalAbsoluteResourcePath,
   delegatedTargetsRefusal,
@@ -36,7 +37,27 @@ export interface CompileSandboxPolicyInput {
    * increments (design §5.1). The sandbox may then reach only this proxy port;
    * LAN targets are enforced by the proxy, not by the backend.
    */
-  egressProxy?: { port: number; leaseId: string };
+  egressProxy?: { port: number; leaseId: string; mode?: "internet" | "lan"; lanTargets?: readonly string[] };
+  /**
+   * Chili's own state (`CHILI_HOME`: settings, store, `run/` leases and ports).
+   * Always protected, like `.chili`: no launch or approval may change it, even
+   * when it lies inside a write root.
+   */
+  hostState?: readonly string[];
+}
+
+/** Files Chili reads its own configuration and run state from, protected even before they exist. */
+const CHILI_STATE_NAMES = ["run", "config.toml", "mcp.json", "review-settings.json", "providers.json", ".env.local"] as const;
+
+/**
+ * Chili's own state under `CHILI_HOME` (settings, credentials, `run/` leases
+ * and ports): every top-level entry except Memory, which an approval may
+ * change (decision §2), plus the known state files even before they exist.
+ */
+export function chiliStatePaths(chiliHome: string): string[] {
+  let entries: string[] = [];
+  try { entries = readdirSync(chiliHome); } catch { /* Not created yet: the known names below still apply. */ }
+  return [...new Set([...entries, ...CHILI_STATE_NAMES])].filter((name) => name !== "memory").map((name) => join(chiliHome, name)).sort();
 }
 
 /**
@@ -91,6 +112,9 @@ export async function compileSandboxPolicy(input: CompileSandboxPolicyInput): Pr
   for (const path of [...(input.resourceDenials?.writePaths ?? []), ...(input.resourceDenials?.readPaths ?? [])]) {
     protectedObjects.push({ path, kind: "tree", reason: "explicit-deny" });
   }
+  for (const path of input.hostState ?? []) {
+    protectedObjects.push({ path: await canonicalAbsoluteResourcePath("/", path), kind: "tree", reason: "agent-metadata" });
+  }
   // Per-command increments outside the shared roots; the backend isolates their inodes.
   // The approval's object identity travels with the root so the backend can refuse a replaced object.
   for (const target of approved.write) {
@@ -126,6 +150,8 @@ export async function compileMcpSandboxPolicy(
   session: { restrictedDelegation?: boolean }, targets: PermissionTargets, workspace: string, signal: AbortSignal,
   /** The starting actor's delegation caps `D`; a child's server is bound by them, not by the root's. */
   delegation?: ExecutionDelegation,
+  options: { hostOwnedPorts?: Iterable<number>; hostState?: readonly string[];
+    egressProxy?: { port: number; leaseId: string; mode?: "internet" | "lan"; lanTargets?: readonly string[] } } = {},
 ): Promise<SandboxPolicy> {
   signal.throwIfAborted();
   const parsed = parsePermissionTargets(targets);
@@ -141,11 +167,20 @@ export async function compileMcpSandboxPolicy(
   if (session.restrictedDelegation && !delegation && parsed.value.network.length + parsed.value.write.length > 0) {
     throw new Error("A delegated Agent cannot start an MCP server that declares extra permissions.");
   }
-  if (parsed.value.network.some((target) => target.kind === "internet" || target.kind === "lan")) {
-    throw new Error("MCP servers cannot be granted internet or LAN access by this sandbox yet.");
+  // Internet and LAN targets are served by the managed egress lease the caller opened for this server.
+  if (parsed.value.network.some((target) => target.kind === "internet" || target.kind === "lan") && !options.egressProxy) {
+    throw new Error("This MCP server declares internet or LAN access, which needs Chili's managed egress proxy; it is not running.");
+  }
+  // Chili's own listeners (runtime HTTP, control, remote control, egress proxies) are never an MCP target.
+  const owned = new Set(options.hostOwnedPorts ?? []);
+  const borrowed = parsed.value.network.find((target) => target.kind === "loopback" && owned.has(target.port));
+  if (borrowed && borrowed.kind === "loopback") {
+    throw new Error(`This MCP server declares loopback port ${borrowed.port}, which Chili itself listens on (runtime, control or proxy); it cannot be granted. Use a different port.`);
   }
   const write = canonicalWrites;
   return compileSandboxPolicy({ approved: { network: parsed.value.network, write }, workspaceRoot,
+    ...(options.hostState ? { hostState: options.hostState } : {}),
+    ...(options.egressProxy ? { egressProxy: options.egressProxy } : {}),
     ...(isNarrowWriteDelegation(delegation) ? { executionPolicy: { writeScope: [...delegation!.writeScope!], executeScope: ["*"] } } : {}) });
 }
 
@@ -184,4 +219,44 @@ function dedupeObjects(objects: readonly SandboxProtectedObject[]): SandboxProte
 function inside(root: string, path: string): boolean {
   const local = relative(root, path);
   return local === "" || (!isAbsolute(local) && local !== ".." && !local.startsWith(`..${sep}`));
+}
+
+/** Shown on cards and to the reviewer next to a Git config write increment (design §4.1). */
+export const GIT_CONFIG_GRANT_NOTE = "允许修改 Git 配置，这可能改变钩子或包含文件的位置";
+
+/**
+ * Git config keys that move hooks, include other files or run programs. A
+ * process holding a config increment may change them; the next launches are
+ * protected by the new topology, and the change is reported (design §4.1).
+ */
+const DANGEROUS_GIT_KEY = /^(?:core\.(?:hookspath|fsmonitor|sshcommand|pager|editor|askpass|gitproxy|worktree|attributesfile|excludesfile)|include\.path|includeif\..+\.path|diff\.external|diff\..+\.(?:textconv|command)|merge\..+\.driver|filter\..+\.(?:clean|smudge|process)|credential\.(?:.+\.)?helper|gpg\.(?:.+\.)?program|sequence\.editor|interactive\.difffilter|uploadpack\.packobjectshook|alias\..+)$/i;
+
+/** Approved write targets that are Git configuration files of this workspace's repositories. */
+export async function gitConfigWriteTargets(workspace: string, writes: readonly SandboxWriteTarget[]): Promise<string[]> {
+  if (!writes.length) return [];
+  const topology = await resolveGitTopology({ workspace });
+  const configs = new Set(topology.protectedObjects
+    .filter((object) => object.reason === "git-control" && object.kind === "file" && !object.path.endsWith(".lock"))
+    .map((object) => object.path));
+  return writes.filter((target) => target.kind === "file" && configs.has(target.path)).map((target) => target.path);
+}
+
+/** Values of the dangerous keys Git would see now, per repository, in Git's order. */
+export async function dangerousGitConfig(workspace: string): Promise<Map<string, string>> {
+  const topology = await resolveGitTopology({ workspace });
+  const values = new Map<string, string[]>();
+  for (const repository of topology.repositories) {
+    for (const entry of repository.config.entries) {
+      if (!DANGEROUS_GIT_KEY.test(entry.key)) continue;
+      const list = values.get(entry.key) ?? [];
+      list.push(entry.value ?? "(true)");
+      values.set(entry.key, list);
+    }
+  }
+  return new Map([...values].map(([key, list]) => [key, JSON.stringify(list)]));
+}
+
+/** Keys whose effective values differ (added, removed or changed), sorted. */
+export function gitConfigChanges(before: ReadonlyMap<string, string>, after: ReadonlyMap<string, string>): string[] {
+  return [...new Set([...before.keys(), ...after.keys()])].filter((key) => before.get(key) !== after.get(key)).sort();
 }

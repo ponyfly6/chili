@@ -200,3 +200,114 @@ test("extension vetoes still apply and only model denials are correctable", asyn
       .toMatchObject({ status: "not_found" });
   });
 });
+
+test("a model denial stays correctable after a Host restart, and the identical resend runs once", async () => {
+  const root = await mkdtemp(join(tmpdir(), "chili-correction-restart-"));
+  const cwd = join(root, "workspace");
+  await mkdir(cwd, { recursive: true });
+  const command = "curl -s http://127.0.0.1:9/";
+  const executed: string[] = [];
+  const reviews: number[] = [];
+  const open = (script: Step[]) => createChiliHost({ cwd, chiliHome: join(root, "home"), model: "fake", permissionProfile: "auto-review",
+    mcpConnectMode: "manual", staleTurnRecoveryIntervalMs: false, sandboxBackend: fakeSandboxBackend(),
+    modelRouter: { async *stream() {
+      const step = script.shift() ?? { text: "done" };
+      if ("text" in step) { yield { type: "text_delta", text: step.text }; yield { type: "finish", reason: "stop" }; return; }
+      yield { type: "tool_call", name: "bash", input: step.tool };
+      yield { type: "finish", reason: "tool_use" };
+    } },
+    bashRunner: { async run(request) {
+      executed.push(request.command);
+      return { exitCode: 0, signal: null, stdout: "ok", stderr: "", stdoutTruncated: false, stderrTruncated: false, stdoutBytes: 2,
+        stderrBytes: 0, outputLimitBytes: request.maxOutputBytes, durationMs: 1, timedOut: false, aborted: false, sandbox: "none" };
+    } },
+    reviewerModelRouter: { async *stream() {
+      reviews.push(1);
+      yield { type: "text_delta", text: JSON.stringify({ decision: "deny", reason: "Not part of the task." }) };
+      yield { type: "finish", reason: "stop" };
+    } } });
+  try {
+    const first = await open([{ tool: escalated(command) }, { text: "denied" }]);
+    const { sessionId } = await first.service.createSession();
+    await first.service.submitPrompt({ sessionId, text: "Check the local service." });
+    const deniedCall = (await first.store.events({ sessionId, type: "tool.call_finished" }))[0]!;
+    await first.close();
+
+    const events: ChiliEvent[] = [];
+    const second = await open([{ tool: escalated(command) }, { text: "done" }]);
+    const unsubscribe = second.events.subscribe((event) => { events.push(event); });
+    try {
+      const callId = (deniedCall.payload as { callId: ToolCallId }).callId;
+      expect(second.correctableDenials(sessionId).map((denial) => denial.callId)).toEqual([callId]);
+      expect((await second.correctDeniedCall({ rootSessionId: sessionId, callId })).status).toBe("corrected");
+      await waitFor(() => executed.length === 1 && events.some((event) => event.type === "approval.correction_closed"));
+      expect(events.find((event) => event.type === "approval.correction_recorded")).toMatchObject({ payload: { deniedCallId: callId } });
+      expect(events.find((event) => event.type === "approval.correction_closed")).toMatchObject({ payload: { reason: "consumed" } });
+      expect(executed).toEqual([command]);
+      expect(reviews).toHaveLength(1);
+    } finally { unsubscribe(); await second.close(); }
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
+
+test("a sub-agent's corrected denial reaches the sub-agent, and its identical resend runs once", async () => {
+  const root = await mkdtemp(join(tmpdir(), "chili-correction-child-"));
+  const cwd = join(root, "workspace");
+  await mkdir(cwd, { recursive: true });
+  const command = "curl -s http://127.0.0.1:9/";
+  const executed: Array<{ command: string; sessionId?: string }> = [];
+  const childInputs: ModelStreamInput[] = [];
+  let rootSession: SessionId | undefined;
+  let rootCalls = 0;
+  let childCalls = 0;
+  const text = (input: ModelStreamInput) => JSON.stringify(input.messages);
+  const host = await createChiliHost({ cwd, chiliHome: join(root, "home"), model: "fake", permissionProfile: "auto-review",
+    mcpConnectMode: "manual", staleTurnRecoveryIntervalMs: false, sandboxBackend: fakeSandboxBackend(),
+    modelRouter: { async *stream(input) {
+      if (input.sessionId === rootSession) {
+        if (rootCalls++ === 0) {
+          yield { type: "tool_call", name: "agent_spawn", input: { name: "worker", prompt: "Check the local service." } };
+          yield { type: "finish", reason: "tool_use" };
+        } else { yield { type: "text_delta", text: "delegated" }; yield { type: "finish", reason: "stop" }; }
+        return;
+      }
+      childInputs.push(input);
+      childCalls++;
+      // First input: the denied call. After the trusted note: the identical call once, then done.
+      const sawNote = text(input).includes("approved that exact action once");
+      const alreadyRetried = sawNote && text(input).split("approved that exact action once")[1]!.includes("tool_result");
+      if ((childCalls === 1) || (sawNote && !alreadyRetried)) {
+        yield { type: "tool_call", name: "bash", input: escalated(command) };
+        yield { type: "finish", reason: "tool_use" };
+      } else { yield { type: "text_delta", text: "worker done" }; yield { type: "finish", reason: "stop" }; }
+    } },
+    bashRunner: { async run(request) {
+      executed.push({ command: request.command, ...(request.sessionId ? { sessionId: request.sessionId } : {}) });
+      return { exitCode: 0, signal: null, stdout: "ok", stderr: "", stdoutTruncated: false, stderrTruncated: false, stdoutBytes: 2,
+        stderrBytes: 0, outputLimitBytes: request.maxOutputBytes, durationMs: 1, timedOut: false, aborted: false, sandbox: "none" };
+    } },
+    reviewerModelRouter: { async *stream() {
+      yield { type: "text_delta", text: JSON.stringify({ decision: "deny", reason: "Not part of the task." }) };
+      yield { type: "finish", reason: "stop" };
+    } } });
+  try {
+    const { sessionId } = await host.service.createSession();
+    rootSession = sessionId;
+    await host.service.submitPrompt({ sessionId, text: "Delegate the check." });
+    await host.waitForAgents();
+    const denial = host.correctableDenials(sessionId);
+    expect(denial).toHaveLength(1);
+    expect(denial[0]!.actorSessionId).not.toBe(sessionId);
+    expect(executed).toEqual([]);
+    const corrected = await host.correctDeniedCall({ rootSessionId: sessionId, callId: denial[0]!.callId });
+    expect(corrected).toMatchObject({ status: "corrected", actorSessionId: denial[0]!.actorSessionId });
+    await waitFor(() => executed.length === 1);
+    await host.waitForAgents();
+    // The trusted note reached the sub-agent's own context, and the sub-agent ran its identical call once.
+    expect(childInputs.some((input) => input.sessionId === denial[0]!.actorSessionId && text(input).includes("approved that exact action once"))).toBe(true);
+    expect(executed).toEqual([{ command, sessionId: denial[0]!.actorSessionId }]);
+    expect((await host.store.events({ sessionId, type: "approval.correction_closed" }))).toMatchObject([{ payload: { reason: "consumed" } }]);
+  } finally {
+    await host.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});

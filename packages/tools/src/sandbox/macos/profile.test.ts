@@ -55,6 +55,15 @@ test("network grants are exact: TCP port rules, socket path-literal (never a dir
   compiles(input);
 });
 
+test("a LAN-only proxy lease is labelled as LAN, never as public internet", () => {
+  const lan = compileSeatbeltProfile({ ...empty, network: { tcpConnect: [], tcpListen: [], unixSockets: [], egressProxyPort: 4100,
+    egressMode: "lan", egressLanTargets: ["192.168.1.5:8080"] } });
+  expect(lan.grants).toEqual([{ kind: "lan", label: expect.stringContaining("192.168.1.5:8080") }]);
+  expect(lan.grants[0]!.label).not.toContain("任意公网");
+  const internet = compileSeatbeltProfile({ ...empty, network: { tcpConnect: [], tcpListen: [], unixSockets: [], egressProxyPort: 4100 } });
+  expect(internet.grants).toEqual([{ kind: "internet", label: expect.stringContaining("任意公网") }]);
+});
+
 test("writes: roots, private temp, protected objects, absent objects, grant-root link isolation and anchors", () => {
   const input: SeatbeltProfileInput = {
     ...empty,

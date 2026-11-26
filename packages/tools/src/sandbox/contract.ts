@@ -86,6 +86,10 @@ export interface SandboxEgressProxyGrant {
   /** Loopback port of the per-grant managed egress proxy (HTTP CONNECT + SOCKS5). */
   port: number;
   leaseId: string;
+  /** `lan`: only approved LAN targets through the proxy; `internet` (default) also any public address. */
+  mode?: "internet" | "lan";
+  /** Display labels of the approved LAN targets (`address:port`). */
+  lanTargets?: readonly string[];
 }
 
 /** Effective network authority; empty means fully offline (design §5). */

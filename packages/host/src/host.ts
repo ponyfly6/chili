@@ -1,5 +1,6 @@
 import { existsSync } from "node:fs";
 import { mkdir, realpath } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { createHostToolExposure } from "./tool-surface.js";
 import { isAbsolute, join, relative, resolve } from "node:path";
 import {
@@ -11,6 +12,8 @@ import {
   SnapshotRecoveryService,
   withModelLifecycle,
   chiliBasePromptFragment,
+  hostOwnedPorts as registeredHostOwnedPorts,
+  reserveHostOwnedPort,
   resolveChiliMemoryDirectories,
   type ModelRouter,
   type ModelLifecycleHooks,
@@ -19,7 +22,7 @@ import {
   type RuntimePromptFragmentsProvider,
   type RuntimePromptTurnContext,
 } from "@chili/core";
-import type { ChiliEvent, ExecutionIdentity, ModelSelection, RuntimeDeniedCallCorrectionResult, RuntimeEvent, RuntimePermissionProfileId, RuntimeSandboxBackendStatus, ServiceTier, SessionId } from "@chili/protocol";
+import type { ApprovalId, ChiliEvent, ExecutionIdentity, ModelSelection, RuntimeDeniedCallCorrectionResult, RuntimeEvent, RuntimePermissionProfileId, RuntimeSandboxBackendStatus, ServiceTier, SessionId } from "@chili/protocol";
 import { compactRuntimeEvent, processNoticeSource } from "@chili/protocol";
 import { HostOwnerClaim, ObservableEventStore, SqliteEventStore } from "@chili/store";
 import {
@@ -64,6 +67,7 @@ import {
   createRequestUserInputTool,
   createToolSearchTool,
   createWriteFileTool,
+  ActionKeyer,
   type BashRunner,
   type ExecutionGrant,
   type SandboxBackend,
@@ -97,9 +101,9 @@ import { createEgressProxyManager, type EgressProxyManagerOptions } from "./egre
 import { HostClassifier, type DecisionsFetch } from "./classifier/host-classifier.js";
 import { ProcessLeaseRecords, processLeaseDirectory } from "./process-leases.js";
 import { resolveClassifierApiKey } from "./classifier/credentials.js";
-import { PermissionCoordinator } from "./permission-coordinator.js";
+import { PermissionCoordinator, type DenialCorrectionStore } from "./permission-coordinator.js";
 import { createPlanIdentityResolver, resolveSessionDelegation } from "./plan-identity.js";
-import { compileMcpSandboxPolicy } from "./sandbox-policy.js";
+import { chiliStatePaths, compileMcpSandboxPolicy } from "./sandbox-policy.js";
 import { loadHostConfig, type HostAgentConfig } from "./config.js";
 import { resolveAgentAncestry } from "./agent-expansion.js";
 import { createIdFactory } from "./id.js";
@@ -415,7 +419,12 @@ export async function createChiliHost(options: ChiliHostOptions): Promise<ChiliH
       ...options.egressProxy,
       // Never place a proxy on a port a command may already reach directly.
       avoidPorts: () => [...(options.egressProxy?.avoidPorts?.() ?? []), ...permissionCoordinator.activeLoopbackPorts()],
+      // Every Chili process refuses loopback grants to this lease's port, not only this Host.
+      registerPort: (port) => reserveHostOwnedPort(port, { chiliHome, purpose: "egress-proxy" }),
     });
+    /** Every port Chili listens on, across processes sharing this CHILI_HOME (and the default one). */
+    const allHostOwnedPorts = (): number[] => [...new Set([...registeredHostOwnedPorts({ chiliHome }), ...registeredHostOwnedPorts(),
+      ...(options.hostOwnedPorts?.() ?? []), ...egress.reservedPorts()])];
     initializationDrains.push(() => egress.close());
     const sandboxBackend = options.sandboxBackend === null ? undefined
       : options.sandboxBackend ?? (process.platform === "darwin" ? createMacOsSeatbeltBackend()
@@ -440,13 +449,35 @@ export async function createChiliHost(options: ChiliHostOptions): Promise<ChiliH
       return scopedStatus.status;
     };
     void permissions.refreshBackendStatus();
+    // Durable corrections: committed with their events in one store transaction, then announced to subscribers.
+    const corrections: DenialCorrectionStore = {
+      recordModelDenial: (input) => sqliteStore.recordModelDenial(input),
+      correctableDenials: (rootSessionId) => sqliteStore.correctableDenials(rootSessionId),
+      beginDenialCorrection: (input) => {
+        const result = sqliteStore.beginDenialCorrection({ ...input, approvalId: input.approvalId as ApprovalId, time: Date.now() });
+        eventStore.announceCommitted(result.events);
+        return result;
+      },
+      attachCorrectionNote: (input) => sqliteStore.attachCorrectionNote({ ...input, approvalId: input.approvalId as ApprovalId }),
+      withdrawDenialCorrection: (input) => {
+        eventStore.announceCommitted(sqliteStore.withdrawDenialCorrection({ ...input, approvalId: input.approvalId as ApprovalId, time: Date.now() }));
+      },
+      consumeDenialCorrection: (input) => {
+        const result = sqliteStore.consumeDenialCorrection({ ...input, time: Date.now() });
+        if (result) eventStore.announceCommitted(result.events);
+        return result;
+      },
+    };
     const permissionCoordinator = new PermissionCoordinator({
       // The real human broker: cards reach attached clients; without one the call is refused.
       broker: approvals,
+      corrections,
+      // Shared by every Host on this store, so a correction survives restarts and other Hosts can match it.
+      correctionKeys: new ActionKeyer(sqliteStore.hostSecret("denial-correction")),
       mcp: () => mcpRuntime,
       capabilities: async (probe) => sandboxBackend ? await sandboxBackend.probe(probe) : undefined,
       // Every proxy port is Chili's own: a loopback grant must never borrow a lease.
-      hostOwnedPorts: () => [...(options.hostOwnedPorts?.() ?? []), ...egress.reservedPorts()],
+      hostOwnedPorts: allHostOwnedPorts,
       egressAvailable: () => true,
       createId,
       onDenyWithFeedback: ({ rootSessionId, feedback }) => {
@@ -465,7 +496,7 @@ export async function createChiliHost(options: ChiliHostOptions): Promise<ChiliH
     });
     // Restricted plans start fixed rg/Git helpers only through the backend; without one they are refused.
     const helperLauncher = (grant: ExecutionGrant) => sandboxBackend
-      ? createSandboxedHelperLauncher({ backend: sandboxBackend, grant })
+      ? createSandboxedHelperLauncher({ backend: sandboxBackend, grant, hostState: () => chiliStatePaths(chiliHome) })
       : unavailableHelperLauncher;
     const reviewModule = createExecutionReviewModule({
       classifier,
@@ -484,12 +515,14 @@ export async function createChiliHost(options: ChiliHostOptions): Promise<ChiliH
       assertRequestCurrent: async (request) => { await resolveAgentAncestry(eventStore, request.sessionId); },
       ...(options.reviewTimeoutMs === undefined ? {} : { timeoutMs: options.reviewTimeoutMs }),
     });
-    const processLeases = new ProcessLeaseRecords(processLeaseDirectory(chiliHome));
+    // Private temp directories live directly under the system temp root; only those may be reclaimed.
+    const processLeases = new ProcessLeaseRecords(processLeaseDirectory(chiliHome), { tempRoots: [await realpath(tmpdir())] });
     // Before any launch: release what leases of a crashed Host left behind (design §5.2).
     await processLeases.reclaimOrphans();
     const bashRunner = createHostBashRunner({
       permits: permissionCoordinator.permits,
       leases: processLeases,
+      hostState: () => chiliStatePaths(chiliHome),
       ...(sandboxBackend ? { backend: sandboxBackend } : {}),
       settings: (sessionId) => permissions.settings(sessionId),
       launches: permissionCoordinator,
@@ -775,8 +808,27 @@ export async function createChiliHost(options: ChiliHostOptions): Promise<ChiliH
       ...(options.mcpSandbox ? { sandbox: options.mcpSandbox }
         : sandboxBackend ? { sandbox: { backend: sandboxBackend,
           // A sub-agent's local server is bound by that sub-agent's delegation, not the root's.
-          compilePolicy: async (session, targets, launchCwd, signal) => compileMcpSandboxPolicy(session, targets, launchCwd, signal,
-            session.actorSessionId ? await resolveSessionDelegation(eventStore, session.actorSessionId as SessionId) : undefined) } } : {}),
+          compilePolicy: async (session, targets, launchCwd, signal) => {
+            const delegation = session.actorSessionId ? await resolveSessionDelegation(eventStore, session.actorSessionId as SessionId) : undefined;
+            const internet = targets.network.some((target) => target.kind === "internet");
+            const lan = targets.network.flatMap((target) => target.kind === "lan" ? [{ address: target.address, port: target.port }] : []);
+            const base = { hostOwnedPorts: allHostOwnedPorts(), hostState: chiliStatePaths(chiliHome) };
+            if (!internet && !lan.length) return compileMcpSandboxPolicy(session, targets, launchCwd, signal, delegation, base);
+            // Declared internet/LAN: one managed egress lease for this server process, closed after its tree ends (design §5.1, §7.2).
+            const leaseId = `lease_mcp_${createId("mcp").replace(/[^A-Za-z0-9_-]/g, "")}`;
+            const noProxy = targets.network.flatMap((target) => target.kind === "loopback" ? [`localhost:${target.port}`, `127.0.0.1:${target.port}`] : []);
+            const lease = internet
+              ? await egress.openGrant({ leaseId, mode: "internet", ...(lan.length ? { lanTargets: lan } : {}), ...(noProxy.length ? { noProxy } : {}) })
+              : await egress.openGrant({ leaseId, mode: "lan", targets: lan, ...(noProxy.length ? { noProxy } : {}) });
+            try {
+              const policy = await compileMcpSandboxPolicy(session, targets, launchCwd, signal, delegation, { ...base,
+                egressProxy: { port: lease.port, leaseId, mode: lease.mode, lanTargets: lan.map((target) => `${target.address}:${target.port}`) } });
+              return { policy, env: lease.env, release: () => lease.close() };
+            } catch (error) {
+              await lease.close().catch(() => undefined);
+              throw error;
+            }
+          } } } : {}),
       resolveSession: options.resolveMcpSession ?? (async (actor) => {
         const ancestry = await resolveAgentAncestry(eventStore, actor);
         const session = await eventStore.session(actor);
@@ -898,9 +950,12 @@ export async function createChiliHost(options: ChiliHostOptions): Promise<ChiliH
         try {
           const session = await eventStore.session(begun.actorSessionId);
           if (hostClosing || session?.status !== "active") throw new Error("The conversation that made this call is no longer active.");
-          // The note is the actor's next input, from the user; the click itself runs nothing.
-          (session.agent ? childService : service).submitPromptAsync({ sessionId: begun.actorSessionId, text: begun.note, mode: "queue",
-            submissionId: `approval-correction:${callId}`, inputSource: "approval:correction" });
+          // The note is the actor's next input, from the user; the click itself runs nothing. Only a call in the
+          // turn this note starts can use the correction, so it is bound to the note input before that turn calls a tool.
+          const receipt = (session.agent ? childService : service).submitPromptAsync({ sessionId: begun.actorSessionId, text: begun.note,
+            mode: "queue", submissionId: `approval-correction:${begun.approvalId}`, inputSource: "approval:correction" });
+          if (!receipt.input) throw new Error("This conversation cannot receive the approval note.");
+          begun.attachNote({ sessionId: begun.actorSessionId, inputId: receipt.input.inputId });
         } catch (error) {
           begun.rollback();
           return { status: "unavailable", callId, message: error instanceof Error ? error.message : String(error) };

@@ -201,6 +201,60 @@ test("a direct-write target replaced while the human decides invalidates the app
   } finally { await remove(outside, { recursive: true, force: true }); }
 });
 
+test("a delegated Agent cannot reach outside extraWrite through a direct write, even via a symlink", async () => {
+  const { createExecutionPlan } = await import("@chili/tools");
+  const { mkdtemp: makeTemp, realpath: real, rm: remove, symlink } = await import("node:fs/promises");
+  const { tmpdir: temp } = await import("node:os");
+  const { join: joinPath } = await import("node:path");
+  const root = await real(await makeTemp(joinPath(temp(), "chili-direct-delegation-")));
+  try {
+    const allowed = joinPath(root, "allowed");
+    const elsewhere = joinPath(root, "elsewhere");
+    const { mkdir } = await import("node:fs/promises");
+    await mkdir(allowed);
+    await mkdir(elsewhere);
+    // `allowed/link` points outside the delegated root.
+    await symlink(elsewhere, joinPath(allowed, "link"));
+    const state = fixture({ profile: "auto-review", reviewer: ["allow", "allow"] });
+    const review = async (target: string, extraWrite: string[]) => {
+      const plan = createExecutionPlan({
+        identity: { rootSessionId: "session_root" as SessionId, rootTurnId: "turn_root" as TurnId, actorSessionId: "session_child" as SessionId,
+          delegationChain: ["session_child" as SessionId, "session_root" as SessionId], turnId: "turn" as TurnId, callId: "call_write" as never, attemptId: `attempt_${target}` },
+        action: { toolName: "write", builtin: true, invocation: "direct", input: { filePath: target, content: "x" }, cwd: process.cwd(), workspaceRoot: process.cwd() },
+        authority: { sandbox: "not_applicable", delegation: { extraWrite } },
+      });
+      const request = { sessionId: "session_child" as SessionId, turnId: "turn" as TurnId, callId: "call_write" as never, toolName: "write",
+        toolDescription: "write", risk: "write" as const, input: { filePath: target, content: "x" }, cwd: process.cwd(),
+        builtin: { staticallyReadOnly: false, resourcePolicy: "filesystem" as const }, resources: { permission: "write", patterns: [target], metadata: {} }, plan };
+      const pre = await state.gate.preauthorize!(request, undefined, { approvalWait: async () => async () => undefined });
+      if (pre.decision === "deny") return pre;
+      return state.gate.review(request, undefined, undefined, pre.token);
+    };
+    expect(await review(joinPath(elsewhere, "a.txt"), [])).toMatchObject({ decision: "deny", source: "policy", refusal: "not_authorizable" });
+    expect(await review(joinPath(allowed, "link", "a.txt"), [allowed])).toMatchObject({ decision: "deny", refusal: "not_authorizable" });
+    expect(await review(joinPath(allowed, "a.txt"), [allowed])).toMatchObject({ decision: "allow" });
+    // A symlink inside the workspace that points into agent metadata is refused too.
+    const workspace = joinPath(root, "ws");
+    const { mkdir: makeDir } = await import("node:fs/promises");
+    await makeDir(joinPath(workspace, ".chili"), { recursive: true });
+    await symlink(joinPath(workspace, ".chili"), joinPath(workspace, "alias"));
+    const target = joinPath(workspace, "alias", "state.json");
+    const plan = createExecutionPlan({
+      identity: { rootSessionId: "session_root" as SessionId, rootTurnId: "turn_root" as TurnId, actorSessionId: "session_root" as SessionId,
+        delegationChain: ["session_root" as SessionId], turnId: "turn" as TurnId, callId: "call_alias" as never, attemptId: "attempt_alias" },
+      action: { toolName: "write", builtin: true, invocation: "direct", input: { filePath: target, content: "x" }, cwd: workspace, workspaceRoot: workspace },
+      authority: { sandbox: "not_applicable", delegation: {} },
+    });
+    const aliasRequest = { sessionId: "session_root" as SessionId, turnId: "turn" as TurnId, callId: "call_alias" as never, toolName: "write",
+      toolDescription: "write", risk: "write" as const, input: { filePath: target, content: "x" }, cwd: workspace,
+      builtin: { staticallyReadOnly: false, resourcePolicy: "filesystem" as const }, resources: { permission: "write", patterns: [target], metadata: {} }, plan };
+    expect(await state.gate.preauthorize!(aliasRequest, undefined, { approvalWait: async () => async () => undefined }))
+      .toMatchObject({ decision: "deny", refusal: "not_authorizable", reason: expect.stringContaining("agent metadata") });
+    // Refused before any review, so no model decision exists that a correction could reverse.
+    expect(state.reviewInputs).toHaveLength(1);
+  } finally { await remove(root, { recursive: true, force: true }); }
+});
+
 test("cards and model reviews show env override keys with credential-like values masked", async () => {
   const card = fixture({ decisions: [{ action: "deny" }] });
   await card.run({ ...escalated("deploy"), env: { PATH: "/opt/tool/bin", DEPLOY_TOKEN: "super-secret-value" } });

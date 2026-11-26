@@ -1,3 +1,4 @@
+import type { ChiliEvent } from "@chili/protocol";
 import { RuntimeHttpError, type AttachApprovalClientRequest } from "@chili/sdk";
 
 /**
@@ -31,6 +32,8 @@ const PERMANENT_ATTACH_FAILURES = new Set([400, 403, 404, 501]);
 
 export class DesktopApprovalPresence {
   private readonly roots = new Map<string, PresenceEntry>();
+  /** Pending cards by approval id → root; a root with one is never evicted (its cards would close unanswered). */
+  private readonly pending = new Map<string, string>();
   private owner: ApprovalPresenceClient | undefined;
   private readonly maxRoots: number;
   private readonly attachTimeoutMs: number;
@@ -81,6 +84,20 @@ export class DesktopApprovalPresence {
     });
   }
 
+  /** Tracks decidable cards from the runtime event stream. */
+  observe(event: ChiliEvent): void {
+    if (event.type === "approval.requested" && event.payload.card && event.payload.revision !== undefined) {
+      this.pending.set(String(event.payload.approvalId), String(event.payload.card.rootSessionId));
+    } else if (event.type === "approval.resolved") {
+      this.pending.delete(String(event.payload.approvalId));
+    }
+  }
+
+  hasPendingApprovals(rootSessionId: string): boolean {
+    for (const root of this.pending.values()) if (root === rootSessionId) return true;
+    return false;
+  }
+
   isAttached(rootSessionId: string): boolean {
     return this.roots.get(rootSessionId)?.attached === true;
   }
@@ -101,6 +118,7 @@ export class DesktopApprovalPresence {
   reset(): void {
     const entries = [...this.roots.values()];
     this.roots.clear();
+    this.pending.clear();
     this.owner = undefined;
     for (const entry of entries) this.stop(entry);
   }
@@ -113,7 +131,8 @@ export class DesktopApprovalPresence {
 
   private evictBeyondLimit(): void {
     while (this.roots.size > this.maxRoots) {
-      const oldest = this.roots.keys().next().value;
+      // The least recently used root without a pending card; if every root has one, keep them all.
+      const oldest = [...this.roots.keys()].find((root) => !this.hasPendingApprovals(root));
       if (oldest === undefined) return;
       this.release(oldest);
     }
@@ -123,7 +142,7 @@ export class DesktopApprovalPresence {
     const { signal } = entry.controller;
     while (!signal.aborted) {
       try {
-        await client.attachApprovalClient!({
+        await client.attachApprovalClient!({ interactive: true,
           rootSessionId: rootSessionId as never,
           kind: "desktop",
           signal,

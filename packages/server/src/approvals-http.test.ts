@@ -171,7 +171,7 @@ test("an SDK presence stream registers an interactive client until the connectio
     const client = new HttpRuntimeClient({ baseUrl: server.url });
     const abort = new AbortController();
     let attached = false;
-    const holding = client.attachApprovalClient({ rootSessionId: root, kind: "tui", signal: abort.signal, onAttached: () => { attached = true; } });
+    const holding = client.attachApprovalClient({ interactive: true, rootSessionId: root, kind: "tui", signal: abort.signal, onAttached: () => { attached = true; } });
     for (let attempt = 0; attempt < 200 && !attached; attempt++) await Bun.sleep(5);
     expect(attached).toBe(true);
     expect(controller.attached).toEqual(["session_root:tui"]);
@@ -182,8 +182,42 @@ test("an SDK presence stream registers an interactive client until the connectio
     for (let attempt = 0; attempt < 200 && controller.detached.length === 0; attempt++) await Bun.sleep(5);
     expect(controller.detached).toEqual(["client_1"]);
 
-    await expect(client.attachApprovalClient({ rootSessionId: child, signal: new AbortController().signal })).rejects.toMatchObject({ status: 403 });
+    await expect(client.attachApprovalClient({ interactive: true, rootSessionId: child, kind: "tui", signal: new AbortController().signal })).rejects.toMatchObject({ status: 403 });
     expect(controller.attached).toHaveLength(1);
+  } finally {
+    await server.close();
+    sqlite.close();
+  }
+});
+
+test("presence needs an interactive declaration, and live clients prove themselves with heartbeats", async () => {
+  const { store, sqlite } = await setup();
+  const { DeferredApprovalQueue } = await import("@chili/tools");
+  const queue = new DeferredApprovalQueue({ events: { publish: async () => undefined }, detachGraceMs: 0 });
+  const service = { async assertSessionTurnAllowed() {} } as unknown as RuntimeHttpService;
+  const server = startRuntimeHttpServer({ service, store, approvals: queue, hostname: "127.0.0.1", port: 0, approvalClientTimeoutMs: 90 });
+  try {
+    // A background connection without the declaration is refused and never counts.
+    const background = await fetch(`${server.url}/sessions/${root}/approvals/attach?kind=sdk`);
+    expect(background.status).toBe(400);
+    expect(queue.hasInteractiveClient(root)).toBe(false);
+    const posts: string[] = [];
+    const client = new HttpRuntimeClient({ baseUrl: server.url, fetch: ((input: string | URL | Request, init?: RequestInit) => {
+      if (init?.method === "POST") posts.push(String(input));
+      return fetch(input, init);
+    }) as typeof fetch });
+    const abort = new AbortController();
+    let attached = false;
+    const holding = client.attachApprovalClient({ interactive: true, rootSessionId: root, kind: "tui", signal: abort.signal, onAttached: () => { attached = true; } });
+    for (let attempt = 0; attempt < 200 && !attached; attempt++) await Bun.sleep(5);
+    // The SDK sends heartbeats faster than the timeout, so the client stays interactive well past it.
+    await Bun.sleep(250);
+    expect(queue.hasInteractiveClient(root)).toBe(true);
+    expect(posts.some((url) => /\/approvals\/clients\/[^/]+\/heartbeat$/u.test(url))).toBe(true);
+    abort.abort();
+    await holding;
+    // A heartbeat for a client that is gone tells it to attach again.
+    expect((await fetch(`${server.url}/sessions/${root}/approvals/clients/approval_client_gone/heartbeat`, { method: "POST" })).status).toBe(404);
   } finally {
     await server.close();
     sqlite.close();

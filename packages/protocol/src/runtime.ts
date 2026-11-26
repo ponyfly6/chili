@@ -138,6 +138,18 @@ export interface RuntimeSandboxBackendStatus {
   disabledReason?: string;
 }
 
+/**
+ * The notice every client shows when restricted Bash is off (design §8): the
+ * two restricted modes need a working sandbox backend; Full Access does not.
+ */
+export function bashDisabledNoticeText(backend: RuntimeSandboxBackendStatus | undefined, profile: RuntimePermissionProfileId | undefined): string | undefined {
+  if (!backend || backend.available || !profile || profile === "full-access") return undefined;
+  return `Bash 已停用：${backend.disabledReason?.trim() || "这台机器没有可用的沙箱后端"}，可切换到完全访问`;
+}
+
+/** What switching to Full Access turns off, for every client's confirmation. */
+export const FULL_ACCESS_CONFIRMATION_TEXT = "开启后，Chili 会关闭沙箱、硬禁令和所有审批，按当前用户的系统权限直接执行所有操作，包括修改和删除文件、运行任意命令、访问网络。";
+
 export interface RuntimePermissionSnapshot {
   profile: RuntimePermissionProfileId;
   reviewInstructions: string;

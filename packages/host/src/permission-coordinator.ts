@@ -1,12 +1,15 @@
 import { randomUUID } from "node:crypto";
 import { realpathSync } from "node:fs";
 import { userInfo } from "node:os";
+import { relative, sep } from "node:path";
 import type { SessionId, ToolCallId, TurnId } from "@chili/protocol";
+import type { DenialCorrectionRow } from "@chili/store";
 import {
   ActionKeyer,
   assessExecution,
   canonicalJson,
   ExecutionPermitIssuer,
+  type ExecutionPermit,
   HumanApprovalClosedError,
   type ExecutionAssessment,
   type ExecutionPlan,
@@ -17,6 +20,9 @@ import {
   type SandboxCapabilities,
   type SandboxWriteTarget,
   type PermissionTargets,
+  AGENT_METADATA_DIRECTORIES,
+  canonicalAbsoluteResourcePath,
+  delegatedTargetsRefusal,
   envCardLines,
   redactToolInputEnv,
   withObjectIdentities,
@@ -27,23 +33,28 @@ import {
 import { APPROVAL_LIMITS, type RuntimePermissionProfileId } from "@chili/protocol";
 import { delegatedAgentInput, hostOwnedPorts as registeredHostOwnedPorts } from "@chili/core";
 import { workspaceBreadth } from "./workspace-breadth.js";
+import { GIT_CONFIG_GRANT_NOTE, gitConfigWriteTargets } from "./sandbox-policy.js";
 
 /** Codex guardian thresholds (`circuit_breaker.rs:3-7`). */
 export const AUTO_REVIEW_MAX_CONSECUTIVE_DENIALS = 3;
 export const AUTO_REVIEW_MAX_RECENT_DENIALS = 10;
 export const AUTO_REVIEW_DENIAL_WINDOW = 50;
 
-const LOOPBACK_GRANT_TTL_MS = 6 * 60 * 60_000;
 const MAX_DELEGATED_TURNS = 4_096;
-const MAX_CORRECTABLE_DENIALS = 1_024;
-
-interface CorrectableDenial {
-  actorSessionId: SessionId;
-  toolName: string;
-  summary: string;
-  fingerprint: string;
-  state: "denied" | "pending" | "used";
-  idempotencyKey?: string;
+/**
+ * Durable denial corrections (design §6.2, §10 Store); the Host adapts its
+ * SQLite store and announces the committed events. Without one, nothing is
+ * correctable.
+ */
+export interface DenialCorrectionStore {
+  recordModelDenial(input: { rootSessionId: SessionId; deniedCallId: ToolCallId; actorSessionId: SessionId; toolName: string; summary: string; fingerprint: string; time: number }): void;
+  correctableDenials(rootSessionId: SessionId): DenialCorrectionRow[];
+  beginDenialCorrection(input: { rootSessionId: SessionId; deniedCallId: ToolCallId; approvalId: string; idempotencyKey?: string }):
+    | { status: "corrected" | "replayed"; row: DenialCorrectionRow } | { status: "not_found" | "used" };
+  attachCorrectionNote(input: { rootSessionId: SessionId; approvalId: string; noteSessionId: SessionId; noteInputId: string }): void;
+  withdrawDenialCorrection(input: { rootSessionId: SessionId; approvalId: string }): void;
+  consumeDenialCorrection(input: { rootSessionId: SessionId; actorSessionId: SessionId; fingerprint: string; callId: ToolCallId }):
+    { status: "consumed" | "expired" } | undefined;
 }
 /** Recent root turns kept per root session; interleaved decisions of older turns still count correctly. */
 const TURNS_PER_ROOT = 16;
@@ -77,6 +88,9 @@ export interface PermissionCoordinatorOptions {
   onDenyWithFeedback?: (input: { rootSessionId: SessionId; rootTurnId: TurnId; callId: ToolCallId; feedback: string }) => void | Promise<void>;
   permits?: ExecutionPermitIssuer;
   actionKeys?: ActionKeyer;
+  /** Durable correction records; their fingerprints use `correctionKeys` (shared by every Host on the store). */
+  corrections?: DenialCorrectionStore;
+  correctionKeys?: ActionKeyer;
   createId?: (prefix: string) => string;
 }
 
@@ -98,6 +112,7 @@ interface RememberedAction {
 export class PermissionCoordinator {
   readonly permits: ExecutionPermitIssuer;
   readonly actionKeys: ActionKeyer;
+  private readonly correctionKeys: ActionKeyer;
   /** Which root turns are still running work; only idle turns may be pruned. */
   readonly activity = new TurnActivity();
   readonly breaker = new ReviewDenialBreaker(this.activity);
@@ -105,16 +120,15 @@ export class PermissionCoordinator {
   private readonly memory = new Map<SessionId, Map<string, RememberedAction>>();
   private readonly pendingInterruptions = new Map<string, Error>();
   private readonly delegatedTurns = new Map<string, TurnId>();
-  /** Model denials by `root\0callId`; corrections by `root\0fingerprint` (in memory: a Host restart forgets both). */
-  private readonly modelDenials = new Map<string, CorrectableDenial>();
-  private readonly corrections = new Map<string, { denial: CorrectableDenial }>();
-  private readonly launches = new Set<{ rootSessionId: SessionId; profile: RuntimePermissionProfileId; controller: AbortController; settled: Promise<void> }>();
-  private readonly loopbackGrants = new Map<number, number>();
+  private readonly launches = new Set<{ rootSessionId: SessionId; profile: RuntimePermissionProfileId; controller: AbortController;
+    settled: Promise<void>; loopbackPorts: readonly number[] }>();
+  private readonly pendingLoopback = new Map<string, { permit: ExecutionPermit; ports: readonly number[] }>();
   private readonly hardDeny: HardDenyContext;
 
   constructor(private readonly options: PermissionCoordinatorOptions = {}) {
     this.permits = options.permits ?? new ExecutionPermitIssuer();
     this.actionKeys = options.actionKeys ?? new ActionKeyer();
+    this.correctionKeys = options.correctionKeys ?? this.actionKeys;
     this.hardDeny = options.hardDeny ?? hostHardDenyContext();
   }
 
@@ -122,22 +136,26 @@ export class PermissionCoordinator {
 
   /** Issues the one-time permit and remembers approved loopback ports for egress port allocation. */
   issuePermit(grant: Parameters<ExecutionPermitIssuer["issue"]>[0]): ReturnType<ExecutionPermitIssuer["issue"]> {
-    const now = Date.now();
-    for (const target of grant.approved.network) {
-      if (target.kind === "loopback") this.loopbackGrants.set(target.port, now);
-    }
-    return this.permits.issue(grant);
+    const permit = this.permits.issue(grant);
+    const ports = grant.approved.network.flatMap((target) => target.kind === "loopback" ? [target.port] : []);
+    // Held from approval until the permit lapses unused, or until its process tree has ended.
+    if (ports.length) this.pendingLoopback.set(permit.permitId, { permit, ports });
+    return permit;
   }
 
   /**
-   * Loopback ports recently granted to commands. The egress manager must not
-   * allocate a proxy on one (`avoidPorts`), or that command could borrow it.
-   * Approximate lifetime: a background process may outlive it (see report).
+   * Loopback ports approved to commands that may still reach them: unused
+   * permits and running process trees (released only when the tree has ended).
+   * The egress manager never allocates a proxy on one (`avoidPorts`).
    */
   activeLoopbackPorts(): number[] {
-    const cutoff = Date.now() - LOOPBACK_GRANT_TTL_MS;
-    for (const [port, at] of this.loopbackGrants) if (at < cutoff) this.loopbackGrants.delete(port);
-    return [...this.loopbackGrants.keys()].sort((left, right) => left - right);
+    const ports = new Set<number>();
+    for (const [permitId, pending] of this.pendingLoopback) {
+      try { this.permits.assertUsable(pending.permit); } catch { this.pendingLoopback.delete(permitId); continue; }
+      for (const port of pending.ports) ports.add(port);
+    }
+    for (const launch of this.launches) for (const port of launch.loopbackPorts) ports.add(port);
+    return [...ports].sort((left, right) => left - right);
   }
 
   async assess(request: ToolReviewRequest, profile: RuntimePermissionProfileId): Promise<ExecutionAssessment> {
@@ -150,7 +168,20 @@ export class PermissionCoordinator {
       egressAvailable: this.options.egressAvailable?.() ?? false, ...(capabilities ? { capabilities } : {}),
       ...(breadth ? { workspaceBreadth: breadth } : {}) });
     if (assessment.kind === "escalation" && !request.plan?.action.shell && assessment.requested.write.length) {
-      // Direct-tool Δ.write: bind each target to its current object identity.
+      // Direct-tool Δ.write: the delegation caps judge the canonical object (a symlink cannot leave them), so a
+      // write beyond `extraWrite` is not authorizable, also for a later correction (design §2.1, §6.2).
+      if (request.plan) {
+        const workspace = await canonicalAbsoluteResourcePath("/", request.plan.action.workspaceRoot);
+        const canonical = await Promise.all(assessment.requested.write.map(async (target) => ({ ...target,
+          path: await canonicalAbsoluteResourcePath(workspace, target.path) })));
+        const refusal = delegatedTargetsRefusal({ network: [], write: canonical }, request.plan.authority.delegation, workspace);
+        if (refusal) return { kind: "refused", refusal: "not_authorizable", reason: refusal };
+        // A symlink cannot reach agent metadata either.
+        const metadata = canonical.map((target) => relative(workspace, target.path).split(sep)[0]).find((first) =>
+          first !== undefined && (AGENT_METADATA_DIRECTORIES as readonly string[]).includes(first));
+        if (metadata) return { kind: "refused", refusal: "not_authorizable", reason: `Writes cannot open protected agent metadata (${metadata}).` };
+      }
+      // Bind each target to its current object identity.
       const write = await withObjectIdentities(assessment.requested.write);
       assessment = { ...assessment, requested: { ...assessment.requested, write } };
     }
@@ -162,6 +193,15 @@ export class PermissionCoordinator {
       ] });
       if (!scoped?.available) {
         assessment = { kind: "refused", refusal: "backend_unavailable", reason: `Bash is unavailable for these write roots: ${scoped?.disabledReason ?? "the backend refused them"}. The user can switch this session to Full Access.` };
+      }
+    }
+    // A Git config write may move hooks or include files: cards and the reviewer say so (design §4.1).
+    if (assessment.kind === "escalation" && request.plan && assessment.requested.write.length) {
+      const configs = new Set(await gitConfigWriteTargets(request.plan.action.workspaceRoot, assessment.requested.write).catch(() => []));
+      if (configs.size) {
+        const marked = assessment.grants.map((grant) => grant.kind === "write" && [...configs].some((path) => grant.label.endsWith(path))
+          ? { ...grant, label: `${grant.label}（${GIT_CONFIG_GRANT_NOTE}）` } : grant);
+        assessment = { ...assessment, grants: marked };
       }
     }
     // A human "allow for this session" on an MCP tool changes its policy for the root session.
@@ -238,11 +278,14 @@ export class PermissionCoordinator {
    * Registers a running command so a later tightening can end it (design §2.2
    * step 5). The returned signal aborts the launch; call `end` when it settles.
    */
-  beginLaunch(input: { rootSessionId: SessionId; profile: RuntimePermissionProfileId; rootTurnId?: TurnId }): { signal: AbortSignal; end(): void } {
+  beginLaunch(input: { rootSessionId: SessionId; profile: RuntimePermissionProfileId; rootTurnId?: TurnId; permitId?: string }): { signal: AbortSignal; end(): void } {
     const controller = new AbortController();
     let settle!: () => void;
     const settled = new Promise<void>((resolve) => { settle = resolve; });
-    const launch = { ...input, controller, settled };
+    // The permit's loopback ports now belong to this process tree until it has ended.
+    const pending = input.permitId ? this.pendingLoopback.get(input.permitId) : undefined;
+    if (input.permitId) this.pendingLoopback.delete(input.permitId);
+    const launch = { rootSessionId: input.rootSessionId, profile: input.profile, controller, settled, loopbackPorts: pending?.ports ?? [] };
     this.launches.add(launch);
     // A running process keeps its root turn alive for the breaker and turn guards.
     const leave = input.rootTurnId ? this.activity.enter(input.rootSessionId, input.rootTurnId) : () => undefined;
@@ -274,73 +317,63 @@ export class PermissionCoordinator {
 
   /** A call the complete review model explicitly denied: the only kind the user may correct (design §6.2). */
   recordModelDenial(plan: ExecutionPlan, increments: PermissionTargets): void {
+    const store = this.options.corrections;
+    if (!store) return;
     const { rootSessionId, actorSessionId, callId } = plan.identity;
     const summary = plan.action.shell ? `${plan.action.shell.command}\n(cwd: ${plan.action.cwd})`
       : JSON.stringify(redactToolInputEnv(plan.action.input)) ?? plan.action.toolName;
-    this.modelDenials.set(`${rootSessionId}\0${callId}`, { actorSessionId, toolName: plan.action.toolName, summary,
-      fingerprint: this.actionKeys.correctionKeyFor(plan, increments), state: "denied" });
-    if (this.modelDenials.size > MAX_CORRECTABLE_DENIALS) this.modelDenials.delete(this.modelDenials.keys().next().value!);
+    store.recordModelDenial({ rootSessionId, deniedCallId: callId, actorSessionId, toolName: plan.action.toolName,
+      summary: summary.slice(0, 4_000), fingerprint: this.correctionKeys.correctionKeyFor(plan, increments), time: Date.now() });
   }
 
   /**
-   * The user approves one model-denied action once (design §6.2). Records the
-   * one-time fingerprint, linked to the denial, and returns the note to put in
-   * the actor's context; it never runs the tool. `rollback` undoes the record
-   * when the note cannot be delivered, so the two happen together or not at all.
+   * The user approves one model-denied action once (design §6.2). Durably records
+   * the one-time fingerprint, linked to the denial and an approval id, and returns
+   * the note to put in the actor's context; it never runs the tool. `attachNote`
+   * binds the delivered note input, `rollback` undoes the record when the note
+   * cannot be delivered, so the two happen together or not at all.
    */
   beginCorrection(rootSessionId: SessionId, callId: string, idempotencyKey?: string):
-    | { status: "ready"; actorSessionId: SessionId; note: string; rollback(): void }
+    | { status: "ready"; actorSessionId: SessionId; approvalId: string; note: string; attachNote(input: { sessionId: SessionId; inputId: string }): void; rollback(): void }
     | { status: "replayed"; actorSessionId: SessionId }
     | { status: "not_found" | "used"; message: string } {
-    const denial = this.modelDenials.get(`${rootSessionId}\0${callId}`);
-    if (!denial) {
-      return { status: "not_found", message: "Only a call the automatic reviewer explicitly denied in this conversation, since this Chili host started, can be approved once." };
+    const store = this.options.corrections;
+    const notFound = { status: "not_found" as const, message: "Only a call the automatic reviewer explicitly denied in this conversation can be approved once." };
+    if (!store) return notFound;
+    const approvalId = `approval_correction_${randomUUID()}`;
+    const begun = store.beginDenialCorrection({ rootSessionId, deniedCallId: callId as ToolCallId, approvalId, ...(idempotencyKey !== undefined ? { idempotencyKey } : {}) });
+    if (!("row" in begun)) {
+      return begun.status === "used" ? { status: "used", message: "This denial was already corrected and the approved action has run once." } : notFound;
     }
-    if (denial.state === "pending") return { status: "replayed", actorSessionId: denial.actorSessionId };
-    // A retried click (same key) gets its original outcome even after the approval was used.
-    if (idempotencyKey !== undefined && denial.idempotencyKey === idempotencyKey) return { status: "replayed", actorSessionId: denial.actorSessionId };
-    if (denial.state === "used") return { status: "used", message: "This denial was already corrected and the approved action has run once." };
-    const key = `${rootSessionId}\0${denial.fingerprint}`;
-    const previous = this.corrections.get(key);
-    // Two denials of the same action share one outstanding approval.
-    if (previous) return { status: "replayed", actorSessionId: denial.actorSessionId };
-    this.corrections.set(key, { denial });
-    denial.state = "pending";
-    if (idempotencyKey !== undefined) denial.idempotencyKey = idempotencyKey;
-    const note = `The user reviewed the automatic reviewer's denial of your ${denial.toolName} call ${callId} and approved that exact action once:\n`
-      + `${denial.summary.slice(0, 2_000)}\n`
+    if (begun.status === "replayed") return { status: "replayed", actorSessionId: begun.row.actorSessionId };
+    const row = begun.row;
+    const note = `The user reviewed the automatic reviewer's denial of your ${row.toolName} call ${callId} and approved that exact action once:\n`
+      + `${row.summary.slice(0, 2_000)}\n`
       + "Only a call identical in every argument, environment, working directory, justification and requested permission is approved, "
-      + "and only once; any other call is reviewed as usual. Repeat it only if it is still needed.";
-    return { status: "ready", actorSessionId: denial.actorSessionId, note, rollback: () => {
-      if (this.corrections.get(key)?.denial === denial) this.corrections.delete(key);
-      if (denial.state === "pending") denial.state = "denied";
-      delete denial.idempotencyKey;
-    } };
+      + "only once and only in this turn; any other call is reviewed as usual. Repeat it only if it is still needed.";
+    return { status: "ready", actorSessionId: row.actorSessionId, approvalId, note,
+      attachNote: ({ sessionId, inputId }) => store.attachCorrectionNote({ rootSessionId, approvalId, noteSessionId: sessionId, noteInputId: inputId }),
+      rollback: () => store.withdrawDenialCorrection({ rootSessionId, approvalId }) };
   }
 
-  /** Model denials of this root conversation not corrected yet, oldest first. */
+  /** Model denials of this root conversation that can still be corrected, oldest first. */
   correctableDenials(rootSessionId: SessionId): Array<{ callId: string; actorSessionId: SessionId; toolName: string; summary: string }> {
-    const prefix = `${rootSessionId}\0`;
-    return [...this.modelDenials].filter(([key, denial]) => key.startsWith(prefix) && denial.state === "denied")
-      .map(([key, denial]) => ({ callId: key.slice(prefix.length), actorSessionId: denial.actorSessionId, toolName: denial.toolName, summary: denial.summary }));
+    return (this.options.corrections?.correctableDenials(rootSessionId) ?? [])
+      .map((row) => ({ callId: row.deniedCallId, actorSessionId: row.actorSessionId, toolName: row.toolName, summary: row.summary }));
   }
 
-  /** Atomically consumes the one-time correction for this exact action and actor, if any. */
+  /** Atomically consumes the one-time correction for this exact action and actor, while it executes the note, if any. */
   consumeCorrection(plan: ExecutionPlan, increments: PermissionTargets): boolean {
-    const key = `${plan.identity.rootSessionId}\0${this.actionKeys.correctionKeyFor(plan, increments)}`;
-    const correction = this.corrections.get(key);
-    if (!correction || correction.denial.actorSessionId !== plan.identity.actorSessionId) return false;
-    this.corrections.delete(key);
-    correction.denial.state = "used";
-    return true;
+    const store = this.options.corrections;
+    if (!store) return false;
+    const result = store.consumeDenialCorrection({ rootSessionId: plan.identity.rootSessionId, actorSessionId: plan.identity.actorSessionId,
+      fingerprint: this.correctionKeys.correctionKeyFor(plan, increments), callId: plan.identity.callId });
+    return result?.status === "consumed";
   }
 
   /** Session end, archive or deletion clears its approvals and unused permits. */
   forgetSession(rootSessionId: SessionId): void {
     this.memory.delete(rootSessionId);
-    for (const map of [this.modelDenials, this.corrections]) {
-      for (const key of map.keys()) if (key.startsWith(`${rootSessionId}\0`)) map.delete(key);
-    }
     this.permits.revokeRoot(rootSessionId, "the session ended");
   }
 

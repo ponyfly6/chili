@@ -313,7 +313,8 @@ test("internet and LAN increments open one egress lease per launch, route the en
   const egress = { async openGrant(request: unknown) {
     const record = { request, closed: false };
     opened.push(record);
-    return { port: 45_000 + opened.length, env: { HTTPS_PROXY: `http://127.0.0.1:${45_000 + opened.length}` }, grants: [{ kind: "internet" as const, label: "via proxy" }],
+    const mode = (request as { mode?: string }).mode === "lan" ? "lan" as const : "internet" as const;
+    return { port: 45_000 + opened.length, env: { HTTPS_PROXY: `http://127.0.0.1:${45_000 + opened.length}` }, grants: [{ kind: mode, label: "via proxy" }],
       async close() { record.closed = true; } };
   } };
   const launches: Array<{ env: Readonly<Record<string, string>>; egressProxy: unknown; lan: unknown }> = [];
@@ -332,8 +333,11 @@ test("internet and LAN increments open one egress lease per launch, route the en
   expect(launches[0]).toMatchObject({ env: { HTTPS_PROXY: "http://127.0.0.1:45001" }, egressProxy: { port: 45_001 }, lan: [] });
   expect(closedDuringRun).toBe(false);
   expect(opened[0]!.closed).toBe(true);
-  await run({ network: [{ kind: "lan", address: "10.0.0.9", protocol: "tcp", port: 22, operation: "connect" }], write: [] });
+  const lanOnly = await run({ network: [{ kind: "lan", address: "10.0.0.9", protocol: "tcp", port: 22, operation: "connect" }], write: [] });
   expect(opened[1]!.request).toMatchObject({ mode: "lan", targets: [{ address: "10.0.0.9", port: 22 }] });
+  // The sandbox learns the lease's mode and LAN targets; nothing calls a LAN-only lease public internet.
+  expect(launches[1]!.egressProxy).toMatchObject({ mode: "lan", lanTargets: ["10.0.0.9:22"] });
+  expect((lanOnly.grants ?? []).some((grant) => grant.kind === "internet")).toBe(false);
   // No grant: no lease, and an inherited or overridden proxy setting never provides an exit.
   await run({ network: [], write: [] }, { HTTPS_PROXY: "http://127.0.0.1:9", MODE: "ci" });
   expect(opened).toHaveLength(2);
@@ -387,32 +391,79 @@ test("a background launch reports its lease before spawn and reclaims in order: 
   } finally { await rm(leaseDir, { recursive: true, force: true }); }
 });
 
-test("after a crash, a restarted Host releases orphaned lease records and temp directories without signaling old PIDs", async () => {
+test("after a crash, a restarted Host deletes only the private temp directories its records exactly identify", async () => {
   const root = await realpath(await mkdtemp(join(tmpdir(), "chili-orphans-")));
   try {
     const directory = join(root, "leases");
+    const temps = join(root, "temps");
     await mkdir(directory);
+    await mkdir(temps);
     const exited = Bun.spawn(["true"]);
     await exited.exited;
-    const orphanTmp = join(root, "chili-sandbox-orphan");
-    await mkdir(orphanTmp);
-    await writeFile(join(orphanTmp, "scratch"), "left behind");
-    const record = (hostPid: number, leaseId: string, privateTmp: string) => writeFile(join(directory, `${hostPid}-${leaseId}.json`),
-      JSON.stringify({ leaseId, hostPid, rootSessionId: "session_root", actorSessionId: "session_root", privateTmp, startedAt: 1 }));
-    await record(exited.pid, "lease_orphan", orphanTmp);
-    // A live Host's lease (this process) and a directory not named like a sandbox temp are never touched.
-    const liveTmp = join(root, "chili-sandbox-live");
-    await mkdir(liveTmp);
-    await record(process.pid, "lease_live", liveTmp);
-    const foreign = join(root, "not-a-sandbox");
-    await mkdir(foreign);
-    await record(exited.pid, "lease_foreign", foreign);
-    const leases = new ProcessLeaseRecords(directory);
+    const identity = async (path: string) => { const info = await stat(path); return { dev: info.dev, ino: info.ino }; };
+    const record = async (hostPid: number, leaseId: string, privateTmp: string, privateTmpIdentity: unknown, fileLease = leaseId) =>
+      writeFile(join(directory, `${hostPid}-${fileLease}.json`), JSON.stringify({ leaseId, hostPid, rootSessionId: "session_root",
+        actorSessionId: "session_root", privateTmp, privateTmpIdentity, startedAt: 1 }));
+    const own = join(temps, "chili-sandbox-AbC123");
+    await mkdir(own);
+    await writeFile(join(own, "scratch"), "left behind");
+    await record(exited.pid, "lease_own", own, await identity(own));
+    // Same name and place, but a different object than the one the Host created.
+    const replaced = join(temps, "chili-sandbox-Rep001");
+    await mkdir(replaced);
+    await record(exited.pid, "lease_replaced", replaced, { dev: 1, ino: 2 });
+    // A symlink planted under the expected name is never followed.
+    const victim = join(root, "victim");
+    await mkdir(victim);
+    await writeFile(join(victim, "keep"), "x");
+    const planted = join(temps, "chili-sandbox-Sym001");
+    await symlink(victim, planted);
+    await record(exited.pid, "lease_symlink", planted, await identity(victim));
+    // Outside the Host's temp root, even with a matching identity.
+    const outside = join(root, "chili-sandbox-Out001");
+    await mkdir(outside);
+    await record(exited.pid, "lease_outside", outside, await identity(outside));
+    // File name and content disagree: ignored entirely.
+    const mismatched = join(temps, "chili-sandbox-Mis001");
+    await mkdir(mismatched);
+    await record(exited.pid, "lease_claimed", mismatched, await identity(mismatched), "lease_other");
+    // A live Host's (this process's) lease is never touched.
+    const live = join(temps, "chili-sandbox-Liv001");
+    await mkdir(live);
+    await record(process.pid, "lease_live", live, await identity(live));
+
+    const leases = new ProcessLeaseRecords(directory, { tempRoots: [temps] });
     const reclaimed = await leases.reclaimOrphans();
-    expect(reclaimed.map((item) => item.leaseId).sort()).toEqual(["lease_foreign", "lease_orphan"]);
-    expect(await stat(orphanTmp).catch(() => undefined)).toBeUndefined();
-    expect((await stat(liveTmp)).isDirectory()).toBe(true);
-    expect((await stat(foreign)).isDirectory()).toBe(true);
+    expect(reclaimed.map((item) => item.leaseId).sort()).toEqual(["lease_outside", "lease_own", "lease_replaced", "lease_symlink"]);
+    expect(await stat(own).catch(() => undefined)).toBeUndefined();
+    for (const kept of [replaced, outside, mismatched, live, join(victim, "keep")]) expect(await stat(kept).catch(() => undefined)).toBeDefined();
     expect(leases.active().map((item) => item.leaseId)).toEqual(["lease_live"]);
   } finally { await rm(root, { recursive: true, force: true }); }
+});
+
+test("a background command whose granted object is replaced is stopped with its whole tree", async () => {
+  const { ManagedProcessManager } = await import("@chili/tools");
+  const output = { preview: "", truncated: false, truncatedBy: null, totalLines: 0, totalBytes: 0, previewLines: 0, previewBytes: 0 };
+  const capture = { append() {}, finish: async () => output, snapshot: async () => output } as never;
+  let violate: ((violation: { path: string; reason: string }) => void) | undefined;
+  const base = fakeSandboxBackend();
+  const backend: SandboxBackend = { ...base, prepareLaunch: async (launch) => ({ backend: "macos-seatbelt", executable: "/bin/sh",
+    args: ["-c", "sleep 30 & wait"], env: { ...launch.env }, cwd: launch.cwd, grants: [], cleanup: async () => {},
+    watchGrantedObjects: (onViolation) => { violate = onViolation; return () => undefined; } }) };
+  const permits = new ExecutionPermitIssuer();
+  const runner = createHostBashRunner({ permits, backend });
+  const manager = new ManagedProcessManager();
+  const owner = { sessionId: "session_test" as never, workspaceRoot: repo };
+  const target = join(repo, "granted.txt");
+  try {
+    const processId = manager.start({ owner, runner, capture,
+      request: { ...request(repo, "serve"), background: true, timeoutMs: 0,
+        permit: issueTestPermit(permits, { command: "serve", cwd: repo, background: true, approved: { network: [], write: [{ path: target, kind: "file" }] } }) } });
+    for (let attempt = 0; attempt < 200 && !violate; attempt++) await Bun.sleep(5);
+    expect(violate).toBeFunction();
+    violate!({ path: target, reason: "inode changed" });
+    const settled = await manager.read(owner, processId, { waitMs: 5_000 });
+    expect(settled.status).toBe("failed");
+    expect(settled.error).toContain("an approved object was replaced (inode changed)");
+  } finally { await manager.close(); }
 });

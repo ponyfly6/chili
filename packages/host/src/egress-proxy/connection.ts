@@ -73,7 +73,9 @@ export type EgressRefusal =
   | "unsupported_protocol"
   | "unsupported_command"
   | "unsupported_address_type"
-  | "auth_required";
+  | "auth_required"
+  /** The lease is being reclaimed: no new upstream connection, even on an accepted client connection. */
+  | "grant_frozen";
 
 export type EgressFailure =
   | "dns_failed"
@@ -124,6 +126,8 @@ export interface ConnectionContext {
   policy: DestinationPolicy;
   dnsSlots: DnsLookupSlots;
   connect: EgressUpstreamConnector;
+  /** True once the grant is frozen or closing (lease reclaim step 1): every new upstream is refused. */
+  frozen?: () => boolean;
   /** Called exactly once per client connection, when it is gone. */
   onClosed(record: EgressConnectionRecord, connection?: ProxyConnection): void;
 }
@@ -148,6 +152,7 @@ const HTTP_STATUS: Record<EgressRefusal | EgressFailure, number> = {
   unsupported_command: 405,
   unsupported_address_type: 400,
   auth_required: 400,
+  grant_frozen: 503,
   connect_refused: 502,
   connect_timeout: 504,
   connect_unreachable: 502,
@@ -414,6 +419,7 @@ export class ProxyConnection {
       this.#pendingBytes += rest.length;
     }
     const { limits, policy } = this.#context;
+    if (this.#context.frozen?.()) return this.#refuse("grant_frozen");
     const admission = await admitEgressTarget(target, {
       resolver: this.#context.resolver,
       policy,
@@ -432,6 +438,8 @@ export class ProxyConnection {
     let upstream: Duplex | undefined;
     let failure: EgressConnectFailure | undefined;
     for (const candidate of admission.addresses.slice(0, limits.maxConnectAttempts)) {
+      // A freeze during DNS or a failed attempt ends dialing: reclaim never races a new upstream.
+      if (this.#context.frozen?.()) return this.#refuse("grant_frozen");
       // Judge again right before dialing: interfaces (local networks) may have changed.
       const current = admissionCandidate(candidate.address, admission.target.port);
       const refusal = current ? policy.judge(current) : "invalid";
@@ -455,8 +463,9 @@ export class ProxyConnection {
         if (this.#phase !== "dialing") return;
       }
     }
-    if (this.#phase !== "dialing") {
+    if (this.#phase !== "dialing" || (upstream && this.#context.frozen?.())) {
       upstream?.destroy();
+      if (this.#phase === "dialing") this.#refuse("grant_frozen");
       return;
     }
     if (!upstream) return failure ? this.#fail(failure) : this.#refuse(policy.refusal);

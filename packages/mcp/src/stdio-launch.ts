@@ -13,12 +13,25 @@ export interface McpSessionAuthority {
   restrictedDelegation?: boolean;
 }
 
+/**
+ * A compiled server launch that holds resources for the server's lifetime,
+ * e.g. a managed egress lease for declared `internet`/`lan` targets: `env`
+ * replaces inherited proxy settings, `release` runs after the process tree ends.
+ */
+export interface McpSandboxPlan {
+  policy: SandboxPolicy;
+  env?: Readonly<Record<string, string>>;
+  release?: () => Promise<void>;
+}
+
 export interface McpSandboxServices {
   backend: SandboxBackend;
   /** Compile the baseline and only these deltas, intersecting actor delegation.
    * The host planner owns canonicalization, protected objects and egress leases. */
-  compilePolicy(session: McpSessionAuthority, targets: PermissionTargets, cwd: string, signal: AbortSignal): Promise<SandboxPolicy>;
+  compilePolicy(session: McpSessionAuthority, targets: PermissionTargets, cwd: string, signal: AbortSignal): Promise<SandboxPolicy | McpSandboxPlan>;
 }
+
+const PROXY_ENV_KEYS = new Set(["http_proxy", "https_proxy", "all_proxy", "no_proxy", "ftp_proxy", "git_ssh_command"]);
 
 export async function prepareMcpStdioLaunch(
   server: Extract<McpServerConfig, { type: "stdio" }>,
@@ -43,9 +56,21 @@ export async function prepareMcpStdioLaunch(
   if (!sandbox || !capabilities?.available) {
     throw new Error(`MCP stdio sandbox unavailable: ${capabilities?.disabledReason ?? "no verified backend"}. Switch to full-access to run on the host.`);
   }
-  const policy = await sandbox.compilePolicy(session, server.permissions ?? EMPTY_PERMISSION_TARGETS, workspace, signal);
-  signal.throwIfAborted();
-  return sandbox.backend.prepareLaunch({ argv: [server.command, ...server.args], cwd, env, policy, signal });
+  const compiled = await sandbox.compilePolicy(session, server.permissions ?? EMPTY_PERMISSION_TARGETS, workspace, signal);
+  const plan: McpSandboxPlan = "policy" in compiled ? compiled : { policy: compiled };
+  try {
+    signal.throwIfAborted();
+    // Only the lease's proxy settings reach the server; configured or inherited ones never provide an exit.
+    for (const key of Object.keys(env)) if (PROXY_ENV_KEYS.has(key.toLowerCase())) delete env[key];
+    Object.assign(env, plan.env);
+    const prepared = await sandbox.backend.prepareLaunch({ argv: [server.command, ...server.args], cwd, env, policy: plan.policy, signal });
+    if (!plan.release) return prepared;
+    const release = plan.release;
+    return { ...prepared, cleanup: async () => { try { await prepared.cleanup(); } finally { await release(); } } };
+  } catch (error) {
+    await plan.release?.().catch(() => undefined);
+    throw error;
+  }
 }
 
 export function detectMissingMcpNetworkPermission(server: McpServerConfig, session: McpSessionAuthority): boolean {
@@ -56,5 +81,5 @@ export function detectMissingMcpNetworkPermission(server: McpServerConfig, sessi
 export function mcpNetworkPermissionHint(server: McpServerConfig, error: string, session: McpSessionAuthority) {
   if (!detectMissingMcpNetworkPermission(server, session) || !/ENETUNREACH|EAI_AGAIN|ENOTFOUND|network (?:is unreachable|access denied)|connect[^\n]{0,80}(?:EPERM|operation not permitted)/i.test(error)) return;
   return { severity: "warning", code: "mcp_network_permission_missing", path: `servers.${server.name}.permissions.network`,
-    source: server.source, message: "Local MCP starts offline. If this service needs network access, declare its network targets in permissions.network." } as const;
+    source: server.source, message: "Local MCP starts offline. If this service needs network access, declare it in permissions.network: loopback or unix_socket targets, lan targets, or internet. LAN and internet go through Chili's proxy, so the server must honor HTTP(S)_PROXY/ALL_PROXY." } as const;
 }

@@ -22,6 +22,9 @@ export interface SeatbeltProfileInput {
     tcpListen: readonly number[];
     unixSockets: readonly string[];
     egressProxyPort?: number;
+    /** What the proxy lets through; drives the grant label only (the proxy enforces it). */
+    egressMode?: "internet" | "lan";
+    egressLanTargets?: readonly string[];
   };
 }
 
@@ -96,10 +99,11 @@ export function compileSeatbeltProfile(input: SeatbeltProfileInput): CompiledSea
     networkLines.push(`(allow network-outbound (remote tcp "localhost:${port}"))`);
     // TLS clients verify certificates through these services.
     networkLines.push('(allow mach-lookup (global-name "com.apple.SecurityServer") (global-name "com.apple.trustd.agent") (global-name "com.apple.ocspd"))');
-    grants.push({
-      kind: "internet",
-      label: `此命令及其子进程可经 Chili 代理（localhost:${port}）访问任意公网地址；本机服务、局域网和 Unix socket 仍受限`,
-    });
+    const lan = (input.network.egressLanTargets ?? []).join("、");
+    // The label follows what the lease actually lets through.
+    grants.push(input.network.egressMode === "lan"
+      ? { kind: "lan", label: `此命令及其子进程只能经 Chili 代理（localhost:${port}）连接已批准的局域网目标${lan ? ` ${lan}` : ""}；公网、本机服务和 Unix socket 仍受限` }
+      : { kind: "internet", label: `此命令及其子进程可经 Chili 代理（localhost:${port}）访问任意公网地址${lan ? `和已批准的局域网目标 ${lan}` : ""}；本机服务、其他局域网地址和 Unix socket 仍受限` });
   }
   sections.push(networkLines.length ? `; Network grants.\n${networkLines.join("\n")}` : "; Offline: no network rules.");
 

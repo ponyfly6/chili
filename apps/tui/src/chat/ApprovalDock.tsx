@@ -1,4 +1,4 @@
-import { escapeApprovalDisplayText, type ApprovalDecisionAction, type ApprovalId } from "@chili/protocol";
+import { approvalValidityText, escapeApprovalDisplayText, type ApprovalDecisionAction, type ApprovalId } from "@chili/protocol";
 import type { ChatApprovalRow } from "@chili/sdk";
 import type { TuiTheme } from "../theme/index.js";
 import { charDisplayWidth } from "./markdown.js";
@@ -109,7 +109,7 @@ export function approvalDockLines(
   if (card.grants.some((grant) => grant.kind === "internet")) {
     detail("internet", "注意：公网授权允许该命令及其子进程访问任意公网地址，域名仅作说明。", theme.colors.status.warning);
   }
-  detail("validity", `有效期：${card.background ? "仅限这个后台进程树，进程结束即失效" : "仅限这次调用及其子进程"}`, theme.colors.text.muted);
+  detail("validity", `有效期：${approvalValidityText(card)}`, theme.colors.text.muted);
   footer();
   return lines;
 }

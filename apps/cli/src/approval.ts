@@ -1,4 +1,5 @@
 import {
+  approvalValidityText,
   escapeApprovalDisplayText,
   type ApprovalClosureReason,
   type ApprovalDecisionAction,
@@ -120,8 +121,7 @@ export function formatCliApprovalCard(approval: PendingHumanApproval): string {
   if (approval.grants.some((grant) => grant.kind === "internet")) {
     lines.push("  注意：公网授权允许该命令及其子进程访问任意公网地址，域名仅作说明。");
   }
-  lines.push(`有效期：${approval.background ? "仅限这个后台进程树，进程结束即失效" : "仅限这次调用及其子进程"}`
-    + (approval.options.includes("allow_session") ? "；选择「本会话」时，本会话内同一命令、同一权限不再询问" : ""));
+  lines.push(`有效期：${approvalValidityText(approval)}`);
   lines.push(cliApprovalChoices(approval).map((choice) => `[${choice.key}] ${CLI_APPROVAL_ACTION_LABELS[choice.action]}`).join("  "));
   return lines.join("\n");
 }
@@ -145,7 +145,7 @@ export function attachCliApprovalPrompter(options: CliApprovalPrompterOptions): 
     for (const waiter of idleWaiters.splice(0)) waiter();
   };
 
-  const handle = options.approvals.attachClient({
+  const handle = options.approvals.attachClient({ interactive: true,
     rootSessionId: options.rootSessionId,
     kind: "cli",
     onRequest(approval) {

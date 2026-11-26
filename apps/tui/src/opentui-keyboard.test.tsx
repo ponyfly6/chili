@@ -3055,6 +3055,33 @@ test("running disabled composer does not switch to prompt history", async () => 
   }
 });
 
+test("the TUI says Bash is off in a restricted mode without a sandbox backend", async () => {
+  const app = await mountShell(runtimeFixture(), {
+    runtime: {
+      permissionConfig: {
+        profile: "auto-review",
+        reviewInstructions: "Review potentially destructive operations.",
+        defaultReviewInstructions: "Review potentially destructive operations.",
+        profiles: [
+          { id: "full-access", label: "Full Access", description: "Execute directly", current: false },
+          { id: "auto-review", label: "Auto-review", description: "Review each action", current: true },
+        ],
+        backendCapabilities: { backend: "macos-seatbelt", available: false, disabledReason: "Seatbelt probe failed" },
+      },
+    },
+  });
+  try {
+    await waitForFrameText(app, "Bash 已停用：Seatbelt probe failed");
+    await typeText(app, "/status");
+    await press(app, () => app.mockInput.pressEnter());
+    const frame = app.captureCharFrame();
+    expect(frame).toContain("permissions: Auto-review");
+    expect(frame).toContain("Bash 已停用：Seatbelt probe failed");
+  } finally {
+    app.renderer.destroy();
+  }
+});
+
 test("/permissions offers both active execution modes and persists the selection", async () => {
   const selected: string[] = [];
   const app = await mountShell(runtimeFixture(), {
@@ -4890,7 +4917,7 @@ test("approval dock shows the card and number keys decide it without typing into
   try {
     const frame = app.captureCharFrame();
     for (const fact of ["需要批准：bash", "发起者：根 Agent", "> curl -sf http://localhost:3000/health", "目录：/repo/chili",
-      "运行方式：前台", "目的：集成测试需要本机服务", "新增权限：可连接 localhost:3000/tcp", "有效期：仅限这次调用及其子进程",
+      "运行方式：前台", "目的：集成测试需要本机服务", "新增权限：可连接 localhost:3000/tcp", "有效期：仅本次：这次调用及其子进程；选「本会话…」：本会话内完全相同的命令和权限不再询问",
       "1 仅本次 · 2 本会话内同一命令、同一权限不再询问 · 3 拒绝 · 4 拒绝并说明怎么改"]) {
       expect(frame).toContain(fact);
     }

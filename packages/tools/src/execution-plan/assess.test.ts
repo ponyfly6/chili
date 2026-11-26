@@ -86,9 +86,25 @@ test("direct writes outside the workspace or into protected metadata become exac
   const write = (patterns: string[]): ToolReviewRequest => ({ ...shell("unused"), toolName: "write", risk: "write",
     builtin: { staticallyReadOnly: false, resourcePolicy: "filesystem" }, resources: { permission: "write", patterns, metadata: {} } });
   expect(assessExecution(write(["src/a.ts"]), context())).toMatchObject({ kind: "sandboxed" });
-  expect(assessExecution(write(["/elsewhere/a.txt", ".agents/skill.md"]), context())).toMatchObject({
-    kind: "escalation", requested: { write: [{ path: "/elsewhere/a.txt", kind: "file" }, { path: "/repo/.agents/skill.md", kind: "file" }] },
+  expect(assessExecution(write(["/elsewhere/a.txt", ".git/config"]), context())).toMatchObject({
+    kind: "escalation", requested: { write: [{ path: "/elsewhere/a.txt", kind: "file" }, { path: "/repo/.git/config", kind: "file" }] },
   });
+  // Agent metadata is never opened by a direct write, in any restricted mode, like Bash increments.
+  for (const target of [".agents/skill.md", ".chili/state.json", ".codex/config.toml", "/repo/.chili/x"]) {
+    for (const profile of ["request-approval", "auto-review"] as const) {
+      expect(assessExecution(write([target]), context(profile))).toMatchObject({ kind: "refused", refusal: "not_authorizable" });
+    }
+  }
+});
+
+test("a delegated Agent's direct write beyond extraWrite is not authorizable, like a Bash increment", () => {
+  const write = (patterns: string[], delegation: ExecutionDelegation): ToolReviewRequest => ({ ...shell("unused", { delegation }), toolName: "write", risk: "write",
+    builtin: { staticallyReadOnly: false, resourcePolicy: "filesystem" }, resources: { permission: "write", patterns, metadata: {} } });
+  expect(assessExecution(write(["/elsewhere/a.txt"], { extraWrite: [] }), context("auto-review"))).toMatchObject({ kind: "refused", refusal: "not_authorizable" });
+  expect(assessExecution(write(["/data/out/a.txt"], { extraWrite: ["/data/out"] }), context("auto-review"))).toMatchObject({ kind: "escalation" });
+  expect(assessExecution(write(["/data/other.txt"], { extraWrite: ["/data/out"] }), context())).toMatchObject({ kind: "refused", refusal: "not_authorizable" });
+  // Inside the workspace the write scope still decides.
+  expect(assessExecution(write([".agents/skill.md"], { writeScope: ["src"] }), context())).toMatchObject({ kind: "refused" });
 });
 
 test("MCP calls follow their adapter's approval route", () => {
