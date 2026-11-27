@@ -134,14 +134,39 @@ test("a group summary counts what was done, files once each", () => {
     call("d", "grep", "completed", "validateEmail"), call("e", "bash", "failed", "bun test")])).toBe("读取了 1 个文件，执行了 2 条命令，搜索了 1 次");
   expect(processGroupSummary([call("a", "read", "completed"), call("b", "edit", "completed"), call("c", "bash", "completed"), call("d", "web_fetch", "completed")]))
     .toBe("读取了 1 个文件，修改了 1 个文件，执行了 1 条命令等");
+  expect(processGroupSummary([call("s1", "agent_spawn", "completed", "a"), call("s2", "agent_spawn", "completed", "b"),
+    call("w1", "agent_wait", "completed"), call("w2", "agent_wait", "completed"), call("l1", "agent_list", "completed"),
+    call("b1", "bash", "completed", "ls")])).toBe("协调了 2 次子任务，执行了 1 条命令");
   expect(processGroupSummary([thought("r", "hmm")])).toBe("思考过程");
 });
 
-test("the live line names the current tool, else the latest thought", () => {
+test("sub-agent completion notices fold into the surrounding process group while process notices stay visible", () => {
+  const agentNotice: HistoryMessage = {
+    ...turn("n1", "user", [text("nt1", "Agent /root/plugin-cli finished input i1 (completed).\nFinal response:\nDone")]),
+    notice: { kind: "agent", agentId: "agent_1", inputId: "i1", outcome: "completed" },
+  };
+  const processNotice: HistoryMessage = {
+    ...turn("n2", "user", [text("nt2", "Background process p1 (bun test) exited with code 0 after 1000 ms.")]),
+    notice: { kind: "process", processId: "p1", status: "exited" },
+  };
+  const segments = taskSegments([
+    turn("u", "user", [text("u1", "inspect plugins")]),
+    turn("a1", "assistant", [call("c1", "agent_spawn", "completed", "plugin-cli")]),
+    agentNotice,
+    turn("a2", "assistant", [thought("r1", "merging findings"), call("c2", "read", "completed", "README.md")]),
+    processNotice,
+    turn("a3", "assistant", [text("f1", "All set.")]),
+  ]);
+  expect(segments.map((segment) => segment.kind)).toEqual(["public", "process", "public", "public"]);
+  expect(segments[1]).toMatchObject({ kind: "process", messages: [{ id: "a1" }, { id: "n1" }, { id: "a2" }] });
+  expect(segments[2]).toMatchObject({ kind: "public", message: { id: "n2" } });
+});
+
+test("the live line names the current tool, else stays quietly thinking", () => {
   expect(processActivity([call("a", "read", "completed", "a.ts"), call("b", "bash", "running", "bun test src/pages")])).toBe("正在运行命令 · bun test src/pages");
   expect(processActivity([call("a", "bash", "validating", "rm -rf build")])).toBe("审查中 · 运行命令 rm -rf build");
   expect(processActivity([call("a", "mcp__docs__search", "running")])).toBe("正在调用 mcp__docs__search");
-  expect(processActivity([call("a", "read", "completed"), thought("r", "# Plan\n- **check** the `form` first\n4. then the tests")])).toBe("正在思考 · 4. then the tests");
+  expect(processActivity([call("a", "read", "completed"), thought("r", "# Plan\n- **check** the `form` first\n4. then the tests")])).toBe("正在思考…");
   expect(processActivity([thought("r", "old"), call("a", "read", "completed")])).toBe("正在思考…");
   expect(reasoningSnippet("\n## Plan\n- **check** the form\nmore")).toBe("Plan");
 });

@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import type { RuntimeModelDescriptor } from "@chili/protocol";
 import {
-  composerSubmitMode, connectionLabel, modelChipLabel, modelConnectionChoices, needsFullAccessConfirmation, permissionProfileLabel, reasoningShortLabel,
+  composerSubmitMode, connectionLabel, modelChipLabel, modelConnectionChoices, needsFullAccessConfirmation, permissionProfileLabel, reasoningShortLabel, unregisteredModelNotice,
 } from "./composer-controls-model.js";
 import { modelKey } from "./task-console-model.js";
 
@@ -50,5 +50,22 @@ describe("composer controls", () => {
     expect(needsFullAccessConfirmation(undefined, "full-access")).toBe(true);
     expect(needsFullAccessConfirmation("full-access", "full-access")).toBe(false);
     expect(needsFullAccessConfirmation("full-access", "auto-review")).toBe(false);
+  });
+
+  test("unregistered models surface their conservative fallback cap and suggested replacement", () => {
+    expect(unregisteredModelNotice({
+      modelOrigin: "unregistered",
+      modelSelection: { provider: "minimax", model: "MiniMax-M3.1-Flsh" },
+      effectiveLimits: { requestMaxOutputTokens: 4096 },
+      suggestedModel: { provider: "minimax", model: "MiniMax-M3.1-Flash" },
+    })).toEqual({
+      message: "当前模型 MiniMax-M3.1-Flsh 未收录在内置目录中，已按保守模式运行（单次输出上限 4096 tokens，仅支持文字）。",
+      suggestedModel: { provider: "minimax", model: "MiniMax-M3.1-Flash" },
+    });
+    expect(unregisteredModelNotice({
+      modelOrigin: "catalog",
+      modelSelection: { provider: "minimax", model: "MiniMax-M3.1-Flash" },
+    })).toBeUndefined();
+    expect(unregisteredModelNotice(undefined)).toBeUndefined();
   });
 });

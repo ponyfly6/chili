@@ -76,7 +76,8 @@
 .activity-paused .conversation-activity-label > span, .activity-stopping .conversation-activity-label > span { background: var(--muted); }
 .conversation-activity button { display: flex; align-items: center; gap: 12px; padding: 3px 5px; color: var(--text); background: none; font-size: 12px; }
 .conversation-activity button:hover { background: var(--panel-hover); }
-.composer-key-hint { color: var(--muted); font-size: 12px; line-height: 1.7; text-align: center; margin: 11px 5px 0; }
+.composer-footer-slot { display: flex; align-items: center; justify-content: center; height: 30px; margin-top: 6px; overflow: hidden; }
+.composer-key-hint { color: var(--muted); font-size: 12px; line-height: 26px; text-align: center; margin: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .composer-send-hint { font-size: 12px; color: var(--muted); white-space: nowrap; }
 .composer-result-target { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 5px 10px; margin: 0 7px; border-radius: 7px 7px 0 0; color: var(--accent); background: var(--accent-soft); font-size: 12px; }
 .composer-result-target > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -89,7 +90,7 @@
 .is-empty .conversation-body { flex: 0 0 auto; margin-top: 0; }
 .is-empty .composer-wrap { margin-bottom: 0; padding-bottom: 70px; }
 .conversation-heading { min-height: 44px; }
-.composer-buttons { flex-wrap: wrap; justify-content: flex-end; }
+.composer-buttons { flex-wrap: nowrap; justify-content: flex-end; }
 
 @media (max-width: 640px) {
   .conversation-heading { flex-wrap: wrap; gap: 4px; }

@@ -216,13 +216,18 @@ export type TaskSegment =
   | { kind: "process"; key: string; messages: HistoryMessage[] };
 
 /**
- * Thinking and tool steps between two replies form one process group; any reply or user text
- * starts the next one, so interim answers stay in reading order between the groups.
+ * Thinking, tool steps, and sub-agent completion notices between two replies form one process
+ * group; any reply or user text starts the next one, so interim answers stay in reading order.
  */
 export function taskSegments(messages: readonly HistoryMessage[]): TaskSegment[] {
   const segments: TaskSegment[] = [];
   let group: Extract<TaskSegment, { kind: "process" }> | undefined;
   for (const message of messages) {
+    if (message.role === "user" && message.notice?.kind === "agent") {
+      if (!group) { group = { kind: "process", key: `process:${message.id}`, messages: [] }; segments.push(group); }
+      group.messages.push(message);
+      continue;
+    }
     let visible: HistoryPart[] = [];
     const flush = () => {
       if (!visible.length) return;
@@ -270,11 +275,15 @@ const CATEGORY_PHRASES: Record<Exclude<StepCategory, "think">, (count: number) =
   other: (count) => `调用了 ${count} 次工具`,
 };
 
+const PASSIVE_AGENT_TOOLS = new Set(["agent_wait", "agent_list"]);
+
 /** A finished group reads as what it did, in order of first appearance: 读取了 2 个文件，执行了 3 条命令。 */
 export function processGroupSummary(parts: readonly HistoryPart[]): string {
   const counts = new Map<Exclude<StepCategory, "think">, { calls: number; files: Set<string>; unnamed: number }>();
+  const hasNonPollingTools = parts.some((part) => part.callId && !PASSIVE_AGENT_TOOLS.has(part.toolName ?? ""));
   for (const part of parts) {
     if (!part.callId) continue;
+    if (hasNonPollingTools && PASSIVE_AGENT_TOOLS.has(part.toolName ?? "")) continue;
     const category = stepCategory(part) as Exclude<StepCategory, "think">;
     const entry = counts.get(category) ?? { calls: 0, files: new Set<string>(), unnamed: 0 };
     entry.calls += 1;
@@ -291,7 +300,7 @@ export function processGroupSummary(parts: readonly HistoryPart[]): string {
 
 const ACTIVE_TOOL_STATUSES = new Set(["running", "pending", "validating", "waiting_for_approval"]);
 
-/** The single live line for the group being worked on: the current tool, else the latest thought. */
+/** The single live line for the group being worked on: the current tool, else a quiet thinking state. */
 export function processActivity(parts: readonly HistoryPart[]): string {
   const current = parts.findLast((part) => part.callId && ACTIVE_TOOL_STATUSES.has(part.status ?? ""));
   if (current) {
@@ -302,9 +311,7 @@ export function processActivity(parts: readonly HistoryPart[]): string {
     const action = TOOL_TITLES[name] ? `正在${title}` : `正在调用 ${title}`;
     return subject ? `${action} · ${subject}` : action;
   }
-  const latest = parts.findLast((part) => part.callId || (part.type === "reasoning" && part.text.trim()));
-  const snippet = latest?.type === "reasoning" ? reasoningSnippet(latest.text, "last") : undefined;
-  return snippet ? `正在思考 · ${snippet}` : "正在思考…";
+  return "正在思考…";
 }
 
 /** One plain line of thinking: the first line as a preview, or the latest line while it streams. */

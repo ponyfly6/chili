@@ -10,22 +10,53 @@ export interface HistoryContentQuery { sessionId: string; kind: "part" | "tool";
 export interface HistoryToolsQuery { sessionId: string; parentCallId: string; afterToolId?: string; }
 type MessageRow = { id: string; session_id: string; role: MessageRole; created_at: number; turn_id: string | null; created_event_seq: number };
 type PartRow = { id: string; type: string; data_json: string; content_version: number; delta_event_seq: number };
+const DEFAULT_MIN_PAGE_MESSAGES = 40;
+const DEFAULT_MAX_PAGE_MESSAGES = 200;
+const DEFAULT_PAGE_USER_TURNS = 8;
+const DEFAULT_PAGE_TEXT_BUDGET_BYTES = 128_000;
+const MAX_EXPLICIT_PAGE_MESSAGES = 50;
 
 /** Page the materialized message index, never the size-dependent event replay window. */
 export class ConversationHistoryReader {
   constructor(private readonly db: Database, private readonly content: StoredContentCodec) {}
 
   page(query: ConversationQuery): ConversationPage {
-    const limit = Math.min(50, Math.max(1, query.limit ?? 20));
+    const explicitLimit = query.limit !== undefined ? Math.min(MAX_EXPLICIT_PAGE_MESSAGES, Math.max(1, query.limit)) : undefined;
     return this.db.transaction(() => {
       const cursor = query.beforeMessageId ? this.messageRow(query.sessionId, query.beforeMessageId) : undefined;
-      const rows = this.db.query<MessageRow, (string | number)[]>(`select * from messages where session_id = ?
-        ${cursor ? "and (created_event_seq, created_at, id) < (?, ?, ?)" : ""}
-        order by created_event_seq desc, created_at desc, id desc limit ?`)
-        .all(query.sessionId, ...(cursor ? [cursor.created_event_seq, cursor.created_at, cursor.id] : []), limit + 1);
-      const chosen = rows.slice(0, limit).reverse();
-      return { sessionId: query.sessionId, messages: chosen.map((row) => this.message(row)),
-        ...(rows.length > limit && chosen[0] ? { nextBeforeMessageId: chosen[0].id } : {}) };
+      if (explicitLimit !== undefined) {
+        const rows = this.db.query<MessageRow, (string | number)[]>(`select * from messages where session_id = ?
+          ${cursor ? "and (created_event_seq, created_at, id) < (?, ?, ?)" : ""}
+          order by created_event_seq desc, created_at desc, id desc limit ?`)
+          .all(query.sessionId, ...(cursor ? [cursor.created_event_seq, cursor.created_at, cursor.id] : []), explicitLimit + 1);
+        const chosen = rows.slice(0, explicitLimit).reverse();
+        return { sessionId: query.sessionId, messages: chosen.map((row) => this.message(row)),
+          ...(rows.length > explicitLimit && chosen[0] ? { nextBeforeMessageId: chosen[0].id } : {}) };
+      }
+      // Default paging aims for a handful of complete user tasks rather than cutting after 20 raw
+      // tool/assistant rows, while still staying bounded by row count and preview bytes.
+      const rows = this.db.query<MessageRow & { is_compaction: number }, (string | number)[]>(`select m.*,
+        exists(select 1 from message_parts p where p.message_id = m.id and p.type = 'compaction') as is_compaction
+        from messages m where m.session_id = ?
+        ${cursor ? "and (m.created_event_seq, m.created_at, m.id) < (?, ?, ?)" : ""}
+        order by m.created_event_seq desc, m.created_at desc, m.id desc limit ?`)
+        .all(query.sessionId, ...(cursor ? [cursor.created_event_seq, cursor.created_at, cursor.id] : []), DEFAULT_MAX_PAGE_MESSAGES + 1);
+      const selected: HistoryMessage[] = [];
+      let userTurns = 0;
+      let textBytes = 0;
+      for (const row of rows) {
+        if (selected.length >= DEFAULT_MAX_PAGE_MESSAGES) break;
+        const message = this.message(row);
+        selected.push(message);
+        for (const part of message.parts) textBytes += Buffer.byteLength(part.text);
+        if (row.role === "user" && !row.is_compaction && !message.notice && !message.senderAgentPath) userTurns += 1;
+        if (selected.length >= DEFAULT_MIN_PAGE_MESSAGES && userTurns >= DEFAULT_PAGE_USER_TURNS) break;
+        if (selected.length >= 20 && textBytes >= DEFAULT_PAGE_TEXT_BUDGET_BYTES) break;
+      }
+      const hasMore = selected.length < rows.length;
+      selected.reverse();
+      return { sessionId: query.sessionId, messages: selected,
+        ...(hasMore && selected[0] ? { nextBeforeMessageId: selected[0].id } : {}) };
     })();
   }
 

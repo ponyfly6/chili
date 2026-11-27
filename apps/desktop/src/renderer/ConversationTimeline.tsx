@@ -87,7 +87,9 @@ export function ConversationTimeline(props: HistoryProps) {
     {tasks.map((task, index) => <TaskHistory key={task.id} task={task} {...props} agents={taskAgents[index]} refreshed={state} active={Boolean(props.running) && index === tasks.length - 1}
       latest={index === tasks.length - 1} deliveryOwners={deliveryOwners} loadParts={loadParts} partLoads={partLoads} />)}
     {props.statusNote ? <p className="conversation-status-note" role="status">{props.statusNote}</p> : null}
-    {(props.inputQueue?.items ?? []).filter((input) => !input.readAt && input.state !== "settled" && !visibleMessages.some((message) => message.inputId === input.inputId))
+    {(props.inputQueue?.items ?? []).filter((input) => !input.readAt && input.state !== "settled"
+      && !(input.notice?.kind === "agent" && props.agents?.length)
+      && !visibleMessages.some((message) => message.inputId === input.inputId))
       .sort((a, b) => a.sequence - b.sequence).map((input) => <PendingMessage key={input.inputId} input={input} {...props} onChange={() => { void historyRef.current?.refresh(); }} />)}
     {!targetSessionId ? <UnconfirmedMessages {...props} messages={state.messages} /> : null}
     {!state.loading && !state.error && state.messages.length === 0 && !props.inputQueue?.items.length ? <p className="empty-copy">暂无消息</p> : null}
@@ -98,18 +100,22 @@ export function ConversationTimeline(props: HistoryProps) {
   </TimelineViewport>;
 }
 
-const VISIBLE_AGENT_CHIPS = 4;
+const VISIBLE_AGENT_CHIPS = 2;
 
-/** Delegated agents stay visible by name while they work, and open the progress panel. */
+/** Delegated agents stay on one compact row, and open the progress panel on click. */
 function AgentStrip({ agents, onOpen }: { agents: readonly AgentChip[]; onOpen: () => void }) {
   const summary = agentChipSummary(agents);
   if (!summary) return null;
   const hidden = agents.length - VISIBLE_AGENT_CHIPS;
   return <button type="button" className="conversation-agents" onClick={onOpen}>
+    <StepIcon category="agent" />
     <span className="conversation-agents-summary">{summary}</span>
     <span className="conversation-agents-list">{agents.slice(0, VISIBLE_AGENT_CHIPS).map((agent) =>
-      <span key={agent.id} className={`agent-chip agent-chip-${agent.tone}`} title={`${agent.name} · ${agent.label}`}><span className="agent-chip-dot" aria-hidden="true" />{agent.name}</span>)}
-      {hidden > 0 ? <span className="agent-chip">+{hidden}</span> : null}</span>
+      <span key={agent.id} className={`agent-chip agent-chip-${agent.tone}`} title={`${agent.name} · ${agent.label}`}>
+        <span className="agent-chip-indicator" aria-hidden="true">{agent.tone === "done" ? "✓" : agent.tone === "warning" ? "!" : null}</span>
+        {agent.name}
+      </span>)}
+      {hidden > 0 ? <span className="agent-chip agent-chip-overflow">+{hidden}</span> : null}</span>
     <span className="conversation-agents-open" aria-hidden="true">›</span>
   </button>;
 }
@@ -150,6 +156,7 @@ function TaskHistory({ task, active, latest, loadParts, partLoads, ...props }: H
   segments.forEach((segment, index) => { for (const message of segment.kind === "public" ? [segment.message] : segment.messages) lastSegmentOf.set(message.id, index); });
   // Agents read as part of the task's work, directly under its first steps.
   const agentStrip = props.agents?.length && props.onOpenAgents ? <AgentStrip agents={props.agents} onOpen={props.onOpenAgents} /> : null;
+  const hasLiveProcess = active && segments.at(-1)?.kind === "process";
   return <section className={`conversation-task${latest ? " is-latest" : ""}`} data-work-id={task.id}>
     {segments.map((segment, index) => <Fragment key={segment.key}>
       {segment.kind === "public"
@@ -157,13 +164,14 @@ function TaskHistory({ task, active, latest, loadParts, partLoads, ...props }: H
           actions={index === finalReply || (segment.message.role === "user" && !segment.message.senderAgentPath && !segment.message.notice)}
           quotable={segment.message.role === "assistant" && (!active || settledText(segment.message.parts))} />
         : <ProcessGroup segment={segment} {...props} live={active && index === segments.length - 1}
+          startedAt={startedAt} steps={steps}
           outcome={!active && index === lastProcess ? processOverview(taskParts, false, duration) : undefined} />}
       {index === firstProcess ? agentStrip : null}
       {task.messages.filter((message) => lastSegmentOf.get(message.id) === index).map((message) =>
         <MessageExtras key={`extras:${message.id}`} message={message} loadParts={loadParts} partLoads={partLoads} {...props} />)}
     </Fragment>)}
     {firstProcess < 0 ? agentStrip : null}
-    {active ? <TaskTimer startedAt={startedAt} steps={steps} /> : null}
+    {active && !hasLiveProcess ? <TaskTimer startedAt={startedAt} steps={steps} /> : null}
     {!active && props.changeCard && task.messages.some((message) => message.turnId === props.changeCard!.turnId) ? props.changeCard.node : null}
   </section>;
 }
@@ -185,7 +193,8 @@ function MessageExtras({ message, loadParts, partLoads, ...props }: HistoryProps
  * Work between two replies folds into one line: the live action while it runs, what it did
  * afterwards, and the task outcome on the last group. Rows (and live output) only on request.
  */
-function ProcessGroup({ segment, live, outcome, ...props }: HistoryProps & { segment: Extract<TaskSegment, { kind: "process" }>; live: boolean;
+function ProcessGroup({ segment, live, outcome, startedAt, steps, ...props }: HistoryProps & { segment: Extract<TaskSegment, { kind: "process" }>; live: boolean;
+  startedAt?: number | undefined; steps?: number | undefined;
   outcome?: { state: ProcessState; label: string } | undefined }) {
   const parts = segment.messages.flatMap((message) => message.parts);
   const [toggled, setToggled] = useState<boolean>();
@@ -197,13 +206,27 @@ function ProcessGroup({ segment, live, outcome, ...props }: HistoryProps & { seg
     <summary title={label}>
       {tone === "group" ? null : <span className="process-icon" aria-hidden="true" />}
       <span className="process-label">{label}</span>
-      <span className="process-toggle">{live ? open ? "收起" : "展开" : <span className="sr-only">{open ? "收起" : "展开"}</span>}</span>
+      {live ? <ProcessMeta startedAt={startedAt} steps={steps ?? 0} /> : null}
+      <span className="process-toggle"><span className="sr-only">{open ? "收起" : "展开"}</span></span>
     </summary>
-    <ProcessRows follow={live}>{processEntries(segment.messages).flatMap(({ entries }) => entries).map((entry) => entry.kind === "reasoning"
-      ? <ReasoningRow key={entry.id} parts={entry.parts} quotable={!live || settledText(entry.parts)} {...props} />
-      : entry.part.callId ? <ToolHistory key={entry.part.id} tool={partTool(entry.part)} {...props} />
-        : <HistoryPartView key={entry.part.id} part={entry.part} {...props} />)}</ProcessRows>
+    <ProcessRows follow={live}>{processEntries(segment.messages).flatMap(({ message, entries }) => {
+      if (message.role === "user" && message.notice) {
+        const text = message.parts.filter((part) => part.type === "text").map((part) => part.text).join("\n");
+        return [<NoticeMessageView key={message.id} notice={message.notice} text={text} messageId={message.id} />];
+      }
+      return entries.map((entry) => entry.kind === "reasoning"
+        ? <ReasoningRow key={entry.id} parts={entry.parts} quotable={!live || settledText(entry.parts)} {...props} />
+        : entry.part.callId ? <ToolHistory key={entry.part.id} tool={partTool(entry.part)} {...props} />
+          : <HistoryPartView key={entry.part.id} part={entry.part} {...props} />);
+    })}</ProcessRows>
   </details>;
+}
+
+function ProcessMeta({ startedAt, steps }: { startedAt: number | undefined; steps: number }) {
+  const elapsed = useElapsed(startedAt);
+  const parts = [elapsed !== undefined ? formatElapsed(elapsed) : undefined, steps ? `${steps} 步` : undefined].filter(Boolean);
+  if (!parts.length) return null;
+  return <span className="process-meta">{parts.join(" · ")}</span>;
 }
 
 /** A long group scrolls inside itself; a live one stays pinned to its newest step unless scrolled up. */
@@ -232,10 +255,12 @@ function ProcessRows({ follow, children }: { follow: boolean; children: ReactNod
 
 function TaskTimer({ startedAt, steps }: { startedAt: number | undefined; steps: number }) {
   const elapsed = useElapsed(startedAt);
-  return <p className="task-timer">
-    <span>处理中{elapsed !== undefined ? `，已用 ${formatElapsed(elapsed)}` : "…"}{steps ? ` · ${steps} 步` : ""}</span>
-    <span className="task-timer-dots" aria-hidden="true"><i /><i /><i /></span>
-  </p>;
+  const meta = [elapsed !== undefined ? formatElapsed(elapsed) : undefined, steps ? `${steps} 步` : undefined].filter(Boolean).join(" · ");
+  return <div className="task-timer" role="status">
+    <span className="process-icon step-spinner" aria-hidden="true" />
+    <span className="process-label">正在思考…</span>
+    {meta ? <span className="process-meta">{meta}</span> : null}
+  </div>;
 }
 
 function useElapsed(since: number | undefined): number | undefined {

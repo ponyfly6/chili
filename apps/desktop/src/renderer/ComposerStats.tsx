@@ -46,7 +46,7 @@ export function ComposerStats({ stats }: { stats: SessionUsageStats }) {
         <svg className="composer-stats-ring" data-level={ratio >= 0.9 ? "high" : ratio >= 0.7 ? "medium" : undefined} viewBox="0 0 20 20" aria-hidden="true">
           <circle cx="10" cy="10" r="7" />
           <circle cx="10" cy="10" r="7" pathLength="100" strokeDasharray={`${Math.max(ratio * 100, 1.5)} 100`} transform="rotate(-90 10 10)" />
-        </svg>{segments.context}
+        </svg>上下文 {segments.context}
       </span> : null}
     </button>
     <div id={id} popover="auto" className="composer-stats-detail" role="group" aria-label="用量详情"

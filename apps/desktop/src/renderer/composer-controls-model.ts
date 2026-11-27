@@ -1,4 +1,4 @@
-import { bashDisabledNoticeText, FULL_ACCESS_CONFIRMATION_TEXT, SESSION_LOOPBACK_CONFIRMATION_TEXT, sessionLoopbackDescription, type ModelSelection, type ReasoningLevel, type RuntimeModelDescriptor, type RuntimePermissionConfig, type RuntimePermissionProfileId, type ServiceTier } from "@chili/protocol";
+import { bashDisabledNoticeText, FULL_ACCESS_CONFIRMATION_TEXT, SESSION_LOOPBACK_CONFIRMATION_TEXT, sessionLoopbackDescription, type ModelSelection, type ReasoningLevel, type RuntimeModelConfig, type RuntimeModelDescriptor, type RuntimePermissionConfig, type RuntimePermissionProfileId, type ServiceTier } from "@chili/protocol";
 import { modelFromKey, modelKey } from "./task-console-model.js";
 
 /** The single primary composer button either sends a draft or stops the running turn. */
@@ -103,4 +103,21 @@ export function bashDisabledNotice(
   profile: RuntimePermissionProfileId | undefined,
 ): string | undefined {
   return bashDisabledNoticeText(config?.backendCapabilities, profile);
+}
+
+export interface UnregisteredModelNotice {
+  message: string;
+  suggestedModel?: ModelSelection;
+}
+
+/** Surface the runtime's conservative fallback when a session runs an unlisted model ID. */
+export function unregisteredModelNotice(
+  config: Pick<RuntimeModelConfig, "modelOrigin" | "modelSelection" | "effectiveLimits" | "suggestedModel"> | undefined,
+): UnregisteredModelNotice | undefined {
+  if (config?.modelOrigin !== "unregistered" || !config.modelSelection) return undefined;
+  const cap = config.effectiveLimits?.requestMaxOutputTokens ?? 4096;
+  return {
+    message: `当前模型 ${config.modelSelection.model} 未收录在内置目录中，已按保守模式运行（单次输出上限 ${cap} tokens，仅支持文字）。`,
+    ...(config.suggestedModel ? { suggestedModel: config.suggestedModel } : {}),
+  };
 }

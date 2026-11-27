@@ -1,5 +1,8 @@
 import { describe, expect, test } from "bun:test";
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
 import type { SessionUsageStats } from "@chili/protocol";
+import { ComposerStats } from "./ComposerStats.js";
 import { contextRatio, formatTokens, statsDetailGroups, statsStripSegments } from "./composer-stats-model.js";
 
 const stats: SessionUsageStats = {
@@ -37,5 +40,10 @@ describe("composer stats", () => {
       [{ label: "输入", value: "652K", note: "缓存读取 607K" }, { label: "输出", value: "49K" }, { label: "缓存命中", value: "93%" }],
       [{ label: "上下文", value: "6%", note: "系统 4K · 工具 9K · 消息 38K / 共 1M" }],
     ]);
+  });
+
+  test("rendered strip labels the context ring explicitly", () => {
+    const html = renderToStaticMarkup(createElement(ComposerStats, { stats }));
+    expect(html).toContain("上下文 6%");
   });
 });

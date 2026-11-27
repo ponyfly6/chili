@@ -22,7 +22,7 @@ import { processList } from "./process-list-model.js";
 import { createUserInputDraft, type UserInputDraft } from "./user-input-drafts.js";
 import { ComposerAddMenu, ComposerModelChip, ComposerPermissionChip, ComposerSubmitButton } from "./ComposerControls.js";
 import { ComposerStats, useSessionStats } from "./ComposerStats.js";
-import { bashDisabledNotice, composerSubmitMode, FULL_ACCESS_WARNING, needsFullAccessConfirmation, SESSION_LOOPBACK_WARNING, sessionLoopbackChip } from "./composer-controls-model.js";
+import { bashDisabledNotice, composerSubmitMode, FULL_ACCESS_WARNING, needsFullAccessConfirmation, SESSION_LOOPBACK_WARNING, sessionLoopbackChip, unregisteredModelNotice } from "./composer-controls-model.js";
 import { conversationActivity } from "./conversation-activity.js";
 import { ResultsPanel } from "./ResultsPanel.js";
 import { DeliveryCard } from "./DeliveryCard.js";
@@ -382,7 +382,10 @@ export function App({ transport: hostTransport }: { transport: ControlTransport 
     return !sessionQuery.trim() && sessionListStatus === "active" ? filtered.filter((session) => !pinnedIds.has(String(session.id))) : filtered;
   }, [pinnedIds, sessionListStatus, sessionQuery, sessions]);
   const canResumeSession = canResumeTask(presentation?.chat.status, selectedReadOnly, snapshot?.inputQueue?.paused);
-  const emptyConversation = !loadingSession && !historyPage && timelineItems.length === 0;
+  const workspaceStarting = Boolean(desktop.workspace) && (desktop.sidecar.phase === "starting" || desktop.sidecar.phase === "recovering");
+  const emptyConversation = !loadingSession && !resyncing && !workspaceStarting && !historyPage
+    && !(transport.conversationPage && selectedId)
+    && timelineItems.length === 0;
   const conversationScope = JSON.stringify([desktop.projectId, desktop.workspace, selectedId]);
   const images = imageDrafts[conversationScope] ?? [];
   const quotes = quoteDrafts[conversationScope] ?? [];
@@ -583,7 +586,7 @@ export function App({ transport: hostTransport }: { transport: ControlTransport 
 
   // A new conversation has no session config yet; its composer choices come from the runtime catalog.
   useEffect(() => {
-    if (selectedId || !healthy || resyncing) return;
+    if (selectedId || !healthy || resyncing || loadingSession) return;
     let current = true;
     void Promise.all([transport.listModels(), transport.permissionConfig()]).then(([catalog, permission]) => {
       if (!current) return;
@@ -591,7 +594,7 @@ export function App({ transport: hostTransport }: { transport: ControlTransport 
       setNewTaskPermissionConfig(permission);
     }).catch(() => undefined);
     return () => { current = false; };
-  }, [healthy, resyncing, selectedId, transport]);
+  }, [healthy, loadingSession, resyncing, selectedId, transport]);
 
   const openSession = useCallback(async (
     sessionId: string,
@@ -912,7 +915,6 @@ export function App({ transport: hostTransport }: { transport: ControlTransport 
     if (projectId && sessionId) requestedProjectSession.current.request(projectId, sessionId);
     else requestedProjectSession.current.clear();
     coordinator.invalidateRequests();
-    const previousWorkspace = workspaceRef.current;
     let stateToken;
     const state = await selectWorkspaceWithRecoveryEscape.current(async () => {
       stateToken = coordinator.beginRequest("state");
@@ -923,7 +925,9 @@ export function App({ transport: hostTransport }: { transport: ControlTransport 
       return transport.selectWorkspace();
     });
     if (!stateToken || !coordinator.isRequestCurrent(stateToken)) return;
-    const workspaceChanged = workspaceSelectionChangesScope(previousWorkspace, state.workspace);
+    // Compare against the live workspace ref so a state.changed frame that already transitioned
+    // the view while the IPC call was in flight does not cause a second wipe and re-fetch.
+    const workspaceChanged = workspaceSelectionChangesScope(workspaceRef.current, state.workspace);
     workspaceRef.current = state.workspace;
     sidecarPhaseRef.current = state.sidecar.phase;
     if (workspaceChanged) {
@@ -945,7 +949,7 @@ export function App({ transport: hostTransport }: { transport: ControlTransport 
     } else {
       setDesktop(state);
     }
-    if (state.sidecar.phase === "healthy") await refreshSessions();
+    if (state.sidecar.phase === "healthy" && !coordinator.status().syncing && (workspaceChanged || Boolean(sessionId))) await refreshSessions();
   });
 
   const openAdvancedTask = useCallback(() => {
@@ -1318,8 +1322,9 @@ export function App({ transport: hostTransport }: { transport: ControlTransport 
         throw new Error(`${localModel.model} 已停用。请在输入框下方选择其他模型后发送。`);
       }
       const model = modelFromKey(composerCatalog, composerModelKey);
-      if (images.length && model?.inputCapabilities && !model.inputCapabilities.includes("image")) {
-        throw new Error(`${model.displayName ?? model.model} 仅支持文字。请在输入框下方选择支持图片的模型后发送。`);
+      if (images.length && ((model?.inputCapabilities && !model.inputCapabilities.includes("image"))
+        || (!model && sessionConfig?.model.modelOrigin === "unregistered"))) {
+        throw new Error(`${model?.displayName ?? model?.model ?? localModel?.model ?? "当前模型"} 仅支持文字。请在输入框下方选择支持图片的模型后发送。`);
       }
       const title = conversationTitle(text || quotes[0]?.text || images[0]?.filename || "");
       const prompt = promptWithQuotes(quotes, text);
@@ -1372,6 +1377,9 @@ export function App({ transport: hostTransport }: { transport: ControlTransport 
   const composerCatalog = models.length ? models : sessionConfig?.model.models ?? [];
   const localModel = sessionConfig?.model.modelSelection;
   const missingLocalModel = localModel && !composerCatalog.some((model) => modelKey(model) === modelKey(localModel)) ? localModel : undefined;
+  const unregisteredNotice = selectedId && !selectedReadOnly ? unregisteredModelNotice(sessionConfig?.model) : undefined;
+  const suggestedModelKey = unregisteredNotice?.suggestedModel ? modelKey(unregisteredNotice.suggestedModel) : undefined;
+  const suggestedModelEntry = suggestedModelKey ? modelFromKey(composerCatalog, suggestedModelKey) : undefined;
   const composerModelKey = selectedId
     ? sessionConfig ? createSessionModelSettingsDraft(composerCatalog, sessionConfig.model).modelKey : ""
     : newChatChoice?.modelKey ?? createNewTaskDraft(composerCatalog).modelKey;
@@ -1669,7 +1677,7 @@ export function App({ transport: hostTransport }: { transport: ControlTransport 
               {healthy && sessions.length > 0 && visibleSessions.length === 0 ? (
                 <p className="empty-copy sidebar-empty">没有找到匹配的会话。</p>
               ) : null}
-              {!healthy ? <p className="empty-copy sidebar-empty">打开一个目录，开始你的第一个想法。</p> : null}
+              {!healthy ? <p className="empty-copy sidebar-empty">{desktop.workspace ? "正在连接目录…" : "打开一个目录，开始你的第一个想法。"}</p> : null}
           </section>}
           </ProjectSidebar>
           <footer className="workspace-picker">
@@ -1711,7 +1719,7 @@ export function App({ transport: hostTransport }: { transport: ControlTransport 
             {historyState.scope === historyScope && historyState.error ? <p className="transcript-warning" role="alert">{historyState.error}</p> : null}
           <TimelineViewport scopeKey={JSON.stringify([desktop.projectId, desktop.workspace, selectedId, historyPage ? "history" : "live", historyPage?.nextBeforeEventId])}>
             {historyPage?.truncated && !historyPage.nextBeforeEventId ? <p className="transcript-warning" role="status">部分历史记录未能完整加载。</p> : null}
-            {loadingSession ? <p className="empty-copy centered">正在恢复会话…</p> : null}
+            {loadingSession ? <p className="empty-copy centered">正在恢复会话…</p> : workspaceStarting && !selectedId ? <p className="empty-copy centered">正在连接 {projectLabel}…</p> : null}
             {historyPage && !loadingSession && timelineItems.length === 0 ? <p className="empty-copy centered">此页没有可显示的对话，可以继续查看更早的记录。</p> : null}
             {!loadingSession && timelineItems.map((item) => <Fragment key={`${item.kind}:${item.id}`}>
               <TimelineItem item={item} expandWork={preferences.expandWork} />
@@ -1831,10 +1839,8 @@ export function App({ transport: hostTransport }: { transport: ControlTransport 
                       onChange={(event) => { const files = Array.from(event.target.files ?? []); event.target.value = ""; attachImages(files); }} />
                   </> : null}
                   {permissionConfig && composerMode && !selectedReadOnly ? <ComposerPermissionChip profiles={permissionConfig.profiles} value={composerMode}
-                    disabled={composerChoicesDisabled} onChange={changeComposerPermission} /> : null}
-                  {loopbackChip ? <button type="button" className={`composer-chip session-loopback-chip${loopbackChip.on ? " is-on" : ""}`}
-                    aria-pressed={loopbackChip.on} title={loopbackChip.title} disabled={composerChoicesDisabled}
-                    onClick={toggleSessionLoopback}>{loopbackChip.label}</button> : null}
+                    disabled={composerChoicesDisabled} onChange={changeComposerPermission}
+                    loopback={loopbackChip} onToggleLoopback={toggleSessionLoopback} /> : null}
                 </div>
                 <div className="composer-buttons">
                   {!selectedReadOnly ? <ComposerModelChip models={composerCatalog} modelKey={composerModelKey} reasoning={composerReasoning}
@@ -1847,8 +1853,7 @@ export function App({ transport: hostTransport }: { transport: ControlTransport 
                   {canResumeSession ? <button type="button" className="composer-resume" disabled={!selectedId || runtimeActionsDisabled}
                     onClick={() => void resumeSession()}>继续处理</button> : null}
                   {composerSubmitMode({ canStop: activity.canStop && Boolean(selectedId), hasDraft }) === "stop"
-                    ? <><kbd className="composer-stop-hint" aria-hidden="true">Esc 停止</kbd>
-                      <ComposerSubmitButton mode="stop" disabled={runtimeActionsDisabled} onSend={() => void submit()} onStop={() => void stop()} /></>
+                    ? <ComposerSubmitButton mode="stop" disabled={runtimeActionsDisabled} onSend={() => void submit()} onStop={() => void stop()} />
                     : <ComposerSubmitButton mode="send" disabled={!hasDraft || runtimeActionsDisabled} onSend={() => void submit()} onStop={() => void stop()} />}
                 </div>
               </div>
@@ -1856,8 +1861,13 @@ export function App({ transport: hostTransport }: { transport: ControlTransport 
             {bashNotice ? <p className="composer-backend-notice" role="status"><span>{bashNotice}</span>
               {composerMode !== "full-access" && !selectedReadOnly ? <button type="button" className="text-button" disabled={composerChoicesDisabled}
                 onClick={() => changeComposerPermission("full-access")}>切换到完全访问</button> : null}</p> : null}
-            {emptyConversation ? null : activity.hint ? <p className="composer-key-hint">{activity.hint}</p>
-              : sessionStats && sessionStats.turns > 0 ? <ComposerStats stats={sessionStats} /> : null}
+            {unregisteredNotice ? <p className="composer-backend-notice" role="status"><span>{unregisteredNotice.message}</span>
+              {suggestedModelKey && suggestedModelEntry && !selectedReadOnly ? <button type="button" className="text-button" disabled={composerChoicesDisabled}
+                onClick={() => changeComposerModel(suggestedModelKey)}>切换到 {suggestedModelEntry.displayName ?? suggestedModelEntry.model}</button> : null}</p> : null}
+            {emptyConversation ? null : <div className="composer-footer-slot">
+              {activity.hint ? <p className="composer-key-hint">{activity.hint}</p>
+                : sessionStats && sessionStats.turns > 0 ? <ComposerStats stats={sessionStats} /> : null}
+            </div>}
             {emptyConversation ? <div className="conversation-examples">{[
               ["解释这个项目的结构", "先通读这个目录，解释项目的整体结构、主要模块和它们之间的关系。"],
               ["找出并修复一个失败的测试", "运行这个项目的测试，找出一个失败的测试，定位原因并修复，最后再跑一遍确认通过。"],

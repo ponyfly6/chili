@@ -93,11 +93,13 @@ export function ComposerAddMenu({ disabled, onChooseImage, onOpenTools }: {
   </>;
 }
 
-export function ComposerPermissionChip({ profiles, value, disabled, onChange }: {
+export function ComposerPermissionChip({ profiles, value, disabled, onChange, loopback, onToggleLoopback }: {
   profiles: readonly RuntimePermissionProfileDescriptor[];
   value: RuntimePermissionProfileId;
   disabled: boolean;
   onChange: (profile: RuntimePermissionProfileId) => void;
+  loopback?: { on: boolean; label: string; title: string } | undefined;
+  onToggleLoopback?: (() => void) | undefined;
 }) {
   const [open, setOpen] = useState(false);
   const rootRef = useRef<HTMLDivElement>(null);
@@ -127,10 +129,10 @@ export function ComposerPermissionChip({ profiles, value, disabled, onChange }: 
       event.preventDefault();
       items[next]?.focus();
     }}>
-    <button ref={triggerRef} type="button" className="composer-chip" aria-label="Permission mode" aria-haspopup="menu" aria-expanded={expanded}
-      title={`${permissionProfileLabel(value)} · 仅适用于当前会话`} disabled={disabled} onClick={() => setOpen(!expanded)}>
+    <button ref={triggerRef} type="button" className={`composer-chip${loopback?.on ? " is-loopback-on" : ""}`} aria-label="Permission mode" aria-haspopup="menu" aria-expanded={expanded}
+      title={`${permissionProfileLabel(value)}${loopback?.on ? " · 会话回环已开启" : ""} · 仅适用于当前会话`} disabled={disabled} onClick={() => setOpen(!expanded)}>
       <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3.5 5 6.2v5.4c0 4.3 2.9 7.7 7 8.9 4.1-1.2 7-4.6 7-8.9V6.2l-7-2.7Z" /></svg>
-      <span>{permissionProfileLabel(value)}</span>
+      <span>{permissionProfileLabel(value)}{loopback?.on ? " · 回环" : ""}</span>
       <svg className="composer-chip-caret" viewBox="0 0 16 16" aria-hidden="true"><path d="m4 6 4 4 4-4" /></svg>
     </button>
     {expanded ? <div ref={menuRef} className="composer-chip-menu" role="menu" aria-label="权限模式">
@@ -140,6 +142,14 @@ export function ComposerPermissionChip({ profiles, value, disabled, onChange }: 
         <span><strong>{permissionProfileLabel(profile.id)}</strong><small>{permissionProfileDescription(profile.id)}</small></span>
         {profile.id === value ? <span className="composer-chip-check" aria-hidden="true">✓</span> : null}
       </button>)}
+      {loopback && onToggleLoopback ? <>
+        <div className="composer-chip-menu-divider" role="separator" />
+        <button type="button" role="menuitemcheckbox" aria-checked={loopback.on} title={loopback.title}
+          onClick={() => { close(); onToggleLoopback(); }}>
+          <span><strong>会话回环</strong><small>{loopback.on ? "已开启 · 允许命令连接本机服务" : "允许命令连接本机回环服务"}</small></span>
+          {loopback.on ? <span className="composer-chip-check" aria-hidden="true">✓</span> : null}
+        </button>
+      </> : null}
       <p>仅适用于当前会话</p>
     </div> : null}
   </div>;

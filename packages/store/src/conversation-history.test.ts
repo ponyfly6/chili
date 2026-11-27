@@ -42,6 +42,39 @@ test("message pagination crosses oversized content and equal timestamps without 
   expect((await store.historyMessage({ sessionId: sid, messageId: "message_27" })).parts[0]?.hasMore).toBe(true);
 }));
 
+test("default conversation page covers tool-heavy user tasks without prematurely paginating", async () => fixture(async (store) => {
+  for (let turn = 1; turn <= 2; turn += 1) {
+    await store.append(event(`u_${turn}`, "message.created", { messageId: `user_${turn}`, role: "user" }));
+    await store.append(event(`up_${turn}`, "message.part_added", { messageId: `user_${turn}`, part: { id: `part_u_${turn}`, messageId: `user_${turn}`, sessionId: sid, type: "text", text: `Task ${turn}` } }));
+    for (let step = 1; step <= 14; step += 1) {
+      await store.append(event(`a_${turn}_${step}`, "message.created", { messageId: `assist_${turn}_${step}`, role: "assistant" }));
+      await store.append(event(`ap_${turn}_${step}`, "message.part_added", { messageId: `assist_${turn}_${step}`, part: { id: `part_a_${turn}_${step}`, messageId: `assist_${turn}_${step}`, sessionId: sid, type: "tool_call", callId: `call_${turn}_${step}`, toolName: "read", input: {}, status: "completed" } }));
+      await store.append(event(`t_${turn}_${step}`, "message.created", { messageId: `tool_${turn}_${step}`, role: "tool" }));
+      await store.append(event(`tp_${turn}_${step}`, "message.part_added", { messageId: `tool_${turn}_${step}`, part: { id: `part_t_${turn}_${step}`, messageId: `tool_${turn}_${step}`, sessionId: sid, type: "tool_result", callId: `call_${turn}_${step}`, output: "ok" } }));
+    }
+    await message(store, `final_${turn}`, `Done ${turn}`);
+  }
+  const page = await store.conversationPage({ sessionId: sid });
+  expect(page.messages).toHaveLength(60);
+  expect(page.nextBeforeMessageId).toBeUndefined();
+}));
+
+test("default conversation page still paginates cleanly once it has enough user turns", async () => fixture(async (store) => {
+  for (let turn = 1; turn <= 25; turn += 1) {
+    await store.append(event(`u_${turn}`, "message.created", { messageId: `user_${turn}`, role: "user" }));
+    await store.append(event(`up_${turn}`, "message.part_added", { messageId: `user_${turn}`, part: { id: `part_u_${turn}`, messageId: `user_${turn}`, sessionId: sid, type: "text", text: `Prompt ${turn}` } }));
+    await message(store, `reply_${turn}`, `Answer ${turn}`);
+  }
+  const first = await store.conversationPage({ sessionId: sid });
+  expect(first.messages).toHaveLength(40);
+  expect(first.messages[0]?.id).toBe("user_6");
+  expect(first.nextBeforeMessageId).toBe("user_6");
+  const second = await store.conversationPage({ sessionId: sid, beforeMessageId: first.nextBeforeMessageId! });
+  expect(second.messages).toHaveLength(10);
+  expect(second.messages[0]?.id).toBe("user_1");
+  expect(second.nextBeforeMessageId).toBeUndefined();
+}));
+
 test("large Unicode content can be reconstructed through bounded byte cursors", async () => fixture(async (store) => {
   const text = "a🙂中文\n".repeat(80_000);
   await message(store, "large", text);

@@ -492,9 +492,9 @@ export function createRuntimeHttpHandler(options: RuntimeHttpHandlerOptions): (r
         if (parentCallId) return json(await options.store.historyTools({ sessionId, parentCallId, ...(id("afterToolId") ? { afterToolId: id("afterToolId")! } : {}) }));
         const messageId = id("messageId");
         if (messageId) return json(await options.store.historyMessage({ sessionId, messageId, partOffset: integer("partOffset", 0, Number.MAX_SAFE_INTEGER) }));
-        const limit = integer("limit", 20, 50);
-        if (limit < 1) throw badRequest("Invalid history limit");
-        return json(await options.store.conversationPage({ sessionId, limit, ...(id("beforeMessageId") ? { beforeMessageId: id("beforeMessageId")! } : {}) }));
+        const limit = url.searchParams.has("limit") ? integer("limit", 20, 50) : undefined;
+        if (limit !== undefined && limit < 1) throw badRequest("Invalid history limit");
+        return json(await options.store.conversationPage({ sessionId, ...(limit !== undefined ? { limit } : {}), ...(id("beforeMessageId") ? { beforeMessageId: id("beforeMessageId")! } : {}) }));
       }
 
       if (route.name === "sessionEvents") {
