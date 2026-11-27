@@ -3,6 +3,7 @@ import {
   canonicalizeCodexApiModel,
   canonicalizeOpenAICodexModel,
   canonicalizeOpenAIModel,
+  canonicalizeProviderModel,
   CODEX_API_MODELS,
   CODEX_API_PROVIDER_ID,
   DEEPSEEK_OPENAI_BASE_URL,
@@ -12,6 +13,7 @@ import {
   DEEPSEEK_V4_PRO_MODEL,
   findDefaultKnownModel,
   findKnownModel,
+  findKnownModelCaseInsensitive,
   isCodexApiModel,
   isOpenAICodexModel,
   KIMI_K3_MODEL,
@@ -19,11 +21,13 @@ import {
   KIMI_PROVIDER_ID,
   listKnownModels,
   MINIMAX_BASE_URL,
+  MINIMAX_M31_FLASH_MODEL,
   MINIMAX_M31_FLASH_PREVIEW_MODEL,
   MINIMAX_PROVIDER_ID,
   OPENAI_CODEX_BASE_URL,
   OPENAI_CODEX_MODELS,
   OPENAI_CODEX_PROVIDER_ID,
+  suggestKnownModel,
   XAI_GROK_47_MODEL,
   XAI_OPENAI_BASE_URL,
   XAI_PROVIDER_ID,
@@ -168,8 +172,11 @@ test("catalog exposes GLM-5.3 and its Anthropic protocol alias", () => {
   expect(findKnownModel(ZAI_PROVIDER_ID, "glm-5.2[1m]")).toBeUndefined();
 });
 
-test("catalog keeps MiniMax M3.1 Flash Preview as the default", () => {
-  expect(listKnownModels(MINIMAX_PROVIDER_ID).map((model) => model.model)).toEqual([MINIMAX_M31_FLASH_PREVIEW_MODEL]);
+test("catalog registers MiniMax M3.1 Flash alongside MiniMax M3.1 Flash Preview as the default", () => {
+  expect(listKnownModels(MINIMAX_PROVIDER_ID).map((model) => model.model)).toEqual([
+    MINIMAX_M31_FLASH_PREVIEW_MODEL,
+    MINIMAX_M31_FLASH_MODEL,
+  ]);
   expect(findDefaultKnownModel(MINIMAX_PROVIDER_ID)).toMatchObject({
     provider: MINIMAX_PROVIDER_ID,
     model: MINIMAX_M31_FLASH_PREVIEW_MODEL,
@@ -182,6 +189,20 @@ test("catalog keeps MiniMax M3.1 Flash Preview as the default", () => {
     reasoningLevels: ["low", "medium", "high", "xhigh", "max"],
     capabilities: FULL_CAPABILITIES,
   });
+  const flash = findKnownModel(MINIMAX_PROVIDER_ID, MINIMAX_M31_FLASH_MODEL);
+  expect(flash).toMatchObject({
+    provider: MINIMAX_PROVIDER_ID,
+    model: MINIMAX_M31_FLASH_MODEL,
+    displayName: "MiniMax M3.1 Flash",
+    apiFamily: "openai-responses",
+    baseUrl: MINIMAX_BASE_URL,
+    inputCapabilities: ["text", "image"],
+    contextWindowTokens: 1_000_000,
+    reasoningLevels: ["low", "medium", "high", "xhigh", "max"],
+    capabilities: FULL_CAPABILITIES,
+    compatibility: { responses: { sendSessionIdHeader: false } },
+  });
+  expect(flash?.default).toBeUndefined();
   for (const unlisted of ["MiniMax-M2.7", "MiniMax-M2.7-highspeed", "MiniMax-M3[1m]"]) {
     expect(findKnownModel(MINIMAX_PROVIDER_ID, unlisted)).toBeUndefined();
   }
@@ -279,4 +300,13 @@ test("retired GPT IDs are rejected at all OpenAI provider boundaries", () => {
     expect(() => canonicalizeOpenAICodexModel(id)).toThrow("Unsupported OpenAI Codex model");
     expect(() => canonicalizeCodexApiModel(id)).toThrow("Unsupported Codex API model");
   }
+});
+
+test("known models canonicalize case-insensitively and suggest close catalog matches for typos", () => {
+  expect(findKnownModelCaseInsensitive(MINIMAX_PROVIDER_ID, "minimax-m3.1-flash")?.model).toBe(MINIMAX_M31_FLASH_MODEL);
+  expect(canonicalizeProviderModel(MINIMAX_PROVIDER_ID, "minimax-m3.1-flash")).toBe(MINIMAX_M31_FLASH_MODEL);
+  expect(canonicalizeProviderModel(MINIMAX_PROVIDER_ID, "minimax-m3.1-flash-preview")).toBe(MINIMAX_M31_FLASH_PREVIEW_MODEL);
+  expect(suggestKnownModel(MINIMAX_PROVIDER_ID, "MiniMax-M3.1-Flsh")?.model).toBe(MINIMAX_M31_FLASH_MODEL);
+  expect(suggestKnownModel(DEEPSEEK_PROVIDER_ID, "deepseek-v4-pr")?.model).toBe(DEEPSEEK_V4_PRO_MODEL);
+  expect(suggestKnownModel(MINIMAX_PROVIDER_ID, "custom-private-deployment")).toBeUndefined();
 });

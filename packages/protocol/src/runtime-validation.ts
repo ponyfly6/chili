@@ -14,6 +14,7 @@ import {
   DELEGATION_POLICY_SOURCES,
   REASONING_LEVELS,
   RUNTIME_MODEL_AUTH_SOURCES,
+  RUNTIME_MODEL_ORIGINS,
   RUNTIME_PERMISSION_PROFILE_IDS,
   SERVICE_TIERS,
   type ModelSelection,
@@ -30,6 +31,7 @@ import {
   type RuntimeMcpToolsResponse,
   type RuntimeModelConfig,
   type RuntimeModelDescriptor,
+  type RuntimeModelEffectiveLimits,
   type RuntimeClassifierSettings,
   type RuntimePermissionConfig,
   type RuntimeSandboxBackendStatus,
@@ -335,6 +337,22 @@ export function parseRuntimeModelConfig(value: unknown, path = "response"): Runt
   }
   if (record.serviceTier !== undefined) {
     config.serviceTier = parseRuntimeEnum(record.serviceTier, SERVICE_TIERS, `${path}.serviceTier`);
+  }
+  if (record.modelOrigin !== undefined) {
+    config.modelOrigin = parseRuntimeEnum(record.modelOrigin, RUNTIME_MODEL_ORIGINS, `${path}.modelOrigin`);
+  }
+  if (record.effectiveLimits !== undefined) {
+    const limitsRecord = parseRuntimeRecord(record.effectiveLimits, `${path}.effectiveLimits`);
+    const limits: RuntimeModelEffectiveLimits = {};
+    assignOptionalPositiveInteger(limits, "contextWindowTokens", limitsRecord.contextWindowTokens, `${path}.effectiveLimits`);
+    assignOptionalPositiveInteger(limits, "requestMaxOutputTokens", limitsRecord.requestMaxOutputTokens, `${path}.effectiveLimits`);
+    if (limitsRecord.inputCapabilities !== undefined) {
+      limits.inputCapabilities = parseRuntimeStringArray(limitsRecord.inputCapabilities, `${path}.effectiveLimits.inputCapabilities`);
+    }
+    config.effectiveLimits = limits;
+  }
+  if (record.suggestedModel !== undefined) {
+    config.suggestedModel = parseRuntimeModelSelection(record.suggestedModel, `${path}.suggestedModel`);
   }
   return config;
 }

@@ -1,10 +1,11 @@
 # MiniMax
 
 This directory owns `minimax`, model metadata, environment settings and request
-construction. The default model, `MiniMax-M3.1-Flash-Preview`, uses the shared Responses transport
-with always-on reasoning and low/medium/high/xhigh/max effort. Omitting effort
-keeps its server default of max. Unverified preview prices/output caps remain
-unspecified.
+construction. The catalog registers `MiniMax-M3.1-Flash-Preview` (default) and
+`MiniMax-M3.1-Flash`, both using the shared Responses transport with always-on
+reasoning and low/medium/high/xhigh/max effort. Omitting effort keeps their
+server default of max. Unverified prices/output caps remain unspecified, while
+registered models receive Chili's 128K request allowance.
 
 Use `MINIMAX_API_KEY`, `MINIMAX_MODEL`, and `MINIMAX_BASE_URL`. The domestic default
 is `https://api.minimax.cn/v1`, calling `/v1/responses` with Bearer authentication.

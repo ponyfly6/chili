@@ -61,7 +61,7 @@ import {
   sleep,
   type RetryPolicy,
 } from "./retry.js";
-import type { ModelRouter, ModelStreamEvent, ModelStreamInput } from "./runtime.js";
+import type { ModelRequestLimitsInput, ModelRouter, ModelSelectionInfo, ModelStreamEvent, ModelStreamInput } from "./runtime.js";
 import type { AgentRunner, AppendUserMessageInput, CreateSessionInput, PromptExecutionScope, RunTurnInput, RunTurnResult } from "./runner.js";
 
 export type { AppendUserMessageInput, CreateSessionInput, RunTurnInput, RunTurnResult } from "./runner.js";
@@ -190,6 +190,12 @@ export class SingleAgentRuntime implements AgentRunner {
 
   listModels(): Promise<readonly RuntimeModelDescriptor[]> | readonly RuntimeModelDescriptor[] {
     return this.options.model.listModels?.() ?? [];
+  }
+
+  resolveModelSelectionInfo(
+    input: ModelRequestLimitsInput,
+  ): Promise<ModelSelectionInfo | undefined> | ModelSelectionInfo | undefined {
+    return this.options.model.resolveModelSelectionInfo?.(input);
   }
 
   async createSession(input: CreateSessionInput): Promise<SessionId> {

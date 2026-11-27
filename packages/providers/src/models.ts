@@ -58,6 +58,65 @@ export function findKnownModel(provider: string, model: string): ModelDescriptor
   return descriptor ? cloneModelDescriptor(descriptor) : undefined;
 }
 
+export function findKnownModelCaseInsensitive(provider: string, model: string): ModelDescriptor | undefined {
+  const exact = knownModels.get(provider)?.get(model);
+  if (exact) return cloneModelDescriptor(exact);
+  const normalized = model.trim().toLowerCase();
+  if (!normalized) return undefined;
+  for (const descriptor of knownModels.get(provider)?.values() ?? []) {
+    if (descriptor.model.toLowerCase() === normalized) return cloneModelDescriptor(descriptor);
+  }
+  return undefined;
+}
+
+export function suggestKnownModel(provider: string, model: string): ModelDescriptor | undefined {
+  const needle = model.trim().toLowerCase();
+  if (needle.length < 3) return undefined;
+  const candidates = Array.from(knownModels.get(provider)?.values() ?? []);
+  let best: { descriptor: ModelDescriptor; score: number } | undefined;
+  for (const descriptor of candidates) {
+    const candidate = descriptor.model.toLowerCase();
+    if (candidate === needle) return cloneModelDescriptor(descriptor);
+    const maxLen = Math.max(needle.length, candidate.length);
+    const minLen = Math.min(needle.length, candidate.length);
+    let score: number | undefined;
+    if (minLen >= 4 && (candidate.startsWith(needle) || needle.startsWith(candidate))) {
+      score = Math.abs(candidate.length - needle.length) * 0.5;
+    } else {
+      const distance = levenshteinDistance(needle, candidate);
+      const maxDistance = Math.max(2, Math.floor(maxLen * 0.3));
+      if (distance <= maxDistance) score = distance;
+    }
+    if (score === undefined) continue;
+    if (
+      !best
+      || score < best.score
+      || (score === best.score && Boolean(descriptor.default) && !best.descriptor.default)
+      || (score === best.score && Math.abs(candidate.length - needle.length) < Math.abs(best.descriptor.model.length - needle.length))
+    ) {
+      best = { descriptor, score };
+    }
+  }
+  return best ? cloneModelDescriptor(best.descriptor) : undefined;
+}
+
+function levenshteinDistance(left: string, right: string): number {
+  const rows = left.length + 1;
+  const cols = right.length + 1;
+  const prev = new Array<number>(cols);
+  const curr = new Array<number>(cols);
+  for (let j = 0; j < cols; j += 1) prev[j] = j;
+  for (let i = 1; i < rows; i += 1) {
+    curr[0] = i;
+    for (let j = 1; j < cols; j += 1) {
+      const cost = left[i - 1] === right[j - 1] ? 0 : 1;
+      curr[j] = Math.min(prev[j]! + 1, curr[j - 1]! + 1, prev[j - 1]! + cost);
+    }
+    for (let j = 0; j < cols; j += 1) prev[j] = curr[j]!;
+  }
+  return prev[cols - 1]!;
+}
+
 export function findDefaultKnownModel(provider: string): ModelDescriptor | undefined {
   const providerModels = knownModels.get(provider);
   const descriptor = Array.from(providerModels?.values() ?? []).find((model) => model.default) ?? providerModels?.values().next().value;

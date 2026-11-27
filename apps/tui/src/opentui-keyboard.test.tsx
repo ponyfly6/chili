@@ -3881,6 +3881,68 @@ test("/model keeps the old UI state when persistence fails", async () => {
   }
 });
 
+test("TUI warns on unregistered models, marks footer and /status, and keeps them out of /model items", async () => {
+  const selection = { provider: "minimax", model: "MiniMax-M3.1-Flsh" };
+  const catalogModels: ModelCandidate[] = [
+    {
+      provider: "minimax",
+      model: "MiniMax-M3.1-Flash",
+      displayName: "MiniMax M3.1 Flash",
+      available: true,
+      authSource: "environment",
+      inputCapabilities: ["text", "image"],
+      reasoningLevels: ["low", "medium", "high", "xhigh", "max"],
+    },
+  ];
+  const app = await mountShell(runtimeFixture(), {
+    runtime: {
+      modelCandidates: catalogModels,
+      modelConfig: {
+        sessionId: "session_unregistered_model" as SessionId,
+        models: [{
+          provider: "minimax",
+          model: "MiniMax-M3.1-Flash",
+          displayName: "MiniMax M3.1 Flash",
+          available: true,
+          authSource: "environment",
+          inputCapabilities: ["text", "image"],
+          reasoningLevels: ["low", "medium", "high", "xhigh", "max"],
+        }],
+        availableReasoningLevels: [],
+        modelSelection: selection,
+        modelOrigin: "unregistered",
+        effectiveLimits: { requestMaxOutputTokens: 4096, inputCapabilities: ["text"] },
+        suggestedModel: { provider: "minimax", model: "MiniMax-M3.1-Flash" },
+      },
+    },
+  });
+
+  try {
+    let frame = app.captureCharFrame();
+    const unwrapped = frame.replace(/[ \t]*\n[ \t]*/g, "");
+    expect(unwrapped).toContain("minimax/MiniMax-M3.1-Flsh is not in Chili's model catalog.");
+    expect(unwrapped).toContain("4096 max output, text only");
+    expect(unwrapped).toContain("Did you mean minimax/MiniMax-M3.1-Flash?");
+    expect(frame).toContain("MiniMax-M3.1-Flsh · unlisted (4096 cap)");
+
+    await typeText(app, "/model");
+    await press(app, () => app.mockInput.pressEnter());
+    frame = app.captureCharFrame();
+    expect(frame).toContain("Current  minimax/MiniMax-M3.1-Flsh (unlisted · 4096 max output · try MiniMax-M3.1-Flash)");
+    expect(frame).toContain("1 model");
+    expect(frame).toContain("MiniMax-M3.1-Flash [minimax]");
+    await press(app, () => app.mockInput.pressEscape());
+
+    await typeText(app, "/status");
+    await press(app, () => app.mockInput.pressEnter());
+    frame = app.captureCharFrame();
+    expect(frame).toContain("catalog: unregistered (fallback: 4096 max output, text only)");
+    expect(frame).toContain("suggested model: minimax/MiniMax-M3.1-Flash");
+  } finally {
+    app.renderer.destroy();
+  }
+});
+
 test("/status separates the live event stream from execution and reports unsupported MiniMax controls", async () => {
   let serviceTierChanges = 0;
   const selection = { provider: "minimax", model: "MiniMax-M3[1m]" };

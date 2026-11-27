@@ -183,7 +183,7 @@ export function supportsXHighReasoning(model: ModelDescriptor | string | undefin
   return (
     isOpenAICodexModel(id) ||
     id.includes("grok-4.7") ||
-    id.includes("minimax-m3.1-flash-preview")
+    id.includes("minimax-m3.1-flash")
   );
 }
 
@@ -194,7 +194,7 @@ export function supportsMaxReasoning(model: ModelDescriptor | string | undefined
   return isOpenAICodexModel(id)
     || id.includes("deepseek-v4-")
     || id === "deepseek-flash"
-    || id.includes("minimax-m3.1-flash-preview")
+    || id.includes("minimax-m3.1-flash")
     || id.includes("kimi-k3")
     || id.includes("glm-5.3");
 }

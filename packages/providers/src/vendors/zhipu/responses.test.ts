@@ -95,7 +95,9 @@ test("GLM Responses custom deployment keeps conservative metadata and request de
     .stream({ messages: [], reasoning: "max" }));
   expect(transport.requests[0]?.body).toMatchObject({ model: "custom-id", max_output_tokens: 4096 });
   expect(transport.requests[0]?.body).not.toHaveProperty("reasoning");
-  expect(createZhipuProvider({ model: "custom-id", baseUrl: ZHIPU_RESPONSES_BASE_URL, env: {} }).models()[0]).toMatchObject({ apiFamily: "openai-responses" });
+  const customCatalog = createZhipuProvider({ model: "custom-id", baseUrl: ZHIPU_RESPONSES_BASE_URL, env: {} }).models();
+  expect(customCatalog.some((entry) => entry.model === "custom-id")).toBe(false);
+  expect(customCatalog[0]).toMatchObject({ apiFamily: "openai-responses" });
 });
 
 test("Z.ai Responses catalog excludes its Messages-only 1M alias without changing Messages support", () => {

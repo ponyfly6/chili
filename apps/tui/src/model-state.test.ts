@@ -10,6 +10,9 @@ import {
   modelSupportsServiceTier,
   parseModelCommand,
   safeEndpointHost,
+  unregisteredModelFooterTag,
+  unregisteredModelPickerNotice,
+  unregisteredModelWarningText,
 } from "./model-state.js";
 
 test("model search ranks relevant results and keeps ChatGPT and Api variants together", () => {
@@ -84,6 +87,7 @@ test("built-in picker exposes only current model generations", () => {
       .toEqual(["gpt-6.2-sol", "gpt-6-luna", "gpt-6.2-astra"]);
   }
   expect(models).toContain("minimax/MiniMax-M3.1-Flash-Preview");
+  expect(models).toContain("minimax/MiniMax-M3.1-Flash");
   expect(models).toContain("kimi/kimi-k3");
   expect(models).toContain("zai/glm-5.3");
   expect(models).toContain("xai/grok-4.7");
@@ -175,4 +179,29 @@ test("auth sources have user-facing connection labels", () => {
   expect(modelAuthLabel("api_key")).toBe("API key");
   expect(modelAuthLabel("none")).toBe("not configured");
   expect(modelAuthLabel(undefined)).toBe("unknown");
+});
+
+test("unregistered models disable unverified capabilities and format explicit fallback warnings", () => {
+  const selection = { provider: "minimax", model: "MiniMax-M3.1-Flsh" };
+  const candidates = defaultModelCandidates();
+  const effectiveLimits = { requestMaxOutputTokens: 4096, inputCapabilities: ["text"] };
+
+  expect(modelSupportsReasoning(selection, candidates, "unregistered")).toBe(false);
+  expect(modelSupportsImages(selection, candidates, effectiveLimits, "unregistered")).toBe(false);
+  expect(unregisteredModelFooterTag("unregistered", 4096)).toBe("unlisted (4096 cap)");
+  expect(unregisteredModelFooterTag("catalog", 131072)).toBeUndefined();
+  expect(unregisteredModelWarningText({
+    modelSelection: selection,
+    modelOrigin: "unregistered",
+    effectiveLimits,
+    suggestedModel: { provider: "minimax", model: "MiniMax-M3.1-Flash" },
+  })).toBe(
+    "minimax/MiniMax-M3.1-Flsh is not in Chili's model catalog. Using fallback limits (4096 max output, text only). Did you mean minimax/MiniMax-M3.1-Flash? Use /model to switch.",
+  );
+  expect(unregisteredModelPickerNotice({
+    modelSelection: selection,
+    modelOrigin: "unregistered",
+    effectiveLimits,
+    suggestedModel: { provider: "minimax", model: "MiniMax-M3.1-Flash" },
+  })).toBe("Current  minimax/MiniMax-M3.1-Flsh (unlisted · 4096 max output · try MiniMax-M3.1-Flash)");
 });

@@ -129,8 +129,8 @@ test("Alibaba unknown models use conservative Responses capabilities and known m
   expect(request.body).toEqual({ model: "custom-deployment", max_output_tokens: 4096, store: false, stream: true, input: [] });
   await expect(collect(custom.stream(imageInput))).rejects.toThrow("does not support image input");
   const catalog = createAlibabaProvider({ model: "custom-deployment", env: {} }).models();
-  expect(catalog[0]).toMatchObject({ model: "custom-deployment", default: true, apiFamily: "openai-responses" });
-  for (const key of ["inputCapabilities", "capabilities", "reasoningLevels", "contextWindowTokens", "maxOutputTokens", "cost"]) expect(catalog[0]).not.toHaveProperty(key);
+  expect(catalog.some((entry) => entry.model === "custom-deployment")).toBe(false);
+  expect(catalog.find((entry) => entry.default)).toMatchObject({ model: QWEN_38_MAX_MODEL, default: true, apiFamily: "openai-responses" });
   expect(ALIBABA_MODELS.every((model) => model.apiFamily === "openai-responses" && model.contextWindowTokens === 800000)).toBe(true);
 });
 

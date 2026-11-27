@@ -120,10 +120,9 @@ test("xAI model catalog uses Responses and does not borrow known capabilities fo
   const models = createXaiProvider({ env: { XAI_MODEL: XAI_GROK_47_MODEL, XAI_BASE_URL: "https://xai.test/v1" } }).models();
   expect(models.find((model) => model.model === XAI_GROK_47_MODEL)).toMatchObject({ provider: XAI_PROVIDER_ID, apiFamily: "openai-responses", baseUrl: "https://xai.test/v1", inputCapabilities: ["text", "image"], default: true });
   expect(models.filter((model) => model.default)).toHaveLength(1);
-  const custom = createXaiProvider({ model: "custom-id", env: {} }).models()[0];
-  expect(custom).toMatchObject({ model: "custom-id", apiFamily: "openai-responses" });
-  expect(custom?.contextWindowTokens).toBeUndefined();
-  expect(custom?.inputCapabilities).toBeUndefined();
+  const customCatalog = createXaiProvider({ model: "custom-id", env: {} }).models();
+  expect(customCatalog.some((entry) => entry.model === "custom-id")).toBe(false);
+  expect(customCatalog.find((entry) => entry.default)).toMatchObject({ model: XAI_GROK_47_MODEL, apiFamily: "openai-responses" });
   let body: Record<string, unknown> = {};
   const model = createXaiModel({ apiKey: "test", model: "custom-id", env: {}, reasoningEffort: "ultra", fetch: (async (_url, init) => { body = JSON.parse(String(init?.body)); return sseResponse([completed()]); }) as typeof fetch });
   await collect(model.stream(emptyInput));

@@ -93,6 +93,16 @@ export interface RuntimeModelDescriptor extends ModelSelection {
   default?: boolean;
 }
 
+export const RUNTIME_MODEL_ORIGINS = ["catalog", "custom", "unregistered"] as const;
+
+export type RuntimeModelOrigin = (typeof RUNTIME_MODEL_ORIGINS)[number];
+
+export interface RuntimeModelEffectiveLimits {
+  contextWindowTokens?: number;
+  requestMaxOutputTokens?: number;
+  inputCapabilities?: string[];
+}
+
 export interface RuntimeModelConfig {
   sessionId: SessionId;
   availableReasoningLevels: ReasoningLevel[];
@@ -100,6 +110,9 @@ export interface RuntimeModelConfig {
   modelSelection?: ModelSelection;
   reasoningLevel?: ReasoningLevel;
   serviceTier?: ServiceTier;
+  modelOrigin?: RuntimeModelOrigin;
+  effectiveLimits?: RuntimeModelEffectiveLimits;
+  suggestedModel?: ModelSelection;
 }
 
 export const RUNTIME_PERMISSION_PROFILE_IDS = ["request-approval", "auto-review", "full-access"] as const;

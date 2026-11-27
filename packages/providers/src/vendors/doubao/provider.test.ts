@@ -70,9 +70,8 @@ test("Doubao endpoint IDs use Responses without inheriting unverified Seed capab
   const requests = captureRequests();
   const endpointId = "ep-20261007123456-custom";
   const provider = createDoubaoProvider({ apiKey: "key", env: {}, model: endpointId, fetch: requests.fetch });
-  const descriptor = provider.models().find((entry) => entry.default);
-  expect(descriptor).toMatchObject({ model: endpointId, apiFamily: "openai-responses" });
-  for (const field of ["contextWindowTokens", "maxOutputTokens", "inputCapabilities", "reasoningLevels", "cost"]) expect(descriptor).not.toHaveProperty(field);
+  expect(provider.models().some((entry) => entry.model === endpointId)).toBe(false);
+  expect(provider.models().find((entry) => entry.default)).toMatchObject({ model: DOUBAO_SEED_21_PRO_MODEL, apiFamily: "openai-responses" });
   const model = provider.getModel();
   await collect(model.stream({ messages: [], reasoningLevel: "high" }));
   expect(requests.calls[0]?.url).toBe(`${DOUBAO_OPENAI_BASE_URL}/responses`);

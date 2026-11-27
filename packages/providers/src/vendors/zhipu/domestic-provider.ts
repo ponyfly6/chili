@@ -29,30 +29,25 @@ export class ZhipuProvider implements ChiliModelProvider {
     const environment = readEnvironmentSpec(ZHIPU_ENVIRONMENT, this.options.env);
     const selectedModel = this.options.model ?? environment.model ?? ZHIPU_GLM_53_MODEL;
     const baseUrl = this.options.baseUrl ?? environment.baseUrl;
-    const models = listKnownModels(this.id).map((model): ModelDescriptor => {
+    const catalog = listKnownModels(this.id);
+    const hasSelected = catalog.some((model) => model.model === selectedModel);
+    return catalog.map((model): ModelDescriptor => {
       const descriptor = { ...model };
-      delete descriptor.default;
       if (baseUrl !== undefined && isGlmResponsesEndpoint(baseUrl)) {
         descriptor.baseUrl = baseUrl;
         descriptor.apiFamily = "openai-responses";
       }
-      if (model.model === selectedModel) {
-        descriptor.default = true;
-        if (baseUrl !== undefined) descriptor.baseUrl = baseUrl;
+      if (hasSelected) {
+        delete descriptor.default;
+        if (model.model === selectedModel) {
+          descriptor.default = true;
+          if (baseUrl !== undefined) descriptor.baseUrl = baseUrl;
+        }
+      } else if (model.default && baseUrl !== undefined) {
+        descriptor.baseUrl = baseUrl;
       }
       return descriptor;
     });
-    if (!models.some((model) => model.model === selectedModel)) {
-      models.unshift({
-        provider: this.id,
-        model: selectedModel,
-        displayName: selectedModel,
-        apiFamily: isGlmResponsesEndpoint(baseUrl ?? ZHIPU_OPENAI_BASE_URL) ? "openai-responses" : "openai-completions",
-        baseUrl: baseUrl ?? ZHIPU_OPENAI_BASE_URL,
-        default: true,
-      });
-    }
-    return models;
   }
 
   getModel(model?: string): ChiliModel {

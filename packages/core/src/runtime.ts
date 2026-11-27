@@ -10,6 +10,8 @@ import type {
   PreparedModelIdentity,
   ReasoningLevel,
   RuntimeModelDescriptor,
+  RuntimeModelEffectiveLimits,
+  RuntimeModelOrigin,
   ServiceTier,
   SessionId,
   ToolDefinition,
@@ -49,6 +51,15 @@ export interface ModelRouter {
   resolveRequestLimits?(
     input: ModelRequestLimitsInput,
   ): Promise<ModelRequestLimits | undefined> | ModelRequestLimits | undefined;
+  resolveModelSelectionInfo?(
+    input: ModelRequestLimitsInput,
+  ): Promise<ModelSelectionInfo | undefined> | ModelSelectionInfo | undefined;
+}
+
+export interface ModelSelectionInfo {
+  origin: RuntimeModelOrigin;
+  effectiveLimits?: RuntimeModelEffectiveLimits;
+  suggestedModel?: ModelSelection;
 }
 
 export interface ModelRequestLimitsInput {

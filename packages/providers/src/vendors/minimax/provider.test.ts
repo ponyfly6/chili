@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { createMiniMaxM3Model, createMiniMaxProvider, resolveMiniMaxResponsesUrl, MINIMAX_PROVIDER_ID } from "./provider.js";
 import type { Message, MessageId, PartId, SessionId, TimestampMs } from "@chili/protocol";
-import { MINIMAX_BASE_URL, MINIMAX_M31_FLASH_PREVIEW_MODEL } from "./models.js";
+import { MINIMAX_BASE_URL, MINIMAX_M31_FLASH_MODEL, MINIMAX_M31_FLASH_PREVIEW_MODEL } from "./models.js";
 import type { ModelStreamEvent } from "../../types.js";
 
 const rawCallId = "call/minimax:" + "x".repeat(100);
@@ -77,7 +77,7 @@ test("MiniMax ignores removed Anthropic base URL env", async () => {
   expect(url).toBe("https://api.minimax.cn/v1/responses");
 });
 
-test("MiniMax provider lists a configured custom default model without dropping catalog models", () => {
+test("MiniMax provider does not add unlisted env models to the catalog or override the built-in default", () => {
   const provider = createMiniMaxProvider({
     env: {
       MINIMAX_MODEL: "custom-minimax-model",
@@ -87,37 +87,39 @@ test("MiniMax provider lists a configured custom default model without dropping 
 
   const models = provider.models();
 
-  expect(models[0]).toMatchObject({
+  expect(models.some((model) => model.model === "custom-minimax-model")).toBe(false);
+  expect(models.find((model) => model.default)).toMatchObject({
     provider: MINIMAX_PROVIDER_ID,
-    model: "custom-minimax-model",
+    model: MINIMAX_M31_FLASH_PREVIEW_MODEL,
     apiFamily: "openai-responses",
     baseUrl: "https://custom.minimax.test/v1",
     default: true,
   });
-  expect(models[0]?.inputCapabilities).toEqual(["text"]);
-  for (const key of ["capabilities", "compatibility", "contextWindowTokens", "maxOutputTokens", "cost", "reasoningLevels"]) {
-    expect(models[0]).not.toHaveProperty(key);
-  }
-  expect(models.some((model) => model.model === MINIMAX_M31_FLASH_PREVIEW_MODEL)).toBe(true);
+  expect(models.some((model) => model.model === MINIMAX_M31_FLASH_MODEL)).toBe(true);
   expect(models.filter((model) => model.default)).toHaveLength(1);
 });
 
 test("MiniMax provider marks an env-selected catalog model as default", () => {
-  const provider = createMiniMaxProvider({
-    env: {
-      MINIMAX_MODEL: MINIMAX_M31_FLASH_PREVIEW_MODEL,
-      MINIMAX_BASE_URL: "https://catalog.minimax.test/v1",
-    },
-  });
+  for (const selectedModel of [MINIMAX_M31_FLASH_PREVIEW_MODEL, MINIMAX_M31_FLASH_MODEL]) {
+    const provider = createMiniMaxProvider({
+      env: {
+        MINIMAX_MODEL: selectedModel,
+        MINIMAX_BASE_URL: "https://catalog.minimax.test/v1",
+      },
+    });
 
-  const models = provider.models();
+    const models = provider.models();
 
-  expect(models.find((model) => model.model === MINIMAX_M31_FLASH_PREVIEW_MODEL)).toMatchObject({
-    model: MINIMAX_M31_FLASH_PREVIEW_MODEL,
-    baseUrl: "https://catalog.minimax.test/v1",
-    default: true,
-  });
-  expect(models.filter((model) => model.default)).toHaveLength(1);
+    expect(models).toHaveLength(2);
+    expect(models.find((model) => model.model === selectedModel)).toMatchObject({
+      model: selectedModel,
+      baseUrl: "https://catalog.minimax.test/v1",
+      default: true,
+      contextWindowTokens: 1_000_000,
+      inputCapabilities: ["text", "image"],
+    });
+    expect(models.filter((model) => model.default)).toHaveLength(1);
+  }
 });
 
 test("MiniMax maps explicit reasoning and fast service tier options", async () => {
@@ -190,21 +192,25 @@ async function collect(stream: AsyncIterable<ModelStreamEvent>): Promise<ModelSt
 }
 
 
-test("MiniMax M3.1 Responses reasoning is always on and accepts bounded effort", async () => {
-  const bodies: Record<string, unknown>[] = [];
-  const model = createMiniMaxM3Model({
-    apiKey: "test", env: {}, model: MINIMAX_M31_FLASH_PREVIEW_MODEL,
-    fetch: (async (_input, init) => {
-      bodies.push(JSON.parse(String(init?.body)) as Record<string, unknown>);
-      return completedResponse();
-    }) as typeof fetch,
-  });
-  await collect(model.stream({ messages: [] }));
-  await collect(model.stream({ messages: [], reasoning: "off" }));
-  await collect(model.stream({ messages: [], reasoning: "ultra" }));
-  expect(bodies[0]).not.toHaveProperty("reasoning");
-  expect(bodies[1]?.reasoning).toEqual({ effort: "low" });
-  expect(bodies[2]?.reasoning).toEqual({ effort: "max" });
+test("MiniMax M3.1 Flash and Preview Responses reasoning is always on and uses the 128K default output budget", async () => {
+  for (const selectedModel of [MINIMAX_M31_FLASH_PREVIEW_MODEL, MINIMAX_M31_FLASH_MODEL]) {
+    const bodies: Record<string, unknown>[] = [];
+    const model = createMiniMaxM3Model({
+      apiKey: "test", env: {}, model: selectedModel,
+      fetch: (async (_input, init) => {
+        bodies.push(JSON.parse(String(init?.body)) as Record<string, unknown>);
+        return completedResponse();
+      }) as typeof fetch,
+    });
+    await collect(model.stream({ messages: [message("user", [{ type: "image", data: "aW1hZ2U=", mimeType: "image/png" }])] }));
+    await collect(model.stream({ messages: [], reasoning: "off" }));
+    await collect(model.stream({ messages: [], reasoning: "ultra" }));
+    expect(bodies[0]?.model).toBe(selectedModel);
+    expect(bodies[0]?.max_output_tokens).toBe(131072);
+    expect(bodies[0]).not.toHaveProperty("reasoning");
+    expect(bodies[1]?.reasoning).toEqual({ effort: "low" });
+    expect(bodies[2]?.reasoning).toEqual({ effort: "max" });
+  }
 });
 
 test("MiniMax Responses formats tools, preserves tool IDs, omits assistant phase and accepts images", async () => {

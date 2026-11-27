@@ -182,9 +182,9 @@ test("DeepSeek rejects legacy Chat endpoints for verified models; unknown deploy
   expect(transport.requests[0]?.url).toBe("https://api.deepseek.com/chat/completions");
   expect(transport.requests[0]?.body).toMatchObject({ model: "deployment-custom", max_tokens: 4096 });
   expect(transport.requests[0]?.body).not.toHaveProperty("thinking");
-  const custom = createDeepSeekProvider({ env: {}, model: "deployment-custom" }).models().find((model) => model.default);
-  expect(custom).not.toHaveProperty("contextWindowTokens");
-  expect(custom).not.toHaveProperty("maxOutputTokens");
+  const customCatalog = createDeepSeekProvider({ env: {}, model: "deployment-custom" }).models();
+  expect(customCatalog.some((model) => model.model === "deployment-custom")).toBe(false);
+  expect(customCatalog.find((model) => model.default)?.model).toBe(DEEPSEEK_V4_PRO_MODEL);
 });
 
 function captureFetch(first?: Response) {

@@ -1,7 +1,7 @@
 import type { ChatSessionView } from "@chili/sdk";
-import type { ServiceTier } from "@chili/protocol";
+import type { RuntimeModelOrigin, ServiceTier } from "@chili/protocol";
 import { basename, resolve } from "node:path";
-import type { ModelSelection, ReasoningLevel } from "../model-state.js";
+import { unregisteredModelFooterTag, type ModelSelection, type ReasoningLevel } from "../model-state.js";
 import type { TuiTheme } from "../theme/index.js";
 import type { AgentsViewModel } from "./AgentsView.js";
 import type { ProcessesViewModel } from "./ProcessesView.js";
@@ -11,6 +11,8 @@ export interface StatusFooterOptions {
   modelName: string;
   providerName: string;
   modelSelection?: ModelSelection | undefined;
+  modelOrigin?: RuntimeModelOrigin | undefined;
+  effectiveMaxOutputTokens?: number | undefined;
   reasoningConfigurable?: boolean | undefined;
   serviceTierConfigurable?: boolean | undefined;
   reasoningLevel?: ReasoningLevel | undefined;
@@ -114,11 +116,12 @@ function contextWindowFor(chatView: ChatSessionView): number | undefined {
 
 function modelText(chatView: ChatSessionView, options: StatusFooterOptions): string {
   const model = options.modelSelection?.model ?? chatView.latestModelMetadata?.model ?? options.modelName;
+  const originTag = unregisteredModelFooterTag(options.modelOrigin, options.effectiveMaxOutputTokens);
   const reasoning = options.reasoningConfigurable !== false && options.reasoningLevel
     ? reasoningText(options.reasoningLevel)
     : undefined;
   const serviceTier = options.serviceTierConfigurable !== false ? serviceTierText(options.serviceTier) : undefined;
-  return [model, reasoning, serviceTier].filter(Boolean).join(" · ");
+  return [model, originTag, reasoning, serviceTier].filter(Boolean).join(" · ");
 }
 
 function reasoningText(level: ReasoningLevel): string {

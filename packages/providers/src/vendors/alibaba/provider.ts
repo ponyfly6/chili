@@ -34,17 +34,16 @@ export class AlibabaResponsesProvider implements ChiliModelProvider {
     const env = readEnvironmentSpec(ALIBABA_ENVIRONMENT, this.options.env);
     const selected = this.options.model ?? env.model ?? QWEN_38_MAX_MODEL;
     const baseUrl = this.options.baseUrl ?? env.baseUrl ?? ALIBABA_OPENAI_BASE_URL;
-    const models = listKnownModels(this.id).map((model) => {
+    const catalog = listKnownModels(this.id);
+    const hasSelected = catalog.some((model) => model.model === selected);
+    return catalog.map((model) => {
       const descriptor = { ...model, baseUrl };
-      delete descriptor.default;
-      if (model.model === selected) descriptor.default = true;
+      if (hasSelected) {
+        delete descriptor.default;
+        if (model.model === selected) descriptor.default = true;
+      }
       return descriptor;
     });
-    if (!models.some((model) => model.model === selected)) {
-      models.unshift({ provider: this.id, model: selected, displayName: selected,
-        apiFamily: "openai-responses", baseUrl, default: true });
-    }
-    return models;
   }
 
   getModel(model?: string): ResponsesModel {

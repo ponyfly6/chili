@@ -48,6 +48,8 @@ import {
   modelSupportsServiceTier,
   safeEndpointHost,
   sameModelSelection,
+  unregisteredModelPickerNotice,
+  unregisteredModelWarningText,
   type ModelSelection,
   type ReasoningLevel,
 } from "./model-state.js";
@@ -293,8 +295,15 @@ export function ChatShellSurface(props: {
   const [modelSelection, setModelSelectionState] = useState<ModelSelection | undefined>(undefined);
   const [reasoningLevel, setReasoningLevelState] = useState<ReasoningLevel | undefined>(undefined);
   const [serviceTier, setServiceTierState] = useState<ServiceTier | undefined>(undefined);
+  const activeModelConfig = props.runtime.modelConfig;
+  const activeModelConfigMatchesSelection = Boolean(
+    activeModelConfig
+    && (!modelSelection || !activeModelConfig.modelSelection || sameModelSelection(modelSelection, activeModelConfig.modelSelection)),
+  );
+  const activeModelOrigin = activeModelConfigMatchesSelection ? activeModelConfig?.modelOrigin : undefined;
+  const activeModelLimits = activeModelConfigMatchesSelection ? activeModelConfig?.effectiveLimits : undefined;
   const capabilitySelection = modelSelection ?? modelSelectionFromOptions(props.options);
-  const reasoningConfigurable = modelSupportsReasoning(capabilitySelection, modelCandidates);
+  const reasoningConfigurable = modelSupportsReasoning(capabilitySelection, modelCandidates, activeModelOrigin);
   const serviceTierConfigurable = modelSupportsServiceTier(capabilitySelection, modelCandidates);
   const availableReasoningLevels = reasoningConfigurable
     ? props.runtime.modelConfig?.availableReasoningLevels ?? REASONING_LEVELS
@@ -403,18 +412,34 @@ export function ChatShellSurface(props: {
     clearLocalItems();
     clearStatusClipboardFeedback();
   }, [clearLocalItems, clearStatusClipboardFeedback, sessionKey]);
+  const warnedUnregisteredModelKeyRef = useRef<string | undefined>(undefined);
   useEffect(() => {
     const config = props.runtime.modelConfig;
     if (!config) return;
     setModelSelectionState(config.modelSelection);
     setReasoningLevelState(config.reasoningLevel);
     setServiceTierState(config.serviceTier);
+    const warning = unregisteredModelWarningText(config);
+    if (!warning || !config.modelSelection) {
+      warnedUnregisteredModelKeyRef.current = undefined;
+      return;
+    }
+    const warningKey = `${sessionKey}:${modelSelectionLabel(config.modelSelection)}:${config.effectiveLimits?.requestMaxOutputTokens ?? ""}:${config.suggestedModel ? modelSelectionLabel(config.suggestedModel) : ""}`;
+    if (warnedUnregisteredModelKeyRef.current === warningKey) return;
+    warnedUnregisteredModelKeyRef.current = warningKey;
+    appendLocalItem("error", warning, { persistent: true });
   }, [
+    appendLocalItem,
     props.runtime.modelConfig?.modelSelection?.provider,
     props.runtime.modelConfig?.modelSelection?.model,
     props.runtime.modelConfig?.reasoningLevel,
     props.runtime.modelConfig?.serviceTier,
+    props.runtime.modelConfig?.modelOrigin,
+    props.runtime.modelConfig?.effectiveLimits?.requestMaxOutputTokens,
+    props.runtime.modelConfig?.suggestedModel?.provider,
+    props.runtime.modelConfig?.suggestedModel?.model,
     props.runtime.modelConfig,
+    sessionKey,
   ]);
   const scrollEstimateWidth = Math.max(24, dimensions.width - 8);
   const previousTranscriptLineCount = useRef<number | undefined>(undefined);
@@ -450,6 +475,8 @@ export function ChatShellSurface(props: {
     modelName: props.options?.modelName ?? "auto",
     providerName: props.options?.providerName ?? "runtime",
     ...(modelSelection ? { modelSelection } : {}),
+    ...(activeModelOrigin ? { modelOrigin: activeModelOrigin } : {}),
+    ...(activeModelLimits?.requestMaxOutputTokens !== undefined ? { effectiveMaxOutputTokens: activeModelLimits.requestMaxOutputTokens } : {}),
     reasoningConfigurable,
     serviceTierConfigurable,
     ...(reasoningConfigurable && reasoningLevel ? { reasoningLevel } : {}),
@@ -1852,7 +1879,12 @@ export function ChatShellSurface(props: {
     ...(gitBranch ? { gitBranch } : {}),
   };
   const modelPickerModel = modelPicker
-    ? modelPickerView(modelPicker, modelCandidates, modelSelection)
+    ? modelPickerView(
+        modelPicker,
+        modelCandidates,
+        modelSelection,
+        unregisteredModelPickerNotice(activeModelConfigMatchesSelection ? activeModelConfig : undefined),
+      )
     : undefined;
   const reasoningPickerModel = reasoningPicker
     ? reasoningPickerView(reasoningPicker, reasoningLevel ?? DEFAULT_REASONING_LEVEL, availableReasoningLevels)
@@ -2334,6 +2366,7 @@ interface ModelPickerModel {
   total: number;
   provider: ModelPickerProvider;
   visibleLimit: number;
+  notice?: string | undefined;
 }
 
 interface ModelPickerItem {
@@ -2421,7 +2454,7 @@ function selectorPickerHeight(
   renamePrompt: RenamePromptNavigation | undefined,
 ): number {
   if (modelPicker) {
-    return Math.min(modelPicker.items.length, modelPicker.visibleLimit) + MODEL_PICKER_CHROME_HEIGHT;
+    return Math.min(modelPicker.items.length, modelPicker.visibleLimit) + MODEL_PICKER_CHROME_HEIGHT + (modelPicker.notice ? 1 : 0);
   }
   if (reasoningPicker) return reasoningPicker.items.length + 3;
   if (permissionsPicker) return permissionsPicker.items.length + 3;
@@ -2510,6 +2543,9 @@ function ModelPicker(props: { model: ModelPickerModel; theme: TuiTheme }) {
       <text fg={props.theme.colors.text.muted} wrapMode="none" truncate>
         {`Source  ${props.model.provider.label} · ${resultLabel}  tab switch`}
       </text>
+      {props.model.notice ? (
+        <text fg={props.theme.colors.status.warning} wrapMode="none" truncate>{props.model.notice}</text>
+      ) : null}
       {visibleItems.map(({ item, index }) => {
         const selected = index === props.model.selectedIndex;
         const suffix = [item.available === false ? " not configured" : "", item.current ? " *" : ""].join("");
@@ -2633,6 +2669,7 @@ function modelPickerView(
   picker: ModelPickerNavigation,
   candidates: readonly ModelCandidate[],
   current: ModelSelection | undefined,
+  notice?: string,
 ): ModelPickerModel {
   const providers = modelPickerProviders(candidates, current, picker.query, picker.provider);
   const providerIndex = Math.max(0, providers.findIndex((provider) => provider.id === picker.provider));
@@ -2657,6 +2694,7 @@ function modelPickerView(
     total: items.length,
     provider,
     visibleLimit: MODEL_PICKER_MAX_VISIBLE_ITEMS,
+    ...(notice ? { notice } : {}),
   };
 }
 
@@ -3170,6 +3208,14 @@ function statusPageModel(input: StatusPageInput): StatusPageModel {
   if ((executionStatus === "failed" || executionStatus === "cancelled") && reason) {
     rows.push({ key: "status:reason", text: `reason: ${reason}`, tone: "error" });
   }
+  const modelConfig = input.runtime.modelConfig;
+  const unregisteredFallback = modelConfig?.modelOrigin === "unregistered"
+    && (!modelSelection || !modelConfig.modelSelection || sameModelSelection(modelSelection, modelConfig.modelSelection));
+  const fallbackCap = modelConfig?.effectiveLimits?.requestMaxOutputTokens;
+  const fallbackSummary = [
+    fallbackCap !== undefined ? `${fallbackCap} max output` : undefined,
+    modelConfig?.effectiveLimits?.inputCapabilities?.includes("image") ? undefined : "text only",
+  ].filter(Boolean).join(", ");
   rows.push(
     { key: "status:agent-capability", text: `agent capability: ${input.agentExperience.capability}`, tone: input.agentExperience.capability.startsWith("unavailable") ? "error" : "text" },
     { key: "status:delegation", text: `delegation: ${input.agentExperience.delegation}`, tone: "text" },
@@ -3179,6 +3225,20 @@ function statusPageModel(input: StatusPageInput): StatusPageModel {
     { key: "status:mode", text: `mode: ${input.options.modeName}`, tone: "text" },
     ...permissionStatusRows(input.runtime),
     { key: "status:model", text: `model: ${modelLabel}`, tone: "text" },
+    ...(unregisteredFallback
+      ? [{
+          key: "status:model-catalog",
+          text: `catalog: unregistered (fallback${fallbackSummary ? `: ${fallbackSummary}` : ""})`,
+          tone: "error" as const,
+        }]
+      : []),
+    ...(unregisteredFallback && modelConfig?.suggestedModel
+      ? [{
+          key: "status:model-suggestion",
+          text: `suggested model: ${modelSelectionLabel(modelConfig.suggestedModel)}`,
+          tone: "text" as const,
+        }]
+      : []),
     { key: "status:connection", text: `connection: ${connection}`, tone: "text" },
     { key: "status:auth", text: `auth: ${auth}`, tone: "text" },
     { key: "status:endpoint", text: `endpoint: ${endpoint}`, tone: "text" },
@@ -3316,7 +3376,16 @@ async function submitPrompt(
   }
   const images = promptImagesForSubmit(visibleTrimmed, pastedImages);
   const modelCandidates = ctx.modelCandidates ?? [];
-  const supportsImages = modelSupportsImages(ctx.modelSelection, modelCandidates);
+  const configMatchesSelection = Boolean(
+    runtime.modelConfig
+    && (!ctx.modelSelection || !runtime.modelConfig.modelSelection || sameModelSelection(ctx.modelSelection, runtime.modelConfig.modelSelection)),
+  );
+  const supportsImages = modelSupportsImages(
+    ctx.modelSelection,
+    modelCandidates,
+    configMatchesSelection ? runtime.modelConfig?.effectiveLimits : undefined,
+    configMatchesSelection ? runtime.modelConfig?.modelOrigin : undefined,
+  );
   const text = images.length > 0 && !supportsImages
     ? textWithImagePathContext(trimmed, promptReferencedImages(visibleTrimmed, pastedImages))
     : trimmed;

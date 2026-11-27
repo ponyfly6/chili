@@ -40,7 +40,7 @@ async function consume(model: ChiliModel, input: ModelStreamInput): Promise<void
 const visionModels: readonly [BuiltinProviderId, string][] = [
   ["deepseek", "deepseek-flash"], ["deepseek", "deepseek-v4-flash"],
   ["zai", "glm-5.3-flash"], ["zai", "glm-5.3-flashx"],
-  ["xai", "grok-4.7"], ["minimax", "MiniMax-M3.1-Flash-Preview"],
+  ["xai", "grok-4.7"], ["minimax", "MiniMax-M3.1-Flash-Preview"], ["minimax", "MiniMax-M3.1-Flash"],
 ];
 
 for (const [provider, model] of visionModels) {
@@ -84,20 +84,23 @@ test("text-only DeepSeek Pro and GLM flagship still reject image input before di
   }
 });
 
-test("MiniMax preview maps per-request effort and keeps omitted effort at the server default", async () => {
-  const bodies: Record<string, unknown>[] = [];
-  const model = createMiniMaxM3Model({ env: {}, model: "MiniMax-M3.1-Flash-Preview", apiKey: "fake-key", fetch: transport((body) => bodies.push(body)) });
-  await consume(model, { messages: [] });
-  expect(bodies[0]).not.toHaveProperty("reasoning");
-  const levels: readonly [ReasoningLevel, string][] = [["off", "low"], ["medium", "medium"], ["xhigh", "xhigh"], ["ultra", "max"]];
-  for (const [reasoning, expected] of levels) {
-    await consume(model, { messages: [], reasoning });
-    expect(bodies.at(-1)).toMatchObject({ reasoning: { effort: expected } });
+test("MiniMax M3.1 Flash models map per-request effort and keep omitted effort at the server default", async () => {
+  for (const selectedModel of ["MiniMax-M3.1-Flash-Preview", "MiniMax-M3.1-Flash"]) {
+    const bodies: Record<string, unknown>[] = [];
+    const model = createMiniMaxM3Model({ env: {}, model: selectedModel, apiKey: "fake-key", fetch: transport((body) => bodies.push(body)) });
+    await consume(model, { messages: [] });
+    expect(bodies[0]).not.toHaveProperty("reasoning");
+    expect(bodies[0]?.max_output_tokens).toBe(131072);
+    const levels: readonly [ReasoningLevel, string][] = [["off", "low"], ["medium", "medium"], ["xhigh", "xhigh"], ["ultra", "max"]];
+    for (const [reasoning, expected] of levels) {
+      await consume(model, { messages: [], reasoning });
+      expect(bodies.at(-1)).toMatchObject({ reasoning: { effort: expected } });
+    }
+    const configured = createMiniMaxM3Model({ env: {}, model: selectedModel, apiKey: "fake-key", reasoningEffort: "max", fetch: transport((body) => bodies.push(body)) });
+    await consume(configured, { messages: [], reasoning: "off" });
+    expect(bodies.at(-1)).toMatchObject({ reasoning: { effort: "low" } });
+    expect(bodies.at(-1)).not.toHaveProperty("output_config");
   }
-  const configured = createMiniMaxM3Model({ env: {}, apiKey: "fake-key", reasoningEffort: "max", fetch: transport((body) => bodies.push(body)) });
-  await consume(configured, { messages: [], reasoning: "off" });
-  expect(bodies.at(-1)).toMatchObject({ reasoning: { effort: "low" } });
-  expect(bodies.at(-1)).not.toHaveProperty("output_config");
 });
 
 test("generic Chat Completions detection agrees with the new model contracts", () => {
@@ -109,9 +112,10 @@ test("reference prices distinguish currencies and do not invent preview pricing 
   expect(findKnownModel("deepseek", "deepseek-flash")?.cost?.notes).toContain("peak");
   expect(findKnownModel("xai", "grok-4.7")?.cost?.notes).toContain("200K");
   expect(findKnownModel("minimax", "MiniMax-M3.1-Flash-Preview")).not.toHaveProperty("cost");
-  for (const [provider, model] of [["minimax", "MiniMax-M3.1-Flash-Preview"], ["xai", "grok-4.7"]] as const) {
+  for (const [provider, model] of [["minimax", "MiniMax-M3.1-Flash-Preview"], ["minimax", "MiniMax-M3.1-Flash"], ["xai", "grok-4.7"]] as const) {
     expect(findKnownModel(provider, model)).not.toHaveProperty("maxOutputTokens");
   }
+  expect(findKnownModel("minimax", "MiniMax-M3.1-Flash")).not.toHaveProperty("cost");
 });
 
 test("retired model IDs cannot re-enter through fuzzy matching or custom provider settings", () => {

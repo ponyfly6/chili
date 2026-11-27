@@ -84,6 +84,7 @@ import {
 import { resolveDelegationConfig } from "./delegation.js";
 import { buildFailureCheckpoint } from "./failure-checkpoint.js";
 import type { AgentRunner, PromptExecutionScope, RunTurnInput, RunTurnResult } from "./runner.js";
+import type { ModelRequestLimitsInput, ModelSelectionInfo } from "./runtime.js";
 import type { CompactContextResult } from "./single-agent-runtime.js";
 import { observeAgentLifecycle, type AgentLifecycleHooks, type AgentRunContext } from "./agent-lifecycle.js";
 
@@ -1900,6 +1901,14 @@ export class RuntimeService {
           (model) => model.provider === state.modelSelection?.provider && model.model === state.modelSelection.model,
         )
       : models.find((model) => model.default);
+    const runtime = this.options.runtime as AgentRunner & {
+      resolveModelSelectionInfo?: (input: ModelRequestLimitsInput) => Promise<ModelSelectionInfo | undefined> | ModelSelectionInfo | undefined;
+    };
+    const selectionInfo = await runtime.resolveModelSelectionInfo?.({
+      ...(state.modelSelection ? { modelSelection: cloneModelSelection(state.modelSelection) } : {}),
+      ...(state.reasoningLevel !== undefined ? { reasoningLevel: state.reasoningLevel } : {}),
+      ...(state.serviceTier !== undefined ? { serviceTier: state.serviceTier } : {}),
+    });
     const config: RuntimeModelConfig = {
       sessionId,
       availableReasoningLevels: [...runtimeModelReasoningLevels(selectedModel)],
@@ -1908,6 +1917,25 @@ export class RuntimeService {
     if (state.modelSelection) config.modelSelection = cloneModelSelection(state.modelSelection);
     if (state.reasoningLevel !== undefined) config.reasoningLevel = state.reasoningLevel;
     if (state.serviceTier !== undefined) config.serviceTier = state.serviceTier;
+    if (selectionInfo) {
+      config.modelOrigin = selectionInfo.origin;
+      if (selectionInfo.effectiveLimits) {
+        config.effectiveLimits = {
+          ...(selectionInfo.effectiveLimits.contextWindowTokens !== undefined
+            ? { contextWindowTokens: selectionInfo.effectiveLimits.contextWindowTokens }
+            : {}),
+          ...(selectionInfo.effectiveLimits.requestMaxOutputTokens !== undefined
+            ? { requestMaxOutputTokens: selectionInfo.effectiveLimits.requestMaxOutputTokens }
+            : {}),
+          ...(selectionInfo.effectiveLimits.inputCapabilities
+            ? { inputCapabilities: [...selectionInfo.effectiveLimits.inputCapabilities] }
+            : {}),
+        };
+      }
+      if (selectionInfo.suggestedModel) {
+        config.suggestedModel = cloneModelSelection(selectionInfo.suggestedModel);
+      }
+    }
     return config;
   }
 

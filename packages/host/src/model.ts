@@ -2,6 +2,7 @@ import type {
   ModelRequestLimits,
   ModelRequestLimitsInput,
   ModelRouter,
+  ModelSelectionInfo,
   ModelStreamEvent,
   ModelStreamInput,
 } from "@chili/core";
@@ -25,6 +26,7 @@ import {
   resolveBuiltinProviderId,
   resolveProviderModelOptions,
   scopeProviderModelOptions,
+  suggestKnownModel,
   type BuiltinProviderId,
   type ChiliModel,
   type ModelStreamInput as ProviderModelStreamInput,
@@ -305,6 +307,45 @@ class HostProviderRouter implements ModelRouter {
       selection.provider,
       this.optionsForProvider(selection, reasoningLevel, serviceTier),
     );
+  }
+
+  resolveModelSelectionInfo(input: ModelRequestLimitsInput): ModelSelectionInfo | undefined {
+    const extended = input as ExtendedModelStreamInput;
+    const selection = this.selectionForInput(extended);
+    if (selection.kind === "fake") return undefined;
+    if (selection.kind === "custom") {
+      return {
+        origin: "custom",
+        effectiveLimits: {
+          ...(selection.descriptor.contextWindowTokens ? { contextWindowTokens: selection.descriptor.contextWindowTokens } : {}),
+          requestMaxOutputTokens: this.options.baseOptions.maxTokens ?? DEFAULT_CUSTOM_MAX_TOKENS,
+          inputCapabilities: [...(selection.descriptor.inputCapabilities ?? ["text"])],
+        },
+      };
+    }
+    const reasoningLevel = reasoningLevelForInput(extended, this.options.defaultReasoningLevel);
+    const serviceTier = serviceTierForInput(extended, this.options.defaultServiceTier);
+    const providerOptions = this.optionsForProvider(selection, reasoningLevel, serviceTier);
+    const descriptor = findKnownModel(selection.provider, providerOptions.model);
+    if (descriptor) {
+      return {
+        origin: "catalog",
+        effectiveLimits: {
+          ...(descriptor.contextWindowTokens !== undefined ? { contextWindowTokens: descriptor.contextWindowTokens } : {}),
+          requestMaxOutputTokens: providerOptions.maxTokens,
+          ...(descriptor.inputCapabilities ? { inputCapabilities: [...descriptor.inputCapabilities] } : {}),
+        },
+      };
+    }
+    const suggested = suggestKnownModel(selection.provider, providerOptions.model);
+    return {
+      origin: "unregistered",
+      effectiveLimits: {
+        requestMaxOutputTokens: providerOptions.maxTokens,
+        inputCapabilities: ["text"],
+      },
+      ...(suggested ? { suggestedModel: { provider: suggested.provider, model: suggested.model } } : {}),
+    };
   }
 
   private selectionForInput(input: ExtendedModelStreamInput): ResolvedHostModelSelection {

@@ -671,7 +671,7 @@ describe("MiniMax repeated read calls", () => {
   ])("$name executes read once and continues the session", async ({ frames }) => {
     const finalText = "Finished reading.";
     const answer = { type: "message", role: "assistant", content: [{ type: "output_text", text: finalText }] };
-    const requests: Array<{ input: Array<{ type?: string; call_id?: string; output?: string }> }> = [];
+    const requests: Array<{ max_output_tokens?: number; input: Array<{ type?: string; call_id?: string; output?: string }> }> = [];
     const model = createMiniMaxM3Model({
       apiKey: "test", env: {}, model: "MiniMax-M3.1-Flash",
       fetch: (async (_url, init) => {
@@ -696,6 +696,7 @@ describe("MiniMax repeated read calls", () => {
       expect(result.status).toBe("completed");
       expect(execute).toHaveBeenCalledTimes(1);
       expect(requests).toHaveLength(2);
+      expect(requests[0]?.max_output_tokens).toBe(131072);
       expect(requests[1]!.input.filter((part) => part.type === "function_call_output")).toEqual([
         expect.objectContaining({ call_id: item.call_id, output: expect.stringContaining("selected line") }),
       ]);

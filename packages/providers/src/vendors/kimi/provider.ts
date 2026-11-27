@@ -41,27 +41,19 @@ export class KimiOpenAIProvider implements ChiliModelProvider {
   models(): readonly ModelDescriptor[] {
     const models = listKnownModels(this.id);
     const defaultModel = this.defaultModel();
-    if (models.some((model) => model.model === defaultModel)) {
-      return models.map((model) => {
-        const descriptor: ModelDescriptor = { ...model, baseUrl: this.defaultBaseUrl() };
+    const hasSelected = models.some((model) => model.model === defaultModel);
+    const baseUrl = this.defaultBaseUrl();
+    return models.map((model) => {
+      const descriptor: ModelDescriptor = { ...model, baseUrl };
+      if (hasSelected) {
         if (model.model === defaultModel) {
           descriptor.default = true;
         } else {
           delete descriptor.default;
         }
-        return descriptor;
-      });
-    }
-
-    const descriptor: ModelDescriptor = {
-      provider: this.id,
-      model: defaultModel,
-      displayName: defaultModel,
-      apiFamily: "openai-completions",
-      baseUrl: this.defaultBaseUrl(),
-      default: true,
-    };
-    return [descriptor, ...models.map(withoutDefaultFlag)];
+      }
+      return descriptor;
+    });
   }
 
   getModel(model?: string): ChiliModel {
@@ -78,12 +70,6 @@ export class KimiOpenAIProvider implements ChiliModelProvider {
     const descriptor = findKnownModel(this.id, this.defaultModel());
     return this.options.baseUrl ?? env.baseUrl ?? descriptor?.baseUrl ?? KIMI_OPENAI_BASE_URL;
   }
-}
-
-function withoutDefaultFlag(model: ModelDescriptor): ModelDescriptor {
-  const descriptor: ModelDescriptor = { ...model };
-  delete descriptor.default;
-  return descriptor;
 }
 
 export function createKimiProvider(options: KimiModelOptions = {}): KimiOpenAIProvider {

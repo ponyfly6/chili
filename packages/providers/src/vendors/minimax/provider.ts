@@ -11,14 +11,20 @@ import { prependContextualUserMessage, transformModelMessages } from "../../prot
 import { clampReasoningLevel } from "../../model-selection.js";
 import type { ProviderBackpressureCoordinator } from "../../runtime/backpressure.js";
 import { type EnvironmentSource, readEnvironmentSpec } from "../../env.js";
-import { findKnownModel, listKnownModels } from "../../models.js";
+import { findKnownModel, findKnownModelCaseInsensitive, listKnownModels } from "../../models.js";
 import {
   MINIMAX_BASE_URL,
+  MINIMAX_M31_FLASH_MODEL,
   MINIMAX_M31_FLASH_PREVIEW_MODEL,
   MINIMAX_PROVIDER_ID,
 } from "./models.js";
 
-export { MINIMAX_BASE_URL, MINIMAX_M31_FLASH_PREVIEW_MODEL, MINIMAX_PROVIDER_ID } from "./models.js";
+export {
+  MINIMAX_BASE_URL,
+  MINIMAX_M31_FLASH_MODEL,
+  MINIMAX_M31_FLASH_PREVIEW_MODEL,
+  MINIMAX_PROVIDER_ID,
+} from "./models.js";
 
 export interface MiniMaxModelOptions {
   apiKey?: string;
@@ -45,29 +51,22 @@ export class MiniMaxProvider implements ChiliModelProvider {
   models(): readonly ModelDescriptor[] {
     const models = listKnownModels(this.id);
     const defaultModel = this.defaultModel();
-    if (models.some((model) => model.model === defaultModel)) {
-      return models.map((model) => {
-        const descriptor: ModelDescriptor = { ...model };
+    const hasSelected = models.some((model) => model.model === defaultModel);
+    const baseUrl = this.defaultBaseUrl();
+    return models.map((model) => {
+      const descriptor: ModelDescriptor = { ...model };
+      if (hasSelected) {
         if (model.model === defaultModel) {
-          descriptor.baseUrl = this.defaultBaseUrl();
+          descriptor.baseUrl = baseUrl;
           descriptor.default = true;
         } else {
           delete descriptor.default;
         }
-        return descriptor;
-      });
-    }
-
-    const descriptor: ModelDescriptor = {
-      provider: this.id,
-      model: defaultModel,
-      displayName: defaultModel,
-      apiFamily: "openai-responses",
-      inputCapabilities: ["text"],
-      baseUrl: this.defaultBaseUrl(),
-      default: true,
-    };
-    return [descriptor, ...models.map(withoutDefaultFlag)];
+      } else if (model.default) {
+        descriptor.baseUrl = baseUrl;
+      }
+      return descriptor;
+    });
   }
 
   getModel(model?: string): ResponsesModel {
@@ -76,7 +75,8 @@ export class MiniMaxProvider implements ChiliModelProvider {
 
   private defaultModel(): string {
     const env = readEnvironmentSpec(MINIMAX_ENVIRONMENT, this.options.env);
-    return requireActiveModel(MINIMAX_PROVIDER_ID, this.options.model ?? env.model ?? MINIMAX_M31_FLASH_PREVIEW_MODEL);
+    const active = requireActiveModel(MINIMAX_PROVIDER_ID, this.options.model ?? env.model ?? MINIMAX_M31_FLASH_PREVIEW_MODEL);
+    return findKnownModelCaseInsensitive(MINIMAX_PROVIDER_ID, active)?.model ?? active;
   }
 
   private defaultBaseUrl(): string {
@@ -84,12 +84,6 @@ export class MiniMaxProvider implements ChiliModelProvider {
     const descriptor = findKnownModel(this.id, this.defaultModel());
     return this.options.baseUrl ?? env.baseUrl ?? descriptor?.baseUrl ?? MINIMAX_BASE_URL;
   }
-}
-
-function withoutDefaultFlag(model: ModelDescriptor): ModelDescriptor {
-  const descriptor: ModelDescriptor = { ...model };
-  delete descriptor.default;
-  return descriptor;
 }
 
 export function createMiniMaxProvider(options: MiniMaxModelOptions = {}): MiniMaxProvider {
@@ -102,7 +96,8 @@ export function createMiniMaxRouter(options: MiniMaxModelOptions = {}): Response
 
 export function createMiniMaxM3Model(options: MiniMaxModelOptions = {}): ResponsesModel {
   const env = readEnvironmentSpec(MINIMAX_ENVIRONMENT, options.env);
-  const model = requireActiveModel(MINIMAX_PROVIDER_ID, options.model ?? env.model ?? MINIMAX_M31_FLASH_PREVIEW_MODEL);
+  const active = requireActiveModel(MINIMAX_PROVIDER_ID, options.model ?? env.model ?? MINIMAX_M31_FLASH_PREVIEW_MODEL);
+  const model = findKnownModelCaseInsensitive(MINIMAX_PROVIDER_ID, active)?.model ?? active;
   const descriptor = findKnownModel(MINIMAX_PROVIDER_ID, model);
   const baseUrl = options.baseUrl ?? env.baseUrl ?? descriptor?.baseUrl ?? MINIMAX_BASE_URL;
   return createApiKeyResponsesModel({
@@ -167,7 +162,7 @@ export function buildMiniMaxResponsesRequestBody(input: ModelStreamInput, option
     body.temperature = options.temperature;
   }
   if (options.reasoningEffort !== undefined) {
-    const effort = options.model === MINIMAX_M31_FLASH_PREVIEW_MODEL
+    const effort = isMiniMaxM31FlashModel(options.model)
       ? clampReasoningLevel(options.reasoningEffort, ["low", "medium", "high", "xhigh", "max"])
       : options.reasoningEffort === "off" ? "none"
         : clampReasoningLevel(options.reasoningEffort, ["minimal", "low", "medium", "high", "xhigh", "max"]);
@@ -186,6 +181,10 @@ export function resolveMiniMaxResponsesUrl(baseUrl: string): string {
   }
   url.pathname = path.endsWith("/responses") ? path : path.endsWith("/v1") ? `${path}/responses` : `${path}/v1/responses`;
   return url.toString();
+}
+
+function isMiniMaxM31FlashModel(model: string): boolean {
+  return model === MINIMAX_M31_FLASH_MODEL || model === MINIMAX_M31_FLASH_PREVIEW_MODEL;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

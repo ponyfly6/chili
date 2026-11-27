@@ -149,9 +149,9 @@ test("unknown domestic model IDs do not inherit GLM-5.3 capabilities or output a
   const messages = [message("user", [{ type: "image", mimeType: "image/png", data: "aW1hZ2U=" }])];
   await expect(collect(model.stream({ messages }))).rejects.toThrow("does not support image input");
   expect(transport.requests).toHaveLength(1);
-  const customDescriptor = createZhipuProvider({ model: "custom-deployment", env: {} }).models().find((entry) => entry.default);
-  expect(customDescriptor).not.toHaveProperty("contextWindowTokens");
-  expect(customDescriptor).not.toHaveProperty("maxOutputTokens");
+  const customCatalog = createZhipuProvider({ model: "custom-deployment", env: {} }).models();
+  expect(customCatalog.some((entry) => entry.model === "custom-deployment")).toBe(false);
+  expect(customCatalog.find((entry) => entry.default)?.model).toBe(ZHIPU_GLM_53_MODEL);
 });
 
 function captureFetch() {

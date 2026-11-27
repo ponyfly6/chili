@@ -63,10 +63,16 @@ test("Kimi K3 selects supported reasoning efforts and honors request overrides",
     .toMatchObject({ reasoningEffort: "low" });
 });
 
-test("Kimi catalog exposes Responses only for K3 and preserves configured defaults", () => {
+test("Kimi catalog exposes Responses only for K3 and does not add unlisted env models", () => {
   const models = createKimiProvider({ env: { MOONSHOT_MODEL: CUSTOM_KIMI_MODEL, MOONSHOT_BASE_URL: "https://moonshot.test/v1" } }).models();
-  expect(models.find((model) => model.model === KIMI_K3_MODEL)).toMatchObject({ provider: KIMI_PROVIDER_ID, apiFamily: "openai-responses" });
-  expect(models.find((model) => model.default)).toMatchObject({ model: CUSTOM_KIMI_MODEL, apiFamily: "openai-completions", baseUrl: "https://moonshot.test/v1" });
+  expect(models.some((model) => model.model === CUSTOM_KIMI_MODEL)).toBe(false);
+  expect(models.find((model) => model.default)).toMatchObject({
+    provider: KIMI_PROVIDER_ID,
+    model: KIMI_K3_MODEL,
+    apiFamily: "openai-responses",
+    baseUrl: "https://moonshot.test/v1",
+    default: true,
+  });
   expect(models.filter((model) => model.default)).toHaveLength(1);
 });
 
@@ -87,10 +93,9 @@ test("Kimi custom models do not inherit K3 protocol, image support, or token bud
   await expect(collect(model.stream({ messages: [message("user", [{ type: "image", mimeType: "image/png", data: "eA==" }])] })))
     .rejects.toThrow("does not support image input");
   expect(calls).toBe(1);
-  const descriptor = createKimiProvider({ env: {}, model: "custom-kimi" }).models().find((entry) => entry.default);
-  expect(descriptor).toMatchObject({ model: "custom-kimi", apiFamily: "openai-completions" });
-  expect(descriptor).not.toHaveProperty("inputCapabilities");
-  expect(descriptor).not.toHaveProperty("maxOutputTokens");
+  const catalog = createKimiProvider({ env: {}, model: "custom-kimi" }).models();
+  expect(catalog.some((entry) => entry.model === "custom-kimi")).toBe(false);
+  expect(catalog.find((entry) => entry.default)?.model).toBe(KIMI_K3_MODEL);
 });
 
 test("Kimi Responses builds tools, images, instructions and history without OpenAI-only fields", () => {

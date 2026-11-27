@@ -9,6 +9,7 @@ import {
   KIMI_PROVIDER_ID,
   listKnownModels,
   listModelCatalog,
+  MINIMAX_M31_FLASH_MODEL,
   MINIMAX_M31_FLASH_PREVIEW_MODEL,
   MINIMAX_PROVIDER_ID,
   OPENAI_CODEX_DEFAULT_MODEL,
@@ -60,6 +61,8 @@ test("reasoning capability inference recognizes only the current advanced famili
   expect(supportsUltraReasoning("gpt-6.2-astra")).toBe(true);
   expect(supportsUltraReasoning("gpt-6.2-sol")).toBe(true);
   expect(supportsUltraReasoning("gpt-6-luna")).toBe(false);
+  expect(supportsXHighReasoning(MINIMAX_M31_FLASH_MODEL)).toBe(true);
+  expect(supportsMaxReasoning(MINIMAX_M31_FLASH_MODEL)).toBe(true);
   expect(supportsXHighReasoning(XAI_GROK_47_MODEL)).toBe(true);
   expect(supportsMaxReasoning(DEEPSEEK_V4_PRO_MODEL)).toBe(true);
   expect(supportsMaxReasoning(KIMI_K3_MODEL)).toBe(true);
@@ -94,6 +97,9 @@ test("catalog descriptors define the exact selectable reasoning levels", () => {
   ]);
   expect(getModelSelectionAvailableReasoningLevels(model(ZAI_PROVIDER_ID, ZAI_GLM_53_1M_MODEL))).toEqual([]);
   expect(getModelSelectionAvailableReasoningLevels(model(MINIMAX_PROVIDER_ID, MINIMAX_M31_FLASH_PREVIEW_MODEL))).toEqual([
+    "low", "medium", "high", "xhigh", "max",
+  ]);
+  expect(getModelSelectionAvailableReasoningLevels(model(MINIMAX_PROVIDER_ID, MINIMAX_M31_FLASH_MODEL))).toEqual([
     "low", "medium", "high", "xhigh", "max",
   ]);
   expect(getModelSelectionAvailableReasoningLevels(model(XAI_PROVIDER_ID, XAI_GROK_47_MODEL))).toEqual([
@@ -134,6 +140,12 @@ test("resolves current catalog models and clamps reasoning to each model contrac
   });
   expect(resolveModelSelectionPattern("minimax/MiniMax-M3.1-Flash-Preview:max", models)).toMatchObject({
     selection: { provider: MINIMAX_PROVIDER_ID, model: MINIMAX_M31_FLASH_PREVIEW_MODEL, reasoning: "max", thinking: "max" },
+  });
+  expect(resolveModelSelectionPattern("minimax/MiniMax-M3.1-Flash:max", models)).toMatchObject({
+    selection: { provider: MINIMAX_PROVIDER_ID, model: MINIMAX_M31_FLASH_MODEL, reasoning: "max", thinking: "max" },
+  });
+  expect(resolveModelSelectionPattern("minimax/MiniMax-M3.1-Flash:off", models)).toMatchObject({
+    selection: { provider: MINIMAX_PROVIDER_ID, model: MINIMAX_M31_FLASH_MODEL, reasoning: "low", thinking: "low" },
   });
   expect(resolveModelSelectionPattern("xai/grok-4.7:max", models)).toMatchObject({
     selection: { provider: XAI_PROVIDER_ID, model: XAI_GROK_47_MODEL, reasoning: "xhigh", thinking: "xhigh" },

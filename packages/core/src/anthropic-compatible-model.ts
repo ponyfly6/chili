@@ -7,7 +7,7 @@ import {
 } from "@chili/providers";
 import type { ModelRouter, ModelStreamEvent, ModelStreamInput } from "./runtime.js";
 
-export { MINIMAX_BASE_URL, MINIMAX_M31_FLASH_PREVIEW_MODEL, resolveMessagesUrl } from "@chili/providers";
+export { MINIMAX_BASE_URL, MINIMAX_M31_FLASH_MODEL, MINIMAX_M31_FLASH_PREVIEW_MODEL, resolveMessagesUrl } from "@chili/providers";
 export type { AnthropicAuthScheme };
 
 /** Compatibility options. Authentication and execution belong to @chili/providers. */

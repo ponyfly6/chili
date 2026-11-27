@@ -79,10 +79,14 @@ test("Claude catalog has independent caps and clamps unavailable off to low for 
   expect(capture.requests[0]?.body.output_config).toEqual({ effort: "low" });
 });
 
-test("unknown model IDs do not inherit guessed Claude limits or adaptive thinking", async () => {
+test("unknown model IDs do not enter the catalog or inherit guessed Claude limits or adaptive thinking", async () => {
   const provider = createAnthropicProvider({ model: "private-model", baseUrl: "https://tenant.test/v1" });
-  expect(provider.models()[0]).toMatchObject({ model: "private-model", default: true, baseUrl: "https://tenant.test/v1" });
-  expect(provider.models()[0]).not.toHaveProperty("maxOutputTokens");
+  expect(provider.models().some((entry) => entry.model === "private-model")).toBe(false);
+  expect(provider.models().find((entry) => entry.default)).toMatchObject({
+    model: ANTHROPIC_OPUS_55_MODEL,
+    default: true,
+    baseUrl: "https://tenant.test/v1",
+  });
   const capture = requestCapture();
   await collect(createAnthropicRouter({ apiKey: "test", model: "private-model", baseUrl: "https://tenant.test/v1", ...capture }).stream({ messages: [] }));
   expect(capture.requests[0]?.url).toBe("https://tenant.test/v1/messages");

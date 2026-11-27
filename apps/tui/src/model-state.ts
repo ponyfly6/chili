@@ -8,7 +8,14 @@ import {
   listKnownModels,
   resolveBuiltinProviderId,
 } from "@chili/providers";
-import type { RuntimeModelAuthSource, RuntimeModelCapabilities, ServiceTier } from "@chili/protocol";
+import type {
+  RuntimeModelAuthSource,
+  RuntimeModelCapabilities,
+  RuntimeModelConfig,
+  RuntimeModelEffectiveLimits,
+  RuntimeModelOrigin,
+  ServiceTier,
+} from "@chili/protocol";
 
 export const REASONING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"] as const;
 export type ReasoningLevel = (typeof REASONING_LEVELS)[number];
@@ -87,13 +94,16 @@ export function isValidModelSelection(
 export function modelSupportsReasoning(
   selection: ModelSelection | undefined,
   candidates: readonly ModelCandidate[],
+  modelOrigin?: RuntimeModelOrigin,
 ): boolean {
   if (!selection) return true;
   const candidate = candidates.find((model) => model.provider === selection.provider && model.model === selection.model);
   if (candidate?.reasoningLevels !== undefined) {
     return candidate.reasoningLevels.some((level) => level !== "off");
   }
-  return candidate?.capabilities?.reasoning ?? true;
+  if (candidate) return candidate.capabilities?.reasoning ?? true;
+  if (modelOrigin === "unregistered") return false;
+  return true;
 }
 
 export function modelSupportsServiceTier(
@@ -108,10 +118,59 @@ export function modelSupportsServiceTier(
 export function modelSupportsImages(
   selection: ModelSelection | undefined,
   candidates: readonly ModelCandidate[],
+  effectiveLimits?: RuntimeModelEffectiveLimits,
+  modelOrigin?: RuntimeModelOrigin,
 ): boolean {
+  if (effectiveLimits?.inputCapabilities !== undefined) {
+    return effectiveLimits.inputCapabilities.includes("image");
+  }
   if (!selection) return true;
   const candidate = candidates.find((model) => model.provider === selection.provider && model.model === selection.model);
-  return candidate?.inputCapabilities?.includes("image") ?? true;
+  if (candidate) return candidate.inputCapabilities?.includes("image") ?? true;
+  if (modelOrigin === "unregistered") return false;
+  return true;
+}
+
+export function unregisteredModelWarningText(
+  config: Pick<RuntimeModelConfig, "modelSelection" | "modelOrigin" | "effectiveLimits" | "suggestedModel"> | undefined,
+): string | undefined {
+  if (!config || config.modelOrigin !== "unregistered" || !config.modelSelection) return undefined;
+  const label = modelSelectionLabel(config.modelSelection);
+  const cap = config.effectiveLimits?.requestMaxOutputTokens;
+  const textOnly = config.effectiveLimits?.inputCapabilities
+    ? !config.effectiveLimits.inputCapabilities.includes("image")
+    : true;
+  const limitParts = [
+    cap !== undefined ? `${cap} max output` : undefined,
+    textOnly ? "text only" : undefined,
+  ].filter(Boolean);
+  const limitsText = limitParts.length > 0 ? ` (${limitParts.join(", ")})` : "";
+  const suggestion = config.suggestedModel
+    ? ` Did you mean ${modelSelectionLabel(config.suggestedModel)}? Use /model to switch.`
+    : " Use /model to choose a catalog model or add it to providers.json.";
+  return `${label} is not in Chili's model catalog. Using fallback limits${limitsText}.${suggestion}`;
+}
+
+export function unregisteredModelPickerNotice(
+  config: Pick<RuntimeModelConfig, "modelSelection" | "modelOrigin" | "effectiveLimits" | "suggestedModel"> | undefined,
+): string | undefined {
+  if (!config || config.modelOrigin !== "unregistered" || !config.modelSelection) return undefined;
+  const label = modelSelectionLabel(config.modelSelection);
+  const cap = config.effectiveLimits?.requestMaxOutputTokens;
+  const details = [
+    "unlisted",
+    cap !== undefined ? `${cap} max output` : undefined,
+    config.suggestedModel ? `try ${config.suggestedModel.model}` : undefined,
+  ].filter(Boolean).join(" · ");
+  return `Current  ${label} (${details})`;
+}
+
+export function unregisteredModelFooterTag(
+  origin: RuntimeModelOrigin | undefined,
+  maxOutputTokens?: number,
+): string | undefined {
+  if (origin !== "unregistered") return undefined;
+  return maxOutputTokens !== undefined ? `unlisted (${maxOutputTokens} cap)` : "unlisted";
 }
 
 export function findExactModelSelection(

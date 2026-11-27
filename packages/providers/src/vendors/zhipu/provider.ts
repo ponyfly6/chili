@@ -40,41 +40,25 @@ export class ZaiOpenAIProvider implements ChiliModelProvider {
     const responses = isGlmResponsesEndpoint(baseUrl);
     if (responses) assertZaiResponsesModel(defaultModel);
     const models = listKnownModels(this.id).filter((model) => !responses || model.model !== ZAI_GLM_53_1M_MODEL);
-    if (models.some((model) => model.model === defaultModel)) {
-      return models.map((model) => {
-        const descriptor: ModelDescriptor = { ...model };
-        if (responses) {
-          descriptor.baseUrl = baseUrl;
-          descriptor.apiFamily = "openai-responses";
-        }
+    const hasSelected = models.some((model) => model.model === defaultModel);
+    return models.map((model) => {
+      const descriptor: ModelDescriptor = { ...model };
+      if (responses) {
+        descriptor.baseUrl = baseUrl;
+        descriptor.apiFamily = "openai-responses";
+      }
+      if (hasSelected) {
         if (model.model === defaultModel) {
           descriptor.baseUrl = baseUrl;
           descriptor.default = true;
         } else {
           delete descriptor.default;
         }
-        return descriptor;
-      });
-    }
-
-    const fallback = isGlmResponsesEndpoint(this.defaultBaseUrl()) ? undefined : findDefaultKnownModel(this.id);
-    const descriptor: ModelDescriptor = {
-      provider: this.id,
-      model: defaultModel,
-      displayName: defaultModel,
-      apiFamily: isGlmResponsesEndpoint(this.defaultBaseUrl()) ? "openai-responses" : fallback?.apiFamily ?? "openai-completions",
-      baseUrl: this.defaultBaseUrl(),
-      default: true,
-    };
-    if (fallback?.capabilities) descriptor.capabilities = fallback.capabilities;
-    if (fallback?.compatibility) descriptor.compatibility = fallback.compatibility;
-    if (fallback?.inputCapabilities) descriptor.inputCapabilities = fallback.inputCapabilities;
-    if (fallback?.contextWindowTokens !== undefined) descriptor.contextWindowTokens = fallback.contextWindowTokens;
-    if (fallback?.maxOutputTokens !== undefined) descriptor.maxOutputTokens = fallback.maxOutputTokens;
-    return [descriptor, ...models.map((model) => ({
-      ...withoutDefaultFlag(model),
-      ...(responses ? { baseUrl, apiFamily: "openai-responses" } : {}),
-    }))];
+      } else if (model.default) {
+        descriptor.baseUrl = baseUrl;
+      }
+      return descriptor;
+    });
   }
 
   getModel(model?: string): ChiliModel {
@@ -91,12 +75,6 @@ export class ZaiOpenAIProvider implements ChiliModelProvider {
     const descriptor = findKnownModel(this.id, this.defaultModel()) ?? findDefaultKnownModel(this.id);
     return this.options.baseUrl ?? env.baseUrl ?? descriptor?.baseUrl ?? ZAI_OPENAI_BASE_URL;
   }
-}
-
-function withoutDefaultFlag(model: ModelDescriptor): ModelDescriptor {
-  const descriptor: ModelDescriptor = { ...model };
-  delete descriptor.default;
-  return descriptor;
 }
 
 export function createZaiProvider(options: ZaiModelOptions = {}): ZaiOpenAIProvider {

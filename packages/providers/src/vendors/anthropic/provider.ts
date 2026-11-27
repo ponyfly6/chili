@@ -32,22 +32,20 @@ export class AnthropicProvider implements ChiliModelProvider {
     const selected = requireActiveModel(ANTHROPIC_PROVIDER_ID, this.options.model ?? env.model ?? ANTHROPIC_OPUS_55_MODEL);
     const registered = listKnownModels(this.id);
     const catalog = registered.length ? registered : structuredClone(ANTHROPIC_MODELS);
-    const models = catalog.map((model) => {
+    const hasSelected = catalog.some((model) => model.model === selected);
+    return catalog.map((model) => {
       const descriptor = { ...model };
-      delete descriptor.default;
-      if (model.model === selected) {
-        descriptor.default = true;
+      if (hasSelected) {
+        delete descriptor.default;
+        if (model.model === selected) {
+          descriptor.default = true;
+          descriptor.baseUrl = this.options.baseUrl ?? env.baseUrl ?? model.baseUrl ?? ANTHROPIC_BASE_URL;
+        }
+      } else if (model.default) {
         descriptor.baseUrl = this.options.baseUrl ?? env.baseUrl ?? model.baseUrl ?? ANTHROPIC_BASE_URL;
       }
       return descriptor;
     });
-    if (!models.some((model) => model.model === selected)) {
-      models.unshift({
-        provider: this.id, model: selected, displayName: selected, apiFamily: "anthropic-messages",
-        baseUrl: this.options.baseUrl ?? env.baseUrl ?? ANTHROPIC_BASE_URL, default: true,
-      });
-    }
-    return models;
   }
 
   getModel(model?: string): AnthropicCompatibleModel {

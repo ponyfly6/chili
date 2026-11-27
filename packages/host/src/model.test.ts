@@ -104,7 +104,40 @@ test("switching providers isolates connection options while preserving request c
 test("custom model limits stay unknown and explicit model/provider conflicts fail", async () => {
   const router = await createHostModel({ provider: "deepseek", model: "custom-model" }, { env: {}, maxTokens: 1024 });
   expect(await router.resolveRequestLimits?.({})).toEqual({ requestMaxOutputTokens: 1024 });
+  expect(await router.resolveModelSelectionInfo?.({})).toEqual({
+    origin: "unregistered",
+    effectiveLimits: {
+      requestMaxOutputTokens: 1024,
+      inputCapabilities: ["text"],
+    },
+  });
   await expect(createHostModel({ provider: "deepseek", model: "kimi/kimi-k3" })).rejects.toThrow("conflicts");
+});
+
+test("Host model selection info flags unlisted env models with 4096 fallback limits and typo suggestions without adding them to listModels", async () => {
+  const router = await createHostModel("minimax", {
+    env: { MINIMAX_MODEL: "MiniMax-M3.1-Flsh" },
+  });
+  const models = await router.listModels?.() ?? [];
+  expect(models.some((entry) => entry.model === "MiniMax-M3.1-Flsh")).toBe(false);
+  expect(await router.resolveModelSelectionInfo?.({})).toEqual({
+    origin: "unregistered",
+    effectiveLimits: {
+      requestMaxOutputTokens: 4096,
+      inputCapabilities: ["text"],
+    },
+    suggestedModel: { provider: "minimax", model: "MiniMax-M3.1-Flash" },
+  });
+  expect(await router.resolveModelSelectionInfo?.({
+    modelSelection: { provider: "minimax", model: "MiniMax-M3.1-Flash" },
+  })).toEqual({
+    origin: "catalog",
+    effectiveLimits: {
+      contextWindowTokens: 1_000_000,
+      requestMaxOutputTokens: 131_072,
+      inputCapabilities: ["text", "image"],
+    },
+  });
 });
 
 test("Host model availability uses the same explicit environment as request resolution", async () => {

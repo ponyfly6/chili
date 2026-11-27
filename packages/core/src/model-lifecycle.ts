@@ -191,6 +191,7 @@ export function withModelLifecycle(
     stream,
     ...(router.listModels ? { listModels: () => router.listModels!() } : {}),
     ...(router.resolveRequestLimits ? { resolveRequestLimits: (input) => router.resolveRequestLimits!(input) } : {}),
+    ...(router.resolveModelSelectionInfo ? { resolveModelSelectionInfo: (input) => router.resolveModelSelectionInfo!(input) } : {}),
   };
 }
 
