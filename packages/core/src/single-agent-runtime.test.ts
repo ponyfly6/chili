@@ -817,3 +817,15 @@ test("a fork continues with independent history, provider reasoning and paired t
   expect(call.callId).not.toBe(original.flatMap((m) => m.parts).find((part) => part.type === "tool_call")!.callId);
   expect(await store.messages(sessionId)).toEqual(original);
 });
+
+test("model config still loads when the selection no longer resolves (for example a deleted custom provider)", async () => {
+  const { service } = harness({
+    async *stream(): AsyncIterable<ModelStreamEvent> { yield { type: "finish", reason: "stop" }; },
+    resolveModelSelectionInfo() { throw new Error("Unknown provider: deleted-custom"); },
+  });
+  const { sessionId } = await service.createSession();
+  await service.setModel({ sessionId, modelSelection: { provider: "deleted-custom", model: "gone" }, sessionOnly: true });
+  const config = await service.getModelConfig(sessionId);
+  expect(config.modelSelection).toEqual({ provider: "deleted-custom", model: "gone" });
+  expect(config.modelOrigin).toBeUndefined();
+});

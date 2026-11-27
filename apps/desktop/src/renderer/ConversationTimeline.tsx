@@ -113,7 +113,8 @@ function AgentStrip({ agents, onOpen }: { agents: readonly AgentChip[]; onOpen: 
     <span className="conversation-agents-list">{agents.slice(0, VISIBLE_AGENT_CHIPS).map((agent) =>
       <span key={agent.id} className={`agent-chip agent-chip-${agent.tone}`} title={`${agent.name} · ${agent.label}`}>
         <span className="agent-chip-indicator" aria-hidden="true">{agent.tone === "done" ? "✓" : agent.tone === "warning" ? "!" : null}</span>
-        {agent.name}
+        {/* The name is its own element so its text is exactly the agent name and it can ellipsize. */}
+        <span className="agent-chip-name">{agent.name}</span>
       </span>)}
       {hidden > 0 ? <span className="agent-chip agent-chip-overflow">+{hidden}</span> : null}</span>
     <span className="conversation-agents-open" aria-hidden="true">›</span>

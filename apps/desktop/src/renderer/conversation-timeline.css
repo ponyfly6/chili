@@ -72,6 +72,7 @@ code.history-tool-subject { padding: 1px 7px; border-radius: 6px; background: va
 .conversation-agents-open { flex: none; color: var(--muted); }
 .agent-chip { display: inline-flex; flex: 0 1 auto; align-items: center; gap: 5px; max-width: 150px; padding: 1px 8px; border-radius: 999px; background: var(--panel); color: var(--text-secondary); font-size: 12px; line-height: 1.6; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .agent-chip-overflow { flex: none; }
+.agent-chip-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .agent-chip-indicator { display: inline-grid; place-items: center; flex: none; width: 11px; height: 11px; font-size: 10px; font-weight: 700; line-height: 1; color: var(--muted); }
 .agent-chip-idle .agent-chip-indicator::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: var(--muted); }
 .agent-chip-running .agent-chip-indicator { width: 10px; height: 10px; border: 1.6px solid color-mix(in srgb, var(--accent) 25%, transparent); border-top-color: var(--accent); border-radius: 50%; animation: process-spin .8s linear infinite; }

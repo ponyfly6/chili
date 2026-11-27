@@ -1904,11 +1904,18 @@ export class RuntimeService {
     const runtime = this.options.runtime as AgentRunner & {
       resolveModelSelectionInfo?: (input: ModelRequestLimitsInput) => Promise<ModelSelectionInfo | undefined> | ModelSelectionInfo | undefined;
     };
-    const selectionInfo = await runtime.resolveModelSelectionInfo?.({
-      ...(state.modelSelection ? { modelSelection: cloneModelSelection(state.modelSelection) } : {}),
-      ...(state.reasoningLevel !== undefined ? { reasoningLevel: state.reasoningLevel } : {}),
-      ...(state.serviceTier !== undefined ? { serviceTier: state.serviceTier } : {}),
-    });
+    // Origin and limits only annotate the config. A selection that no longer resolves (for
+    // example a deleted custom provider) must still load the session's model settings.
+    let selectionInfo: ModelSelectionInfo | undefined;
+    try {
+      selectionInfo = await runtime.resolveModelSelectionInfo?.({
+        ...(state.modelSelection ? { modelSelection: cloneModelSelection(state.modelSelection) } : {}),
+        ...(state.reasoningLevel !== undefined ? { reasoningLevel: state.reasoningLevel } : {}),
+        ...(state.serviceTier !== undefined ? { serviceTier: state.serviceTier } : {}),
+      });
+    } catch {
+      selectionInfo = undefined;
+    }
     const config: RuntimeModelConfig = {
       sessionId,
       availableReasoningLevels: [...runtimeModelReasoningLevels(selectedModel)],
