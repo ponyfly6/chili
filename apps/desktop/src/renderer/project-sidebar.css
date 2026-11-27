@@ -12,7 +12,7 @@
 .sidebar .pinned-row { display: flex; align-items: center; gap: 8px; width: 100%; min-height: 32px; padding: 6px 9px; border: 0; border-radius: 8px;
   background: transparent; color: var(--text); font: inherit; font-size: 13px; text-align: left; cursor: pointer; }
 .sidebar .pinned-row:hover:not(:disabled), .sidebar .pinned-entry.menu-open .pinned-row { background: var(--panel-hover); }
-.sidebar .pinned-row.selected { background: var(--accent-soft); font-weight: 500; }
+.sidebar .pinned-row.selected { background: var(--panel-active); font-weight: 500; }
 .sidebar .pinned-row > .icon { width: 14px; height: 14px; flex: none; color: var(--muted); }
 .sidebar .pinned-title { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .sidebar .pinned-project { flex: none; max-width: 40%; overflow: hidden; color: var(--muted); font-size: 12px; font-weight: 400; text-overflow: ellipsis; white-space: nowrap; }

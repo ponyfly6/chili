@@ -258,26 +258,26 @@ input:disabled {
   width: 28px;
   height: 28px;
   overflow: visible;
-  filter: drop-shadow(0 5px 10px rgb(255 58 31 / 16%));
+  filter: drop-shadow(0 2px 6px rgb(224 62 34 / 18%));
 }
 
 .chili-body {
-  fill: var(--accent);
-  stroke: #090909;
+  fill: #e03e22;
+  stroke: #18181b;
   stroke-width: 1.15;
   stroke-linecap: round;
   stroke-linejoin: round;
 }
 
 .chili-shade {
-  fill: #c9291a;
-  opacity: 0.5;
+  fill: #b42212;
+  opacity: 0.45;
 }
 
 .chili-stem,
 .chili-leaf {
-  fill: var(--green);
-  stroke: #090909;
+  fill: #3d8b40;
+  stroke: #18181b;
   stroke-width: 1.15;
   stroke-linecap: round;
   stroke-linejoin: round;
@@ -1094,7 +1094,7 @@ kbd {
 .markdown h2,
 .markdown h3,
 .markdown h4 {
-  color: light-dark(var(--text), #eeeae2);
+  color: var(--text);
   font-weight: 650;
   letter-spacing: -0.018em;
   line-height: 1.3;
@@ -1127,32 +1127,32 @@ kbd {
 }
 
 .markdown li::marker {
-  color: light-dark(#91614e, #a16e5e);
+  color: var(--muted);
 }
 
 .markdown code:not(pre code) {
   padding: 2px 5px;
   border: 1px solid var(--line);
   border-radius: 5px;
-  color: light-dark(#995039, #e2b7aa);
-  background: light-dark(#f1ece4, #11110f);
+  color: var(--text);
+  background: var(--code-bg, var(--panel));
   font-family: ui-monospace, "SFMono-Regular", Menlo, monospace;
   font-size: 0.88em;
 }
 
 .markdown strong {
-  color: light-dark(var(--text), #f0ece5);
+  color: var(--text);
   font-weight: 650;
 }
 
 .markdown a {
-  color: light-dark(#a4472e, #d89480);
-  text-decoration-color: rgb(216 148 128 / 45%);
+  color: var(--accent);
+  text-decoration-color: var(--accent-line);
   text-underline-offset: 3px;
 }
 
 .markdown a:hover {
-  color: light-dark(#80331f, #efad99);
+  color: var(--accent-hover);
 }
 
 .markdown hr {
@@ -1165,7 +1165,7 @@ kbd {
 .markdown blockquote {
   margin: 14px 0;
   padding: 2px 0 2px 14px;
-  border-left: 2px solid light-dark(#b78c75, #865542);
+  border-left: 2px solid var(--line-strong);
   color: var(--text-secondary);
 }
 
@@ -1218,7 +1218,7 @@ kbd {
 
 .markdown th {
   color: var(--text);
-  background: light-dark(rgb(55 40 24 / 2.4%), rgb(255 255 255 / 2.4%));
+  background: var(--panel);
   font-weight: 620;
 }
 
@@ -1252,7 +1252,7 @@ kbd {
   padding: 8px 10px;
   border-left: 2px solid var(--line-strong);
   color: var(--muted);
-  background: light-dark(rgb(55 40 24 / 1.5%), rgb(255 255 255 / 1.5%));
+  background: var(--panel);
 }
 
 .message-body details summary {
@@ -1264,14 +1264,14 @@ pre {
   max-width: 100%;
   overflow: auto;
   margin: 9px 0 0;
-  padding: 11px 12px;
+  padding: 12px 14px;
   border: 1px solid var(--line);
-  border-radius: 8px;
-  color: light-dark(var(--text-secondary), #c9c4ba);
-  background: light-dark(#f4f0e9, #0e0e0d);
+  border-radius: 10px;
+  color: var(--text);
+  background: var(--code-bg, var(--panel));
   font-family: ui-monospace, "SFMono-Regular", Menlo, monospace;
   font-size: 12px;
-  line-height: 1.58;
+  line-height: 1.62;
   white-space: pre;
 }
 
@@ -2853,12 +2853,12 @@ button.danger:hover:not(:disabled) {
 ::-webkit-scrollbar-thumb {
   border: 3px solid transparent;
   border-radius: 999px;
-  background: light-dark(#bdb4a8, #4a4641);
+  background: color-mix(in srgb, var(--text) 18%, transparent);
   background-clip: padding-box;
 }
 
 ::-webkit-scrollbar-thumb:hover {
-  background: light-dark(#9e9588, #5c5650);
+  background: color-mix(in srgb, var(--text) 32%, transparent);
   background-clip: padding-box;
 }
 

@@ -40,7 +40,7 @@
 .reasoning-segments > div { display: flex; padding: 2px; border: 1px solid var(--line); border-radius: 9px; background: var(--panel); }
 .reasoning-segments button { flex: 1; min-width: 0; height: 28px; padding: 0 6px; border: 0; border-radius: 7px; background: transparent; color: var(--text-secondary); font: inherit; font-size: 12px; white-space: nowrap; }
 .reasoning-segments button:hover { color: var(--text); background: var(--panel-hover); }
-.reasoning-segments button[aria-checked="true"] { background: var(--accent); color: light-dark(#fff, #1d1a17); font-weight: 600; }
+.reasoning-segments button[aria-checked="true"] { background: var(--accent); color: var(--on-accent, var(--on-strong)); font-weight: 600; }
 
 .composer-menu-root { position: relative; flex: none; }
 .composer-chip-menu { position: absolute; z-index: 9; left: 0; bottom: calc(100% + 8px); width: 260px; padding: 6px; border: 1px solid var(--line-strong); border-radius: 12px; background: var(--panel-raised); box-shadow: var(--shadow-float); }
@@ -54,7 +54,7 @@
 .composer-chip-menu-divider { height: 1px; margin: 4px 6px; background: var(--line); }
 .composer-chip-menu p { margin: 6px 10px 4px; color: var(--muted); font-size: 12px; }
 
-.composer .send-button { display: inline-grid; place-items: center; width: 34px; height: 34px; min-height: 34px; padding: 0; border: 0; border-radius: 50%; background: var(--accent); color: light-dark(#fff, #1d1a17); box-shadow: none; }
+.composer .send-button { display: inline-grid; place-items: center; width: 34px; height: 34px; min-height: 34px; padding: 0; border: 0; border-radius: 50%; background: var(--accent); color: var(--on-accent, var(--on-strong)); box-shadow: none; }
 .composer .send-button:hover:not(:disabled) { background: var(--accent); filter: brightness(.94); opacity: 1; }
 .composer .send-button:disabled { background: var(--panel-active); color: var(--muted); filter: none; }
 .composer .send-button svg { width: 17px; height: 17px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }

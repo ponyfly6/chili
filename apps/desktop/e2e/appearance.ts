@@ -5,11 +5,12 @@ import type { DesktopPalette, DesktopTheme } from "../src/shared/appearance.js";
 import { openDesktopSettings } from "./conversation-design.js";
 
 const backgrounds: Record<DesktopPalette, { light: string; dark: string }> = {
-  mist: { light: "rgb(252, 252, 250)", dark: "rgb(28, 29, 27)" },
-  paper: { light: "rgb(251, 247, 240)", dark: "rgb(38, 33, 29)" },
-  sage: { light: "rgb(246, 249, 243)", dark: "rgb(28, 38, 32)" },
-  sea: { light: "rgb(245, 249, 250)", dark: "rgb(30, 40, 46)" },
+  mist: { light: "rgb(255, 255, 255)", dark: "rgb(17, 18, 20)" },
+  paper: { light: "rgb(250, 248, 245)", dark: "rgb(24, 23, 21)" },
+  sage: { light: "rgb(252, 253, 252)", dark: "rgb(17, 21, 19)" },
+  sea: { light: "rgb(251, 252, 253)", dark: "rgb(16, 19, 24)" },
 };
+const BRAND_CHILI_RED = "rgb(224, 62, 34)";
 
 export async function assertDesktopAppearance(page: Page, artifacts: string): Promise<void> {
   await page.emulateMedia({ colorScheme: "light" });
@@ -26,7 +27,7 @@ export async function assertDesktopAppearance(page: Page, artifacts: string): Pr
   await assertTheme(page, "mist", "dark", "dark");
   await select.selectOption("light");
   await assertTheme(page, "mist", "light", "light");
-  for (const [palette, label] of [["mist", "雾白"], ["paper", "暖纸"], ["sage", "鼠尾草"], ["sea", "浅海"]] as const) {
+  for (const [palette, label] of [["mist", "极简"], ["paper", "暖纸"], ["sage", "松墨"], ["sea", "靛海"]] as const) {
     await dialog.getByRole("radio", { name: label, exact: true }).check();
     await assertTheme(page, palette, "light", "light");
     await page.screenshot({ path: join(artifacts, `appearance-${palette}.png`) });
@@ -78,9 +79,11 @@ export async function assertDesktopAppearanceRestored(page: Page): Promise<void>
 
 async function assertTheme(page: Page, palette: DesktopPalette, preference: DesktopTheme, resolved: "light" | "dark"): Promise<void> {
   const background = backgrounds[palette][resolved];
-  await page.waitForFunction(({ palette, preference, background }) => {
+  await page.waitForFunction(({ palette, preference, background, brandRed }) => {
     const conversation = document.querySelector(".conversation");
+    const chiliBody = document.querySelector(".chili-body");
     return document.documentElement.dataset.palette === palette && document.documentElement.dataset.theme === preference
-      && conversation && getComputedStyle(conversation).backgroundColor === background;
-  }, { palette, preference, background });
+      && conversation && getComputedStyle(conversation).backgroundColor === background
+      && (!chiliBody || getComputedStyle(chiliBody).fill === brandRed);
+  }, { palette, preference, background, brandRed: BRAND_CHILI_RED });
 }

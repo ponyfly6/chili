@@ -39,7 +39,7 @@ button { cursor: pointer; }
 .brand span { font-size: 20px; font-weight: 550; letter-spacing: -.7px; }
 .brand .chili-mark { width: 27px; height: 27px; filter: none; }
 .sidebar-actions { padding: 0; gap: 10px; }
-.new-task-button { padding: 10px 12px; min-height: 38px; border: 0; border-radius: 9px; background: var(--accent); box-shadow: 0 1px 2px light-dark(#3037281a, #00000030); color: light-dark(#fff, #1d1a17); font-size: 13px; font-weight: 550; }
+.new-task-button { padding: 9px 12px; min-height: 36px; border: 0; border-radius: 9px; background: var(--accent); box-shadow: 0 1px 2px light-dark(rgb(0 0 0 / 8%), rgb(0 0 0 / 28%)); color: var(--on-accent, var(--on-strong)); font-size: 13px; font-weight: 550; }
 .new-task-button:hover:not(:disabled) { background: var(--accent); filter: brightness(.95); }
 .new-task-button kbd { color: inherit; opacity: .78; }
 .new-task-button .icon { color: inherit; }
@@ -68,7 +68,7 @@ button { cursor: pointer; }
 .session-list-more:hover, .session-list-less:hover { background: var(--panel-hover); color: var(--text); }
 .session-list-more span { font-size: 12px; }
 .session-entry .session-row { min-height: 34px; padding: 7px 10px; gap: 8px; border: 0; border-radius: 7px; background: transparent; }
-.session-row.selected { box-shadow: none; background: var(--accent-soft); }
+.session-row.selected { box-shadow: none; background: var(--panel-active); }
 .session-row:hover:not(:disabled) { background: var(--panel-hover); }
 .session-glyph { display: none; }
 .session-active-mark { display: none; }
@@ -97,7 +97,7 @@ button { cursor: pointer; }
 .timeline-content { width: 100%; }
 .message-content, .message-assistant .message-content { max-width: 100%; }
 .message-user { justify-content: flex-end; }
-.message-user .message-content { max-width: 85%; border: 0; border-radius: 14px 14px 4px 14px; padding: 10px 16px; background: var(--accent-soft); box-shadow: none; }
+.message-user .message-content { max-width: 85%; border: 0; border-radius: 16px 16px 4px 16px; padding: 10px 15px; background: var(--bubble-user, var(--panel)); box-shadow: none; }
 .message-assistant .message-content { padding: 0; background: none; }
 .message-author { display: flex; align-items: center; gap: 6px; font-size: 12px; margin-bottom: 11px; font-weight: 500; }
 .message-author .chili-mark { width: 21px; height: 21px; filter: none; }

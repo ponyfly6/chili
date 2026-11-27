@@ -3,10 +3,10 @@ export { parseDesktopTheme, type DesktopTheme } from "../shared/appearance.js";
 export { parseDesktopAppearance, type DesktopAppearance } from "../shared/appearance.js";
 
 export const desktopPaletteOptions: readonly { id: DesktopPalette; label: string; description: string }[] = [
-  { id: "mist", label: "雾白", description: "干净、轻盈" },
-  { id: "paper", label: "暖纸", description: "奶油色与陶土" },
-  { id: "sage", label: "鼠尾草", description: "安静的自然绿" },
-  { id: "sea", label: "浅海", description: "柔和的雾蓝" },
+  { id: "mist", label: "极简", description: "纯净黑白与石墨灰" },
+  { id: "paper", label: "暖纸", description: "温润象牙纸与赤陶" },
+  { id: "sage", label: "松墨", description: "中性灰底与松绿点缀" },
+  { id: "sea", label: "靛海", description: "冷灰桌面与钴蓝点缀" },
 ];
 
 export const desktopFontOptions: readonly { id: DesktopFont; label: string; description: string }[] = [

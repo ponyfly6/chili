@@ -60,13 +60,13 @@ test("default conversation page covers tool-heavy user tasks without prematurely
 }));
 
 test("default conversation page still paginates cleanly once it has enough user turns", async () => fixture(async (store) => {
-  for (let turn = 1; turn <= 25; turn += 1) {
+  for (let turn = 1; turn <= 15; turn += 1) {
     await store.append(event(`u_${turn}`, "message.created", { messageId: `user_${turn}`, role: "user" }));
     await store.append(event(`up_${turn}`, "message.part_added", { messageId: `user_${turn}`, part: { id: `part_u_${turn}`, messageId: `user_${turn}`, sessionId: sid, type: "text", text: `Prompt ${turn}` } }));
     await message(store, `reply_${turn}`, `Answer ${turn}`);
   }
   const first = await store.conversationPage({ sessionId: sid });
-  expect(first.messages).toHaveLength(40);
+  expect(first.messages).toHaveLength(20);
   expect(first.messages[0]?.id).toBe("user_6");
   expect(first.nextBeforeMessageId).toBe("user_6");
   const second = await store.conversationPage({ sessionId: sid, beforeMessageId: first.nextBeforeMessageId! });

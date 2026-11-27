@@ -814,8 +814,9 @@ async function assertProgressDismissalDuringWork(page: Page): Promise<void> {
     assert.equal(animation.playState, "running", "The running spinner animation is active");
   }
   assert.equal(await page.locator(".titlebar .activity-spinner").count(), 0, "The titlebar does not repeat the running indicator");
-  await page.locator(".composer-buttons .send-button.is-stop").waitFor();
-  await page.getByText("Esc 停止", { exact: true }).waitFor();
+  const stopButton = page.locator(".composer-buttons .send-button.is-stop");
+  await stopButton.waitFor();
+  assert.equal(await stopButton.getAttribute("title"), "停止（Esc）");
   await page.screenshot({ path: join(artifacts, "conversation-running-spinner.png") });
   const panel = page.getByRole("complementary", { name: "会话侧栏", exact: true });
   await page.getByRole("button", { name: "进展", exact: true }).click();

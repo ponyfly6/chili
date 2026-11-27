@@ -10,9 +10,9 @@ export interface HistoryContentQuery { sessionId: string; kind: "part" | "tool";
 export interface HistoryToolsQuery { sessionId: string; parentCallId: string; afterToolId?: string; }
 type MessageRow = { id: string; session_id: string; role: MessageRole; created_at: number; turn_id: string | null; created_event_seq: number };
 type PartRow = { id: string; type: string; data_json: string; content_version: number; delta_event_seq: number };
-const DEFAULT_MIN_PAGE_MESSAGES = 40;
+const DEFAULT_MIN_PAGE_MESSAGES = 20;
 const DEFAULT_MAX_PAGE_MESSAGES = 200;
-const DEFAULT_PAGE_USER_TURNS = 8;
+const DEFAULT_PAGE_USER_TURNS = 10;
 const DEFAULT_PAGE_TEXT_BUDGET_BYTES = 128_000;
 const MAX_EXPLICIT_PAGE_MESSAGES = 50;
 
