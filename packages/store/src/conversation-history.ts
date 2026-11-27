@@ -13,8 +13,9 @@ type PartRow = { id: string; type: string; data_json: string; content_version: n
 const DEFAULT_MIN_PAGE_MESSAGES = 20;
 const DEFAULT_MAX_PAGE_MESSAGES = 200;
 const DEFAULT_PAGE_USER_TURNS = 10;
-const DEFAULT_PAGE_TEXT_BUDGET_BYTES = 128_000;
+const DEFAULT_PAGE_TEXT_BUDGET_BYTES = 256_000;
 const MAX_EXPLICIT_PAGE_MESSAGES = 50;
+const MESSAGE_PREVIEW_BYTES = 64_000;
 
 /** Page the materialized message index, never the size-dependent event replay window. */
 export class ConversationHistoryReader {
@@ -165,12 +166,12 @@ export class ConversationHistoryReader {
     // Project legacy inline rows inside SQLite too: image/provider/tool bodies
     // must not be transferred or JSON-decoded merely to list a message.
     const fields = ["text", "displayText", "summary"].map((field) => `'${field}', case when json_type(data_json, '$.${field}') = 'text'
-      then substr(json_extract(data_json, '$.${field}'), 1, 8004) else json_extract(data_json, '$.${field}') end`);
+      then substr(json_extract(data_json, '$.${field}'), 1, ${MESSAGE_PREVIEW_BYTES + 4}) else json_extract(data_json, '$.${field}') end`);
     fields.push(...["callId", "toolName", "status", "completion", "filename", "mimeType", "phase", "synthetic"].map((field) => `'${field}', json_extract(data_json, '$.${field}')`));
     const rows = this.db.query<PartRow, [string, number]>(`select id, type,
       json_patch('{}', json_object(${fields.join(",")})) as data_json, content_version, delta_event_seq
       from message_parts where message_id = ? order by ordinal, id limit 33 offset ?`).all(row.id, offset);
-    let remaining = 8000;
+    let remaining = MESSAGE_PREVIEW_BYTES;
     const contextSummary = Boolean(this.db.query("select 1 from message_parts where message_id = ? and type = 'compaction' limit 1").get(row.id));
     const parts = rows.slice(0, 32).map((part): HistoryPart => {
       const stored = JSON.parse(part.data_json) as Record<string, unknown>;

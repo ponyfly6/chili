@@ -73,7 +73,7 @@ export interface HistoryContent {
 export function parseConversationPage(value: unknown): ConversationPage {
   const page = record(value);
   string(page.sessionId);
-  if (!Array.isArray(page.messages) || page.messages.length > 50) throw new TypeError("Invalid history messages");
+  if (!Array.isArray(page.messages) || page.messages.length > 200) throw new TypeError("Invalid history messages");
   for (const message of page.messages) {
     parseHistoryMessage(message);
     if (message.sessionId !== page.sessionId) throw new TypeError("History message belongs to another session");
@@ -104,7 +104,7 @@ export function parseHistoryMessage(value: unknown): HistoryMessage {
   if (!Array.isArray(message.parts) || message.parts.length > 32) throw new TypeError("Invalid history parts");
   for (const value of message.parts) {
     const part = record(value);
-    string(part.id); string(part.type); string(part.text, 8000, true);
+    string(part.id); string(part.type); string(part.text, 64_000, true);
     if (typeof part.hasMore !== "boolean") throw new TypeError("Invalid history part completeness");
     for (const name of ["callId", "toolName", "status", "filename", "mimeType", "subject", "errorSummary"]) if (part[name] !== undefined) string(part[name]);
     if (part.process !== undefined && typeof part.process !== "boolean") throw new TypeError("Invalid history process flag");

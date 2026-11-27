@@ -123,6 +123,15 @@ test("archives clear pending attention and ignore delayed requests", () => {
   expect(memory.read("a", "s")).toMatchObject({ archived: true, pendingInput: false });
 });
 
+test("controls-only snapshot with an unseen newer terminal status clears a stuck running spinner", () => {
+  const memory = new SidebarActivityMemory();
+  memory.ingest("a", { ...status("s", "running", "live-running"), time: 100 as never });
+  expect(memory.read("a", "s").status).toBe("running");
+  // Controls-only snapshots retain only the latest status event; the earlier running event is absent.
+  memory.seed("a", snapshot("s", [{ ...status("s", "idle", "latest-idle"), time: 200 as never }]));
+  expect(memory.read("a", "s").status).toBe("idle");
+});
+
 test("ignores transcript events and mismatched session envelopes", () => {
   const memory = new SidebarActivityMemory();
   memory.ingest("a", { id: "message", time: 1 as never, sessionId: "s" as SessionId, type: "message.created", payload: { messageId: "m" as never, role: "user" } });

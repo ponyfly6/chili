@@ -69,7 +69,7 @@ export class ObservableEventStore
           if (index >= 0) message.parts[index] = preview;
           else if (message.parts.length < 32) message.parts.push(preview);
         }
-        let remaining = 8000;
+        let remaining = 64_000;
         for (const part of message.parts) {
           const bytes = Buffer.from(part.text);
           let end = Math.min(bytes.length, remaining);

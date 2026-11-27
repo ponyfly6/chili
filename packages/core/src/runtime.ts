@@ -75,7 +75,7 @@ export interface ModelRequestLimits {
 
 export type ModelRequestIdentity = PreparedModelIdentity;
 
-export type ModelRequestPurpose = "task" | "review" | "compaction" | "validation";
+export type ModelRequestPurpose = "task" | "review" | "compaction" | "validation" | "title";
 
 export interface ModelStreamInput {
   sessionId: SessionId;

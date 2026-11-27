@@ -87,6 +87,7 @@ import type { AgentRunner, PromptExecutionScope, RunTurnInput, RunTurnResult } f
 import type { ModelRequestLimitsInput, ModelSelectionInfo } from "./runtime.js";
 import type { CompactContextResult } from "./single-agent-runtime.js";
 import { observeAgentLifecycle, type AgentLifecycleHooks, type AgentRunContext } from "./agent-lifecycle.js";
+import { isAutoReplaceableTitle } from "./session-title.js";
 
 
 const FINAL_RESPONSE_AFTER_MAX_TURNS_SYSTEM =
@@ -149,6 +150,13 @@ export interface RuntimeServiceOptions {
   stopManagedProcess?: (sessionId: SessionId, processId: string) => Promise<boolean>;
   /** Diagnostics for resource cleanup failures after a deletion has committed. */
   onSessionDeleteCleanupError?: (error: unknown, sessionId: SessionId) => void;
+  /** Optional background generator that refines default/fallback titles on a root session's first prompt. */
+  generateSessionTitle?: (input: {
+    sessionId: SessionId;
+    prompt: string;
+    modelSelection?: ModelSelection;
+    signal: AbortSignal;
+  }) => Promise<string | undefined>;
   createId?: (prefix: string) => string;
   now?: () => TimestampMs;
 }
@@ -432,6 +440,7 @@ export class RuntimeService {
   private readonly sessionClaimLeaseMs: number;
   private readonly sessionClaimHeartbeatMs: number;
   private readonly inputExecutions = new Map<string, Promise<SubmitPromptResult>>();
+  private readonly pendingTitles = new Map<SessionId, AbortController>();
   private inputBackgroundError: RuntimeBackgroundErrorHandler | undefined;
 
   constructor(private readonly options: RuntimeServiceOptions) {
@@ -1275,6 +1284,14 @@ export class RuntimeService {
       } else {
         await this.options.runtime.appendUserMessage(messageInput);
       }
+      if (this.options.generateSessionTitle && this.options.sessionAccess !== "child") {
+        void this.maybeScheduleAutoTitle(
+          promptInput.sessionId,
+          promptInput.displayText ?? promptInput.text,
+          cwd,
+          promptModelState.modelSelection,
+        );
+      }
 
       for (let index = 0; index < maxTurns; index++) {
         if (controller.signal.aborted) {
@@ -2071,6 +2088,10 @@ export class RuntimeService {
         run.controller.abort(abortError(reason));
       }
     }
+    for (const [sessionId, titleController] of [...this.pendingTitles.entries()]) {
+      this.pendingTitles.delete(sessionId);
+      titleController.abort(abortError(reason));
+    }
     return this.shutdownPromise;
   }
 
@@ -2098,10 +2119,12 @@ export class RuntimeService {
         throw error;
       }
       await this.stopSessionResources(sessionId, "session_archived");
+      this.cancelAutoTitle(sessionId);
     });
   }
 
   async deleteSession(sessionId: SessionId): Promise<void> {
+    this.cancelAutoTitle(sessionId);
     return this.withMutationAdmission(async () => {
       this.assertControlOwner(sessionId);
       await this.assertSessionAccessAllowed(sessionId, false);
@@ -2164,11 +2187,71 @@ export class RuntimeService {
   }
 
   async renameSession(sessionId: SessionId, title: string): Promise<void> {
+    this.cancelAutoTitle(sessionId);
     return this.withMutationAdmission(async () => {
       await this.assertSessionTurnAllowed(sessionId);
       const normalized = normalizeSessionTitle(title);
       await this.append({ sessionId }, "session.renamed", { sessionId, title: normalized });
     });
+  }
+
+  private cancelAutoTitle(sessionId: SessionId): void {
+    const pending = this.pendingTitles.get(sessionId);
+    if (!pending) return;
+    this.pendingTitles.delete(sessionId);
+    pending.abort();
+  }
+
+  /**
+   * Generate a concise session title asynchronously on the first user prompt without blocking
+   * the active turn. Manual renames cancel in-flight generation and CAS checks prevent overwriting.
+   */
+  private async maybeScheduleAutoTitle(
+    sessionId: SessionId,
+    prompt: string,
+    cwd: string,
+    modelSelection?: ModelSelection,
+  ): Promise<void> {
+    const generator = this.options.generateSessionTitle;
+    if (!generator || this.lifecycle !== "open" || this.pendingTitles.has(sessionId)) return;
+    const trimmedPrompt = prompt.trim();
+    if (!trimmedPrompt) return;
+    let expectedTitle: string | undefined;
+    try {
+      const session = (await this.options.store.sessions()).find((item) => item.id === sessionId);
+      if (!session || session.status !== "active" || session.agent) return;
+      if (!isAutoReplaceableTitle(session.title, cwd, trimmedPrompt)) return;
+      const messages = await this.options.store.messages(sessionId);
+      const userCount = messages.filter((message) => message.role === "user").length;
+      if (userCount !== 1) return;
+      expectedTitle = session.title;
+    } catch {
+      return;
+    }
+    if (this.lifecycle !== "open" || this.pendingTitles.has(sessionId)) return;
+    const controller = new AbortController();
+    this.pendingTitles.set(sessionId, controller);
+    try {
+      const generated = await generator({
+        sessionId,
+        prompt: trimmedPrompt,
+        ...(modelSelection ? { modelSelection } : {}),
+        signal: controller.signal,
+      });
+      if (!generated || controller.signal.aborted || this.lifecycle !== "open") return;
+      const normalized = normalizeSessionTitle(generated);
+      if (normalized === expectedTitle?.trim()) return;
+      await this.withMutationAdmission(async () => {
+        if (controller.signal.aborted || this.lifecycle !== "open") return;
+        const latest = (await this.options.store.sessions()).find((item) => item.id === sessionId);
+        if (!latest || latest.status !== "active" || latest.title !== expectedTitle) return;
+        await this.append({ sessionId }, "session.renamed", { sessionId, title: normalized });
+      });
+    } catch {
+      // Background title generation is best-effort and must never surface errors to the turn.
+    } finally {
+      if (this.pendingTitles.get(sessionId) === controller) this.pendingTitles.delete(sessionId);
+    }
   }
 
   private async cancelledPrompt(

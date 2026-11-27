@@ -6,6 +6,7 @@ import { isAbsolute, join, relative, resolve } from "node:path";
 import {
   AgentControlService,
   DelegationPolicyGate,
+  generateSessionTitle,
   LocalSubagentConcurrencyLimiter,
   RuntimeService,
   SingleAgentRuntime,
@@ -785,6 +786,10 @@ export async function createChiliHost(options: ChiliHostOptions): Promise<ChiliH
         return stopped;
       },
       onSessionDeleteCleanupError,
+      ...(!options.modelRouter && process.env.CHILI_DISABLE_AUTO_TITLE !== "1" ? {
+        generateSessionTitle: (input: { sessionId: SessionId; prompt: string; modelSelection?: ModelSelection; signal: AbortSignal }) =>
+          generateSessionTitle({ model: providerModel, ...input }),
+      } : {}),
       ...(options.sessionClaimLeaseMs !== undefined ? { sessionClaimLeaseMs: options.sessionClaimLeaseMs } : {}),
       ...(options.sessionClaimHeartbeatMs !== undefined ? { sessionClaimHeartbeatMs: options.sessionClaimHeartbeatMs } : {}),
     });

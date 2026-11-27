@@ -14,5 +14,6 @@ export * from "./runner.js";
 export * from "./runtime.js";
 export * from "./model-lifecycle.js";
 export * from "./runtime-service.js";
+export * from "./session-title.js";
 export * from "./single-agent-runtime.js";
 export * from "./subagent-run-limiter.js";

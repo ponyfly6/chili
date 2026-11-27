@@ -2559,7 +2559,7 @@ button.danger:hover:not(:disabled) {
   display: grid;
   place-items: center;
   padding: 28px;
-  background: light-dark(rgb(45 35 23 / 32.4%), rgb(4 4 3 / 72%));
+  background: light-dark(rgb(0 0 0 / 28%), rgb(0 0 0 / 62%));
   backdrop-filter: blur(8px) saturate(80%);
 }
 
@@ -2569,8 +2569,8 @@ button.danger:hover:not(:disabled) {
   overflow: hidden;
   border: 1px solid var(--line-strong);
   border-radius: var(--radius-xl);
-  background: light-dark(#fffdf9, #181816);
-  box-shadow: 0 30px 100px light-dark(rgb(55 40 24 / 25.2%), rgb(0 0 0 / 72%)), inset 0 1px light-dark(rgb(55 40 24 / 4%), rgb(255 255 255 / 4%));
+  background: var(--panel-raised);
+  box-shadow: var(--shadow-float);
 }
 
 .modal-card > form,

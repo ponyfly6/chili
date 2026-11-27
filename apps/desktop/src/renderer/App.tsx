@@ -169,6 +169,7 @@ export function App({ transport: hostTransport }: { transport: ControlTransport 
     ? hostTransport.forProject(projection.state.projectId) : hostTransport, [hostTransport, projection.state.projectId]);
   const projectViews = useRef(new ProjectViewMemory());
   const sidebarActivity = useRef(new SidebarActivityMemory());
+  const [, setActivityVersion] = useState(0);
   const requestedProjectSession = useRef(new PendingSessionSelection());
   const [error, setError] = useState<string>();
   const [copyNotice, setCopyNotice] = useState<string>();
@@ -780,7 +781,9 @@ export function App({ transport: hostTransport }: { transport: ControlTransport 
     });
     const unsubscribe = hostTransport.subscribe((envelope) => {
       if (envelope.event.type === "runtime.event") {
-        sidebarActivity.current.ingest(envelope.event.projectId ?? projectionRef.current.state.projectId ?? workspaceRef.current, envelope.event.event);
+        if (sidebarActivity.current.ingest(envelope.event.projectId ?? projectionRef.current.state.projectId ?? workspaceRef.current, envelope.event.event)) {
+          setActivityVersion((version) => version + 1);
+        }
       }
       if (!eventMatchesProject(envelope.event, projectionRef.current.state.projectId)) return;
       coordinator.recordFrame({ sequence: envelope.sequence, frame: envelope.event });
@@ -1514,7 +1517,21 @@ export function App({ transport: hostTransport }: { transport: ControlTransport 
           <div className="title-context">
             <span className="title-project">{projectLabel}</span>
             <span aria-hidden="true">/</span>
-            <h1>{selectedId ? selectedTitle : "新会话"}</h1>
+            {selectedSession && !selectedReadOnly ? (
+              <button
+                type="button"
+                className="title-rename-trigger"
+                aria-label={`重命名会话：${selectedTitle}`}
+                title="点击重命名会话"
+                disabled={actionsDisabled}
+                onClick={() => {
+                  dialogReturnFocusRef.current = null;
+                  setRenameTarget(selectedSession);
+                }}
+              >
+                <h1>{selectedTitle}</h1>
+              </button>
+            ) : <h1>{selectedId ? selectedTitle : "新会话"}</h1>}
           </div>
         </div>
         <div className="titlebar-actions">
@@ -1638,7 +1655,10 @@ export function App({ transport: hostTransport }: { transport: ControlTransport 
                         {(desktop.queuedBySession[session.id] ?? 0) > 0 ? ` · 待处理 ${desktop.queuedBySession[session.id]}` : ""}
                       </span>
                     </span>
-                    <SessionActivityBadge {...sidebarActivity.current.read(desktop.projectId ?? desktop.workspace, session.id)}
+                    <SessionActivityBadge
+                      {...sidebarActivity.current.read(desktop.projectId ?? desktop.workspace, session.id)}
+                      {...(session.id === selectedId && presentation?.chat.status && presentation.chat.status !== "unknown"
+                        ? { status: presentation.chat.status } : {})}
                       queuedCount={desktop.queuedBySession[session.id] ?? 0}
                       archived={session.status === "archived"} />
                   </button>
@@ -2794,5 +2814,17 @@ function requiresSnapshotRehydrate(frame: DesktopEvent): boolean {
 }
 
 function messageFor(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
+  const raw = error instanceof Error ? error.message : String(error);
+  const plain = raw
+    .replace(/^Error invoking remote method '[^']+':\s*/u, "")
+    .replace(/^(?:Type)?Error:\s*/u, "")
+    .trim();
+  const hostOwner = /^Session \S+ is owned by another Host \(PID (\d+)\)/u.exec(plain);
+  if (hostOwner) {
+    return `该会话正被另一个 Chili 实例（PID ${hostOwner[1]}）占用，请先关闭对应的终端或窗口后再操作。`;
+  }
+  if (/^Session is already running:/u.test(plain)) {
+    return "该会话正在处理中，请先停止后再操作。";
+  }
+  return plain || raw;
 }

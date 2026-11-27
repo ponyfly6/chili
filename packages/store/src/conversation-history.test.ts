@@ -75,6 +75,14 @@ test("default conversation page still paginates cleanly once it has enough user 
   expect(second.nextBeforeMessageId).toBeUndefined();
 }));
 
+test("long Chinese replies up to 64KB stay complete in previews without triggering full-content paging", async () => fixture(async (store) => {
+  const mediumChinese = "这是一段完整的中文技术回复，用来确认常规长回答不会被过早截断。".repeat(300); // ~27KB UTF-8
+  await message(store, "medium_zh", mediumChinese);
+  const page = await store.conversationPage({ sessionId: sid });
+  expect(page.messages[0]?.parts[0]?.text).toBe(mediumChinese);
+  expect(page.messages[0]?.parts[0]?.hasMore).toBe(false);
+}));
+
 test("large Unicode content can be reconstructed through bounded byte cursors", async () => fixture(async (store) => {
   const text = "a🙂中文\n".repeat(80_000);
   await message(store, "large", text);

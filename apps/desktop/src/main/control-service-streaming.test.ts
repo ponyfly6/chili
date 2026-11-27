@@ -13,7 +13,7 @@ test("opening a streaming root restores its bounded preview and reads child pref
   const fixture = await streamingFixture();
   const { base, store, service, snapshotScopes, readScopes } = fixture;
   try {
-    const historicalText = "earlier complete answer ".repeat(1_000);
+    const historicalText = "earlier complete answer ".repeat(3_000);
     await store.appendMany([
       event("old_message", "message.created", "root", { messageId: "message_old", role: "assistant" }, 4),
       event("old_answer", "message.part_committed", "root", {
@@ -38,8 +38,16 @@ test("opening a streaming root restores its bounded preview and reads child pref
     expect(view.messages.message_child).toBeUndefined();
     const childRequest = { type: "conversation.page", sessionId: "root", targetSessionId: "child" } as const;
     expect((await service.invoke(childRequest)).messages[0]?.parts[0]).toMatchObject({ type: "reasoning", text: "思考😀" });
-    expect(view.messages.message_old?.parts[0]).toMatchObject({ text: historicalText.slice(0, 8000) });
-    expect((await service.invoke({ type: "conversation.content", sessionId: "root", kind: "part", id: "part_old", field: "text" })).text).toBe(historicalText);
+    expect(view.messages.message_old?.parts[0]).toMatchObject({ text: historicalText.slice(0, 64_000) });
+    let rebuilt = "";
+    let offset = 0;
+    for (;;) {
+      const chunk = await service.invoke({ type: "conversation.content", sessionId: "root", kind: "part", id: "part_old", field: "text", ...(offset ? { offset } : {}) });
+      rebuilt += chunk.text;
+      if (chunk.nextOffset === undefined) break;
+      offset = chunk.nextOffset;
+    }
+    expect(rebuilt).toBe(historicalText);
     expect(snapshotScopes).toEqual(["root"]);
     expect(readScopes.every((sessionId) => sessionId === "root")).toBe(true);
     expect(snapshot.events.every((row) => row.sessionId === "root" || row.sessionId === "child")).toBe(true);
