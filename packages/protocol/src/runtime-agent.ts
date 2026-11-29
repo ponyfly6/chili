@@ -21,7 +21,25 @@ export interface RuntimeAgentSubmission {
 export interface RuntimeAgentWaitResult {
   input: RuntimeSessionInput;
   result?: unknown;
+  /** Plain text of the final assistant reply when settled and available. */
+  resultText?: string;
   timedOut: boolean;
+}
+
+/** Extract the final assistant reply text from an agent_wait `result` message without truncating it. */
+export function extractAgentResultText(result: unknown): string | undefined {
+  if (!result || typeof result !== "object" || Array.isArray(result)) return undefined;
+  const parts = (result as { parts?: unknown }).parts;
+  if (!Array.isArray(parts)) return undefined;
+  const visible = (includeCommentary: boolean) => parts.flatMap((part) => {
+    if (!part || typeof part !== "object" || Array.isArray(part)) return [];
+    const item = part as { type?: unknown; text?: unknown; phase?: unknown; synthetic?: unknown };
+    if (item.type !== "text" || typeof item.text !== "string" || item.synthetic === true) return [];
+    if (!includeCommentary && item.phase === "commentary") return [];
+    return [item.text];
+  }).join("\n").trim().replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/gu, "");
+  const text = visible(false) || visible(true);
+  return text || undefined;
 }
 
 export interface RuntimeAgentControlRequest {

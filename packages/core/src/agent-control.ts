@@ -1,9 +1,9 @@
 import { createHash } from "node:crypto";
 import { realpath } from "node:fs/promises";
 import { dirname, basename, isAbsolute, relative, resolve } from "node:path";
-import { agentNoticeSource } from "@chili/protocol";
+import { agentNoticeSource, extractAgentResultText } from "@chili/protocol";
 import type { Message, PersistedToolPolicy, SessionId } from "@chili/protocol";
-import type { AgentSessionStore, EventStore, SessionInputStore, SessionRow, StoredSessionInput } from "@chili/store";
+import type { AgentSessionStore, EventPublisher, EventStore, SessionInputStore, SessionRow, StoredSessionInput } from "@chili/store";
 import type {
   AgentInputToolReceipt, AgentListToolInput, AgentResumeToolInput, AgentSendToolInput,
   AgentSpawnToolInput, AgentStopToolInput, AgentTargetToolInput, AgentToolController,
@@ -14,7 +14,7 @@ import type { RuntimeService, RuntimeSessionOperation, SubmitPromptInput } from 
 import { DelegationPolicyOffError } from "./delegation.js";
 
 export interface AgentControlServiceOptions {
-  store: AgentSessionStore & SessionInputStore & Pick<EventStore, "messages">;
+  store: AgentSessionStore & SessionInputStore & Pick<EventStore, "messages"> & Partial<EventPublisher>;
   /** All child work enters this RuntimeService's durable Session input queue. */
   runtime: RuntimeService;
   rootRuntime: RuntimeService;
@@ -185,6 +185,8 @@ export class AgentControlService implements AgentToolController {
     const target = await this.sameRootTarget(caller.sessionId, input.agentId);
     const sender = (await this.ancestry(target)).find((row) => row.id === caller.sessionId);
     const deadline = Date.now() + timeout;
+    const signal = caller.signal && caller.operation ? AbortSignal.any([caller.signal, caller.operation.signal])
+      : caller.signal ?? caller.operation?.signal;
     while (true) {
       await this.authorize(caller);
       const record = this.options.store.sessionInputById(target.id, input.inputId);
@@ -198,14 +200,23 @@ export class AgentControlService implements AgentToolController {
           result = (await this.options.store.messages(target.id)).find((message) => message.id === record.resultMessageId);
           if (!result || result.role !== "assistant") throw new Error("Agent input result is unavailable");
         }
+        await this.authorize(caller);
+        signal?.throwIfAborted();
         if (!caller.trustedRootRead && sender && sender.id !== target.id && record.source === `agent:${caller.sessionId}`) {
-          await this.authorize(caller);
           this.runtimeFor(sender).withdrawPendingNotice(caller.sessionId, agentNoticeSource(target.id, input.inputId));
         }
-        return { input: publicInput(record), ...(result ? { result } : {}), timedOut: false };
+        const resultText = result ? extractAgentResultText(result) : undefined;
+        return {
+          input: publicInput(record),
+          ...(result ? { result } : {}),
+          ...(resultText !== undefined ? { resultText } : {}),
+          timedOut: false,
+        };
       }
       if (Date.now() >= deadline) return { input: publicInput(record), timedOut: true };
-      await waitForPoll(Math.min(25, deadline - Date.now()), caller.signal ?? caller.operation?.signal);
+      // Same-process commits wake immediately. An independent SQLite writer
+      // cannot publish here, so bound its detection latency and the deadline.
+      await waitForQueueChange(this.options.store, target.id, Math.min(2_000, deadline - Date.now()), signal);
     }
   }
 
@@ -445,12 +456,20 @@ function canonicalJson(value: unknown): string {
   return JSON.stringify(value, (_key, item: unknown) => item && typeof item === "object" && !Array.isArray(item)
     ? Object.fromEntries(Object.entries(item).filter(([, value]) => value !== undefined).sort(([a], [b]) => a.localeCompare(b))) : item);
 }
-function waitForPoll(ms: number, signal?: AbortSignal): Promise<void> {
+function waitForQueueChange(store: Partial<EventPublisher>, sessionId: SessionId, ms: number, signal?: AbortSignal): Promise<void> {
   signal?.throwIfAborted();
-  return new Promise((resolve, reject) => {
-    const onAbort = () => { clearTimeout(timer); reject(signal?.reason); };
-    const timer = setTimeout(() => { signal?.removeEventListener("abort", onAbort); resolve(); }, ms);
-    signal?.addEventListener("abort", onAbort, { once: true });
+  return new Promise((resolve) => {
+    const finish = (): void => {
+      clearTimeout(timer);
+      unsubscribe?.();
+      signal?.removeEventListener("abort", finish);
+      resolve();
+    };
+    const timer = setTimeout(finish, ms);
+    const unsubscribe = store.subscribe?.((event) => {
+      if (event.sessionId === sessionId && event.type === "session.input_queue_changed") finish();
+    });
+    signal?.addEventListener("abort", finish, { once: true });
   });
 }
 

@@ -464,6 +464,8 @@ export interface AttachApprovalClientRequest {
   signal: AbortSignal;
   /** Called once the host has registered this client. */
   onAttached?: () => void;
+  /** On a heartbeat, optionally request a subtree idle check. Revalidate local interest in the returned callback. */
+  checkIdle?: () => (() => void) | undefined;
 }
 
 export interface RuntimePendingApprovalWindow {
@@ -900,7 +902,10 @@ export class HttpRuntimeClient implements RuntimeClient {
     const startHeartbeat = (clientId: string, intervalMs: number): void => {
       const path = `sessions/${encodeURIComponent(input.rootSessionId)}/approvals/clients/${encodeURIComponent(clientId)}/heartbeat`;
       heartbeat = setInterval(() => {
-        void this.post(path, {}, input.signal, undefined, true).catch((error: unknown) => {
+        const onIdle = input.checkIdle?.();
+        void this.post<{ idle?: boolean } | undefined>(onIdle ? `${path}?checkIdle=true` : path, {}, input.signal, undefined, true).then((result) => {
+          if (result?.idle === true && !input.signal.aborted) onIdle?.();
+        }).catch((error: unknown) => {
           if (error instanceof RuntimeHttpError && error.status === 404) detach();
         });
       }, Math.max(5, intervalMs));
@@ -1320,6 +1325,7 @@ function parseAgentResumeResult(value: unknown, path = "response"): { agentId: s
 function parseAgentWaitResult(value: unknown, path = "response"): RuntimeAgentWaitResult {
   const record = parseRuntimeRecord(value, path);
   parseRuntimeSessionInput(record.input, `${path}.input`);
+  optionalString(record.resultText, `${path}.resultText`);
   parseRuntimeBoolean(record.timedOut, `${path}.timedOut`);
   return record as unknown as RuntimeAgentWaitResult;
 }

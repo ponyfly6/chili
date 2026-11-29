@@ -779,10 +779,17 @@ test("Agent list and input receipts reject malformed server data", async () => {
   }
 });
 
-test("Agent wait timeout preserves the concrete input receipt", async () => {
+test("Agent wait timeout preserves the concrete input receipt and accepts resultText when settled", async () => {
   const input: import("@chili/protocol").RuntimeSessionInput = { inputId: "receipt", submissionId: "submission", sessionId: "child" as SessionId, mode: "queue", state: "pending", revision: 1, sequence: 1, text: "work", acceptedAt: 1, updatedAt: 1 };
   const client = new HttpRuntimeClient({ baseUrl: "http://chili.test", fetch: (async () => Response.json({ input, timedOut: true })) as unknown as typeof fetch });
   expect(await client.waitAgent({ sessionId: "root" as SessionId, agentId: "child", inputId: "receipt", timeoutMs: 0 })).toEqual({ input, timedOut: true });
+
+  const settled = { ...input, state: "settled" as const, outcome: "completed" as const };
+  const settledClient = new HttpRuntimeClient({ baseUrl: "http://chili.test", fetch: (async () => Response.json({ input: settled, resultText: "All done.", timedOut: false })) as unknown as typeof fetch });
+  expect(await settledClient.waitAgent({ sessionId: "root" as SessionId, agentId: "child", inputId: "receipt", timeoutMs: 0 })).toEqual({ input: settled, resultText: "All done.", timedOut: false });
+
+  const badClient = new HttpRuntimeClient({ baseUrl: "http://chili.test", fetch: (async () => Response.json({ input: settled, resultText: 42, timedOut: false })) as unknown as typeof fetch });
+  await expect(badClient.waitAgent({ sessionId: "root" as SessionId, agentId: "child", inputId: "receipt", timeoutMs: 0 })).rejects.toThrow("resultText");
 });
 
 

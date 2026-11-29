@@ -10,7 +10,7 @@ All six support code mode. Read machine results from the tool result's
 | --- | --- | --- |
 | `agent_spawn` | `{ name, prompt, cwd? }` | Create one Agent asynchronously; return `{ agentId, inputId }` for its initial input. |
 | `agent_send` | `{ agentId, text, mode?: "queue" \| "steer" }` | Submit an input through the same durable queue; return `{ agentId, inputId }`. |
-| `agent_wait` | `{ agentId, inputId, timeoutMs? }` | Wait for that input; return `{ input, result?, timedOut }`. |
+| `agent_wait` | `{ agentId, inputId, timeoutMs? }` | Wait for that input; return `{ input, resultText?, result?, timedOut }`. |
 | `agent_stop` | `{ agentId }` | Persistently pause the Agent and cancel its current activation, preserving queued inputs and history. |
 | `agent_resume` | `{ agentId }` | Resume scheduling for the same Agent; return `{ agentId, inputId? }`. |
 | `agent_list` | `{}` | Return `{ agents }` with the visible hierarchy and Agent states. |
@@ -32,8 +32,11 @@ receipt. Inputs sent to a paused Agent remain queued until it is resumed.
 result with completion of a later request to the same Agent. On timeout it
 returns `timedOut: true`; only the wait ends, and the input continues to exist.
 Wait again with the same `agentId` and `inputId` to observe its outcome. Inspect
-the returned input and result before treating the work as successful. `timeoutMs`
-defaults to 30000 and accepts 0 through 60000; use 0 to poll the current receipt.
+the returned `input` (`outcome`) and `resultText` / `result` before treating the
+work as successful: `resultText` carries the plain text of the final assistant
+reply when available, while `result` is the full assistant `Message` object
+(`{ id, sessionId, role, parts, ... }`). `timeoutMs` defaults to 30000 and
+accepts 0 through 60000; use 0 to poll the current receipt.
 
 `agent_stop` persists the pause, cancels the current activation and retains the
 Agent's queue and conversation history. `agent_resume` clears the pause so the

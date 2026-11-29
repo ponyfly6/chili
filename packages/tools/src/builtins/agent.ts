@@ -1,4 +1,4 @@
-import type { ToolResult } from "@chili/protocol";
+import { extractAgentResultText, type ToolResult } from "@chili/protocol";
 import type { AgentListToolInput, AgentSendToolInput, AgentSpawnToolInput, AgentTargetToolInput, AgentToolController, AgentWaitToolInput } from "../agent.js";
 import type { ChiliToolDefinition, ValidationResult } from "../types.js";
 
@@ -92,7 +92,7 @@ export function createAgentSendTool(controller: AgentToolController): ChiliToolD
 export function createAgentWaitTool(controller: AgentToolController): ChiliToolDefinition<AgentWaitToolInput> {
   return {
     name: "agent_wait",
-    description: "Wait for the receipt of one specific input in the same root hierarchy, identified by agentId and inputId. Returns the input, its result when available, and timedOut. A timeout ends only this wait and never cancels the input or pauses its agent. Use for explicit synchronization. Descendant results arrive automatically as notices. When only waiting remains, end the turn instead of polling or sleeping.",
+    description: "Wait for the receipt of one specific input in the same root hierarchy, identified by agentId and inputId. Returns { input, resultText?, result?, timedOut }. Read resultText for the agent's final reply text when available; result is the full assistant Message object ({ id, sessionId, role, parts, ... }), not a string. A timeout ends only this wait and never cancels the input or pauses its agent. Use for explicit synchronization. Descendant results arrive automatically as notices. When only waiting remains, end the turn instead of polling or sleeping.",
     resourcePolicy: "internal", risk: "read", codeMode: true, isReadOnly: true, isConcurrencySafe: true,
     inputSchema: {
       type: "object", required: ["agentId", "inputId"], additionalProperties: false,
@@ -104,8 +104,32 @@ export function createAgentWaitTool(controller: AgentToolController): ChiliToolD
         input: { type: "object", required: ["inputId", "sessionId", "state"], properties: {
           inputId: identifier, sessionId: identifier, state: { type: "string", enum: ["pending", "claimed", "settled"] },
           outcome: { type: "string", enum: ["completed", "failed", "cancelled", "interrupted"] },
+          error: { type: "string" }, resultMessageId: identifier,
         } },
-        result: {}, timedOut: { type: "boolean" },
+        resultText: { type: "string", description: "Plain text of the agent's final assistant reply when settled and available." },
+        result: {
+          type: "object",
+          description: "Full final assistant Message object (not a string); prefer resultText for plain text.",
+          properties: {
+            id: identifier,
+            sessionId: identifier,
+            role: { type: "string", enum: ["assistant"] },
+            parts: {
+              type: "array",
+              items: {
+                type: "object",
+                properties: {
+                  type: { type: "string" },
+                  text: { type: "string" },
+                  phase: { type: "string", enum: ["commentary", "final_answer"] },
+                },
+              },
+            },
+            turnId: identifier,
+            createdAt: { type: "number" },
+          },
+        },
+        timedOut: { type: "boolean" },
       },
     },
     validate(input) {
@@ -117,7 +141,11 @@ export function createAgentWaitTool(controller: AgentToolController): ChiliToolD
       return { ok: true, value: { ...checked.value, ...(timeoutMs === undefined ? {} : { timeoutMs }) } };
     },
     resources: () => false,
-    async execute(input, context) { return result("agent_wait", await controller.waitAgent(input, context)); },
+    async execute(input, context) {
+      const waited = await controller.waitAgent(input, context);
+      const resultText = waited.resultText ?? extractAgentResultText(waited.result);
+      return result("agent_wait", resultText !== undefined && waited.resultText === undefined ? { ...waited, resultText } : waited);
+    },
   };
 }
 

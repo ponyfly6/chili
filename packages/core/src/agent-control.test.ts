@@ -1,9 +1,9 @@
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, spyOn, test } from "bun:test";
 import { mkdtemp, mkdir, realpath, rm, symlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Message, MessageId, PartId, SessionId, TimestampMs, ToolCallId, TurnId } from "@chili/protocol";
-import { SqliteEventStore } from "@chili/store";
+import { ObservableEventStore, SqliteEventStore } from "@chili/store";
 import { createAgentSpawnTool, filterToolsByPolicy, InMemoryToolRegistry, ToolExecutor } from "@chili/tools";
 import type { AgentInputToolReceipt, ChiliToolDefinition, ChiliToolExecutionContext, ToolAccessPolicy } from "@chili/tools";
 import { AgentControlService, intersectAgentPolicies } from "./agent-control.js";
@@ -36,9 +36,10 @@ async function fixture(options: {
   };
   await store.append({ id: crypto.randomUUID(), type: "session.created", sessionId: rootId,
     time: Date.now() as TimestampMs, payload: { sessionId: rootId, cwd } });
-  const root = new RuntimeService({ store, runtime: runner, cwd });
-  const runtime = new RuntimeService({ store, runtime: runner, cwd, sessionAccess: "child" });
-  const agents = new AgentControlService({ store, runtime, rootRuntime: root,
+  const events = new ObservableEventStore(store);
+  const root = new RuntimeService({ store: events, runtime: runner, cwd });
+  const runtime = new RuntimeService({ store: events, runtime: runner, cwd, sessionAccess: "child" });
+  const agents = new AgentControlService({ store: events, runtime, rootRuntime: root,
     ...(options.maxChildren !== undefined ? { maxChildren: options.maxChildren } : {}),
     ...(options.maxDepth !== undefined ? { maxDepth: options.maxDepth } : {}),
     ...(options.policy ? { resolvePolicy: () => options.policy } : {}),
@@ -102,7 +103,9 @@ test("Agent creation and followup use one Session and wait returns the requested
   expect(original.input.outcome).toBe("completed");
   expect(original.input.resultMessageId).not.toBe(latest.input.resultMessageId);
   expect((original.result as Message).parts[0]).toMatchObject({ text: "answer 1" });
+  expect(original.resultText).toBe("answer 1");
   expect((latest.result as Message).parts[0]).toMatchObject({ text: "answer 3" });
+  expect(latest.resultText).toBe("answer 3");
   expect((await f.store.sessions()).filter((row) => row.agent)).toHaveLength(1);
   const listed = await f.control.listAgents({});
   expect(listed.map(({ progress, createdAt, ...agent }) => agent)).toEqual([
@@ -123,9 +126,11 @@ test("wait timeout and cancellation do not stop Agent; stop/resume retain identi
   expect((await f.control.waitAgent({ ...first, timeoutMs: 1 })).timedOut).toBe(true);
   expect(f.runtime.isRunning(first.agentId as SessionId)).toBe(true);
   const abort = new AbortController();
-  const waiting = f.agents.forSession(rootId, { signal: abort.signal }).waitAgent({ ...first, timeoutMs: 500 });
+  const reads = spyOn(f.store, "sessionInputById");
+  const waiting = f.agents.forSession(rootId, { signal: abort.signal }).waitAgent({ ...first, timeoutMs: 5_000 });
+  await until(() => reads.mock.calls.length > 0);
   abort.abort(new Error("waiter disconnected"));
-  await expect(waiting).rejects.toThrow("waiter disconnected");
+  await expect(Promise.race([waiting, Bun.sleep(400)])).rejects.toThrow("waiter disconnected");
   expect(f.runtime.isRunning(first.agentId as SessionId)).toBe(true);
   await f.control.stopAgent({ agentId: first.agentId });
   await f.runtime.waitForIdle();
@@ -380,6 +385,46 @@ for (const transport of ["tool", "http"] as const) test(`${transport} spawn norm
   await f.runtime.waitForIdle();
   const stored = JSON.parse(f.store.sessionInputById(child.agentId as SessionId, followup.inputId)!.payload) as { toolPolicy: ToolAccessPolicy };
   expect(stored.toolPolicy).toEqual(inherited);
+});
+
+test("agent_wait sleeps until the queue commit and claim checks leave the lease untouched", async () => {
+  let finish!: () => void;
+  const gate = new Promise<void>((resolve) => { finish = resolve; });
+  const f = await fixture({ run: async (input, _, store) => { await gate; return complete(store, input, "ready"); } });
+  const renew = spyOn(f.store, "renewSessionRun");
+  try {
+    await f.root.withSessionOperation(rootId, async (operation) => {
+      const child = await f.agents.spawnAgent({ name: "reader", prompt: "Read" }, context(f.cwd));
+      await until(() => f.turns.length === 1);
+      const reads = spyOn(f.store, "sessionInputById");
+      const waiting = f.agents.waitAgent({ ...child, timeoutMs: 5_000 }, context(f.cwd));
+      await until(() => reads.mock.calls.length > 0);
+      const initial = reads.mock.calls.length;
+      for (let i = 0; i < 40; i++) operation.assertCurrent();
+      await Bun.sleep(130);
+      expect(reads.mock.calls.length).toBe(initial);
+      expect(renew).not.toHaveBeenCalled();
+      finish();
+      // A missed commit would block until the 2 s cross-process fallback.
+      expect(await Promise.race([waiting.then((r) => r.input.outcome), Bun.sleep(400).then(() => "late")])).toBe("completed");
+    });
+  } finally { finish(); renew.mockRestore(); }
+});
+
+test("agent_wait validates the run claim after reading a settled result", async () => {
+  const f = await fixture();
+  const child = await f.control.spawnAgent({ name: "reader", prompt: "Read" });
+  await f.runtime.waitForIdle();
+  await f.root.waitForIdle();
+  await expect(f.root.withSessionOperation(rootId, async (operation) => {
+    const messages = f.store.messages.bind(f.store);
+    spyOn(f.store, "messages").mockImplementationOnce(async (id) => {
+      const result = await messages(id);
+      f.store.releaseSessionRun(operation.runClaim!);
+      return result;
+    });
+    return f.agents.waitAgent({ ...child, timeoutMs: 0 }, context(f.cwd));
+  })).rejects.toThrow();
 });
 
 test("a model's agent_wait withdraws the result before the next boundary", async () => {

@@ -21,7 +21,7 @@ export type AgentInputToolRecord = RuntimeSessionInput;
 export type AgentToolRecord = RuntimeAgentRecord;
 
 export interface AgentInputToolReceipt { agentId: string; inputId: string; }
-export interface AgentWaitToolResult { input: RuntimeSessionInput; result?: unknown; timedOut: boolean; }
+export interface AgentWaitToolResult { input: RuntimeSessionInput; result?: unknown; resultText?: string; timedOut: boolean; }
 
 /** The host binds caller identity and authority from the execution context. */
 export interface AgentToolController {
