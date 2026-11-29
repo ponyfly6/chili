@@ -14,7 +14,9 @@ export interface EventStreamOptions {
   maxBufferedBytes: number;
   maxTransientBytes: number;
   maxPageBytes: number;
+  heartbeatMs?: number;
   pollIntervalMs: number;
+  maxPollIntervalMs?: number;
   stallTimeoutMs: number;
 }
 
@@ -39,7 +41,7 @@ export async function eventStream(options: EventStreamOptions): Promise<Response
   let controller: ReadableStreamDefaultController<Uint8Array> | undefined;
   let unsubscribe: (() => void) | undefined;
   let heartbeat: ReturnType<typeof setInterval> | undefined;
-  let poll: ReturnType<typeof setInterval> | undefined;
+  let poll: ReturnType<typeof setTimeout> | undefined;
   let rotation: ReturnType<typeof setTimeout> | undefined;
   let stalled: ReturnType<typeof setTimeout> | undefined;
   let wake: (() => void) | undefined;
@@ -78,7 +80,7 @@ export async function eventStream(options: EventStreamOptions): Promise<Response
     unsubscribe = undefined;
     options.request.signal.removeEventListener("abort", abort);
     if (heartbeat) clearInterval(heartbeat);
-    if (poll) clearInterval(poll);
+    if (poll) clearTimeout(poll);
     if (rotation) clearTimeout(rotation);
     if (stalled) clearTimeout(stalled);
     heartbeat = poll = rotation = stalled = undefined;
@@ -298,10 +300,21 @@ export async function eventStream(options: EventStreamOptions): Promise<Response
       heartbeat = setInterval(() => {
         if (!active || running || !controller || (controller.desiredSize ?? 0) < HEARTBEAT.byteLength) return;
         try { controller.enqueue(HEARTBEAT); } catch { end(); }
-      }, 5_000);
-      poll = setInterval(() => { dirty = true; pump(); }, options.pollIntervalMs);
+      }, options.heartbeatMs ?? 30_000);
       heartbeat.unref?.();
-      poll.unref?.();
+      let lastSent = durableSent;
+      let interval = options.pollIntervalMs;
+      const schedulePoll = (): void => {
+        poll = setTimeout(() => {
+          interval = durableSent === lastSent ? Math.min(interval * 2, options.maxPollIntervalMs ?? options.pollIntervalMs) : options.pollIntervalMs;
+          lastSent = durableSent;
+          dirty = true;
+          pump();
+          if (active) schedulePoll();
+        }, interval);
+        poll.unref?.();
+      };
+      schedulePoll();
       if (options.maxAgeMs) {
         rotation = setTimeout(() => {
           rotationDue = true;

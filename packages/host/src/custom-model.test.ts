@@ -46,6 +46,7 @@ test("a running host selects custom models per session and streams each protocol
   }) as typeof fetch);
   try {
     const { sessionId } = await host.service.createSession();
+    await host.service.renameSession(sessionId, "Custom model routing");
     const definition: CustomProviderDefinition = {
       id: "custom-local", displayName: "Local", protocol: "openai-chat-completions", baseUrl: "https://one.invalid/gateway",
       models: [{ id: "org/model", displayName: "Model", reasoning: false, inputCapabilities: ["text", "image"], contextWindowTokens: 64000 }],

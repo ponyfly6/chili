@@ -1,5 +1,5 @@
 import { spawn, spawnSync } from "node:child_process";
-import { fstatSync, read, writeSync } from "node:fs";
+import { fstatSync, writeSync } from "node:fs";
 import { isAbsolute } from "node:path";
 import { gitEnvironment } from "../shared/git-environment.js";
 import {
@@ -46,7 +46,7 @@ export async function runGitSupervisor(args: readonly string[]): Promise<void> {
     let frame = Buffer.alloc(0);
     let acceptOwner: (parentPid: number) => void = () => undefined;
     const ownerReady = new Promise<number>((resolve) => { acceptOwner = resolve; });
-    const onOwnershipData = (bytes: Buffer): void => {
+    const onOwnershipData = (bytes: Uint8Array): void => {
       if (completeFrame || frame.length + bytes.length > MAX_GIT_SUPERVISOR_FRAME_BYTES) return ownerLost();
       frame = Buffer.concat([frame, bytes]);
       if (!frame.includes(0x0a)) return;
@@ -59,24 +59,7 @@ export async function runGitSupervisor(args: readonly string[]): Promise<void> {
         ownerLost();
       }
     };
-    // Node and Bun inherit differently flagged pipes. Async read supports
-    // blocking descriptors; retry EAGAIN on nonblocking macOS socketpairs
-    // instead of interpreting temporary unavailability as parent death.
-    const readBuffer = Buffer.alloc(MAX_GIT_SUPERVISOR_FRAME_BYTES + 1);
-    const readOwner = (): void => {
-      read(GIT_OWNER_FD, readBuffer, 0, readBuffer.length, null, (error, bytesRead) => {
-        if (error) {
-          if (error.code === "EAGAIN" || error.code === "EWOULDBLOCK" || error.code === "EINTR") {
-            setTimeout(readOwner, 10);
-          } else ownerLost();
-          return;
-        }
-        if (bytesRead === 0) return ownerLost();
-        onOwnershipData(readBuffer.subarray(0, bytesRead));
-        if (!ownerGone) readOwner();
-      });
-    };
-    readOwner();
+    void watchGitOwner(GIT_OWNER_FD, onOwnershipData).then(ownerLost, ownerLost);
 
     // Never signal -pid until the OS confirms this helper is the group leader.
     // The fixed ps command neither reads repository config nor inherits fd 3.
@@ -116,6 +99,20 @@ export async function runGitSupervisor(args: readonly string[]): Promise<void> {
     });
   } catch {
     contain();
+  }
+}
+
+/** Wait for kernel readability on the inherited socket. EOF and read errors both signal owner loss. */
+export async function watchGitOwner(fd: number, onBytes: (bytes: Uint8Array) => void): Promise<void> {
+  const reader = Bun.file(fd).stream().getReader();
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) return;
+      onBytes(value);
+    }
+  } finally {
+    reader.releaseLock();
   }
 }
 

@@ -168,6 +168,7 @@ test("periodic parent observation reuses the EPERM-aware liveness probe", async 
     source.indexOf("parentWatch.unref()"),
   );
   const processProbe = source.slice(source.indexOf("function processExists"));
+  expect(periodicProbe).toContain("}, 5_000)");
   expect(periodicProbe).toContain("if (!processExists(parentPid))");
   expect(periodicProbe).not.toContain("process.kill(parentPid, 0)");
   expect(processProbe).toContain('code === "EPERM"');

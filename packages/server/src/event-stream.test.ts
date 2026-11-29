@@ -1,4 +1,7 @@
-import { expect, test } from "bun:test";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { expect, spyOn, test } from "bun:test";
 import { ObservableEventStore, SqliteEventStore } from "@chili/store";
 import type { ChiliEvent, MessageId, PartId, SessionId, TimestampMs } from "@chili/protocol";
 import { eventStream, type EventStreamOptions } from "./event-stream.js";
@@ -7,8 +10,8 @@ const sessionId = "session_streaming" as SessionId;
 const messageId = "message_streaming" as MessageId;
 const partId = "part_streaming" as PartId;
 
-async function fixture() {
-  const base = new SqliteEventStore(":memory:");
+async function fixture(path = ":memory:") {
+  const base = new SqliteEventStore(path);
   const store = new ObservableEventStore(base);
   await store.appendMany([
     { id: "created_session", type: "session.created", sessionId, time: 1 as TimestampMs, payload: { sessionId, cwd: "/repo" } },
@@ -133,4 +136,35 @@ test("process reconnect replaces stale handles and live events leave the durable
     await apply();
     expect(runtimeSessionProcesses(view, sessionId)).toEqual([{ ...process, finishedAt: 11, status: "failed" }]);
   } finally { await reader.cancel(); base.close(); }
+});
+
+test("idle SSE backs off cross-process reads and local commits still wake immediately", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "chili-sse-poll-"));
+  const path = join(dir, "events.sqlite");
+  const { base, store, options } = await fixture(path);
+  const peer = new SqliteEventStore(path);
+  const intervals = spyOn(globalThis, "setInterval");
+  const reads = spyOn(store, "events");
+  const reader = (await eventStream({ ...options, pollIntervalMs: 10, maxPollIntervalMs: 80 })).body!.getReader();
+  try {
+    expect(intervals.mock.calls.some((call) => call[1] === 30_000)).toBe(true);
+    await Bun.sleep(120);
+    // Bootstrap, then roughly 10, 30, 70 ms. Fixed 10 ms polling would read over ten times.
+    expect(reads.mock.calls.length).toBeGreaterThanOrEqual(2);
+    expect(reads.mock.calls.length).toBeLessThanOrEqual(5);
+    await store.append({ id: "local", sessionId, time: 4 as TimestampMs, type: "session.renamed", payload: { sessionId, title: "local" } });
+    expect((await readFrame(reader)).event.id).toBe("local");
+    await peer.append({ id: "external", sessionId, time: 5 as TimestampMs, type: "session.renamed", payload: { sessionId, title: "external" } });
+    expect((await readFrame(reader)).event.id).toBe("external");
+    await reader.cancel();
+    const stopped = reads.mock.calls.length;
+    await Bun.sleep(90);
+    expect(reads.mock.calls.length).toBe(stopped);
+  } finally {
+    intervals.mockRestore();
+    await reader.cancel();
+    peer.close();
+    base.close();
+    await rm(dir, { recursive: true, force: true });
+  }
 });

@@ -227,3 +227,30 @@ test("presence needs an interactive declaration, and live clients prove themselv
 // Keep the action union exhaustive for the HTTP surface.
 const _actions: readonly ApprovalDecisionAction[] = card.options;
 void _actions;
+
+test("the SDK asks for idle on a background heartbeat and the Host checks child cards and leases", async () => {
+  const { store, sqlite, close } = await setup();
+  const service = { async assertSessionTurnAllowed() {} } as unknown as RuntimeHttpService;
+  const approvals = Object.assign(new FakeController(), { heartbeatClient: () => true });
+  const handler = createRuntimeHttpHandler({ service, store, approvals, approvalClientTimeoutMs: 60 });
+  const client = new HttpRuntimeClient({ baseUrl: "http://runtime.test",
+    fetch: ((input, init) => handler(new Request(input, init))) as typeof fetch });
+  const abort = new AbortController();
+  let probes = 0;
+  let idle = false;
+  const hold = client.attachApprovalClient({ interactive: true, rootSessionId: root, kind: "desktop", signal: abort.signal,
+    checkIdle: () => { probes++; return () => { idle = true; abort.abort(); }; } });
+  try {
+    while (probes < 2) await Bun.sleep(5);
+    expect(idle).toBe(false);
+    expect(sqlite.claimSessionRun({ sessionId: child, sessionAccess: "child", claimId: "child_run", time: Date.now(), leaseDurationMs: 10_000 }).status).toBe("claimed");
+    await store.append({ id: "resolved_child", sessionId: child, type: "approval.resolved", time: 3 as TimestampMs,
+      payload: { approvalId: "approval_1" as never, decision: "deny", revision: 1 } });
+    await Bun.sleep(60);
+    expect(idle).toBe(false);
+    sqlite.releaseSessionRun({ sessionId: child, claimId: "child_run" });
+    await hold;
+    expect(idle).toBe(true);
+    expect(approvals.detached).toHaveLength(1);
+  } finally { abort.abort(); await hold; close(); }
+});

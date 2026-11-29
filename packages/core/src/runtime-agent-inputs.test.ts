@@ -1,4 +1,4 @@
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, spyOn, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -258,6 +258,24 @@ test("failed external spawn drains under the root claim without failing the root
   expect(await f.store.childSessions(rootId)).toHaveLength(1);
 });
 
+test("authorization and recovery select by identity and open inputs without enumerating history", async () => {
+  const f = await fixture();
+  const enumeration = spyOn(f.store, "sessions").mockImplementation(async () => { throw new Error("unexpected session previews"); });
+  try {
+    await f.root.assertSessionTurnAllowed(rootId);
+    await expect(f.root.assertSessionReadAllowed(childId)).rejects.toThrow();
+    await expect(f.root.assertSessionReadAllowed("missing" as SessionId)).rejects.toThrow();
+    expect(f.store.inputRecoveryCandidates(true)).toEqual({ root: [], child: [childId] });
+    expect(f.store.inputRecoveryCandidates(false)).toEqual({ root: [], child: [] });
+    expect(f.store.hasRecoveryWork()).toBe(true);
+    await f.root.recoverInputs();
+    await f.service.recoverInputs();
+    expect(f.service.inputQueue(childId).paused).toBe(true);
+    expect(f.store.hasRecoveryWork()).toBe(false);
+    expect(enumeration).not.toHaveBeenCalled();
+  } finally { enumeration.mockRestore(); }
+});
+
 test("root recovery leaves child queues to their trusted runtime", async () => {
   const f = await fixture();
   await f.root.recoverInputs();
@@ -271,6 +289,9 @@ test("root recovery leaves child queues to their trusted runtime", async () => {
 test("periodic recovery does not pause fresh accepted work before dispatch", async () => {
   const f = await fixture();
   await f.service.recoverInputs({ includePending: false });
+  expect(f.service.inputQueue(childId)).toMatchObject({ paused: false, pendingCount: 1 });
+  // A selected claim can settle and a new input arrive before the maintenance write.
+  await f.service.recoverInputs({ includePending: false, candidates: [childId] });
   expect(f.service.inputQueue(childId)).toMatchObject({ paused: false, pendingCount: 1 });
   f.start();
   await f.service.waitForIdle();

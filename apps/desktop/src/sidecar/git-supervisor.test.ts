@@ -48,6 +48,24 @@ afterEach(async () => {
   await Promise.all(directories.splice(0).map((directory) => rm(directory, { recursive: true, force: true })));
 });
 
+posixTest("owner socket waits for delayed bytes and notices EOF even after a quiet interval", async () => {
+  const module = resolve(import.meta.dirname, "git-supervisor.ts");
+  const worker = `import { watchGitOwner } from ${JSON.stringify(module)};
+    await watchGitOwner(3, (bytes) => process.stdout.write(bytes)); process.stdout.write("EOF");`;
+  const parent = spawn(nodeExecutable!, ["--input-type=module", "-e", `
+    import { spawn } from "node:child_process";
+    const child = spawn(process.argv[1], ["-e", process.argv[2]], { stdio: ["ignore", 1, 2, "pipe"] });
+    const channel = child.stdio[3];
+    channel.write("hello");
+    setTimeout(() => channel.end(" world"), 180);
+    child.on("exit", (code) => { process.exitCode = code ?? 1; });
+  `, process.execPath, worker], { stdio: ["ignore", "pipe", "pipe"] });
+  const output: Buffer[] = [];
+  parent.stdout.on("data", (chunk: Buffer) => output.push(chunk));
+  expect(await new Promise<number | null>((resolve) => parent.once("close", resolve))).toBe(0);
+  expect(Buffer.concat(output).toString()).toBe("hello worldEOF");
+});
+
 posixTest("Git supervisor preserves a large binary batch across delayed output reads and real exit codes", async () => {
   const workspace = await repository();
   const data = Buffer.alloc(1024 * 1024);

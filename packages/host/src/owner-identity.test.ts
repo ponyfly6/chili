@@ -1,7 +1,7 @@
 import { mkdtemp, mkdir, rm, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, spyOn, test } from "bun:test";
 import type { SessionId } from "@chili/protocol";
 import type { ModelStreamInput } from "@chili/core";
 import { HostSessionOwnerConflictError, SqliteEventStore } from "@chili/store";
@@ -16,6 +16,24 @@ async function workspace() {
   const cwd = join(dir, "workspace"); await mkdir(cwd);
   return { cwd, chiliHome: join(dir, "profile"), model: "fake", mcpConnectMode: "manual" as const, staleTurnRecoveryIntervalMs: false as const };
 }
+
+test("idle maintenance backs off, then a local lifecycle event wakes targeted recovery", async () => {
+  const host = await createChiliHost({ ...await workspace(), staleTurnRecoveryMs: 0, staleTurnRecoveryIntervalMs: 20 });
+  try {
+    const scans = spyOn(host.store, "reconcileStaleTurns");
+    const previews = spyOn(host.store, "sessions");
+    await Bun.sleep(65);
+    expect(scans).not.toHaveBeenCalled();
+    const { sessionId } = await host.service.createSession();
+    previews.mockClear();
+    await host.events.append({ id: crypto.randomUUID(), sessionId, time: 1 as never, type: "session.status_changed",
+      payload: { sessionId, status: "running" } });
+    for (let i = 0; i < 30 && !scans.mock.calls.length; i++) await Bun.sleep(5);
+    expect(scans.mock.calls[0]?.[0].incremental).toBe(true);
+    expect(previews).not.toHaveBeenCalled();
+    expect((await host.store.events({ sessionId, type: "session.status_changed" })).at(-1)?.payload).toMatchObject({ status: "failed" });
+  } finally { await host.close(); }
+});
 
 test("same-project Hosts own different sessions and release only their own session", async () => {
   const options = await workspace();

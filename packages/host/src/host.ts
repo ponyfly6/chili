@@ -311,17 +311,21 @@ export async function createChiliHost(options: ChiliHostOptions): Promise<ChiliH
     });
     initializationDrains.push(() => options.userInputQueue?.denyAll("Host initialization failed."));
     initializationDrains.push(() => approvals.closeAll("host_closed"));
+    let recoveryIdle = false;
     const reconcileStaleRuntimeState = async (includePending = false): Promise<void> => {
       const now = Date.now();
       await eventStore.reconcileStaleTurns({
+        incremental: !includePending,
         staleBefore: now - staleTurnRecoveryMs,
         now,
         createId,
         status: "failed",
         reason: "stale_turn_recovered",
       });
-      await service.recoverInputs({ includePending });
-      await childService.recoverInputs({ includePending });
+      const candidates = sqliteStore.inputRecoveryCandidates(includePending);
+      await service.recoverInputs({ includePending, candidates: candidates.root });
+      await childService.recoverInputs({ includePending, candidates: candidates.child });
+      recoveryIdle = !candidates.root.length && !candidates.child.length && !sqliteStore.hasRecoveryWork();
     };
     const scheduleStaleTurnRecovery = (): void => {
       if (hostClosing || staleTurnRecoveryIntervalMs === false) return;
@@ -343,7 +347,7 @@ export async function createChiliHost(options: ChiliHostOptions): Promise<ChiliH
           if (staleTurnRecoveryRun === run) staleTurnRecoveryRun = undefined;
           scheduleStaleTurnRecovery();
         }).catch(() => undefined);
-      }, staleTurnRecoveryIntervalMs);
+      }, recoveryIdle ? Math.max(staleTurnRecoveryIntervalMs, Math.min(60_000, staleTurnRecoveryIntervalMs * 12)) : staleTurnRecoveryIntervalMs);
       (staleTurnRecoveryTimer as ReturnType<typeof setTimeout> & { unref?: () => void }).unref?.();
     };
     const config = await loadHostConfig(cwd, { chiliHome });
@@ -883,6 +887,14 @@ export async function createChiliHost(options: ChiliHostOptions): Promise<ChiliH
       builtinTools.register(toolRegistry, createMcpResourcesListTool(mcpRuntime.resources));
       builtinTools.register(toolRegistry, createMcpResourceReadTool(mcpRuntime.resources));
     }
+    const unsubscribeRecovery = eventStore.subscribe((event) => {
+      if (!recoveryIdle || !staleTurnRecoveryTimer || hostClosing) return;
+      if (event.type !== "turn.started" && event.type !== "session.status_changed"
+        && event.type !== "approval.requested" && event.type !== "session.input_queue_changed") return;
+      recoveryIdle = false;
+      clearTimeout(staleTurnRecoveryTimer);
+      scheduleStaleTurnRecovery();
+    });
     scheduleStaleTurnRecovery();
 
     let closePromise: Promise<void> | undefined;
@@ -899,6 +911,7 @@ export async function createChiliHost(options: ChiliHostOptions): Promise<ChiliH
       // Publish the one close promise before any shutdown call can synchronously
       // abort a model/tool and let its listener reenter close().
       hostClosing = true;
+      unsubscribeRecovery();
       hooks?.abortPending();
       if (staleTurnRecoveryTimer) clearTimeout(staleTurnRecoveryTimer);
       staleTurnRecoveryTimer = undefined;

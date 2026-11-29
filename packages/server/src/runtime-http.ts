@@ -123,6 +123,8 @@ export interface RuntimeHttpHandlerOptions {
   maxEventStreamBufferedBytes?: number;
   maxEventStreamTransientBytes?: number;
   maxEventStreamPageBytes?: number;
+  eventStreamHeartbeatMs?: number;
+  /** Explicit intervals stay fixed. By default cross-process catchup backs off from 1 to 8 seconds. */
   eventStreamPollIntervalMs?: number;
   eventStreamStallTimeoutMs?: number;
   maxSessionEventWindowBytes?: number;
@@ -821,9 +823,13 @@ export function createRuntimeHttpHandler(options: RuntimeHttpHandlerOptions): (r
         await options.service.assertSessionTurnAllowed(route.sessionId);
         const clientId = parseRuntimeIdentifier(route.clientId, "clientId");
         await readJson<unknown>(request, []);
-        return options.approvals.heartbeatClient({ rootSessionId: route.sessionId, clientId })
-          ? new Response(null, { status: 204 })
-          : jsonError(404, "This approval client is no longer attached; attach again.");
+        if (!options.approvals.heartbeatClient({ rootSessionId: route.sessionId, clientId })) {
+          return jsonError(404, "This approval client is no longer attached; attach again.");
+        }
+        if (url.searchParams.get("checkIdle") === "true" && options.store.needsApprovalPresence?.(route.sessionId) === false) {
+          return json({ idle: true });
+        }
+        return new Response(null, { status: 204 });
       }
 
       if (route.name === "resolveUserInput") {
@@ -856,7 +862,9 @@ export function createRuntimeHttpHandler(options: RuntimeHttpHandlerOptions): (r
           maxBufferedBytes: positiveIntegerOrDefault(options.maxEventStreamBufferedBytes, 4_000_000),
           maxTransientBytes: positiveIntegerOrDefault(options.maxEventStreamTransientBytes, 256_000),
           maxPageBytes: positiveIntegerOrDefault(options.maxEventStreamPageBytes, 256_000),
+          heartbeatMs: positiveIntegerOrDefault(options.eventStreamHeartbeatMs, 30_000),
           pollIntervalMs: positiveIntegerOrDefault(options.eventStreamPollIntervalMs, 1_000),
+          maxPollIntervalMs: positiveIntegerOrDefault(options.eventStreamPollIntervalMs, 8_000),
           stallTimeoutMs: positiveIntegerOrDefault(options.eventStreamStallTimeoutMs, 30_000),
         };
         const sessionId = asSessionId(url.searchParams.get("sessionId"));
@@ -884,7 +892,10 @@ function isUnsafeHttpMethod(method: string): boolean {
 
 export function startRuntimeHttpServer(options: StartRuntimeHttpServerOptions): RuntimeHttpServer {
   assertRuntimeHttpServerAuthentication(options.hostname, options.authToken, options.tls);
-  const handler = createRuntimeHttpHandler(options);
+  const socketIdleMs = (options.idleTimeout ?? 255) * 1_000;
+  const heartbeatMs = positiveIntegerOrDefault(options.eventStreamHeartbeatMs, 30_000);
+  const handler = createRuntimeHttpHandler({ ...options, eventStreamHeartbeatMs: socketIdleMs > 0
+    ? Math.min(heartbeatMs, Math.max(1, Math.floor(socketIdleMs / 2))) : heartbeatMs });
   const protectLoopbackHost = isLoopbackBindHostname(options.hostname ?? "127.0.0.1");
   const start = (port: number) => startNodeHttpTransport({
     hostname: options.hostname ?? "127.0.0.1",

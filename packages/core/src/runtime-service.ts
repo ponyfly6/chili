@@ -316,6 +316,7 @@ interface RuntimeAtomicSessionStore {
     time: number;
     leaseDurationMs: number;
   }): { status: "claimed" | "busy" | "inactive" | "not_found" | "forbidden"; sessionStatus?: string };
+  isSessionRunCurrent?(claim: SessionRunClaimFence): boolean;
   renewSessionRun(input: {
     sessionId: SessionId;
     claimId: string;
@@ -647,8 +648,8 @@ export class RuntimeService {
   }
 
   private async assertSessionAccessAllowed(sessionId: SessionId, requireActive: boolean): Promise<void> {
-    const sessions = await this.options.store.sessions();
-    const session = sessions.find((candidate) => candidate.id === sessionId);
+    const store = this.options.store;
+    const session = store.session ? await store.session(sessionId) : (await store.sessions()).find((row) => row.id === sessionId);
     if (!session) throw new RuntimeSessionNotFoundError(sessionId);
     if (Boolean(session.agent) !== (this.options.sessionAccess === "child")) {
       throw new RuntimeSessionAccessError(sessionId);
@@ -1120,22 +1121,24 @@ export class RuntimeService {
     });
   }
 
-  async recoverInputs(options: { includePending?: boolean } = {}): Promise<void> {
+  async recoverInputs(options: { includePending?: boolean; candidates?: readonly SessionId[] } = {}): Promise<void> {
     const store = this.inputStore();
     if (!store) return;
-    for (const session of await this.options.store.sessions()) {
-      if (session.status !== "active" || this.running.has(session.id)) continue;
-      if (Boolean(session.agent) !== (this.options.sessionAccess === "child")) continue;
-      if (this.options.store.canRecoverSession?.(session.id) === false) continue;
-      if (store.sessionInputQueue(session.id).items.some((item) => item.state === "claimed"
-        || (options.includePending !== false && item.state === "pending"))) {
-        try {
-          this.assertControlOwner(session.id);
-          this.mutateSessionInputs({ kind: "recover", sessionId: session.id });
-        } catch (error) {
-          // Another Host can open the session after the read-only filter above.
-          if (!(error instanceof HostSessionOwnerConflictError)) throw error;
-        }
+    const indexed = options.candidates ?? this.options.store.inputRecoveryCandidates?.(options.includePending !== false)[this.options.sessionAccess ?? "root"];
+    const candidates = indexed ?? (await this.options.store.sessions())
+      .filter((row) => row.status === "active" && Boolean(row.agent) === (this.options.sessionAccess === "child"))
+      .map((row) => row.id);
+    for (const sessionId of candidates) {
+      if (this.running.has(sessionId) || this.options.store.canRecoverSession?.(sessionId) === false) continue;
+      if (!indexed && !store.sessionInputQueue(sessionId).items.some((item) => item.state === "claimed"
+        || (options.includePending !== false && item.state === "pending"))) continue;
+      try {
+        this.assertControlOwner(sessionId);
+        this.mutateSessionInputs({ kind: "recover", sessionId, claimedOnly: options.includePending === false });
+      } catch (error) {
+        // A different Host may acquire the session between selection and recovery.
+        if (error instanceof HostSessionOwnerConflictError || (options.candidates && error instanceof RuntimeForeignOwnerError)) continue;
+        throw error;
       }
     }
   }
@@ -2518,7 +2521,14 @@ export class RuntimeService {
       this.loseSessionOperation(context);
       throw new RuntimeSessionClaimCapabilityError("run", ["renewSessionRun"]);
     }
-    if (this.renewSessionOperation(context)) return;
+    try {
+      const current = context.atomicStore.isSessionRunCurrent
+        ? context.atomicStore.isSessionRunCurrent({ sessionId: context.sessionId, claimId: context.durableClaimId })
+        : this.renewSessionOperation(context);
+      if (current) return;
+    } catch {
+      // A failed ownership read fences the operation just like a failed heartbeat.
+    }
     this.loseSessionOperation(context);
     throw new RuntimeBusyError(context.sessionId);
   }

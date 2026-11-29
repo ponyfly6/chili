@@ -111,7 +111,7 @@ const parentWatch = setInterval(() => {
   if (!processExists(parentPid)) {
     coordinator.markParentGone("Desktop parent process exited.");
   }
-}, 1_000);
+}, 5_000);
 parentWatch.unref();
 
 const stopProcessReporting = observeRunProcessLifecycle((event) => {
