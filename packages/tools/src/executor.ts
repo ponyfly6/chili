@@ -133,6 +133,7 @@ export class ToolExecutor {
     fingerprint: string;
     spec: false | ExecutableResourceSpec;
     originalSpec: false | ExecutableResourceSpec;
+    readOnly: boolean;
     permission?: ExecutionPermissionBinding;
   }>();
   private readonly activeCallIds = new Set<string>();
@@ -219,6 +220,7 @@ export class ToolExecutor {
     };
     let reviewDenialReason: string | undefined;
     let reviewDenialSource: ToolReviewDenialSource | undefined;
+    let resolvedReadOnly: boolean | undefined;
     let ownsCallId = false;
     let release: (() => void) | undefined;
 
@@ -254,7 +256,8 @@ export class ToolExecutor {
         if (!details || details.context !== preparationContext(input)) {
           throw new ToolValidationError(input.toolName, "Prepared call does not belong to this execution context.");
         }
-        const { tool, spec } = details;
+        const { tool, spec, readOnly } = details;
+        resolvedReadOnly = readOnly;
         const validated = prepared.validatedInput;
         lifecycle.context = Object.freeze({
           ...lifecycle.context, toolName: tool.name, toolDescription: tool.description,
@@ -433,11 +436,15 @@ export class ToolExecutor {
 
         throwIfAborted(input.signal);
         lifecycle.phase = "publishing_result";
+        const completedReadOnly = typeof canonicalResult.metadata?.readOnly === "boolean"
+          ? canonicalResult.metadata.readOnly
+          : resolvedReadOnly;
         await this.publish("tool.call_finished", input, {
           callId,
           ...(input.providerCallId === undefined ? {} : { providerCallId: input.providerCallId }),
           status: "completed",
           output: canonicalResult.output,
+          ...(completedReadOnly === undefined ? {} : { readOnly: completedReadOnly }),
         });
 
         lifecycle.status = "completed";
@@ -455,10 +462,10 @@ export class ToolExecutor {
         }
         if (input.signal?.aborted || (lifecycle.phase !== "reviewing" && isAbortError(normalizedError))) {
           lifecycle.status = "cancelled";
-          return await this.cancel(input, callId, normalizedError);
+          return await this.cancel(input, callId, normalizedError, resolvedReadOnly);
         }
         lifecycle.status = normalizedError.name === "ToolDeniedError" ? "blocked" : "failed";
-        return await this.fail(input, callId, normalizedError, reviewDenialReason, reviewDenialSource);
+        return await this.fail(input, callId, normalizedError, reviewDenialReason, reviewDenialSource, resolvedReadOnly);
       }
     } catch (error) {
       // Audit failures escape the ordinary tool-result path and retain their
@@ -500,8 +507,9 @@ export class ToolExecutor {
       }
       throw error;
     }
+    const readOnly = (await this.resolvePredicate(tool.isReadOnly, validatedInput)) ?? false;
     const explicit = await this.resolvePredicate(tool.isConcurrencySafe, validatedInput);
-    const isConcurrencySafe = !tool.isOrchestrator && (explicit ?? (await this.resolvePredicate(tool.isReadOnly, validatedInput)) ?? false);
+    const isConcurrencySafe = !tool.isOrchestrator && (explicit ?? readOnly);
     throwIfAborted(input.signal);
     const prepared: PreparedToolCall = Object.freeze({
       toolName: tool.name,
@@ -518,6 +526,7 @@ export class ToolExecutor {
       fingerprint: toolFingerprint(tool),
       originalSpec,
       spec,
+      readOnly,
       ...(permission ? { permission: Object.freeze({ ...permission }) } : {}),
     });
     return prepared;
@@ -1190,7 +1199,7 @@ export class ToolExecutor {
   }
 
   private async fail(input: ExecuteToolInput, callId: ToolCallId, error: Error, reviewDenialReason?: string,
-    reviewDenialSource?: ToolReviewDenialSource): Promise<ExecuteToolResult> {
+    reviewDenialSource?: ToolReviewDenialSource, readOnly?: boolean): Promise<ExecuteToolResult> {
     const normalizedError = toError(error);
     await this.publish("tool.call_finished", input, {
       callId,
@@ -1198,6 +1207,7 @@ export class ToolExecutor {
       status: "failed",
       ...(reviewDenialReason !== undefined ? { reviewDenialReason } : {}),
       ...(reviewDenialReason !== undefined && reviewDenialSource ? { reviewDenialSource } : {}),
+      ...(readOnly === undefined ? {} : { readOnly }),
       error: normalizedError.message,
       ...errorDetailsPayload(normalizedError),
       synthetic: true,
@@ -1205,12 +1215,13 @@ export class ToolExecutor {
     return { status: "failed", callId, error: normalizedError };
   }
 
-  private async cancel(input: ExecuteToolInput, callId: ToolCallId, error: Error): Promise<ExecuteToolResult> {
+  private async cancel(input: ExecuteToolInput, callId: ToolCallId, error: Error, readOnly?: boolean): Promise<ExecuteToolResult> {
     const normalizedError = toError(error);
     await this.publish("tool.call_finished", input, {
       callId,
       ...(input.providerCallId === undefined ? {} : { providerCallId: input.providerCallId }),
       status: "cancelled",
+      ...(readOnly === undefined ? {} : { readOnly }),
       error: normalizedError.message,
       ...errorDetailsPayload(normalizedError),
       synthetic: true,

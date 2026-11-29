@@ -212,6 +212,9 @@ export interface EventStore {
   assertSessionOwnership?(sessionId: SessionId): void;
   /** Read-only maintenance filter: Host-backed stores repair only their already-owned roots. */
   canRecoverSession?(sessionId: SessionId): boolean;
+  inputRecoveryCandidates?(includePending: boolean): Record<"root" | "child", SessionId[]>;
+  /** Whether this root or any descendant still needs an interactive approval client. */
+  needsApprovalPresence?(rootSessionId: SessionId): boolean;
   append(event: RuntimeEvent, options?: EventAppendOptions): Promise<void>;
   appendMany(events: readonly RuntimeEvent[], options?: EventAppendOptions): Promise<void>;
   /**
@@ -232,6 +235,7 @@ export interface EventStore {
    */
   processSnapshot?(sessionId?: SessionId): Extract<ChiliEvent, { type: "process.snapshot" }>;
   activeMessageParts?(query?: { sessionId?: SessionId; maxBytes?: number }): ChiliEvent[];
+  session?(sessionId: SessionId): Promise<SessionRow | undefined>;
   sessions(): Promise<SessionRow[]>;
   /** Copy a settled root's history and provenance in one write transaction. */
   forkSession?(input: StoreForkSessionInput): Promise<{ session: SessionRow; events: RuntimeEvent[] }>;
@@ -257,6 +261,8 @@ export interface EventCommitAwareStore {
 }
 
 export interface StaleTurnRecoveryInput {
+  /** Revisit unfinished sessions and lifecycle changes since the last successful pass. */
+  incremental?: boolean;
   staleBefore: number;
   createId: (prefix: string) => string;
   now?: number;

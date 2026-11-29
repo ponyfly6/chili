@@ -206,6 +206,8 @@ export type ToolEvent =
     reviewDenialReason?: string;
     /** Who denied it; only `model` (the complete automatic reviewer) can be corrected (design §6.2). */
     reviewDenialSource?: ToolReviewDenialSource;
+    /** Whether the executed tool call was declared read-only for this input. */
+    readOnly?: boolean;
   }>;
 
 /**

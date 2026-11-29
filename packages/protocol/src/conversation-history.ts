@@ -3,6 +3,8 @@ import type { RuntimeInputNotice } from "./runtime-notice.js";
 import { normalizeAgentPath, type AgentPath } from "./agent-path.js";
 import type { MessageRole } from "./message.js";
 
+export type HistoryToolDenialKind = "review" | "sandbox";
+
 /** Display records are independent of model messages and event replay. */
 export interface HistoryPart {
   id: string;
@@ -19,6 +21,10 @@ export interface HistoryPart {
   process?: boolean;
   subject?: string;
   errorSummary?: string;
+  /** Whether the executed tool call was read-only (from tool definition/runtime metadata). */
+  readOnly?: boolean;
+  /** Structured denial classification persisted by the runtime (never inferred from error text). */
+  denialKind?: HistoryToolDenialKind;
 }
 export interface HistoryMessage {
   id: string;
@@ -54,6 +60,8 @@ export interface HistoryTool {
   updatedAt: number;
   subject?: string;
   errorSummary?: string;
+  readOnly?: boolean;
+  denialKind?: HistoryToolDenialKind;
 }
 export interface HistoryToolPage {
   sessionId: string;
@@ -108,6 +116,8 @@ export function parseHistoryMessage(value: unknown): HistoryMessage {
     if (typeof part.hasMore !== "boolean") throw new TypeError("Invalid history part completeness");
     for (const name of ["callId", "toolName", "status", "filename", "mimeType", "subject", "errorSummary"]) if (part[name] !== undefined) string(part[name]);
     if (part.process !== undefined && typeof part.process !== "boolean") throw new TypeError("Invalid history process flag");
+    if (part.readOnly !== undefined && typeof part.readOnly !== "boolean") throw new TypeError("Invalid history readOnly flag");
+    if (part.denialKind !== undefined && !["review", "sandbox"].includes(String(part.denialKind))) throw new TypeError("Invalid history denialKind");
     if (part.phase !== undefined && !["commentary", "final_answer"].includes(String(part.phase))) throw new TypeError("Invalid history phase");
     if (part.completion !== undefined && !["completed", "cancelled", "failed"].includes(String(part.completion))) throw new TypeError("Invalid part completion");
   }
@@ -132,6 +142,8 @@ export function parseHistoryToolPage(value: unknown): HistoryToolPage {
     const tool = record(value);
     string(tool.id); string(tool.name); string(tool.status); number(tool.startedAt); number(tool.updatedAt);
     for (const name of ["subject", "errorSummary"]) if (tool[name] !== undefined) string(tool[name]);
+    if (tool.readOnly !== undefined && typeof tool.readOnly !== "boolean") throw new TypeError("Invalid history tool readOnly flag");
+    if (tool.denialKind !== undefined && !["review", "sandbox"].includes(String(tool.denialKind))) throw new TypeError("Invalid history tool denialKind");
   }
   if (page.nextAfterToolId !== undefined) string(page.nextAfterToolId);
   return value as HistoryToolPage;

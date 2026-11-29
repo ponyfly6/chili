@@ -38,7 +38,7 @@ export type SessionInputMutation =
   | { kind: "pause"; sessionId: SessionId }
   | { kind: "resume"; sessionId: SessionId; expectedRevision?: number; inputId?: string; expectedInputRevision?: number }
   | { kind: "archive"; sessionId: SessionId; eventId: string; time: TimestampMs }
-  | { kind: "recover"; sessionId: SessionId }
+  | { kind: "recover"; claimedOnly?: boolean; sessionId: SessionId }
   | { kind: "cancel"; sessionId: SessionId; inputId: string; expectedRevision: number }
   | { kind: "withdraw-notice"; sessionId: SessionId; source: string }
   | { kind: "cancel-source"; sessionId: SessionId; source: string };
@@ -337,7 +337,7 @@ export class SessionInputRepository {
         events.push({ id: command.eventId, type: "session.archived", sessionId, time: command.time, payload: { sessionId } });
       } else if (command.kind === "recover") {
         const live = this.db.query<{ found: number }, [string, number]>("select 1 as found from session_run_claims where session_id = ? and lease_expires_at > ?").get(sessionId, time);
-        if (!live && this.queue(sessionId).items.some((item) => item.state !== "settled")) {
+        if (!live && this.queue(sessionId).items.some((item) => item.state === "claimed" || (!command.claimedOnly && item.state === "pending"))) {
           settledDelegations.push(...this.db.query<{ input_id: string; source: string; outcome: "interrupted" }, [string]>(
             "select input_id, source, 'interrupted' as outcome from session_inputs where session_id = ? and state = 'claimed' and source glob 'agent:*'",
           ).all(sessionId));

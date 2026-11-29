@@ -142,6 +142,37 @@ test("wait timeouts preserve the specific receipt and never invoke stop or resum
   expect(controller.calls).toEqual(["spawn", "wait", "wait"]);
 });
 
+test("agent_wait documents resultText and Message result structure, and derives plain resultText without truncation", async () => {
+  const { registry, executor, controller } = setup();
+  const waitTool = registry.get("agent_wait")!;
+  expect(waitTool.description).toContain("resultText");
+  expect(waitTool.description).toContain("Message");
+  expect(waitTool.outputSchema).toMatchObject({
+    properties: {
+      resultText: { type: "string" },
+      result: { type: "object", properties: { role: { enum: ["assistant"] }, parts: { type: "array" } } },
+    },
+  });
+
+  const receipt = completed(await executor.execute(input("agent_spawn", { name: "writer", prompt: "Write a long report" }))).structuredData as AgentInputToolReceipt;
+  const longText = "x".repeat(6000);
+  controller.completeWaits = true;
+  controller.waitResultOverride = {
+    id: "msg_final", sessionId: receipt.agentId, role: "assistant", createdAt: 1,
+    parts: [
+      { id: "p0", messageId: "msg_final", sessionId: receipt.agentId, type: "reasoning", text: "internal thinking" },
+      { id: "p1", messageId: "msg_final", sessionId: receipt.agentId, type: "text", phase: "commentary", text: "working on it" },
+      { id: "p2", messageId: "msg_final", sessionId: receipt.agentId, type: "text", phase: "final_answer", text: longText },
+      { id: "p3", messageId: "msg_final", sessionId: receipt.agentId, type: "text", synthetic: true, text: "synthetic note" },
+    ],
+  };
+  const waited = completed(await executor.execute(input("agent_wait", { ...receipt, timeoutMs: 0 })));
+  expect(waited.structuredData).toMatchObject({
+    resultText: longText,
+    timedOut: false,
+  });
+});
+
 test("stop and resume target the same identity and preserve an optional resumed input receipt", async () => {
   const { executor, controller } = setup();
   const target = { agentId: "agent_existing" };
@@ -216,6 +247,11 @@ test("code mode composes parallel spawn calls and waits on their structured inpu
   const nested = starts.filter((event) => event.payload.parentCallId === outer.payload.callId);
   expect(nested.map((event) => event.payload.toolName).sort()).toEqual(["agent_spawn", "agent_spawn", "agent_wait", "agent_wait"]);
   expect(new Set(nested.map((event) => event.payload.callId)).size).toBe(4);
+  const finishedByName = new Map(events
+    .filter((event) => event.type === "tool.call_finished")
+    .map((event) => [starts.find((start) => start.payload.callId === event.payload.callId)?.payload.toolName, event.payload.readOnly]));
+  expect(finishedByName.get("agent_wait")).toBe(true);
+  expect(finishedByName.get("agent_spawn")).toBe(false);
   expect(reviews.map((request) => request.toolName)).toEqual(["code_mode", "agent_spawn", "agent_spawn", "agent_wait", "agent_wait"]);
 });
 
@@ -258,6 +294,7 @@ class FakeController implements AgentToolController {
   agents: AgentToolRecord[] = [];
   resumedInputId: string | undefined;
   completeWaits = false;
+  waitResultOverride: unknown;
 
   async spawnAgent(args: AgentSpawnToolInput, context: ChiliToolExecutionContext) {
     this.record("spawn", context);
@@ -276,7 +313,7 @@ class FakeController implements AgentToolController {
     if (!stored || stored.sessionId !== args.agentId) throw new Error("Unknown input receipt");
     const record: RuntimeSessionInput = this.completeWaits ? { ...stored, state: "settled", outcome: "completed" } : { ...stored };
     return record.state === "settled"
-      ? { input: record, result: { summary: `Completed: ${record.text}` }, timedOut: false }
+      ? { input: record, result: this.waitResultOverride ?? { summary: `Completed: ${record.text}` }, timedOut: false }
       : { input: record, timedOut: true };
   }
   async stopAgent(args: AgentTargetToolInput, context: ChiliToolExecutionContext) {

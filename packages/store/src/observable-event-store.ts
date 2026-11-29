@@ -43,6 +43,8 @@ export class ObservableEventStore
   readonly runtimeSnapshot?: NonNullable<EventStore["runtimeSnapshot"]>;
   readonly acquireSessionOwnership?: NonNullable<EventStore["acquireSessionOwnership"]>;
   readonly assertSessionOwnership?: NonNullable<EventStore["assertSessionOwnership"]>;
+  readonly inputRecoveryCandidates?: NonNullable<EventStore["inputRecoveryCandidates"]>;
+  readonly needsApprovalPresence?: NonNullable<EventStore["needsApprovalPresence"]>;
   readonly canRecoverSession?: NonNullable<EventStore["canRecoverSession"]>;
   readonly sessionInputForMessage?: NonNullable<EventStore["sessionInputForMessage"]>;
   readonly forkSession?: NonNullable<EventStore["forkSession"]>;
@@ -97,6 +99,8 @@ export class ObservableEventStore
     if (inner.historyTools) this.historyTools = (query) => inner.historyTools!(query);
     if (inner.acquireSessionOwnership) this.acquireSessionOwnership = (sessionId) => inner.acquireSessionOwnership!(sessionId);
     if (inner.assertSessionOwnership) this.assertSessionOwnership = (sessionId) => inner.assertSessionOwnership!(sessionId);
+    if (inner.inputRecoveryCandidates) this.inputRecoveryCandidates = (pending) => inner.inputRecoveryCandidates!(pending);
+    if (inner.needsApprovalPresence) this.needsApprovalPresence = (root) => inner.needsApprovalPresence!(root);
     if (inner.canRecoverSession) this.canRecoverSession = (sessionId) => inner.canRecoverSession!(sessionId);
     if (inner.forkSession) this.forkSession = async (input) => {
       const result = await inner.forkSession!(input);

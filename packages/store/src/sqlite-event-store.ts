@@ -216,6 +216,7 @@ export class SqliteEventStore
   private readonly content: StoredContentCodec;
   private readonly usage: SessionUsageReader;
   private readonly ownedCreationClaims = new Map<SessionId, string>();
+  private recoveryCursor?: { seq: number; unfinished: SessionId[]; ownedWork: boolean };
   private readonly ownedRunClaims = new Map<SessionId, string>();
   private readonly journalMode: string;
   private closed = false;
@@ -243,7 +244,7 @@ export class SqliteEventStore
       for (const [table, columns] of Object.entries({
         events: { payload_bytes: "integer", compact_payload_bytes: "integer", content_version: "integer not null default 0" },
         message_parts: { content_version: "integer not null default 0" },
-        tool_calls: { input_content_version: "integer not null default 0", output_content_version: "integer not null default 0", display_subject: "text", display_error: "text", review_denial_source: "text" },
+        tool_calls: { input_content_version: "integer not null default 0", output_content_version: "integer not null default 0", display_subject: "text", display_error: "text", review_denial_source: "text", read_only: "integer", denial_kind: "text" },
         session_dispatch: { notice_runs: "integer not null default 0" },
         session_inputs: { content_version: "integer not null default 0", read_at: "integer", parent_input_id: "text" },
         approvals: {
@@ -851,6 +852,12 @@ export class SqliteEventStore
     const result = this.runWithWriteRetry(() => claim());
     if (result.status === "claimed") this.ownedRunClaims.set(input.sessionId, input.claimId);
     return result;
+  }
+
+  isSessionRunCurrent(claim: SessionRunClaimFence): boolean {
+    const durable = this.sessionRunClaim(claim.sessionId);
+    return this.ownedRunClaims.get(claim.sessionId) === claim.claimId && durable?.claimId === claim.claimId
+      && durable.leaseExpiresAt > Date.now() && this.canRecoverSession(claim.sessionId);
   }
 
   renewSessionRun(input: {
@@ -1485,12 +1492,49 @@ export class SqliteEventStore
     }
   }
 
+  needsApprovalPresence(rootSessionId: SessionId): boolean {
+    return Boolean(this.db.query(`with recursive tree(id) as (
+      select $root union select s.id from sessions s join tree on s.parent_session_id = tree.id
+    ) select 1 where exists (select 1 from approvals where root_session_id = $root and status = 'pending')
+      or exists (select 1 from session_run_claims where session_id in tree and lease_expires_at > $now)
+      or exists (select 1 from session_inputs i left join session_dispatch d on d.session_id = i.session_id
+        where i.session_id in tree and i.state in ('pending', 'claimed')
+          and (i.state = 'claimed' or coalesce(d.paused, 0) = 0))`).get({ root: rootSessionId, now: Date.now() }));
+  }
+
+  /** Stay on the active cadence for runnable input, expiring leases and pending approvals. */
+  hasRecoveryWork(): boolean {
+    return Boolean(this.recoveryCursor?.ownedWork || this.db.query(`select 1 where
+      exists (select 1 from session_creation_claims where lease_expires_at > $now)
+      or exists (select 1 from session_run_claims where lease_expires_at > $now)
+      or exists (select 1 from session_inputs i left join session_dispatch d on d.session_id = i.session_id
+        where i.state in ('pending', 'claimed') and (i.state = 'claimed' or coalesce(d.paused, 0) = 0))
+      or exists (select 1 from approvals where status = 'pending')`).get({ now: Date.now() }));
+  }
+
+  inputRecoveryCandidates(includePending: boolean): { root: SessionId[]; child: SessionId[] } {
+    const rows = this.db.query<{ id: SessionId; parent_session_id: string | null }, []>(
+      `select s.id, s.parent_session_id from sessions s where s.status = 'active' and s.id in (
+         select i.session_id from session_inputs i where i.state in ('pending', 'claimed')
+         ${includePending ? "" : "and i.state = 'claimed'"}
+       )`,
+    ).all();
+    const result: { root: SessionId[]; child: SessionId[] } = { root: [], child: [] };
+    for (const row of rows) result[row.parent_session_id ? "child" : "root"].push(row.id);
+    return result;
+  }
+
   async reconcileStaleTurns(input: StaleTurnRecoveryInput): Promise<RuntimeEvent[]> {
     const status = input.status ?? "failed";
     const reason = input.reason ?? "stale_turn_recovered";
     const now = (input.now ?? Date.now()) as TimestampMs;
     const reconcile = this.db.transaction(() => {
-      const rows = this.db
+      // Capture the high-water mark in the same SQLite snapshot as the candidates.
+      const seq = this.db.query<{ seq: number }, []>("select coalesce(max(seq), 0) as seq from events").get()!.seq;
+      const previous = input.incremental ? this.recoveryCursor : undefined;
+      const unfinished: SessionId[] = [];
+      let ownedWork = false;
+      const rows = previous?.seq === seq && !previous.unfinished.length ? [] : this.db
         .query<{
           session_id: string;
           turn_seq: number | null;
@@ -1499,86 +1543,54 @@ export class SqliteEventStore
           status_seq: number | null;
           status_time: number | null;
           runtime_status: string | null;
-          completion_seq: number | null;
           completion_time: number | null;
-        }, { now: number }>(
-          `with latest_turns as (
-             select event.session_id,
-                    event.seq,
-                    event.time,
-                    json_extract(event.payload_json, '$.turnId') as turn_id,
-                    row_number() over (partition by event.session_id order by event.seq desc) as ordinal
-               from events event
-              where event.type = 'turn.started'
-                and event.session_id is not null
-           ),
-           latest_statuses as (
-             select event.session_id,
-                    event.seq,
-                    event.time,
-                    json_extract(event.payload_json, '$.status') as runtime_status,
-                    row_number() over (partition by event.session_id order by event.seq desc) as ordinal
-               from events event
-              where event.type = 'session.status_changed'
-                and event.session_id is not null
-           )
-           select session.id as session_id,
-                  turn.seq as turn_seq,
-                  turn.time as turn_time,
-                  turn.turn_id as turn_id,
-                  runtime.seq as status_seq,
-                  runtime.time as status_time,
-                  runtime.runtime_status as runtime_status,
-                  (
-                    select max(completed.seq)
-                      from events completed
-                     where completed.session_id = session.id
-                       and completed.type = 'turn.completed'
-                       and json_extract(completed.payload_json, '$.turnId') = turn.turn_id
-                  ) as completion_seq,
+        }, Record<string, string | number>>(
+          `select session.id as session_id,
+                  turn.seq as turn_seq, turn.time as turn_time,
+                  json_extract(turn.payload_json, '$.turnId') as turn_id,
+                  runtime.seq as status_seq, runtime.time as status_time,
+                  json_extract(runtime.payload_json, '$.status') as runtime_status,
                   (
                     select max(completed.time)
                       from events completed
                      where completed.session_id = session.id
                        and completed.type = 'turn.completed'
-                       and json_extract(completed.payload_json, '$.turnId') = turn.turn_id
+                       and json_extract(completed.payload_json, '$.turnId') = json_extract(turn.payload_json, '$.turnId')
                   ) as completion_time
              from sessions session
-             left join latest_turns turn
-               on turn.session_id = session.id
-              and turn.ordinal = 1
-             left join latest_statuses runtime
-               on runtime.session_id = session.id
-              and runtime.ordinal = 1
+             left join events turn on turn.seq = (
+               select seq from events where session_id = session.id and type = 'turn.started' order by seq desc limit 1
+             )
+             left join events runtime on runtime.seq = (
+               select seq from events where session_id = session.id and type = 'session.status_changed' order by seq desc limit 1
+             )
             where session.status = 'active'
-              and not exists (
-                select 1
-                  from session_creation_claims creation
-                 where creation.session_id = session.id
-                   and creation.lease_expires_at > $now
-              )
-              and not exists (
-                select 1
-                  from session_run_claims run
-                 where run.session_id = session.id
-                   and run.lease_expires_at > $now
-              )
+              ${previous ? `and session.id in (
+                select value from json_each($unfinished)
+                union select session_id from events where seq > $after
+                  and type in ('turn.started', 'turn.completed', 'session.status_changed', 'session.created')
+              )` : ""}
             order by coalesce(turn.seq, runtime.seq) asc`,
         )
-        .all({ now: Number(now) });
+        .all(previous ? { after: previous.seq, unfinished: JSON.stringify(previous.unfinished) } : {});
 
       const events: RuntimeEvent[] = [];
       for (const row of rows) {
         const sessionId = row.session_id as SessionId;
-        if (!this.canRecoverSession(sessionId)) continue;
-        if (
-          this.ownedCreationClaims.has(sessionId)
-          || this.ownedRunClaims.has(sessionId)
-        ) continue;
-
         const transientStatus = row.runtime_status === "running"
           || row.runtime_status === "waiting_for_approval"
           || row.runtime_status === "cancelling";
+        const statusAfterTurn = row.status_seq !== null && row.turn_seq !== null && row.status_seq > row.turn_seq;
+        if (!transientStatus && (row.turn_id === null || row.completion_time !== null || statusAfterTurn)) continue;
+        // Keep candidates even while another Host holds a lease or the age threshold
+        // has not elapsed. Neither expiry requires a new durable event.
+        unfinished.push(sessionId);
+        if (!this.canRecoverSession(sessionId)) continue;
+        ownedWork = true;
+        if (this.ownedCreationClaims.has(sessionId) || this.ownedRunClaims.has(sessionId) || this.db.query(`select 1 where
+            exists (select 1 from session_creation_claims where session_id = $id and lease_expires_at > $now)
+            or exists (select 1 from session_run_claims where session_id = $id and lease_expires_at > $now)`)
+            .get({ id: sessionId, now })) continue;
         const base = { time: now, sessionId };
 
         if (row.turn_id === null || row.turn_seq === null || row.turn_time === null) {
@@ -1606,25 +1618,15 @@ export class SqliteEventStore
         );
         if (lastActivityAt >= input.staleBefore) continue;
 
-        const statusAfterTurn = row.status_seq !== null && row.status_seq > row.turn_seq;
         const turnId = row.turn_id as TurnId;
 
-        if (row.completion_seq === null) {
-          // A later terminal/idle session event proves this historic incomplete
-          // turn is no longer the active prompt. Only a transient latest state
-          // (or no status written after the turn) is recoverable.
-          if (statusAfterTurn && !transientStatus) continue;
+        if (row.completion_time === null) {
           events.push({
             ...base,
             id: input.createId("event"),
             type: "turn.completed",
             payload: { turnId, status },
           });
-        } else if (!transientStatus) {
-          // A completed internal turn can still belong to a multi-turn prompt.
-          // Recover only when the latest session state proves the prompt was
-          // left transient; never infer idle directly from turn.completed.
-          continue;
         }
 
         events.push({
@@ -1706,9 +1708,10 @@ export class SqliteEventStore
       }
 
       if (events.length > 0) this.writeTransactionEvents(events);
-      return events;
+      return { events, cursor: { seq, unfinished, ownedWork } };
     });
-    const events = this.runWithWriteRetry(() => reconcile());
+    const { events, cursor } = this.runWithWriteRetry(() => reconcile());
+    this.recoveryCursor = cursor;
     if (events.length === 0) return [];
     await this.writeMirrors(events);
     return events;
@@ -2055,16 +2058,25 @@ export class SqliteEventStore
     if (event.type === "tool.call_finished") {
       const denial = event.payload.status === "failed" ? event.payload.reviewDenialReason : undefined;
       const displayError = denial ?? event.payload.error;
+      const errorName = event.payload.errorDetails?.name;
+      const denialKind = denial !== undefined
+        ? "review"
+        : event.payload.status === "failed" && (errorName === "SandboxLaunchRefusedError" || errorName === "WindowsSandboxBackendError")
+          ? "sandbox"
+          : null;
+      const readOnly = event.payload.readOnly === true ? 1 : event.payload.readOnly === false ? 0 : null;
       this.db
         .query(
           `update tool_calls
-           set status = ?, display_error = ?, review_denial_source = ?, output = ?, error = ?, synthetic = ?, updated_at = ?, output_content_version = 1
+           set status = ?, display_error = ?, review_denial_source = ?, read_only = ?, denial_kind = ?, output = ?, error = ?, synthetic = ?, updated_at = ?, output_content_version = 1
            where id = ?`,
         )
         .run(
           denial !== undefined ? "rejected" : event.payload.status,
           displayError ? toolErrorSummary(displayError) : null,
           denial !== undefined ? event.payload.reviewDenialSource ?? null : null,
+          readOnly,
+          denialKind,
           event.payload.output === undefined ? null : this.content.storeText(event.payload.output, event.sessionId),
           event.payload.error === undefined ? null : this.content.storeText(event.payload.error, event.sessionId),
           event.payload.synthetic ? 1 : 0,

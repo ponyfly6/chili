@@ -14,6 +14,7 @@ export const SQLITE_SCHEMA = [
   `create index if not exists events_seq_idx on events(seq)`,
   `create index if not exists events_session_seq_idx on events(session_id, seq)`,
   `create index if not exists events_session_type_seq_idx on events(session_id, type, seq)`,
+  `create index if not exists events_turn_completed_idx on events(session_id, json_extract(payload_json, '$.turnId'), time, seq) where type = 'turn.completed'`,
   `create index if not exists events_part_delta_seq_idx on events(session_id, json_extract(payload_json, '$.partId'), seq) where type = 'message.part_delta'`,
   `create index if not exists events_type_seq_idx on events(type, seq)`,
   `create index if not exists events_session_time_idx on events(session_id, time, id)`,
@@ -82,6 +83,8 @@ export const SQLITE_SCHEMA = [
     display_subject text,
     display_error text,
     review_denial_source text,
+    read_only integer,
+    denial_kind text,
     output text,
     error text,
     synthetic integer not null default 0,
@@ -107,6 +110,7 @@ export const SQLITE_SCHEMA = [
     resolved_at integer
   )`,
   `create index if not exists approvals_session_status_idx on approvals(session_id, status)`,
+  `create index if not exists approvals_pending_idx on approvals(created_at, id) where status = 'pending'`,
   `create index if not exists approvals_call_idx on approvals(call_id)`,
 
   `create table if not exists session_creation_claims (
@@ -163,6 +167,7 @@ export const SQLITE_SCHEMA = [
     unique(session_id, submission_id)
   )`,
   `create index if not exists session_inputs_pending on session_inputs(session_id, state, sequence)`,
+  `create index if not exists session_inputs_recovery_idx on session_inputs(state, session_id) where state in ('pending', 'claimed')`,
   `create index if not exists session_inputs_message on session_inputs(session_id, message_id)`,
   `create table if not exists session_input_revocations (
     session_id text not null,

@@ -1,6 +1,6 @@
 import type { Database } from "bun:sqlite";
 import { runtimeInputNotice, agentInputSender, modernizeFailureCheckpointText } from "@chili/protocol";
-import type { ConversationPage, HistoryMessage, HistoryContent, HistoryToolPage, HistoryPart, MessageRole } from "@chili/protocol";
+import type { ConversationPage, HistoryMessage, HistoryContent, HistoryToolDenialKind, HistoryToolPage, HistoryPart, MessageRole } from "@chili/protocol";
 import type { StoredContentCodec } from "./content-store.js";
 import { INTERRUPTED_TOOL_ERROR } from "./session-inputs.js";
 
@@ -101,11 +101,15 @@ export class ConversationHistoryReader {
       if (!row) throw new Error("Unknown tool cursor");
       cursor = row.rowid;
     }
-    const rows = this.db.query<{ id: string; tool_name: string; status: string; started_at: number; updated_at: number; display_subject: string | null; display_error: string | null }, [string, string, number]>(
-      "select id, tool_name, status, started_at, updated_at, display_subject, display_error from tool_calls where session_id = ? and parent_call_id = ? and rowid > ? order by rowid limit 51")
+    const rows = this.db.query<{
+      id: string; tool_name: string; status: string; started_at: number; updated_at: number;
+      display_subject: string | null; display_error: string | null; read_only: number | null;
+      review_denial_source: string | null; denial_kind: string | null;
+    }, [string, string, number]>(
+      "select id, tool_name, status, started_at, updated_at, display_subject, display_error, read_only, review_denial_source, denial_kind from tool_calls where session_id = ? and parent_call_id = ? and rowid > ? order by rowid limit 51")
       .all(query.sessionId, query.parentCallId, cursor);
     const tools = rows.slice(0, 50).map((row) => ({ id: row.id, name: row.tool_name, startedAt: row.started_at, updatedAt: row.updated_at,
-      ...displayToolOutcome(row.status, row.display_error), ...(row.display_subject ? { subject: row.display_subject } : {}) }));
+      ...displayToolOutcome(row.status, row.display_error, row.read_only, row.review_denial_source, row.denial_kind), ...(row.display_subject ? { subject: row.display_subject } : {}) }));
     return { sessionId: query.sessionId, parentCallId: query.parentCallId, tools,
       ...(rows.length > 50 ? { nextAfterToolId: tools.at(-1)!.id } : {}) };
   }
@@ -177,7 +181,10 @@ export class ConversationHistoryReader {
       const stored = JSON.parse(part.data_json) as Record<string, unknown>;
       if (part.type === "tool_call" || part.type === "tool_result") {
         const callId = String(stored.callId);
-        const tool = this.db.query<{ tool_name: string; status: string; display_subject: string | null; display_error: string | null }, [string, string]>("select tool_name, status, display_subject, display_error from tool_calls where session_id = ? and id = ?").get(row.session_id, callId);
+        const tool = this.db.query<{
+          tool_name: string; status: string; display_subject: string | null; display_error: string | null;
+          read_only: number | null; review_denial_source: string | null; denial_kind: string | null;
+        }, [string, string]>("select tool_name, status, display_subject, display_error, read_only, review_denial_source, denial_kind from tool_calls where session_id = ? and id = ?").get(row.session_id, callId);
         let delivery = "";
         if (tool?.tool_name === "present_file" && tool.status === "completed") {
           const result = this.db.query<{ output: string | null; output_content_version: number }, [string, string]>("select output, output_content_version from tool_calls where session_id = ? and id = ?").get(row.session_id, callId);
@@ -190,7 +197,7 @@ export class ConversationHistoryReader {
         remaining -= Buffer.byteLength(delivery);
         return { id: part.id, type: part.type, text: delivery, hasMore: true, callId,
           toolName: tool?.tool_name ?? String(stored.toolName ?? "tool"),
-          ...displayToolOutcome(tool?.status ?? String(stored.status ?? "completed"), tool?.display_error ?? null),
+          ...displayToolOutcome(tool?.status ?? String(stored.status ?? "completed"), tool?.display_error ?? null, tool?.read_only ?? null, tool?.review_denial_source ?? null, tool?.denial_kind ?? null),
           ...(tool?.display_subject ? { subject: tool.display_subject } : {}) };
       }
       const chunk = this.partChunk(row.session_id, part, 0, remaining);
@@ -245,7 +252,26 @@ export class ConversationHistoryReader {
  * A tool cut off by a runtime restart reads as interrupted, not as a failure; its error is a
  * note to the model, not a summary for the person.
  */
-function displayToolOutcome(status: string, displayError: string | null): { status: string; errorSummary?: string } {
-  if (status === "failed" && displayError === INTERRUPTED_TOOL_ERROR.slice(0, 320)) return { status: "interrupted" };
-  return { status, ...(displayError ? { errorSummary: displayError } : {}) };
+function displayToolOutcome(
+  status: string,
+  displayError: string | null,
+  readOnly: number | null = null,
+  reviewDenialSource: string | null = null,
+  denialKind: string | null = null,
+): { status: string; errorSummary?: string; readOnly?: boolean; denialKind?: HistoryToolDenialKind } {
+  const readOnlyFlag = readOnly === 1 ? true : readOnly === 0 ? false : undefined;
+  if (status === "failed" && displayError === INTERRUPTED_TOOL_ERROR.slice(0, 320)) {
+    return { status: "interrupted", ...(readOnlyFlag !== undefined ? { readOnly: readOnlyFlag } : {}) };
+  }
+  const resolvedDenialKind: HistoryToolDenialKind | undefined = denialKind === "review" || denialKind === "sandbox"
+    ? denialKind
+    : status === "rejected" || reviewDenialSource
+      ? "review"
+      : undefined;
+  return {
+    status,
+    ...(displayError ? { errorSummary: displayError } : {}),
+    ...(readOnlyFlag !== undefined ? { readOnly: readOnlyFlag } : {}),
+    ...(resolvedDenialKind ? { denialKind: resolvedDenialKind } : {}),
+  };
 }

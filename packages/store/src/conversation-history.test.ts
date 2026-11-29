@@ -269,7 +269,45 @@ test("history preserves legacy failures and catalog changes without inferring a 
     } }));
     const part = (await store.historyMessage({ sessionId: sid, messageId: "work" })).parts.at(-1);
     expect(part).toMatchObject({ callId, status: "failed", errorSummary: error });
+    expect(part?.denialKind).toBeUndefined();
   }
+}));
+
+test("history projects structured readOnly and sandbox/review denialKind without guessing from error text", async () => fixture(async (store) => {
+  await store.append(event("msg", "message.created", { messageId: "work", role: "assistant" }));
+  await store.append(event("cm_start", "tool.call_started", { callId: "cm", turnId: "turn", toolName: "code_mode", input: {} }));
+  const cases = [
+    { callId: "ro_skill", parentCallId: "cm", toolName: "activate_skill", status: "completed" as const, readOnly: true },
+    { callId: "rw_edit", parentCallId: "cm", toolName: "edit", status: "completed" as const, readOnly: false },
+    { callId: "sb_fail", toolName: "bash", status: "failed" as const, readOnly: false, error: "macOS Seatbelt unavailable", errorDetails: { name: "SandboxLaunchRefusedError", message: "macOS Seatbelt unavailable" } },
+    { callId: "ssh_fail", toolName: "bash", status: "failed" as const, readOnly: false, error: "git@host: Permission denied (publickey). push rejected" },
+  ];
+  for (const item of cases) {
+    await store.append(event(`${item.callId}_s`, "tool.call_started", {
+      callId: item.callId, turnId: "turn", toolName: item.toolName, input: {},
+      ...(item.parentCallId ? { parentCallId: item.parentCallId } : {}),
+    }));
+    await store.append(event(`${item.callId}_f`, "tool.call_finished", {
+      callId: item.callId, status: item.status, readOnly: item.readOnly,
+      ...(item.error ? { error: item.error } : {}),
+      ...(item.errorDetails ? { errorDetails: item.errorDetails } : {}),
+    }));
+    if (!item.parentCallId) {
+      await store.append(event(`${item.callId}_p`, "message.part_added", {
+        messageId: "work", part: { id: item.callId, messageId: "work", sessionId: sid, type: "tool_call", callId: item.callId, toolName: item.toolName, input: {}, status: item.status },
+      }));
+    }
+  }
+  const children = (await store.historyTools({ sessionId: sid, parentCallId: "cm" })).tools;
+  expect(children).toMatchObject([
+    { id: "ro_skill", readOnly: true },
+    { id: "rw_edit", readOnly: false },
+  ]);
+  const parts = (await store.conversationPage({ sessionId: sid })).messages[0]!.parts;
+  expect(parts.find((part) => part.callId === "sb_fail")).toMatchObject({ status: "failed", readOnly: false, denialKind: "sandbox" });
+  const sshPart = parts.find((part) => part.callId === "ssh_fail");
+  expect(sshPart).toMatchObject({ status: "failed", readOnly: false });
+  expect(sshPart?.denialKind).toBeUndefined();
 }));
 
 test("receipt-less history ends at the terminal task status across steps and pages", async () => fixture(async (store) => {

@@ -963,6 +963,22 @@ test("reconciles stale turns without completion events", async () => {
   }
 });
 
+test("reopening an existing database installs and uses the partial turn completion index", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "chili-store-turn-index-"));
+  const path = join(dir, "events.sqlite");
+  const legacy = new SqliteEventStore(path);
+  try {
+    sqliteDatabase(legacy).exec("drop index events_turn_completed_idx");
+    legacy.close();
+    const upgraded = new SqliteEventStore(path);
+    try {
+      const plan = sqliteDatabase(upgraded).query(`explain query plan select max(time) from events
+        where session_id = ? and type = 'turn.completed' and json_extract(payload_json, '$.turnId') = ?`).all("s", "t");
+      expect(JSON.stringify(plan)).toContain("events_turn_completed_idx");
+    } finally { upgraded.close(); }
+  } finally { legacy.close(); await rm(dir, { recursive: true, force: true }); }
+});
+
 test("stale-turn recovery does not finalize a turn protected by a live run claim", async () => {
   const dir = await mkdtemp(join(tmpdir(), "chili-store-live-turn-recovery-"));
   const dbPath = join(dir, "events.sqlite");
@@ -974,6 +990,9 @@ test("stale-turn recovery does not finalize a turn protected by a live run claim
   let recoveredIds = 0;
 
   try {
+    // Establish an idle cursor before any events arrive from the independent writer.
+    expect(await recovery.reconcileStaleTurns({ staleBefore: 1_000, now, createId: () => "unused" })).toEqual([]);
+    expect(recovery.hasRecoveryWork()).toBe(false);
     await runner.appendMany([
       sessionEvent("event_live_turn_session", sessionId, 1 as TimestampMs),
       {
@@ -1000,7 +1019,7 @@ test("stale-turn recovery does not finalize a turn protected by a live run claim
     })).toEqual({ status: "claimed" });
 
     expect(await recovery.reconcileStaleTurns({
-      staleBefore: 1_000,
+      incremental: true, staleBefore: 1_000,
       now,
       createId: (prefix) => `${prefix}_live_${recoveredIds++}`,
     })).toEqual([]);
@@ -1012,7 +1031,7 @@ test("stale-turn recovery does not finalize a turn protected by a live run claim
 
     runner.releaseSessionRun({ sessionId, claimId: "run_claim_live_turn_recovery" });
     expect((await recovery.reconcileStaleTurns({
-      staleBefore: 1_000,
+      incremental: true, staleBefore: 1_000,
       now: now + 1,
       createId: (prefix) => `${prefix}_released_${recoveredIds++}`,
     })).map((event) => event.type)).toEqual(["turn.completed", "session.status_changed"]);

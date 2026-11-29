@@ -1295,6 +1295,7 @@ function validateRuntimeEventPayload(
       }
       if (payload.errorDetails !== undefined) parseRuntimeRecord(payload.errorDetails, `${path}.errorDetails`);
       optionalEventBoolean(payload.synthetic, `${path}.synthetic`);
+      optionalEventBoolean(payload.readOnly, `${path}.readOnly`);
       return;
     case "approval.requested":
       parseRuntimeIdentifier(payload.approvalId, `${path}.approvalId`);
