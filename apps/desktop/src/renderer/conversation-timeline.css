@@ -36,6 +36,7 @@
 .history-tool-subject { flex: 0 1 auto; min-width: 0; overflow: hidden; color: var(--text-secondary); text-overflow: ellipsis; white-space: nowrap; }
 code.history-tool-subject { padding: 1px 7px; border-radius: 6px; background: var(--panel-hover); font: 12px/1.6 ui-monospace, "SFMono-Regular", Menlo, monospace; }
 .step-status { flex: none; color: var(--muted); font-size: 12px; white-space: nowrap; }
+.step-status-recovered { opacity: .85; }
 .step-pill { flex: none; padding: 0 7px; border-radius: 6px; font-size: 12px; line-height: 1.7; white-space: nowrap; background: var(--panel-hover); color: var(--muted); }
 .step-pill-failed { background: color-mix(in srgb, var(--red) 12%, transparent); color: light-dark(var(--red), #e99a8d); }
 .step-pill-blocked, .step-pill-review { background: color-mix(in srgb, var(--accent) 16%, transparent); color: light-dark(color-mix(in srgb, var(--accent) 70%, var(--red)), #e9a58d); }
@@ -100,3 +101,5 @@ code.history-tool-subject { padding: 1px 7px; border-radius: 6px; background: va
 .history-tool-correction button { padding: 3px 10px; font-size: 12px; }
 .history-tool-correction p { margin: 0; color: var(--muted); font-size: 12px; }
 .history-tool-correction p[role="alert"] { color: light-dark(var(--red), #e99a8d); }
+
+.conversation-task[data-waiting-for-approval] :is(.step-spinner, .agent-chip-indicator) { animation: none; }

@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import type { HistoryMessage } from "@chili/protocol";
 import type { HistoryPart } from "@chili/protocol";
-import { agentsByTask, codeModeHeadline, conversationStatusNote, failureReasonText, mergeHistoryParts, conversationTasks, formatElapsed, formatStepDuration, historyToolStatus, historyToolTitle, isProcessPart, messageTime, outputTail, processActivity, processEntries, processGroupSummary, processOverview, reasoningSnippet, taskSegments } from "./conversation-timeline-model.js";
+import { agentsByTask, assessToolFailures, codeModeHeadline, conversationStatusNote, failureReasonText, mergeHistoryParts, conversationTasks, formatElapsed, formatStepDuration, historyToolStatus, historyToolTitle, isProcessPart, messageTime, outputTail, processActivity, processEntries, processGroupSummary, processOverview, reasoningSnippet, taskSegments } from "./conversation-timeline-model.js";
 
 const message = (id: string, workId: string, role: HistoryMessage["role"] = "assistant"): HistoryMessage => ({ id, workId, sessionId: "s", role, createdAt: 1, parts: [{ id: `${id}_text`, type: "text", text: id, hasMore: false }] });
 test("loading an earlier page extends the same task without reordering supplements or requiring the whole task", () => {
@@ -23,7 +23,9 @@ test("the process overview stays live while working and collapses to an outcome 
   expect(processOverview([], true).label).toBe("正在思考…");
   expect(processOverview([tool("a", "completed"), tool("b", "completed")], false)).toEqual({ state: "completed", steps: 2, label: "已完成 · 2 步" });
   expect(processOverview([tool("a", "completed"), tool("b", "cancelled")], false).state).toBe("stopped");
-  expect(processOverview([tool("a", "failed", { errorSummary: "exit 1" }), tool("b", "completed")], false).label).toBe("已完成 · 2 步 · 1 次未成功：exit 1");
+  // Self-corrected failure followed by a completed step stays quiet in the summary line.
+  expect(processOverview([tool("a", "failed", { errorSummary: "exit 1" }), tool("b", "completed")], false))
+    .toEqual({ state: "completed", steps: 2, label: "已完成 · 2 步" });
   expect(processOverview([tool("a", "rejected", { errorSummary: "会删除用户目录" }), tool("b", "completed")], false).label)
     .toBe("已完成 · 2 步 · 1 次被审查拦截：会删除用户目录");
   expect(processOverview([tool("a", "rejected"), tool("b", "failed", { errorSummary: "exit 1" })], false).label)
@@ -31,6 +33,95 @@ test("the process overview stays live while working and collapses to an outcome 
   expect(processOverview([{ id: "r", type: "reasoning", text: "thinking", hasMore: false }], false).label).toBe("思考过程");
   expect(processOverview([tool("a", "completed")], false, "13 秒").label).toBe("已完成 · 1 步 · 13 秒");
   expect(processOverview([tool("a", "failed", { errorSummary: "exit 1" })], false, "13 秒").label).toBe("已完成 · 1 步 · 13 秒 · 1 次未成功：exit 1");
+});
+
+test("procedural self-corrected failures stay quiet while side-effect, sandbox, and unrecovered failures remain prominent", () => {
+  const waitScriptError = "Code mode script: TypeError: not a function\nTool calls (earlier effects are not undone): agent_wait (ok), agent_wait (ok), agent_wait (ok)";
+  const recoveredParts = [
+    tool("g1", "failed", { toolName: "glob", errorSummary: "Brace expansion is not supported" }),
+    tool("g2", "completed", { toolName: "glob" }),
+    tool("cm1", "failed", { toolName: "code_mode", errorSummary: waitScriptError }),
+    tool("cm2", "completed", { toolName: "code_mode" }),
+  ];
+  expect(processOverview(recoveredParts, false, "12 秒")).toEqual({ state: "completed", steps: 4, label: "已完成 · 4 步 · 12 秒" });
+  const recoveredMap = assessToolFailures(recoveredParts);
+  expect(recoveredMap.get("g1")).toEqual({ impact: "recovered" });
+  expect(recoveredMap.get("cm1")).toEqual({ impact: "recovered" });
+
+  // Side effects before code_mode failed are NOT undone and must stay prominent with a clear consequence.
+  const editFailure = [
+    tool("cm_edit", "failed", {
+      toolName: "code_mode",
+      errorSummary: "Code mode script: TypeError: boom\nTool calls (earlier effects are not undone): edit (ok), write (ok)",
+    }),
+    tool("fix", "completed", { toolName: "read" }),
+  ];
+  expect(processOverview(editFailure, false)).toEqual({
+    state: "warning",
+    steps: 2,
+    label: "已完成 · 2 步 · 1 次未成功：这一步改了 2 个文件后失败，改动未撤销",
+  });
+  expect(assessToolFailures(editFailure).get("cm_edit")).toEqual({
+    impact: "impactful",
+    consequence: "这一步改了 2 个文件后失败，改动未撤销",
+  });
+
+  // Loaded child tools override truncated errorSummary and deduplicate edits to the same file.
+  const truncatedEdit = [
+    tool("cm_trunc", "failed", { toolName: "code_mode", errorSummary: "Code mode script: TypeError: boom" }),
+    tool("later", "completed", { toolName: "read" }),
+  ];
+  const children = new Map([["cm_trunc", [
+    { id: "c1", name: "edit", status: "completed", subject: "src/a.ts", startedAt: 0, updatedAt: 0 },
+    { id: "c2", name: "edit", status: "completed", subject: "src/a.ts", startedAt: 0, updatedAt: 0 },
+    { id: "c3", name: "write", status: "completed", subject: "src/b.ts", startedAt: 0, updatedAt: 0 },
+  ]]]);
+  expect(assessToolFailures(truncatedEdit, { codeModeChildren: children }).get("cm_trunc")).toEqual({
+    impact: "impactful",
+    consequence: "这一步改了 2 个文件后失败，改动未撤销",
+  });
+
+  // Structured sandbox / review denials stay prominent even if later steps completed,
+  // while ordinary command errors containing words like "Permission denied" or "rejected" do not trigger false positives.
+  const sandboxParts = [
+    tool("sb", "failed", { toolName: "bash", denialKind: "sandbox", errorSummary: "macOS Seatbelt is not available on this host." }),
+    tool("ok", "completed", { toolName: "read" }),
+  ];
+  expect(assessToolFailures(sandboxParts).get("sb")).toEqual({ impact: "impactful" });
+  expect(processOverview(sandboxParts, false).state).toBe("warning");
+
+  const ordinaryAuthOrGitErrors = [
+    tool("ssh", "failed", { toolName: "bash", errorSummary: "git@github.com: Permission denied (publickey)." }),
+    tool("push", "failed", { toolName: "bash", errorSummary: "! [rejected] main -> main (non-fast-forward)" }),
+    tool("ok", "completed", { toolName: "bash" }),
+  ];
+  expect(assessToolFailures(ordinaryAuthOrGitErrors).get("ssh")).toEqual({ impact: "recovered" });
+  expect(assessToolFailures(ordinaryAuthOrGitErrors).get("push")).toEqual({ impact: "recovered" });
+  expect(processOverview(ordinaryAuthOrGitErrors, false)).toEqual({ state: "completed", steps: 3, label: "已完成 · 3 步" });
+
+  // Builtin read-only tools (activate_skill, present_file) and backend readOnly: true flags
+  // never trigger false side-effect warnings inside a failed code_mode step.
+  const readOnlyCodeMode = [
+    tool("cm_ro_fallback", "failed", {
+      toolName: "code_mode",
+      errorSummary: "Code mode script: TypeError\nTool calls (earlier effects are not undone): activate_skill (ok), present_file (ok)",
+    }),
+    tool("cm_ro_flag", "failed", { toolName: "code_mode", errorSummary: "Code mode script: TypeError" }),
+    tool("done", "completed", { toolName: "read" }),
+  ];
+  const roChildren = new Map([["cm_ro_flag", [
+    { id: "c1", name: "bash", status: "completed", readOnly: true, subject: "git status", startedAt: 0, updatedAt: 0 },
+    { id: "c2", name: "mcp__docs__lookup", status: "completed", readOnly: true, startedAt: 0, updatedAt: 0 },
+  ]]]);
+  expect(assessToolFailures(readOnlyCodeMode, { codeModeChildren: roChildren }).get("cm_ro_fallback")).toEqual({ impact: "recovered" });
+  expect(assessToolFailures(readOnlyCodeMode, { codeModeChildren: roChildren }).get("cm_ro_flag")).toEqual({ impact: "recovered" });
+  expect(processOverview(readOnlyCodeMode, false, undefined, { codeModeChildren: roChildren })).toEqual({
+    state: "completed", steps: 3, label: "已完成 · 3 步",
+  });
+
+  // If the whole round ended in failure, earlier failures remain impactful.
+  expect(assessToolFailures(recoveredParts, { taskFailed: true }).get("cm1")).toEqual({ impact: "impactful" });
+  expect(processOverview(recoveredParts, false, undefined, { taskFailed: true }).state).toBe("warning");
 });
 test("durations and live output are compact enough for one step row", () => {
   expect(formatStepDuration(420)).toBe("0.4s");

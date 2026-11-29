@@ -1,3 +1,4 @@
+import { useVisibleClock } from "./visible-clock.js";
 import { MAX_PROMPT_IMAGES, PROMPT_IMAGE_TYPES, type DesktopPromptImage } from "../shared/prompt-images.js";
 import { clipboardImages, readComposerImage } from "./composer-images.js";
 import { writeClipboard } from "./clipboard.js";
@@ -249,6 +250,11 @@ export function App({ transport: hostTransport }: { transport: ControlTransport 
   const desktop = projection.state;
   const sessions = projection.sessions;
   const selectedId = projection.selectedId;
+  useEffect(() => {
+    if (desktop.sidecar.phase !== "healthy") return;
+    void transport.selectApprovalRoot?.(selectedId).catch(() => undefined);
+    return () => { void transport.selectApprovalRoot?.().catch(() => undefined); };
+  }, [desktop.sidecar.phase, transport, selectedId]);
   const snapshot = projection.snapshot;
   const descendantAgents = useMemo(() => sessionDescendantAgents(snapshot?.agents, selectedId), [snapshot?.agents, selectedId]);
   useEffect(() => {
@@ -1723,7 +1729,7 @@ export function App({ transport: hostTransport }: { transport: ControlTransport 
           {transport.conversationPage && selectedId && !emptyConversation ? <ConversationTimeline key={conversationScope} transport={projectTransport(desktop)} sessionId={selectedId} revision={snapshot} workspace={desktop.workspace} projectId={desktop.projectId}
             inputQueue={snapshot?.inputQueue} statusNote={conversationStatusNote(snapshot?.events ?? [], selectedId, presentation?.chat.status, presentation?.chat.statusReason)}
             agents={agentChips(descendantAgents)} onOpenAgents={() => openPanel("progress")} onQuote={composerEditable ? addQuote : undefined}
-            running={sessionBusy} liveTool={liveTool} expandWork={preferences.expandWork} onOpenResult={(path) => openPanel("files", path)}
+            status={presentation?.chat.status} liveTool={liveTool} expandWork={preferences.expandWork} onOpenResult={(path) => openPanel("files", path)}
             changeCard={changeTarget && turnChanges?.files.length ? { turnId: changeTarget.turnId,
               node: <ChangeSummaryCard summary={turnChanges} onOpen={() => openPanel("changes")} /> } : undefined} /> : <>
             {historyPage ? <div className="conversation-history" role="navigation" aria-label="会话历史">
@@ -2414,25 +2420,19 @@ function TimelineItem({ item, expandWork }: { item: DesktopTimelineItem; expandW
 function WorkSummary({ item, expandWork }: { item: DesktopWorkItem; expandWork: boolean }) {
   const [open, setOpen] = useState(expandWork);
   const [hasOpened, setHasOpened] = useState(expandWork);
-  const [now, setNow] = useState(Date.now);
+  const ticking = item.active && item.status !== "waiting";
+  const now = useVisibleClock(ticking);
 
   useEffect(() => {
     setOpen(expandWork);
   }, [expandWork]);
-  useEffect(() => {
-    if (!item.active) return;
-    setNow(Date.now());
-    const timer = window.setInterval(() => setNow(Date.now()), 1_000);
-    return () => window.clearInterval(timer);
-  }, [item.active]);
-
-  const elapsed = Math.max(0, (item.active ? Math.max(now, item.updatedAt) : item.updatedAt) - item.startedAt);
+  const elapsed = Math.max(0, (ticking ? Math.max(now, item.updatedAt) : item.updatedAt) - item.startedAt);
   const stages = useMemo(() => workStages(item), [item]);
   const detail = item.active ? workCurrentDetail(item) : undefined;
 
   return (
     <details
-      className={`timeline-item work-summary ${item.active ? "active" : ""} ${item.status === "failed" ? "has-failure" : ""}`}
+      className={`timeline-item work-summary ${ticking ? "active" : ""} ${item.status === "failed" ? "has-failure" : ""}`}
       open={open}
       onToggle={(event) => {
         setOpen(event.currentTarget.open);

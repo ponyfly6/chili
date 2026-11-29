@@ -55,9 +55,139 @@ export function historyToolStatus(status: string): string {
 
 export type ProcessState = "running" | "completed" | "warning" | "stopped";
 export interface ProcessOverview { state: ProcessState; steps: number; label: string }
+export type FailureImpact = "none" | "recovered" | "impactful" | "blocked";
+export interface FailureAssessment {
+  impact: FailureImpact;
+  /** Plain-language consequence for impactful failures (for example, unrolled-back edits). */
+  consequence?: string;
+}
+export interface ProcessOverviewOptions {
+  /** True when the enclosing round itself ended in failure rather than completing. */
+  taskFailed?: boolean;
+  /** Loaded nested calls for code_mode steps, keyed by parent callId. */
+  codeModeChildren?: ReadonlyMap<string, readonly HistoryTool[]>;
+}
+
+/**
+ * Fallback read-only builtin names for legacy history rows written before `readOnly`
+ * was recorded on tool calls, or when only `code_mode`'s error summary is available.
+ * When `HistoryTool.readOnly` is present, the runtime's value is authoritative.
+ */
+const LEGACY_READ_ONLY_TOOLS = new Set([
+  "read", "read_image", "glob", "grep", "tool_search",
+  "agent_wait", "agent_list", "delegation_status",
+  "mcp_status", "mcp_resources_list", "mcp_resource_read",
+  "activate_skill", "present_file", "request_user_input",
+]);
+const FILE_EDIT_TOOLS = new Set(["write", "edit", "apply_patch", "git_apply_patch"]);
+const COMMAND_TOOLS = new Set(["bash", "process"]);
+
+function isChildReadOnly(child: Pick<HistoryTool, "name" | "readOnly">): boolean {
+  return child.readOnly !== undefined ? child.readOnly : LEGACY_READ_ONLY_TOOLS.has(child.name);
+}
+
+function parseCodeModeErrorCalls(errorSummary: string | undefined): Array<{ name: string; status: string }> {
+  if (!errorSummary) return [];
+  const marker = "Tool calls (earlier effects are not undone):";
+  const index = errorSummary.indexOf(marker);
+  if (index < 0) return [];
+  const tail = errorSummary.slice(index + marker.length).split(/\r?\n/u)[0] ?? "";
+  const calls: Array<{ name: string; status: string }> = [];
+  for (const entry of tail.split(",")) {
+    const match = /^\s*([^\s(]+)\s*\(([^)]+)\)\s*$/u.exec(entry);
+    if (match) calls.push({ name: match[1]!, status: match[2]!.trim() });
+  }
+  return calls;
+}
+
+function codeModeFailureConsequence(errorSummary: string | undefined, children?: readonly HistoryTool[]): { impact?: "impactful" | "blocked"; consequence?: string } {
+  if (children !== undefined) {
+    const rejected = children.find((child) => child.status === "rejected" || child.denialKind === "review");
+    const sandboxDenied = children.find((child) => child.denialKind === "sandbox");
+    const succeeded = children.filter((child) => child.status === "completed");
+    const editedFiles = new Set<string>();
+    let unnamedEdits = 0;
+    let commands = 0;
+    let otherEffects = 0;
+    for (const child of succeeded) {
+      if (isChildReadOnly(child)) continue;
+      if (FILE_EDIT_TOOLS.has(child.name)) {
+        const subject = visibleToolSubject(child.subject);
+        if (subject) editedFiles.add(subject); else unnamedEdits += 1;
+      } else if (COMMAND_TOOLS.has(child.name)) {
+        commands += 1;
+      } else {
+        otherEffects += 1;
+      }
+    }
+    const editCount = editedFiles.size + unnamedEdits;
+    if (editCount > 0) return { impact: "impactful", consequence: `这一步改了 ${editCount} 个文件后失败，改动未撤销` };
+    if (commands > 0) return { impact: "impactful", consequence: `这一步执行了 ${commands} 条命令后失败，影响未撤销` };
+    if (otherEffects > 0) return { impact: "impactful", consequence: "这一步已有外部操作生效后失败，改动未撤销" };
+    if (rejected) return { impact: "blocked", consequence: rejected.errorSummary ? `子操作被审查拦截：${rejected.errorSummary}` : "子操作被审查拦截" };
+    if (sandboxDenied) return { impact: "impactful", consequence: sandboxDenied.errorSummary ? `子操作被沙箱阻止：${sandboxDenied.errorSummary}` : "子操作被沙箱阻止" };
+    return {};
+  }
+  const parsed = parseCodeModeErrorCalls(errorSummary);
+  let editCount = 0;
+  let commands = 0;
+  let otherEffects = 0;
+  for (const call of parsed) {
+    if (call.status !== "ok" && call.status !== "completed") continue;
+    if (LEGACY_READ_ONLY_TOOLS.has(call.name)) continue;
+    if (FILE_EDIT_TOOLS.has(call.name)) editCount += 1;
+    else if (COMMAND_TOOLS.has(call.name)) commands += 1;
+    else otherEffects += 1;
+  }
+  if (editCount > 0) return { impact: "impactful", consequence: `这一步改了 ${editCount} 个文件后失败，改动未撤销` };
+  if (commands > 0) return { impact: "impactful", consequence: `这一步执行了 ${commands} 条命令后失败，影响未撤销` };
+  if (otherEffects > 0) return { impact: "impactful", consequence: "这一步已有外部操作生效后失败，改动未撤销" };
+  return {};
+}
+
+/**
+ * Separate procedural self-corrected failures (bad args, script typo, read-only retry)
+ * from failures with user-visible consequences (unrolled-back side effects, structured
+ * review/sandbox denials, unrecovered last step, or a round that failed overall).
+ */
+export function assessToolFailures(parts: readonly HistoryPart[], options: ProcessOverviewOptions = {}): Map<string, FailureAssessment> {
+  const tools = parts.filter((part) => part.callId);
+  const assessments = new Map<string, FailureAssessment>();
+  const lastCompletedIndex = tools.findLastIndex((part) => part.status === "completed");
+  tools.forEach((part, index) => {
+    const callId = part.callId!;
+    if (part.status === "rejected" || part.denialKind === "review") {
+      assessments.set(callId, { impact: "blocked", ...(part.errorSummary ? { consequence: `拦截原因：${part.errorSummary}` } : {}) });
+      return;
+    }
+    if (part.status !== "failed") {
+      assessments.set(callId, { impact: "none" });
+      return;
+    }
+    const children = part.toolName === "code_mode" ? options.codeModeChildren?.get(callId) : undefined;
+    if (part.toolName === "code_mode") {
+      const sideEffect = codeModeFailureConsequence(part.errorSummary, children);
+      if (sideEffect.impact) {
+        assessments.set(callId, { impact: sideEffect.impact, ...(sideEffect.consequence ? { consequence: sideEffect.consequence } : {}) });
+        return;
+      }
+    }
+    if (part.denialKind === "sandbox") {
+      assessments.set(callId, { impact: "impactful" });
+      return;
+    }
+    const hasLaterSuccess = lastCompletedIndex > index;
+    if (options.taskFailed || !hasLaterSuccess) {
+      assessments.set(callId, { impact: "impactful" });
+      return;
+    }
+    assessments.set(callId, { impact: "recovered" });
+  });
+  return assessments;
+}
 
 /** One line describing a task's tool work: live while active, then a compact outcome with its duration. */
-export function processOverview(parts: readonly HistoryPart[], active: boolean, duration?: string): ProcessOverview {
+export function processOverview(parts: readonly HistoryPart[], active: boolean, duration?: string, options: ProcessOverviewOptions = {}): ProcessOverview {
   const tools = parts.filter((part) => part.callId);
   const steps = tools.length;
   const took = duration ? ` · ${duration}` : "";
@@ -71,13 +201,19 @@ export function processOverview(parts: readonly HistoryPart[], active: boolean, 
   if (tools.at(-1)?.status === "cancelled") return { state: "stopped", steps, label: `已停止 · ${steps} 步${took}` };
   // A restart cut the work off; it neither completed nor failed on its own.
   if (tools.some((part) => part.status === "interrupted")) return { state: "stopped", steps, label: `已中断 · ${steps} 步${took}` };
-  // Automated review blocking a step is a decision, not a failure; count the two apart.
-  const failed = tools.filter((part) => part.status === "failed").length;
-  const blocked = tools.filter((part) => part.status === "rejected").length;
-  if (failed || blocked) {
-    const notes = [failed ? `${failed} 次未成功` : "", blocked ? `${blocked} 次被审查拦截` : ""].filter(Boolean).join(" · ");
-    const failure = tools.findLast((part) => (part.status === "failed" || part.status === "rejected") && part.errorSummary)?.errorSummary;
-    return { state: "warning", steps, label: `已完成 · ${steps} 步${took} · ${notes}${failure ? `：${failure.slice(0, 100)}` : ""}` };
+  // Procedural errors that the model self-corrected stay quiet; only impactful failures or review blocks surface on the summary line.
+  const assessments = assessToolFailures(parts, options);
+  const impactful = tools.filter((part) => assessments.get(part.callId!)?.impact === "impactful");
+  const blocked = tools.filter((part) => assessments.get(part.callId!)?.impact === "blocked");
+  if (impactful.length || blocked.length) {
+    const notes = [impactful.length ? `${impactful.length} 次未成功` : "", blocked.length ? `${blocked.length} 次被审查拦截` : ""].filter(Boolean).join(" · ");
+    const latest = [...tools].reverse().find((part) => {
+      const assessment = assessments.get(part.callId!);
+      return (assessment?.impact === "impactful" || assessment?.impact === "blocked") && Boolean(assessment.consequence || part.errorSummary);
+    });
+    const assessment = latest ? assessments.get(latest.callId!) : undefined;
+    const summaryText = assessment?.consequence?.replace(/^拦截原因：/u, "") ?? latest?.errorSummary;
+    return { state: "warning", steps, label: `已完成 · ${steps} 步${took} · ${notes}${summaryText ? `：${summaryText.slice(0, 100)}` : ""}` };
   }
   return { state: "completed", steps, label: `已完成 · ${steps} 步${took}` };
 }
@@ -100,7 +236,10 @@ export function outputTail(text: string, lines = 4): string {
 
 export function partTool(part: HistoryPart): HistoryTool {
   return { id: part.callId!, name: part.toolName ?? "tool", status: part.status ?? "completed", startedAt: 0, updatedAt: 0,
-    ...(visibleToolSubject(part.subject) ? { subject: visibleToolSubject(part.subject)! } : {}), ...(part.errorSummary ? { errorSummary: part.errorSummary } : {}) };
+    ...(visibleToolSubject(part.subject) ? { subject: visibleToolSubject(part.subject)! } : {}),
+    ...(part.errorSummary ? { errorSummary: part.errorSummary } : {}),
+    ...(part.readOnly !== undefined ? { readOnly: part.readOnly } : {}),
+    ...(part.denialKind ? { denialKind: part.denialKind } : {}) };
 }
 
 const INTERRUPTED = "Chili 的后台进程中途重启，这次处理被中断了。点「继续处理」可以接着做。";

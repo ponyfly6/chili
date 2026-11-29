@@ -1,14 +1,15 @@
+import { useVisibleClock } from "./visible-clock.js";
 import { Fragment, useEffect, useState, useRef, useSyncExternalStore, type ReactNode } from "react";
-import { agentInputBody, type AgentPath, type HistoryContent, type HistoryMessage, type HistoryPart, type HistoryTool, type RuntimeInputNotice, type RuntimeInputQueue, type RuntimeSessionInput } from "@chili/protocol";
+import { agentInputBody, type AgentPath, type HistoryContent, type HistoryMessage, type HistoryPart, type HistoryTool, type RuntimeInputNotice, type RuntimeInputQueue, type RuntimeSessionInput, type RuntimeSessionStatus } from "@chili/protocol";
 import type { ControlTransport } from "./transport.js";
 import { MessageHistory, type MessageHistoryState } from "./message-history.js";
 import { TimelineViewport } from "./TimelineViewport.js";
 import { MarkdownText } from "./App.js";
 import { DeliveryCard } from "./DeliveryCard.js";
 import { localResultPath } from "./result-model.js";
-import { agentSenderName, agentsByTask, codeModeHeadline, mergeHistoryParts, conversationTasks, formatElapsed, historyToolStatus, historyToolTitle, messageTime, noticeDisplay, outputTail, partTool,
+import { agentSenderName, agentsByTask, assessToolFailures, codeModeHeadline, mergeHistoryParts, conversationTasks, formatElapsed, historyToolStatus, historyToolTitle, messageTime, noticeDisplay, outputTail, partTool,
   processActivity, processEntries, processGroupSummary, processOverview, reasoningSnippet, stepCategory, taskSegments,
-  type ConversationTask, type ProcessEntry, type ProcessState, type StepCategory, type TaskSegment } from "./conversation-timeline-model.js";
+  type ConversationTask, type FailureAssessment, type ProcessEntry, type ProcessState, type StepCategory, type TaskSegment } from "./conversation-timeline-model.js";
 import "./conversation-timeline.css";
 import { submissionOutbox } from "./submission-outbox.js";
 import { agentChipSummary, type AgentChip } from "./progress-model.js";
@@ -29,8 +30,8 @@ interface HistoryProps { transport: ControlTransport; sessionId: string; targetS
   inputQueue?: RuntimeInputQueue | undefined; statusNote?: string | undefined; onOpenAgents?: (() => void) | undefined; agents?: readonly AgentChip[] | undefined; projectId?: string | undefined;
   /** Selected text in a finished reply or its reasoning can be quoted into the composer. */
   onQuote?: ((text: string, source: QuoteSource) => void) | undefined;
-  /** The session is working, so its latest task is still in progress. */
-  running?: boolean | undefined; liveTool?: ((callId: string) => LiveToolState | undefined) | undefined;
+  status?: RuntimeSessionStatus | "unknown" | undefined;
+  liveTool?: ((callId: string) => LiveToolState | undefined) | undefined;
   /** Changes after each debounced history refresh, unlike the per-event snapshot revision. */
   refreshed?: unknown;
   /** A summary card shown at the end of the task that produced the given turn. */
@@ -72,6 +73,7 @@ export function ConversationTimeline(props: HistoryProps) {
       setPartLoads((previous) => ({ ...previous, [message.id]: { error: cause instanceof Error ? cause.message : "读取失败" } }));
     }
   }
+  const busy = props.status === "running" || props.status === "cancelling" || props.status === "waiting_for_approval";
   const tasks = conversationTasks(messages);
   const taskAgents = agentsByTask(props.agents ?? [], tasks);
   const visibleMessages = tasks.flatMap((task) => task.messages);
@@ -84,8 +86,9 @@ export function ConversationTimeline(props: HistoryProps) {
     {state.before ? <button className="secondary history-load" disabled={state.loading} onClick={() => void historyRef.current?.older()}>加载更早的消息</button> : null}
     {state.loading && !state.messages.length ? <p role="status">正在读取消息…</p> : null}
     {state.error ? <p role="alert">{state.error} <button onClick={() => void historyRef.current?.refresh()}>重试</button></p> : null}
-    {tasks.map((task, index) => <TaskHistory key={task.id} task={task} {...props} agents={taskAgents[index]} refreshed={state} active={Boolean(props.running) && index === tasks.length - 1}
+    {tasks.map((task, index) => <TaskHistory key={task.id} task={task} {...props} agents={taskAgents[index]} refreshed={state} active={busy && index === tasks.length - 1}
       latest={index === tasks.length - 1} deliveryOwners={deliveryOwners} loadParts={loadParts} partLoads={partLoads} />)}
+    {props.status === "waiting_for_approval" ? <div className="task-timer" role="status">等待审批</div> : null}
     {props.statusNote ? <p className="conversation-status-note" role="status">{props.statusNote}</p> : null}
     {(props.inputQueue?.items ?? []).filter((input) => !input.readAt && input.state !== "settled"
       && !(input.notice?.kind === "agent" && props.agents?.length)
@@ -148,6 +151,9 @@ function TaskHistory({ task, active, latest, loadParts, partLoads, ...props }: H
   const finalReply = active ? -1 : segments.findLastIndex((segment) => segment.kind === "public" && segment.message.role === "assistant");
   const taskParts = segments.flatMap((segment) => segment.kind === "process" ? segment.messages.flatMap((message) => message.parts) : []);
   const steps = taskParts.filter((part) => part.callId).length;
+  const taskFailed = (latest && props.status === "failed") || task.messages.some((message) => message.parts.some((part) => part.completion === "failed"));
+  const codeModeChildren = useTaskCodeModeChildren(props, taskParts);
+  const failureAssessments = assessToolFailures(taskParts, { taskFailed, codeModeChildren });
   const startedAt = task.messages[0]?.workStartedAt ?? task.messages[0]?.createdAt;
   // Settlement time when the runtime knows it; older history falls back to the last message.
   const finishedAt = task.messages.findLast((message) => message.workEndedAt !== undefined)?.workEndedAt ?? task.messages.at(-1)?.createdAt;
@@ -157,22 +163,23 @@ function TaskHistory({ task, active, latest, loadParts, partLoads, ...props }: H
   segments.forEach((segment, index) => { for (const message of segment.kind === "public" ? [segment.message] : segment.messages) lastSegmentOf.set(message.id, index); });
   // Agents read as part of the task's work, directly under its first steps.
   const agentStrip = props.agents?.length && props.onOpenAgents ? <AgentStrip agents={props.agents} onOpen={props.onOpenAgents} /> : null;
+  const waiting = active && props.status === "waiting_for_approval";
   const hasLiveProcess = active && segments.at(-1)?.kind === "process";
-  return <section className={`conversation-task${latest ? " is-latest" : ""}`} data-work-id={task.id}>
+  return <section className={`conversation-task${latest ? " is-latest" : ""}`} data-waiting-for-approval={waiting || undefined} data-work-id={task.id}>
     {segments.map((segment, index) => <Fragment key={segment.key}>
       {segment.kind === "public"
         ? <HistoryMessageView message={segment.message} {...props}
           actions={index === finalReply || (segment.message.role === "user" && !segment.message.senderAgentPath && !segment.message.notice)}
           quotable={segment.message.role === "assistant" && (!active || settledText(segment.message.parts))} />
-        : <ProcessGroup segment={segment} {...props} live={active && index === segments.length - 1}
-          startedAt={startedAt} steps={steps}
-          outcome={!active && index === lastProcess ? processOverview(taskParts, false, duration) : undefined} />}
+        : <ProcessGroup segment={segment} {...props} live={active && !waiting && index === segments.length - 1}
+          startedAt={startedAt} steps={steps} failureAssessments={failureAssessments} codeModeChildren={codeModeChildren}
+          outcome={!active && index === lastProcess ? processOverview(taskParts, false, duration, { taskFailed, codeModeChildren }) : undefined} />}
       {index === firstProcess ? agentStrip : null}
       {task.messages.filter((message) => lastSegmentOf.get(message.id) === index).map((message) =>
         <MessageExtras key={`extras:${message.id}`} message={message} loadParts={loadParts} partLoads={partLoads} {...props} />)}
     </Fragment>)}
     {firstProcess < 0 ? agentStrip : null}
-    {active && !hasLiveProcess ? <TaskTimer startedAt={startedAt} steps={steps} /> : null}
+    {active && !waiting && !hasLiveProcess ? <TaskTimer startedAt={startedAt} steps={steps} /> : null}
     {!active && props.changeCard && task.messages.some((message) => message.turnId === props.changeCard!.turnId) ? props.changeCard.node : null}
   </section>;
 }
@@ -194,8 +201,10 @@ function MessageExtras({ message, loadParts, partLoads, ...props }: HistoryProps
  * Work between two replies folds into one line: the live action while it runs, what it did
  * afterwards, and the task outcome on the last group. Rows (and live output) only on request.
  */
-function ProcessGroup({ segment, live, outcome, startedAt, steps, ...props }: HistoryProps & { segment: Extract<TaskSegment, { kind: "process" }>; live: boolean;
+function ProcessGroup({ segment, live, outcome, startedAt, steps, failureAssessments, codeModeChildren, ...props }: HistoryProps & { segment: Extract<TaskSegment, { kind: "process" }>; live: boolean;
   startedAt?: number | undefined; steps?: number | undefined;
+  failureAssessments?: ReadonlyMap<string, FailureAssessment> | undefined;
+  codeModeChildren?: ReadonlyMap<string, readonly HistoryTool[]> | undefined;
   outcome?: { state: ProcessState; label: string } | undefined }) {
   const parts = segment.messages.flatMap((message) => message.parts);
   const [toggled, setToggled] = useState<boolean>();
@@ -217,7 +226,8 @@ function ProcessGroup({ segment, live, outcome, startedAt, steps, ...props }: Hi
       }
       return entries.map((entry) => entry.kind === "reasoning"
         ? <ReasoningRow key={entry.id} parts={entry.parts} quotable={!live || settledText(entry.parts)} {...props} />
-        : entry.part.callId ? <ToolHistory key={entry.part.id} tool={partTool(entry.part)} {...props} />
+        : entry.part.callId ? <ToolHistory key={entry.part.id} tool={partTool(entry.part)} failure={failureAssessments?.get(entry.part.callId)}
+            codeModeChildren={codeModeChildren?.get(entry.part.callId)} deferCodeModeFetch={codeModeChildren !== undefined} {...props} />
           : <HistoryPartView key={entry.part.id} part={entry.part} {...props} />);
     })}</ProcessRows>
   </details>;
@@ -265,13 +275,7 @@ function TaskTimer({ startedAt, steps }: { startedAt: number | undefined; steps:
 }
 
 function useElapsed(since: number | undefined): number | undefined {
-  const [now, setNow] = useState(() => Date.now());
-  useEffect(() => {
-    if (since === undefined) return;
-    setNow(Date.now());
-    const timer = setInterval(() => setNow(Date.now()), 1000);
-    return () => clearInterval(timer);
-  }, [since]);
+  const now = useVisibleClock(since !== undefined);
   return since === undefined ? undefined : Math.max(0, now - since);
 }
 
@@ -440,27 +444,33 @@ function ReasoningRow({ parts, quotable, ...props }: HistoryProps & { parts: rea
   </details>;
 }
 
-function ToolHistory({ tool, ...props }: HistoryProps & { tool: HistoryTool }) {
+export function ToolHistory({ tool, failure, codeModeChildren, deferCodeModeFetch = false, ...props }: HistoryProps & { tool: HistoryTool;
+  failure?: FailureAssessment | undefined; codeModeChildren?: readonly HistoryTool[] | undefined; deferCodeModeFetch?: boolean | undefined }) {
   const [open, setOpen] = useState(false);
-  const delegated = useCodeModeHeadline(props, tool);
+  const fetchedHeadline = useCodeModeHeadline(props, tool, deferCodeModeFetch || codeModeChildren !== undefined);
+  const delegated = codeModeChildren !== undefined ? codeModeHeadline(codeModeChildren) : fetchedHeadline;
   const subject = tool.subject ?? delegated?.subject;
   const live = props.liveTool?.(tool.id);
-  const tone = stepTone(tool.status);
+  const tone = failure?.impact === "recovered" ? "recovered" : failure?.impact === "blocked" ? "blocked" : stepTone(tool.status);
   const tail = tone === "running" && live?.output ? outputTail(live.output) : undefined;
+  const errorText = tone === "recovered" ? undefined
+    : failure?.consequence ?? (tool.errorSummary ? (tool.status === "rejected" ? `拦截原因：${tool.errorSummary}` : tool.errorSummary) : undefined);
   return <div className={`process-step step-${tone}`}>
-    <details className="process-row-details" data-status={tool.status} onToggle={(event) => setOpen(event.currentTarget.open)}>
+    <details className="process-row-details" data-status={tool.status} data-failure-impact={failure?.impact} onToggle={(event) => setOpen(event.currentTarget.open)}>
       <summary className="process-row">
         <StepIcon category={delegated ? "agent" : stepCategory({ type: "tool_call", toolName: tool.name })} running={tone === "running"} />
         <span className="step-title">{delegated?.title ?? historyToolTitle(tool.name)}</span>
         {subject ? <code className="history-tool-subject" title={subject}>{subject}</code> : null}
-        {tone === "done" ? null : <small className={`step-pill step-pill-${tone}`}>{historyToolStatus(tool.status)}</small>}
+        {tone === "done" ? null : tone === "recovered"
+          ? <small className="step-status step-status-recovered">出错，已重试</small>
+          : <small className={`step-pill step-pill-${tone}`}>{tone === "blocked" ? historyToolStatus("rejected") : historyToolStatus(tool.status)}</small>}
       </summary>
       {open ? <div className="process-row-body">
         {(["input", "output", "error"] as const).map((field) => <details key={field}><summary>{{ input: "调用参数", output: "执行结果", error: "错误详情" }[field]}</summary><ContentOnOpen {...props} revision={tool.status} kind="tool" id={tool.id} field={field} /></details>)}
         <ToolChildren {...props} parentCallId={tool.id} />
       </div> : null}
     </details>
-    {tool.errorSummary ? <p className="history-tool-error">{tool.status === "rejected" ? `拦截原因：${tool.errorSummary}` : tool.errorSummary}</p> : null}
+    {errorText ? <p className="history-tool-error">{errorText}</p> : null}
     {tool.status === "rejected" && live?.correction ? <ToolCorrection {...live.correction} /> : null}
     {tail ? <pre className="step-live-output" aria-label="实时输出">{tail}</pre> : null}
   </div>;
@@ -476,10 +486,84 @@ export function ToolCorrection({ status, correct }: { status: ToolCorrectionStat
   </div>;
 }
 
-/** Code Mode children load with the row, so delegated agents show without opening it. */
-function useCodeModeHeadline({ transport, sessionId, targetSessionId, refreshed }: HistoryProps, tool: HistoryTool) {
+const MAX_CODE_MODE_CHILD_PAGES = 8;
+
+/** Follow `nextAfterToolId` cursors so scripts with >50 child calls load completely. */
+export async function loadAllCodeModeChildren(
+  fetchPage: NonNullable<ControlTransport["historyTools"]>,
+  query: { sessionId: string; targetSessionId?: string; parentCallId: string },
+): Promise<HistoryTool[]> {
+  const tools: HistoryTool[] = [];
+  let afterToolId: string | undefined;
+  for (let pageIndex = 0; pageIndex < MAX_CODE_MODE_CHILD_PAGES; pageIndex += 1) {
+    const page = await fetchPage({ ...query, ...(afterToolId ? { afterToolId } : {}) });
+    tools.push(...page.tools);
+    if (!page.nextAfterToolId || page.nextAfterToolId === afterToolId) break;
+    afterToolId = page.nextAfterToolId;
+  }
+  return tools;
+}
+
+/**
+ * Load nested calls for each Code Mode step once per task so both summary impact and row headlines
+ * stay accurate. Settled calls are cached by `(callId, status)` so live refreshes only re-fetch
+ * currently running Code Mode steps.
+ */
+function useTaskCodeModeChildren({ transport, sessionId, targetSessionId, refreshed }: HistoryProps, parts: readonly HistoryPart[]): ReadonlyMap<string, readonly HistoryTool[]> {
+  const [childrenByCall, setChildrenByCall] = useState<ReadonlyMap<string, readonly HistoryTool[]>>(() => new Map());
+  const loadedStatusRef = useRef(new Map<string, string>());
+  const scopeKey = `${sessionId}:${targetSessionId ?? ""}`;
+  const prevScopeRef = useRef({ scopeKey, transport });
+  const codeModeCalls = parts.filter((part) => part.callId && part.toolName === "code_mode");
+  const signature = codeModeCalls.map((part) => `${part.callId}:${part.status ?? ""}`).join("|");
+  const hasRunning = codeModeCalls.some((part) => part.status === "running");
+  const live = hasRunning ? refreshed : undefined;
+  useEffect(() => {
+    if (prevScopeRef.current.scopeKey !== scopeKey || prevScopeRef.current.transport !== transport) {
+      prevScopeRef.current = { scopeKey, transport };
+      loadedStatusRef.current.clear();
+      setChildrenByCall(new Map());
+    }
+    const fetchPage = transport.historyTools;
+    if (!fetchPage || !signature) return;
+    const entries = signature.split("|").map((entry) => {
+      const sep = entry.lastIndexOf(":");
+      return { id: entry.slice(0, sep), status: entry.slice(sep + 1) };
+    });
+    const toFetch = entries.filter(({ id, status }) => status === "running" || loadedStatusRef.current.get(id) !== status);
+    if (!toFetch.length) return;
+    let current = true;
+    void Promise.all(toFetch.map(async ({ id, status }) => {
+      try {
+        const tools = await loadAllCodeModeChildren(fetchPage, {
+          sessionId,
+          ...(targetSessionId ? { targetSessionId } : {}),
+          parentCallId: id,
+        });
+        return { id, status, tools };
+      } catch {
+        return undefined;
+      }
+    })).then((results) => {
+      if (!current) return;
+      const fetched = results.filter((item): item is { id: string; status: string; tools: HistoryTool[] } => item !== undefined);
+      if (!fetched.length) return;
+      for (const item of fetched) loadedStatusRef.current.set(item.id, item.status);
+      setChildrenByCall((previous) => {
+        const next = new Map(previous);
+        for (const item of fetched) next.set(item.id, item.tools);
+        return next;
+      });
+    });
+    return () => { current = false; };
+  }, [scopeKey, transport, sessionId, targetSessionId, signature, live]);
+  return childrenByCall;
+}
+
+/** Code Mode children load with the row when rendered outside a task group. */
+function useCodeModeHeadline({ transport, sessionId, targetSessionId, refreshed }: HistoryProps, tool: HistoryTool, skip = false) {
   const [headline, setHeadline] = useState<ReturnType<typeof codeModeHeadline>>();
-  const codeMode = tool.name === "code_mode" && Boolean(transport.historyTools);
+  const codeMode = !skip && tool.name === "code_mode" && Boolean(transport.historyTools);
   // A running script can start agents at any moment; finished rows only reload when their status changes.
   const live = tool.status === "running" ? refreshed : undefined;
   useEffect(() => {
@@ -492,7 +576,7 @@ function useCodeModeHeadline({ transport, sessionId, targetSessionId, refreshed 
   return headline;
 }
 
-function stepTone(status: string): "done" | "running" | "review" | "failed" | "blocked" | "stopped" {
+function stepTone(status: string): "done" | "running" | "review" | "failed" | "blocked" | "stopped" | "recovered" {
   if (status === "completed") return "done";
   if (status === "waiting_for_approval") return "review";
   if (status === "rejected") return "blocked";
