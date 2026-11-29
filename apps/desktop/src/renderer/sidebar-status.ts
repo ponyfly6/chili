@@ -26,7 +26,7 @@ export function sessionActivity(input: SessionActivityInput): SessionActivity | 
     return { label: "待补充", description: `需要你补充信息${waiting}`, tone: "attention" };
   }
   if (input.status === "waiting_for_approval") {
-    return { label: "审查中", description: `正在自动审查操作${waiting}`, tone: "working" };
+    return { label: "待审批", description: `正在等待审批${waiting}`, tone: "attention" };
   }
   if (input.status === "running") {
     return { label: "处理中", description: `正在处理${waiting}`, tone: "working" };

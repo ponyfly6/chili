@@ -419,8 +419,13 @@ export class DesktopControlService {
   }
 
   observeEvent(event: ChiliEvent, sidecarGeneration: number): void {
+    if (this.closing || sidecarGeneration !== this.options.sidecar.currentGeneration()) return;
     this.approvalPresence.observe(event);
-    if (this.closing) return;
+    if (event.type === "approval.requested" && event.payload.card && event.payload.revision !== undefined) {
+      // A card can race an idle heartbeat on a different HTTP connection.
+      const lease = this.tryCaptureClientLease(this.controlEpoch, sidecarGeneration);
+      if (lease) this.holdApprovalPresence(event.payload.card.rootSessionId, lease);
+    }
     const sessionId = event.sessionId;
     if (!sessionId) return;
     const controlEpoch = this.controlEpoch;
@@ -436,7 +441,7 @@ export class DesktopControlService {
         && this.knownRoots.has(sessionId)) {
         // Work started elsewhere (a phone, a queued input) still needs someone to answer its cards.
         const lease = this.tryCaptureClientLease(controlEpoch, sidecarGeneration);
-        if (lease) void this.holdApprovalPresence(sessionId, lease, false);
+        if (lease) this.holdApprovalPresence(sessionId, lease);
       }
       if (event.type === "turn.started") {
         if (!current || !current.baselineEventIds.has(event.id)) {
@@ -534,6 +539,10 @@ export class DesktopControlService {
   }
 
   private async dispatch(request: DesktopRequest): Promise<unknown> {
+    if (request.type === "session.selection") {
+      this.approvalPresence.select(request.sessionId);
+      return true;
+    }
     if (request.type === "app.state") return this.options.sidecar.state();
     if (request.type === "workspace.select") {
       this.workspaceSelectionsPending += 1;
@@ -651,12 +660,10 @@ export class DesktopControlService {
       return this.withSessionActor(request.agentId, async () => {
         this.assertClientLease(lease);
         const target = { sessionId: request.sessionId as SessionId, agentId: request.agentId, signal: lease.signal };
-        if (request.type !== "agent.stop") await this.holdApprovalPresence(request.sessionId, lease, true);
-        const result = request.type === "agent.send"
-          ? await lease.client.sendAgent({ ...target, text: request.text, ...(request.mode === undefined ? {} : { mode: request.mode }) })
-          : request.type === "agent.stop"
-            ? await lease.client.stopAgent(target)
-            : await lease.client.resumeAgent(target);
+        const result = request.type === "agent.stop" ? await lease.client.stopAgent(target)
+          : await this.withApprovalWork(request.sessionId, lease, () => request.type === "agent.send"
+            ? lease.client.sendAgent({ ...target, text: request.text, ...(request.mode === undefined ? {} : { mode: request.mode }) })
+            : lease.client.resumeAgent(target));
         this.assertClientLease(lease);
         return result;
       });
@@ -674,7 +681,7 @@ export class DesktopControlService {
           this.knownRoots.add(request.sessionId);
           await lease.client.openSession(sessionId, lease.signal);
           this.assertClientLease(lease);
-          void this.holdApprovalPresence(request.sessionId, lease, false);
+          this.holdApprovalPresence(request.sessionId, lease);
         }
         return this.sessionSnapshot(sessionId, lease);
       });
@@ -693,8 +700,8 @@ export class DesktopControlService {
         await lease.client.openSession(sessionId, lease.signal);
         this.assertClientLease(lease);
         // Resumed work may ask for approval at once; be attached before it starts.
-        await this.holdApprovalPresence(request.sessionId, lease, true);
-        const queue = await lease.client.resumeInputs({ sessionId, signal: lease.signal });
+        const queue = await this.withApprovalWork(request.sessionId, lease,
+          () => lease.client.resumeInputs({ sessionId, signal: lease.signal }));
         this.assertClientLease(lease);
         this.observeInputQueue(queue);
         return this.sessionSnapshot(sessionId, lease);
@@ -1003,10 +1010,16 @@ export class DesktopControlService {
     }
   }
 
-  /** Never rejects: a root without presence only makes request-approval cards unavailable. */
-  private holdApprovalPresence(sessionId: string, lease: ClientLease, wait: boolean): Promise<boolean> {
-    if (!this.isClientLeaseCurrent(lease)) return Promise.resolve(false);
-    return this.approvalPresence.ensure(lease.client, sessionId, wait).catch(() => false);
+  private withApprovalWork<T>(sessionId: string, lease: ClientLease, submit: () => Promise<T>): Promise<T> {
+    this.assertClientLease(lease);
+    return this.approvalPresence.withWork(lease.client, sessionId, () => {
+      this.assertClientLease(lease);
+      return submit();
+    });
+  }
+
+  private holdApprovalPresence(sessionId: string, lease: ClientLease): void {
+    if (this.isClientLeaseCurrent(lease)) void this.approvalPresence.ensure(lease.client, sessionId, false);
   }
 
   private async createConfiguredSession(
@@ -1071,9 +1084,9 @@ export class DesktopControlService {
     this.knownRoots.add(String(sessionId));
     if (request.prompt !== undefined || request.images?.length) {
       stage = "prompt";
-      await this.holdApprovalPresence(String(sessionId), lease, true);
       try {
-        await lease.client.submitPromptAsync({ sessionId, text: request.prompt ?? "", ...(request.images ? { images: request.images } : {}), signal: lease.signal });
+        await this.withApprovalWork(sessionId, lease, () => lease.client.submitPromptAsync({ sessionId,
+          text: request.prompt ?? "", ...(request.images ? { images: request.images } : {}), signal: lease.signal }));
         this.assertClientLease(lease);
         this.markOptimisticBusy(String(sessionId), lease);
         return { sessionId: String(sessionId), status: "started", startState: "started", started: true };
@@ -1344,12 +1357,10 @@ export class DesktopControlService {
   ): Promise<{ status: "accepted" | "queued"; position?: number }> {
     this.assertClientLease(lease);
     // The first out-of-bounds call of this turn must find an interactive client.
-    await this.holdApprovalPresence(sessionId, lease, true);
-    this.assertClientLease(lease);
     const input = { sessionId: sessionId as SessionId, text, mode, submissionId, ...(images ? { images } : {}), inputSource: origin, signal: lease.signal };
     let accepted;
     try {
-      accepted = await lease.client.submitPromptAsync(input);
+      accepted = await this.withApprovalWork(sessionId, lease, () => lease.client.submitPromptAsync(input));
     } catch (error) {
       // The same ID can be safely queried after a lost response. Never invent a
       // replacement ID or put the body in a second, client-owned queue.

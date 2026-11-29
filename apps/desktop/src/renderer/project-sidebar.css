@@ -32,10 +32,9 @@
 .sidebar .project-name strong { display: block; overflow: hidden; color: var(--text); font-size: 14px; font-weight: 600; text-overflow: ellipsis; white-space: nowrap; }
 .sidebar .project-heading .project-badge.attention { padding: 1px 7px; border-radius: 999px; background: color-mix(in srgb, var(--red) 12%, transparent); color: var(--red); }
 .sidebar .project-heading .project-badge.running { color: var(--accent); }
-.sidebar .project-heading .project-badge.running .project-activity-dot { opacity: 1; animation: pulse 1.35s ease-in-out infinite; }
+.sidebar .project-heading .project-badge.running .project-activity-dot { opacity: 1; }
 .sidebar .project-heading .project-badge.failed { display: inline-grid; color: var(--yellow); }
 .sidebar .project-heading .project-badge.failed .icon { width: 14px; height: 14px; }
-@media (prefers-reduced-motion: reduce) { .sidebar .project-heading .project-badge.running .project-activity-dot { animation: none; } }
 
 /* Hover actions: ＋ and ··· appear on the hovered or focused folder only. */
 .sidebar .project-actions { display: flex; flex: none; gap: 2px; padding-right: 4px; opacity: 0; transition: opacity .12s; }

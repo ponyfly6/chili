@@ -232,6 +232,7 @@ type DesktopOperation =
   | { type: "providers.config.open" }
   | { type: "session.snapshot"; sessionId: string }
   | { type: "session.history"; sessionId: string; beforeEventId?: string }
+  | { type: "session.selection"; sessionId?: string }
   | { type: "session.open"; sessionId: string }
   | { type: "session.resume"; sessionId: string }
   | { type: "session.rename"; sessionId: string; title: string }
@@ -329,6 +330,7 @@ export interface DesktopResponseMap {
   "providers.config.open": { opened: boolean };
   "session.snapshot": RuntimeSnapshot;
   "session.history": RuntimeSnapshot;
+  "session.selection": boolean;
   "session.open": RuntimeSnapshot;
   "session.resume": RuntimeSnapshot;
   "session.rename": RuntimeSessionSummary;
@@ -437,6 +439,7 @@ function parseDesktopOperation(value: unknown): DesktopOperation {
     || type === "runtime.features") {
     return { type };
   }
+  if (type === "session.selection") return { type, ...(record.sessionId === undefined ? {} : { sessionId: requireIdentifier(record.sessionId, "sessionId") }) };
   if (type === "sessions.list") {
     const request: Extract<DesktopRequest, { type: "sessions.list" }> = { type };
     if (record.query !== undefined) request.query = requireString(record.query, "query", 500, true).trim();
@@ -805,6 +808,8 @@ export function parseDesktopResponse<Request extends DesktopRequest>(
   } else if (request.type === "project.openers") {
     if (!Array.isArray(value) || value.length > DESKTOP_PROJECT_OPENERS.length) throw new TypeError("Invalid project openers");
     response = [...new Set(value.map((item) => requireEnum(item, DESKTOP_PROJECT_OPENERS, "opener") as DesktopProjectOpener))];
+  } else if (request.type === "session.selection") {
+    response = requireBoolean(value, "session.selection");
   } else if (request.type === "sessions.list") {
     if (!Array.isArray(value) || value.length > 10_000) throw new TypeError("Invalid session list");
     response = value.map((item) => parseSessionSummary(item));
@@ -1431,6 +1436,7 @@ function requestKeys(type: string): readonly string[] {
   if (type === "appearance.set") return ["type", "theme", "palette", "font", "textSize"];
   if (type === "app.state" || type === "workspace.select" || type === "permissions.notice.consume" || type === "permissions.get"
     || type === "runtime.features") return ["type"];
+  if (type === "session.selection") return ["type", "sessionId"];
   if (type === "sessions.list") return ["type", "query", "status"];
   if (type === "sessions.create") {
     return [

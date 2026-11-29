@@ -769,3 +769,10 @@ test("human approval cards and every decision, including deny with feedback, cro
   expect(parseDesktopEvent({ type: "runtime.event", event: closed })).toMatchObject({ event: { payload: { closure: "host_closed" } } });
   expect(() => parseDesktopEvent({ type: "runtime.event", event: { ...closed, payload: { ...closed.payload, closure: "vanished" } } })).toThrow();
 });
+
+test("approval selection accepts a scoped root or a cleared selection", () => {
+  expect(parseDesktopRequest({ type: "session.selection", sessionId: "root" })).toEqual({ type: "session.selection", sessionId: "root" });
+  expect(parseDesktopRequest({ type: "session.selection" })).toEqual({ type: "session.selection" });
+  expect(() => parseDesktopRequest({ type: "session.selection", sessionId: "__proto__" })).toThrow();
+  expect(parseDesktopResponse({ type: "session.selection" }, true)).toBe(true);
+});

@@ -62,6 +62,7 @@ export function createElectronTransport(api: ChiliDesktopApi, projectId?: string
     snapshot: (sessionId) => invokeAfterWorkspaceSelection({ type: "session.snapshot", sessionId }),
     history: (sessionId, beforeEventId) => invokeAfterWorkspaceSelection({ type: "session.history", sessionId,
       ...(beforeEventId ? { beforeEventId } : {}) }),
+    selectApprovalRoot: (sessionId) => invoke({ type: "session.selection", ...(sessionId ? { sessionId } : {}) }),
     openSession: (sessionId) => invokeAfterWorkspaceSelection({ type: "session.open", sessionId }),
     resumeSession: (sessionId) => invokeAfterWorkspaceSelection({ type: "session.resume", sessionId }),
     renameSession: (sessionId, title) => invoke({ type: "session.rename", sessionId, title }),

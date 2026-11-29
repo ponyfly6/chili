@@ -1,4 +1,4 @@
-import type { ChiliEvent } from "@chili/protocol";
+import type { ChiliEvent, SessionId } from "@chili/protocol";
 import { RuntimeHttpError, type AttachApprovalClientRequest } from "@chili/sdk";
 
 /**
@@ -13,8 +13,6 @@ export interface ApprovalPresenceClient {
 }
 
 export interface DesktopApprovalPresenceOptions {
-  /** Attached roots kept per sidecar; the least recently used one detaches first. */
-  maxRoots?: number;
   /** How long a caller waits for a new attachment before continuing anyway. */
   attachTimeoutMs?: number;
   reconnectDelayMs?: number;
@@ -24,6 +22,8 @@ export interface DesktopApprovalPresenceOptions {
 interface PresenceEntry {
   controller: AbortController;
   attached: boolean;
+  admissions: number;
+  revision: number;
   waiters: Array<(attached: boolean) => void>;
 }
 
@@ -35,13 +35,12 @@ export class DesktopApprovalPresence {
   /** Pending cards by approval id → root; a root with one is never evicted (its cards would close unanswered). */
   private readonly pending = new Map<string, string>();
   private owner: ApprovalPresenceClient | undefined;
-  private readonly maxRoots: number;
+  private selected: string | undefined;
   private readonly attachTimeoutMs: number;
   private readonly reconnectDelayMs: number;
   private readonly delay: (ms: number, signal: AbortSignal) => Promise<void>;
 
   constructor(options: DesktopApprovalPresenceOptions = {}) {
-    this.maxRoots = Math.max(1, options.maxRoots ?? 64);
     this.attachTimeoutMs = Math.max(0, options.attachTimeoutMs ?? 2_000);
     this.reconnectDelayMs = Math.max(0, options.reconnectDelayMs ?? 1_500);
     this.delay = options.delay ?? abortableDelay;
@@ -56,18 +55,15 @@ export class DesktopApprovalPresence {
     if (typeof client.attachApprovalClient !== "function") return Promise.resolve(false);
     if (this.owner !== client) {
       // A new sidecar client: connections to the previous one are already gone.
-      this.reset();
+      if (this.owner) this.reset();
       this.owner = client;
     }
     let entry = this.roots.get(rootSessionId);
     if (entry) {
-      // Refresh recency.
-      this.roots.delete(rootSessionId);
-      this.roots.set(rootSessionId, entry);
+      entry.revision++;
     } else {
-      entry = { controller: new AbortController(), attached: false, waiters: [] };
+      entry = { controller: new AbortController(), attached: false, waiters: [], admissions: 0, revision: 0 };
       this.roots.set(rootSessionId, entry);
-      this.evictBeyondLimit();
       void this.hold(client, rootSessionId, entry);
     }
     if (entry.attached || !wait) return Promise.resolve(entry.attached);
@@ -82,6 +78,23 @@ export class DesktopApprovalPresence {
       };
       current.waiters.push(finish);
     });
+  }
+
+  select(rootSessionId: string | undefined): void {
+    this.selected = rootSessionId;
+  }
+
+  /** Pin across attach and submission, including slow network calls and concurrent admissions. */
+  async withWork<T>(client: ApprovalPresenceClient, root: string, submit: () => Promise<T>): Promise<T> {
+    const attachment = this.ensure(client, root);
+    const entry = this.roots.get(root);
+    if (entry) entry.admissions++;
+    try {
+      await attachment;
+      return await submit();
+    } finally {
+      if (entry) entry.admissions--;
+    }
   }
 
   /** Tracks decidable cards from the runtime event stream. */
@@ -129,23 +142,23 @@ export class DesktopApprovalPresence {
     for (const waiter of entry.waiters.splice(0)) waiter(false);
   }
 
-  private evictBeyondLimit(): void {
-    while (this.roots.size > this.maxRoots) {
-      // The least recently used root without a pending card; if every root has one, keep them all.
-      const oldest = [...this.roots.keys()].find((root) => !this.hasPendingApprovals(root));
-      if (oldest === undefined) return;
-      this.release(oldest);
-    }
-  }
-
   private async hold(client: ApprovalPresenceClient, rootSessionId: string, entry: PresenceEntry): Promise<void> {
     const { signal } = entry.controller;
     while (!signal.aborted) {
       try {
         await client.attachApprovalClient!({ interactive: true,
-          rootSessionId: rootSessionId as never,
+          rootSessionId: rootSessionId as SessionId,
           kind: "desktop",
           signal,
+          checkIdle: () => {
+            const eligible = () => !signal.aborted && this.selected !== rootSessionId
+              && entry.admissions === 0 && !this.hasPendingApprovals(rootSessionId);
+            if (!eligible()) return undefined;
+            const revision = entry.revision;
+            return () => {
+              if (entry.revision === revision && eligible()) this.release(rootSessionId);
+            };
+          },
           onAttached: () => {
             if (signal.aborted) return;
             entry.attached = true;

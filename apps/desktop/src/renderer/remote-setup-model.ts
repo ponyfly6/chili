@@ -79,3 +79,30 @@ export class RemotePanelActionGate {
     return true;
   }
 }
+
+/** Refresh on open, focus or visibility restore. Only an enabled host has incoming pairing changes. */
+export function watchRemotePanelStatus(win: EventTarget, doc: EventTarget & { readonly hidden: boolean },
+  enabled: boolean, read: () => Promise<void>): () => void {
+  let disposed = false;
+  let reading = false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const refresh = async (): Promise<void> => {
+    clearTimeout(timer);
+    if (disposed || doc.hidden || reading) return;
+    reading = true;
+    try { await read(); }
+    finally {
+      reading = false;
+      if (enabled && !disposed && !doc.hidden) timer = setTimeout(refresh, 5_000);
+    }
+  };
+  win.addEventListener("focus", refresh);
+  doc.addEventListener("visibilitychange", refresh);
+  void refresh();
+  return () => {
+    disposed = true;
+    clearTimeout(timer);
+    win.removeEventListener("focus", refresh);
+    doc.removeEventListener("visibilitychange", refresh);
+  };
+}

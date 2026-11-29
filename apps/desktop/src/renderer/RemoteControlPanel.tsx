@@ -7,6 +7,7 @@ import {
   editRemoteSetup,
   receiveRemoteSetup,
   RemotePanelActionGate,
+  watchRemotePanelStatus,
   remoteSetupErrors,
   remoteSetupRequest,
   type RemoteSetupDraft,
@@ -44,16 +45,13 @@ export function RemoteControlPanel({ embedded = false }: { embedded?: boolean } 
     };
   }, [embedded, open]);
 
+  const remoteEnabled = state?.enabled === true;
   useEffect(() => {
     if (!open || !window.chiliRemote) return;
     let disposed = false;
-    let timer: ReturnType<typeof setTimeout>;
     const poll = async () => {
       const epoch = gate.current.revision;
-      if (!gate.current.acceptsPoll(epoch)) {
-        if (!disposed) timer = setTimeout(() => void poll(), 1_000);
-        return;
-      }
+      if (!gate.current.acceptsPoll(epoch)) return;
       try {
         const next = await window.chiliRemote.invoke({ type: "status" });
         if (!disposed && gate.current.acceptsPoll(epoch)) {
@@ -62,13 +60,11 @@ export function RemoteControlPanel({ embedded = false }: { embedded?: boolean } 
         }
       } catch {
         if (!disposed && gate.current.acceptsPoll(epoch)) setError("Phone control status is unavailable. Close this panel and try again.");
-      } finally {
-        if (!disposed) timer = setTimeout(() => void poll(), 1_000);
       }
     };
-    void poll();
-    return () => { disposed = true; clearTimeout(timer); };
-  }, [open]);
+    const stop = watchRemotePanelStatus(window, document, remoteEnabled, poll);
+    return () => { disposed = true; stop(); };
+  }, [open, remoteEnabled]);
 
   async function act(request: RemoteDesktopRequest) {
     const epoch = gate.current.begin(request.type);

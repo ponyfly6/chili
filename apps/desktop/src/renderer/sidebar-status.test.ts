@@ -10,7 +10,7 @@ test("actionable requests take precedence over processing and queued follow-ups"
     label: "待补充", description: "需要你补充信息，还有 2 条消息待处理", tone: "attention",
   });
   expect(sessionActivity({ status: "waiting_for_approval", queuedCount: 1 })).toEqual({
-    label: "审查中", description: "正在自动审查操作，还有 1 条消息待处理", tone: "working",
+    label: "待审批", description: "正在等待审批，还有 1 条消息待处理", tone: "attention",
   });
   expect(sessionActivity({ status: "cancelling", pendingInput: true, paused: true })?.label).toBe("正在停止");
 });
@@ -41,13 +41,17 @@ test("keeps idle, unknown and archived conversations quiet", () => {
 });
 
 test("active work uses a spinner with accessible details and no visible status text", () => {
-  for (const status of ["running", "waiting_for_approval"] as const) {
+  {
+    const status = "running";
     const html = renderToStaticMarkup(createElement(SessionActivityBadge, { status, queuedCount: 3 }));
     expect(html).toContain('class="activity-spinner"');
     expect(html).toContain('role="img"');
     expect(html).toContain(`aria-label="${sessionActivity({ status, queuedCount: 3 })!.description}"`);
     expect(html.replace(/<[^>]*>/gu, "").trim()).toBe("");
   }
+  const waiting = renderToStaticMarkup(createElement(SessionActivityBadge, { status: "waiting_for_approval" }));
+  expect(waiting).toContain("待审批");
+  expect(waiting).not.toContain("activity-spinner");
   const attention = renderToStaticMarkup(createElement(SessionActivityBadge, { status: "running", pendingInput: true }));
   expect(attention).toContain("待补充");
   expect(attention).not.toContain("activity-spinner");

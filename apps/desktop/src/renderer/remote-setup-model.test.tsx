@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
 import type { RemoteDesktopRequest, RemoteDesktopState } from "../shared/remote-control-contracts.js";
 import { RemoteControlPanelContent } from "./RemoteControlPanel.js";
@@ -7,6 +7,7 @@ import {
   editRemoteSetup,
   receiveRemoteSetup,
   RemotePanelActionGate,
+  watchRemotePanelStatus,
   remoteSetupErrors,
   remoteSetupRequest,
   type RemoteSetupDraft,
@@ -167,4 +168,28 @@ describe("phone setup rendering", () => {
     expect(html).toContain("<dt>Certificate</dt><dd>Needs attention</dd>");
     expect(html).not.toContain("<dd>Files selected</dd>");
   });
+});
+
+test("an open disabled panel refreshes on demand and schedules no status polls", async () => {
+  const win = new EventTarget();
+  const doc = Object.assign(new EventTarget(), { hidden: false });
+  let reads = 0;
+  const timers = spyOn(globalThis, "setTimeout");
+  const stop = watchRemotePanelStatus(win, doc, false, async () => { reads++; });
+  try {
+    await Promise.resolve();
+    expect(reads).toBe(1);
+    expect(timers).not.toHaveBeenCalled();
+    doc.hidden = true;
+    win.dispatchEvent(new Event("focus"));
+    expect(reads).toBe(1);
+    doc.hidden = false;
+    doc.dispatchEvent(new Event("visibilitychange"));
+    expect(reads).toBe(2);
+    stop();
+    const stopActive = watchRemotePanelStatus(win, doc, true, async () => { reads++; });
+    await Promise.resolve();
+    expect(timers.mock.calls.at(-1)?.[1]).toBe(5_000);
+    stopActive();
+  } finally { stop(); timers.mockRestore(); }
 });

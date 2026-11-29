@@ -978,6 +978,10 @@ kbd {
 .status-cancelling > span {
   background: var(--yellow);
   box-shadow: 0 0 0 3px color-mix(in srgb, var(--yellow) 10%, transparent);
+}
+
+.status-running > span,
+.status-cancelling > span {
   animation: pulse 1.35s ease-in-out infinite;
 }
 

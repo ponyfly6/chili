@@ -532,22 +532,23 @@ export class SidecarManager {
     while (generation === this.generation && !this.stopping && this.client === client) {
       const controller = new AbortController();
       this.eventController = controller;
+      let advanced = false;
       try {
         for await (const event of client.streamEvents({
           ...(afterEventId ? { afterEventId } : {}),
           signal: controller.signal,
         })) {
           if (generation !== this.generation || this.stopping) return;
-          if (!isTransientEvent(event)) afterEventId = event.id;
-          retry = 0;
+          if (!isTransientEvent(event) && event.id !== afterEventId) {
+            afterEventId = event.id;
+            advanced = true;
+          }
           this.options.onEvent?.(event, generation);
         }
-        // The server deliberately rotates long-lived streams at a durable
-        // cursor boundary. A clean EOF reconnects immediately with that cursor;
-        // transport failures still enter the retry path below.
-        if (!controller.signal.aborted) continue;
+        if (controller.signal.aborted) return;
       } catch (error) {
         if (controller.signal.aborted || generation !== this.generation || this.stopping) return;
+        advanced = false;
         if (error instanceof EventTransportResyncRequiredError) {
           afterEventId = error.resumeAfterEventId;
           this.options.onResync?.(error.message);
@@ -555,10 +556,15 @@ export class SidecarManager {
           afterEventId = undefined;
           this.options.onResync?.(error.message);
         } else {
-          retry += 1;
-          this.options.onLog?.("stderr", `runtime event stream reconnect ${retry}: ${safeErrorMessage(error)}`);
-          await delay(Math.min(250 * 2 ** Math.min(retry, 4), 4_000), controller.signal);
+          this.options.onLog?.("stderr", `runtime event stream reconnect ${retry + 1}: ${safeErrorMessage(error)}`);
         }
+      }
+      // Bootstrap snapshots repeat on every connection and cannot prove progress.
+      if (this.stopping || generation !== this.generation || controller.signal.aborted) return;
+      if (advanced) retry = 0;
+      else {
+        retry += 1;
+        await delay(Math.min(250 * 2 ** Math.min(retry - 1, 4), 4_000), controller.signal);
       }
     }
   }

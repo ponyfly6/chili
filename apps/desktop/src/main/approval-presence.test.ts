@@ -88,57 +88,58 @@ test("presence is held once per root, reattaches after the stream drops, and nev
   expect(presence.heldRoots()).toEqual([]);
 });
 
-test("a bounded number of roots stay attached and clients without approvals are skipped", async () => {
-  const live = new Set<string>();
-  const fake = {
-    async attachApprovalClient(input: AttachApprovalClientRequest) {
-      live.add(input.rootSessionId);
+function heartbeatClient() {
+  const streams = new Map<string, AttachApprovalClientRequest>();
+  const client: ApprovalPresenceClient = {
+    async attachApprovalClient(input) {
+      streams.set(input.rootSessionId, input);
       input.onAttached?.();
       await new Promise<void>((resolve) => input.signal.addEventListener("abort", () => resolve(), { once: true }));
-      live.delete(input.rootSessionId);
     },
   };
-  const presence = new DesktopApprovalPresence({ maxRoots: 2 });
-  await presence.ensure(fake, "a");
-  await presence.ensure(fake, "b");
-  await presence.ensure(fake, "a");
-  await presence.ensure(fake, "c");
-  await until(() => !live.has("b"));
-  expect(presence.heldRoots()).toEqual(["a", "c"]);
+  return { client, probe: (root: string) => streams.get(root)?.checkIdle?.() };
+}
+
+test("a heartbeat releases an idle background root, preserving selection and in-flight work", async () => {
+  const { client, probe } = heartbeatClient();
+  const presence = new DesktopApprovalPresence();
+  for (const root of ["a", "b", "c"]) await presence.ensure(client, root);
+  presence.select("c");
+  expect(probe("c")).toBeUndefined();
+  probe("a")!();
+  expect(presence.heldRoots()).toEqual(["b", "c"]);
+  const stale = probe("b")!;
+  await presence.withWork(client, "b", async () => {
+    expect(probe("b")).toBeUndefined();
+    stale();
+    expect(presence.isAttached("b")).toBe(true);
+  });
+  stale();
+  expect(presence.isAttached("b")).toBe(true);
+  presence.select("b");
+  probe("c")!();
+  expect(presence.heldRoots()).toEqual(["b"]);
   expect(await presence.ensure({}, "d")).toBe(false);
-  // A new sidecar client replaces every connection held through the old one.
-  await presence.ensure({ ...fake }, "e");
-  await until(() => live.size === 1 && live.has("e"));
+  await presence.ensure({ ...client }, "e");
+  expect(presence.heldRoots()).toEqual(["e"]);
   presence.reset();
 });
 
-test("a root with a pending card is never evicted, even when it is the least recently used", async () => {
-  const live = new Set<string>();
-  const fake: ApprovalPresenceClient = {
-    async attachApprovalClient(input) {
-      live.add(input.rootSessionId);
-      input.onAttached?.();
-      await new Promise<void>((resolve) => input.signal.addEventListener("abort", () => resolve(), { once: true }));
-      live.delete(input.rootSessionId);
-    },
-  };
-  const presence = new DesktopApprovalPresence({ maxRoots: 2 });
-  await presence.ensure(fake, "a");
+test("a card arriving during an idle probe protects its root until resolved", async () => {
+  const { client, probe } = heartbeatClient();
+  const presence = new DesktopApprovalPresence();
+  await presence.ensure(client, "a");
+  const stale = probe("a")!;
   presence.observe({ id: "e1", type: "approval.requested", time: 1 as never, sessionId: "a" as never,
     payload: { approvalId: "approval_a" as never, callId: "call_a" as never, permission: "bash", patterns: [], revision: 1,
       card: { rootSessionId: "a" as never, rootTurnId: "t" as never, actorSessionId: "a" as never, toolName: "bash", action: "x", cwd: "/", background: false,
         grants: [], options: ["allow_once", "deny"], planDigest: "p" } } });
-  await presence.ensure(fake, "b");
-  await presence.ensure(fake, "c");
-  // "a" is the oldest but has a card waiting for the person: "b" goes instead.
-  await until(() => !live.has("b"));
-  expect(presence.heldRoots().sort()).toEqual(["a", "c"]);
-  expect(live.has("a")).toBe(true);
-  // Once decided, "a" may be evicted like any other root.
+  stale();
+  expect(probe("a")).toBeUndefined();
+  expect(presence.isAttached("a")).toBe(true);
   presence.observe({ id: "e2", type: "approval.resolved", time: 2 as never, sessionId: "a" as never,
     payload: { approvalId: "approval_a" as never, decision: "allow_once", revision: 1 } });
-  await presence.ensure(fake, "d");
-  await until(() => !live.has("a"));
-  expect(presence.heldRoots().sort()).toEqual(["c", "d"]);
+  probe("a")!();
+  expect(presence.heldRoots()).toEqual([]);
   presence.reset();
 });

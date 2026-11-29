@@ -913,6 +913,26 @@ process.stdin.resume();
     expect(resyncReasons).toEqual(["oversized persisted event requires authoritative resync"]);
   });
 
+  test("empty EOF, bootstrap-only EOF and resync back off until durable progress", async () => {
+    const attempts: number[] = [];
+    let internals: SidecarManagerInternals;
+    const client = eventClient(() => {
+      attempts.push(performance.now());
+      if (attempts.length === 1) return events();
+      if (attempts.length === 2) return events(transientEvent("bootstrap"));
+      if (attempts.length === 3) return failedEvents(new EventCursorResyncRequiredError("stale", "cursor"));
+      if (attempts.length === 4) return events(durableEvent("progress"));
+      internals.stopping = true;
+      return events();
+    });
+    internals = sidecarInternals(new SidecarManager({ repositoryRoot: import.meta.dirname }));
+    await consumeForTest(internals, client);
+    expect(attempts[1]! - attempts[0]!).toBeGreaterThanOrEqual(230);
+    expect(attempts[2]! - attempts[1]!).toBeGreaterThanOrEqual(480);
+    expect(attempts[3]! - attempts[2]!).toBeGreaterThanOrEqual(980);
+    expect(attempts[4]! - attempts[3]!).toBeLessThan(240);
+  });
+
   test("stop cancels an in-progress transport reconnect backoff", async () => {
     const reconnectLogged = deferred<void>();
     const client = eventClient(() => failedEvents(new Error("connection reset")));

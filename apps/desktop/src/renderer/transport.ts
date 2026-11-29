@@ -56,6 +56,7 @@ export interface ControlTransport {
   openProviderConfig?(): Promise<DesktopResponseMap["providers.config.open"]>;
   snapshot(sessionId: string): Promise<RuntimeSnapshot>;
   history?(sessionId: string, beforeEventId?: string): Promise<RuntimeSnapshot>;
+  selectApprovalRoot?(sessionId?: string): Promise<boolean>;
   openSession(sessionId: string): Promise<RuntimeSnapshot>;
   resumeSession(sessionId: string): Promise<RuntimeSnapshot>;
   renameSession(sessionId: string, title: string): Promise<DesktopResponseMap["session.rename"]>;
