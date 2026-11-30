@@ -16,6 +16,7 @@ import { assertDelegatedConversation } from "./delegated-conversation.js";
 import { APPROVAL_TITLE, assertHumanApprovalCards } from "./approval-cards.js";
 import { assertResponsiveNavigation } from "./responsive-navigation.js";
 import { assertTimelineFollowStream, TIMELINE_FOLLOW_PROMPT, TimelineFollowFixture } from "./timeline-follow-stream.js";
+import { assertSlowProjectOpen, assertSlowSessionNavigation } from "./slow-navigation.js";
 import { assertTimelineNavigation } from "./timeline-navigation.js";
 import { assertHistoryPagination } from "./history-pagination.js";
 import { assertDesktopResults, isExpectedResultPreviewDiagnostic } from "./results-preview.js";
@@ -212,6 +213,7 @@ try {
     assert.equal(await currentLaunch.app.evaluate(({ nativeTheme }) => nativeTheme.themeSource), "light");
     await assertDesktopAppearanceRestored(currentLaunch.page);
     await waitForTaskTitle(currentLaunch.page, CONVERSATION_TITLE);
+    await assertSlowSessionNavigation(currentLaunch.app, currentLaunch.page, CONVERSATION_TITLE, CONVERSATION_PROMPT);
     await assertConversationAndSettings(currentLaunch.page);
     await createReviewTaskThroughUi(currentLaunch.page);
     await assertAutomaticReviewThroughUi(currentLaunch.page);
@@ -1039,7 +1041,7 @@ async function assertMultipleProjects(launch: DesktopLaunch): Promise<void> {
   await launch.app.evaluate(({ dialog }, path) => {
     dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [path] });
   }, otherWorkspace);
-  await page.getByRole("button", { name: "Add project", exact: true }).click();
+  await assertSlowProjectOpen(launch.app, page, SLOW_TITLE, SLOW_STEER_PROMPT);
   await waitUntil("project B to become active", async () => (
     await page.getByRole("button", { name: "Open project project-b", exact: true }).getAttribute("aria-current") === "true"
   ));

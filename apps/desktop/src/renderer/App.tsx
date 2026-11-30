@@ -84,6 +84,7 @@ import {
   type SequencedProjectionFrame,
 } from "./resync-coordinator.js";
 import { createLatestRequestGate } from "./latest-request.js";
+import { TaskWarmups } from "./task-warmup.js";
 import { isCompositionKey, trappedTabTarget } from "./keyboard-navigation.js";
 import {
   sessionConfigAfterSelectionChange,
@@ -139,9 +140,10 @@ const MAX_OUTER_RESYNC_RETRIES = 4;
 const OUTER_RESYNC_RETRY_DELAY_MS = 500;
 /**
  * Longest a project switch keeps showing the previous project before it shows the new one
- * loading. Generous on purpose: the wipe-and-rebuild it falls back to is what reads as a flash.
+ * loading. Longer than a cold start, because the wipe-and-rebuild it falls back to reads as a
+ * flash; no longer, because the held window ignores every click and looks frozen.
  */
-const PROJECT_SWITCH_HOLD_MS = 8_000;
+const PROJECT_SWITCH_HOLD_MS = 4_000;
 /** Longest a project switch waits for the destination's first page and settings. */
 const PROJECT_SWITCH_WARM_MS = 250;
 /** Longest a task switch keeps the current conversation while the new one's first page loads. */
@@ -724,9 +726,10 @@ export function App({ transport: hostTransport }: { transport: ControlTransport 
     }
     draftingNewRef.current = false;
     setSelectedId(sessionId);
+    const state = projectionRef.current.state;
+    const snapshotKey = historyKey(state.projectId ?? state.workspace, sessionId);
     if (!options.background) {
-      const state = projectionRef.current.state;
-      setSnapshot(freshSnapshot(knownSnapshots.current, historyKey(state.projectId ?? state.workspace, sessionId), SNAPSHOT_SEED_MAX_AGE_MS));
+      setSnapshot(freshSnapshot(knownSnapshots.current, snapshotKey, SNAPSHOT_SEED_MAX_AGE_MS));
       setLoadingSession(true);
     }
     setError(undefined);
@@ -739,6 +742,12 @@ export function App({ transport: hostTransport }: { transport: ControlTransport 
       }
     } catch (cause) {
       if (!(cause instanceof SupersededProjectionRequestError) && !(cause instanceof RecoveryInProgressError)) {
+        // The snapshot on screen may be a remembered one. Once loading ends its controls unlock,
+        // so it must not stand in for the state this read failed to fetch.
+        if (!options.background) {
+          knownSnapshots.current.delete(snapshotKey);
+          if (selectedRef.current === sessionId) setSnapshot(undefined);
+        }
         setError(messageFor(cause));
       }
     } finally {
@@ -750,24 +759,29 @@ export function App({ transport: hostTransport }: { transport: ControlTransport 
 
   // Hovering a task reads what its first frame needs (latest messages, settings, usage strip),
   // so opening it paints all of them at once.
-  const warmTask = useCallback((transport: ControlTransport, scope: string | undefined, sessionId: string) => {
+  const warmups = useRef(new TaskWarmups());
+  const taskWarmup = useCallback((transport: ControlTransport, scope: string | undefined, sessionId: string) => {
     const key = historyKey(scope, sessionId);
-    return Promise.allSettled([
+    // What is still missing is decided when the read starts: a hover may wait its turn.
+    const read = () => Promise.allSettled([
       warmSession(transport, key, sessionId, knownSessionConfigs.current.has(sessionId),
         (config) => rememberSessionConfig(knownSessionConfigs.current, sessionId, config)),
       freshSnapshot(knownSnapshots.current, key, SNAPSHOT_REFRESH_AGE_MS) ? undefined : transport.snapshot(sessionId).then((next) => {
         if (next.sessionId === sessionId) rememberSnapshot(knownSnapshots.current, key, next);
       }),
     ]);
+    return { key, read };
   }, []);
   const prefetchTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const prefetchSession = useCallback((sessionId: string | undefined) => {
     clearTimeout(prefetchTimer.current);
+    warmups.current.forgetWaiting();
     const state = projectionRef.current.state;
     const transport = projectTransport(state);
     if (!sessionId || sessionId === selectedRef.current || sidecarPhaseRef.current !== "healthy") return;
-    prefetchTimer.current = setTimeout(() => void warmTask(transport, state.projectId ?? state.workspace, sessionId), 60);
-  }, [projectTransport, warmTask]);
+    const { key, read } = taskWarmup(transport, state.projectId ?? state.workspace, sessionId);
+    prefetchTimer.current = setTimeout(() => warmups.current.whenIdle(key, read), 60);
+  }, [projectTransport, taskWarmup]);
   // Hovering another folder (or one of its tasks) warms the task a switch would open there.
   const prefetchProject = useCallback((projectId: string, sessionId: string | undefined) => {
     clearTimeout(prefetchTimer.current);
@@ -775,15 +789,20 @@ export function App({ transport: hostTransport }: { transport: ControlTransport 
     if (!project || project.phase !== "healthy" || !hostTransport.forProject || projectId === projectionRef.current.state.projectId) return;
     const target = sessionId ?? projectViews.current.read(project.path)?.sessionId ?? project.recentTasks[0]?.id;
     if (!target) return;
-    const scoped = hostTransport.forProject(projectId);
-    prefetchTimer.current = setTimeout(() => void warmTask(scoped, projectId, target), 60);
-  }, [hostTransport, warmTask]);
+    const { key, read } = taskWarmup(hostTransport.forProject(projectId), projectId, target);
+    prefetchTimer.current = setTimeout(() => warmups.current.whenIdle(key, read), 60);
+  }, [hostTransport, taskWarmup]);
   useEffect(() => () => clearTimeout(prefetchTimer.current), []);
 
   // Opening a task whose messages were never read keeps the current conversation on screen until
   // its first page arrives (briefly), so the switch is one frame instead of blank-then-content.
   const [openingSessionId, setOpeningSessionId] = useState<string>();
   const openingRequest = useRef(0);
+  /** Abandons a task still waiting to open, so it cannot replace what the person chose after it. */
+  const cancelOpening = useCallback(() => {
+    openingRequest.current += 1;
+    setOpeningSessionId(undefined);
+  }, []);
   const openSessionSmoothly = useCallback(async (sessionId: string) => {
     const request = ++openingRequest.current;
     clearTimeout(prefetchTimer.current);
@@ -792,17 +811,21 @@ export function App({ transport: hostTransport }: { transport: ControlTransport 
     const key = historyKey(state.projectId ?? state.workspace, sessionId);
     const cold = !rememberedHistory(key) || !knownSessionConfigs.current.has(sessionId) || !hasSessionStats(sessionId)
       || !freshSnapshot(knownSnapshots.current, key, SNAPSHOT_SEED_MAX_AGE_MS);
-    if (sessionId !== selectedRef.current && cold && sidecarPhaseRef.current === "healthy") {
-      setOpeningSessionId(sessionId);
+    const hold = sessionId !== selectedRef.current && cold && sidecarPhaseRef.current === "healthy";
+    // A task opened without waiting also ends the wait of the one it supersedes.
+    setOpeningSessionId(hold ? sessionId : undefined);
+    if (hold) {
+      // Joins the read its hover started instead of issuing every request a second time.
+      const warmup = taskWarmup(scoped, state.projectId ?? state.workspace, sessionId);
       await Promise.race([
-        warmTask(scoped, state.projectId ?? state.workspace, sessionId),
+        warmups.current.now(warmup.key, warmup.read),
         new Promise((resolve) => setTimeout(resolve, SESSION_OPEN_HOLD_MS)),
       ]);
       if (request !== openingRequest.current) return;
       setOpeningSessionId(undefined);
     }
     await openSession(sessionId);
-  }, [openSession, projectTransport, warmTask]);
+  }, [openSession, projectTransport, taskWarmup]);
 
   const refreshSessions = useCallback(async (preferredId?: string) => {
     if (preferredId) requestedProjectSession.current.request(projectionRef.current.state.projectId, preferredId);
@@ -1081,6 +1104,7 @@ export function App({ transport: hostTransport }: { transport: ControlTransport 
   }, [coordinator, projectionRefreshes, refreshSessions, reloadSelected, reloadSessionConfig, setDesktop, setSnapshot, hostTransport]);
 
   const chooseWorkspace = async (projectId?: string, sessionId?: string, options: { newTask?: boolean } = {}) => runAction(async () => {
+    cancelOpening();
     draftingNewRef.current = false;
     if (projectId && sessionId) requestedProjectSession.current.request(projectId, sessionId);
     else requestedProjectSession.current.clear();
@@ -1181,6 +1205,7 @@ export function App({ transport: hostTransport }: { transport: ControlTransport 
 
   const openNewTask = useCallback(() => {
     if (!healthy || navigationDisabled) return;
+    cancelOpening();
     // The first message creates the session, so abandoned drafts never pile up in the sidebar.
     draftingNewRef.current = true;
     requestedProjectSession.current.clear();
@@ -1197,7 +1222,7 @@ export function App({ transport: hostTransport }: { transport: ControlTransport 
     setComposer(projectViews.current.readDraft(workspaceRef.current, undefined) ?? "");
     if (window.innerWidth <= 640) closeSidebar();
     requestAnimationFrame(() => composerRef.current?.focus());
-  }, [healthy, navigationDisabled, history, setSelectedId, setSnapshot, closeSidebar]);
+  }, [healthy, navigationDisabled, history, setSelectedId, setSnapshot, closeSidebar, cancelOpening]);
   const openNewTaskRef = useRef(openNewTask);
   openNewTaskRef.current = openNewTask;
 
