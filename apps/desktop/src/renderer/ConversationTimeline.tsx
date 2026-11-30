@@ -2,7 +2,7 @@ import { useVisibleClock } from "./visible-clock.js";
 import { Fragment, useEffect, useMemo, useState, useRef, useSyncExternalStore, type ReactNode } from "react";
 import { agentInputBody, type AgentPath, type ConversationOutline, type HistoryContent, type HistoryMessage, type HistoryPart, type HistoryTool, type RuntimeInputNotice, type RuntimeInputQueue, type RuntimeSessionInput, type RuntimeSessionStatus } from "@chili/protocol";
 import type { ControlTransport } from "./transport.js";
-import { historyKey, MessageHistory, pendingHistory, rememberedHistory, rememberHistory, type MessageHistoryState } from "./message-history.js";
+import { historyKey, initialHistoryState, MessageHistory, pendingHistory, rememberedHistory, rememberHistory } from "./message-history.js";
 import { TimelineViewport } from "./TimelineViewport.js";
 import { ConversationRail } from "./ConversationRail.js";
 import { ConversationFind } from "./ConversationFind.js";
@@ -52,12 +52,10 @@ export function ConversationTimeline(props: HistoryProps) {
   // not as an empty conversation.
   // A task opened without a remembered history fades its first page in rather than popping in.
   const [coldStart] = useState(() => !rememberedHistory(cacheKey));
-  const [state, setState] = useState<MessageHistoryState>(() => {
-    const known = rememberedHistory(cacheKey);
-    return known ? { messages: known.messages, before: known.before, loading: false } : { messages: [], loading: true };
-  });
+  const [state, setState] = useState(() => initialHistoryState(rememberedHistory(cacheKey)));
   const readerRef = useRef(transport);
   const refreshTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const previousRevision = useRef(revision);
   const quoteRootRef = useRef<HTMLDivElement>(null);
   readerRef.current = transport;
   const historyRef = useRef<MessageHistory | undefined>(undefined);
@@ -81,9 +79,12 @@ export function ConversationTimeline(props: HistoryProps) {
     // The cache key only changes with the session, and the parent remounts on session changes.
   }, [sessionId, targetSessionId]);
   useEffect(() => {
+    // Mounting already reads the latest page; read again only after the runtime reports a change.
+    if (Object.is(previousRevision.current, revision)) return;
+    previousRevision.current = revision;
     if (refreshTimer.current !== undefined) return;
     refreshTimer.current = setTimeout(() => { refreshTimer.current = undefined; void historyRef.current?.refresh(); }, 250);
-  }, [sessionId, targetSessionId, revision]);
+  }, [revision]);
   const [expanded, setExpanded] = useState<Record<string, HistoryMessage>>({});
   const [partLoads, setPartLoads] = useState<Record<string, { loading?: boolean; error?: string }>>({});
   const messages = state.messages.map((message) => overlayLiveText(mergeHistoryParts(message, expanded[message.id]), props.livePartText));
@@ -113,7 +114,7 @@ export function ConversationTimeline(props: HistoryProps) {
   }
   const content = <>
     {state.before ? <button className="secondary history-load" disabled={state.loading} onClick={() => void historyRef.current?.older()}>加载更早的消息</button> : null}
-    {state.loading && !state.messages.length ? <p className="timeline-loading" role="status">正在读取消息…</p> : null}
+    {!state.hasPage && !state.error ? <p className="timeline-loading" role="status">正在读取消息…</p> : null}
     {state.error ? <p role="alert">{state.error} <button onClick={() => void historyRef.current?.refresh()}>重试</button></p> : null}
     {tasks.map((task, index) => <TaskHistory key={task.id} task={task} {...props} agents={taskAgents[index]} refreshed={state} active={busy && index === tasks.length - 1}
       latest={index === tasks.length - 1} deliveryOwners={deliveryOwners} loadParts={loadParts} partLoads={partLoads} />)}
@@ -124,7 +125,7 @@ export function ConversationTimeline(props: HistoryProps) {
       && !visibleMessages.some((message) => message.inputId === input.inputId))
       .sort((a, b) => a.sequence - b.sequence).map((input) => <PendingMessage key={input.inputId} input={input} {...props} onChange={() => { void historyRef.current?.refresh(); }} />)}
     {!targetSessionId ? <UnconfirmedMessages {...props} messages={state.messages} /> : null}
-    {!state.loading && !state.error && state.messages.length === 0 && !props.inputQueue?.items.length ? <p className="empty-copy">暂无消息</p> : null}
+    {state.hasPage && !state.error && state.messages.length === 0 && !props.inputQueue?.items.length ? <p className="empty-copy">暂无消息</p> : null}
   </>;
   const rail = <>
     <ConversationRail turns={railTurns} loadThrough={(messageId) => historyRef.current?.through(messageId) ?? Promise.resolve()} />

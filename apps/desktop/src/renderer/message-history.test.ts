@@ -58,9 +58,45 @@ test("hover prefetch reads once while fresh, then merges a newer page with what 
   expect(reads).toBe(2);
   expect(rememberedHistory(key)).toMatchObject({ before: "a", at: now });
   expect(rememberedHistory(key)?.messages.map((item) => item.id)).toEqual(["a", "b", "c"]);
-  await prefetchHistory(historyKey("p", "empty"), async () => page([]), 3_000, () => now);
-  expect(rememberedHistory(historyKey("p", "empty"))).toBeUndefined();
   forgetHistories();
+});
+
+test("an empty first page stays visible on reopen and throughout its background refresh", async () => {
+  forgetHistories();
+  const key = historyKey("p", "s");
+  let reads = 0;
+  const readEmpty = async () => { reads += 1; return page([]); };
+  await prefetchHistory(key, readEmpty);
+  await prefetchHistory(key, readEmpty);
+  expect(reads).toBe(1);
+  expect(rememberedHistory(historyKey("other", "s"))).toBeUndefined();
+  const history = new MessageHistory(async () => page(["new"]), () => {}, rememberedHistory(key));
+  expect(history.state).toMatchObject({ hasPage: true, loading: false, messages: [] });
+  const refresh = history.refresh();
+  expect(history.state).toMatchObject({ hasPage: true, loading: true, messages: [] });
+  await refresh;
+  expect(history.state.messages.map((item) => item.id)).toEqual(["new"]);
+});
+
+test("a failed prefetch leaves the first page unknown and permits another read", async () => {
+  forgetHistories();
+  const key = historyKey("p", "s");
+  await prefetchHistory(key, async () => { throw new Error("offline"); });
+  expect(rememberedHistory(key)).toBeUndefined();
+  expect(pendingHistory(key)).toBeUndefined();
+  await prefetchHistory(key, async () => page([]));
+  expect(rememberedHistory(key)?.messages).toEqual([]);
+});
+
+test("a delayed hover read cannot replace a newer page saved by the open conversation", async () => {
+  forgetHistories();
+  const key = historyKey("p", "s");
+  let resolve!: (value: ConversationPage) => void;
+  const prefetch = prefetchHistory(key, () => new Promise((done) => { resolve = done; }));
+  rememberHistory(key, { messages: [message("latest")] });
+  resolve(page([]));
+  await prefetch;
+  expect(rememberedHistory(key)?.messages.map((item) => item.id)).toEqual(["latest"]);
 });
 
 test("opening a task while its prefetch is in flight joins that read and adopts its page", async () => {

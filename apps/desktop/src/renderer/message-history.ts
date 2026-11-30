@@ -1,6 +1,10 @@
 import type { ConversationPage, HistoryMessage } from "@chili/protocol";
 
-export interface MessageHistoryState { messages: HistoryMessage[]; before?: string | undefined; loading: boolean; error?: string | undefined; }
+export interface MessageHistoryState { messages: HistoryMessage[]; before?: string | undefined; hasPage: boolean; loading: boolean; error?: string | undefined; }
+
+export function initialHistoryState(known?: RememberedHistory): MessageHistoryState {
+  return { messages: known?.messages ?? [], before: known?.before, hasPage: known !== undefined, loading: false };
+}
 /** Durable page order wins over timestamps. Refreshes bridge new pages before publishing. */
 export class MessageHistory {
   state: MessageHistoryState;
@@ -9,7 +13,7 @@ export class MessageHistory {
   /** `initial` is a remembered history to refresh from, so a reopened task does not start empty. */
   constructor(private readonly read: (before?: string, through?: string) => Promise<ConversationPage>, private readonly changed: (state: MessageHistoryState) => void,
     initial?: RememberedHistory) {
-    this.state = initial ? { messages: initial.messages, before: initial.before, loading: false } : { messages: [], loading: false };
+    this.state = initialHistoryState(initial);
   }
   dispose(): void { this.disposed = true; }
   async refresh(): Promise<void> {
@@ -33,7 +37,7 @@ export class MessageHistory {
         }
         const overlap = existing.findIndex((message) => recent.some((item) => item.id === message.id));
         const prefix = overlap >= 0 ? existing.slice(0, overlap) : [];
-        this.publish({ messages: unique([...prefix, ...recent]), before: overlap >= 0 ? this.state.before : page.nextBeforeMessageId, loading: false });
+        this.publish({ messages: unique([...prefix, ...recent]), before: overlap >= 0 ? this.state.before : page.nextBeforeMessageId, hasPage: true, loading: false });
       } catch (error) { this.fail(error); }
     } while (this.refreshRequested && !this.disposed);
   }
@@ -44,7 +48,7 @@ export class MessageHistory {
     try {
       const page = await this.read(before);
       if (page.nextBeforeMessageId === before) throw new Error("历史分页游标没有前进");
-      this.publish({ messages: unique([...page.messages, ...this.state.messages]), before: page.nextBeforeMessageId, loading: false });
+      this.publish({ messages: unique([...page.messages, ...this.state.messages]), before: page.nextBeforeMessageId, hasPage: true, loading: false });
     } catch (error) { this.fail(error); }
     if (this.refreshRequested) await this.refresh();
   }
@@ -57,7 +61,7 @@ export class MessageHistory {
       try {
         const page = await this.read(before, messageId);
         if (page.nextBeforeMessageId === before) throw new Error("历史分页游标没有前进");
-        this.publish({ messages: unique([...page.messages, ...this.state.messages]), before: page.nextBeforeMessageId, loading: false });
+        this.publish({ messages: unique([...page.messages, ...this.state.messages]), before: page.nextBeforeMessageId, hasPage: true, loading: false });
       } catch (error) {
         this.fail(error);
         return;
@@ -68,7 +72,7 @@ export class MessageHistory {
   }
   /** Shows a history read elsewhere (a prefetch) if nothing is shown yet. */
   adopt(known: RememberedHistory): void {
-    if (!this.state.messages.length) this.publish({ ...this.state, messages: known.messages, before: known.before });
+    if (!this.state.hasPage) this.publish({ ...this.state, messages: known.messages, before: known.before, hasPage: true });
   }
   private fail(error: unknown): void { this.publish({ ...this.state, loading: false, error: error instanceof Error ? error.message : "历史读取失败，请重试。" }); }
   private publish(state: MessageHistoryState): void { if (!this.disposed) { this.state = state; this.changed(state); } }
@@ -99,7 +103,6 @@ export function rememberedHistory(key: string): RememberedHistory | undefined {
 
 export function rememberHistory(key: string, state: Pick<MessageHistoryState, "messages" | "before">, at = Date.now()): void {
   remembered.delete(key);
-  if (!state.messages.length) return;
   remembered.set(key, { messages: state.messages, before: state.before, at });
   if (remembered.size > REMEMBERED_HISTORIES) remembered.delete(remembered.keys().next().value!);
 }
@@ -121,9 +124,11 @@ export function prefetchHistory(key: string, read: () => Promise<ConversationPag
 }
 
 async function fetchInto(key: string, read: () => Promise<ConversationPage>, now: () => number): Promise<void> {
+  const current = remembered.get(key);
   try {
     const page = await read();
-    const current = remembered.get(key);
+    // A mounted conversation may have saved newer messages while this hover read was pending.
+    if (remembered.get(key) !== current) return;
     const overlap = current ? current.messages.findIndex((message) => page.messages.some((item) => item.id === message.id)) : -1;
     rememberHistory(key, overlap >= 0
       ? { messages: unique([...current!.messages.slice(0, overlap), ...page.messages]), before: current!.before }
