@@ -34,7 +34,7 @@ export async function assertDesktopResults(page: Page, workspace: string, artifa
     const referencePrompt = `仅引用 [${RESULT_LABEL}](${RESULT_PATH})`;
     await composer.fill(referencePrompt);
     await composer.press("Enter");
-    await page.locator(".timeline .message-assistant").getByText(`Echo: ${referencePrompt}`, { exact: true }).waitFor();
+    await page.locator(".timeline .message-assistant").getByRole("link", { name: RESULT_LABEL, exact: true }).waitFor();
     await waitForConversationIdle(page);
     // The session list title arrives in a separate refresh from the reply.
     // Do not capture its temporary "新会话" label as a session identifier.
@@ -136,8 +136,8 @@ export async function assertDesktopResults(page: Page, workspace: string, artifa
     const editReply = page.locator(".timeline .message-assistant .message-body").filter({ hasText: "把标题再简短一点" });
     await editRequest.waitFor();
     await editReply.waitFor();
-    assert.equal(await editRequest.innerText(), expectedPrompt, "The edit message includes the selected file path");
-    assert.equal(await editReply.innerText(), `Echo: ${expectedPrompt}`);
+    assert.equal(await editRequest.textContent(), expectedPrompt, "The edit message includes the selected file path");
+    assert.equal(await editReply.textContent(), `Echo: ${expectedPrompt}`);
     await waitForConversationIdle(page);
     assert.equal(await page.locator(".composer-result-target").count(), 0, "The target clears after the edit request is accepted");
     if (await results.isVisible()) await page.getByRole("button", { name: "关闭侧栏", exact: true }).click();

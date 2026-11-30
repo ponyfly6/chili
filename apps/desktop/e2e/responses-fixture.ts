@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import type { ServerResponse } from "node:http";
-import { REVIEWER_SYSTEM_INSTRUCTIONS } from "../../../packages/host/src/approval.js";
+import { REVIEWER_SYSTEM_INSTRUCTIONS } from "../../../packages/host/src/reviewer-system-instructions.js";
 
 /** Recognize the real host reviewer by its fixed system contract, never user text. */
 export function responsesFixtureReviewAction(body: unknown): { toolName: string; cwd: string; input: unknown } | null {
