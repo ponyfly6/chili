@@ -23,7 +23,7 @@ import { processList } from "./process-list-model.js";
 import { createUserInputDraft, type UserInputDraft } from "./user-input-drafts.js";
 import { ComposerAddMenu, ComposerModelChip, ComposerPermissionChip, ComposerSubmitButton } from "./ComposerControls.js";
 import { ComposerStats, useSessionStats } from "./ComposerStats.js";
-import { bashDisabledNotice, composerSubmitMode, FULL_ACCESS_WARNING, needsFullAccessConfirmation, SESSION_LOOPBACK_WARNING, sessionLoopbackChip, unregisteredModelNotice } from "./composer-controls-model.js";
+import { bashDisabledNotice, composerSubmitMode, FULL_ACCESS_WARNING, needsFullAccessConfirmation, sessionLoopbackChip, unregisteredModelNotice } from "./composer-controls-model.js";
 import { conversationActivity } from "./conversation-activity.js";
 import { ResultsPanel } from "./ResultsPanel.js";
 import { DeliveryCard } from "./DeliveryCard.js";
@@ -47,7 +47,7 @@ import { eventMatchesProject, PendingSessionSelection, ProjectViewMemory } from 
 import { useDesktopTheme } from "./useDesktopTheme.js";
 import { getDesktopBuildInfo } from "../shared/build-info.js";
 import { RESULT_PREVIEW_ESCAPE_EVENT } from "../shared/result-preview.js";
-import { PERMISSION_MIGRATION_NOTICE, isRetiredModel, SESSION_TITLE_MAX_CHARS, sessionLoopbackDescription } from "@chili/protocol";
+import { PERMISSION_MIGRATION_NOTICE, isRetiredModel, SESSION_TITLE_MAX_CHARS } from "@chili/protocol";
 import { hasRuntimePartStreamGap } from "@chili/sdk";
 import type {
   ChiliEvent,
@@ -213,7 +213,6 @@ export function App({ transport: hostTransport }: { transport: ControlTransport 
   const [archiveTarget, setArchiveTarget] = useState<RuntimeSessionSummary>();
   const [deleteTarget, setDeleteTarget] = useState<RuntimeSessionSummary>();
   const [fullAccessConfirmOpen, setFullAccessConfirmOpen] = useState(false);
-  const [loopbackConfirmOpen, setLoopbackConfirmOpen] = useState(false);
   const taskMenuButtonRefs = useRef(new Map<string, HTMLButtonElement>());
   const taskMenuRef = useRef<HTMLDivElement | null>(null);
   const dialogReturnFocusRef = useRef<HTMLElement | null>(null);
@@ -1501,7 +1500,10 @@ export function App({ transport: hostTransport }: { transport: ControlTransport 
       await reloadSessionConfig(selectedId);
     });
   };
-  const loopbackChip = selectedId && !selectedReadOnly ? sessionLoopbackChip(sessionConfig?.permission, composerMode) : undefined;
+  // Session loopback is no longer offered: commands that need a local service ask for approval
+  // like any other network access. A session that turned it on earlier can still turn it off.
+  const existingLoopback = selectedId && !selectedReadOnly ? sessionLoopbackChip(sessionConfig?.permission, composerMode) : undefined;
+  const loopbackChip = existingLoopback?.on ? existingLoopback : undefined;
   const applySessionLoopback = (enabled: boolean) => {
     if (!selectedId) return;
     void runAction(async () => {
@@ -1512,9 +1514,7 @@ export function App({ transport: hostTransport }: { transport: ControlTransport 
     });
   };
   const toggleSessionLoopback = () => {
-    if (!loopbackChip) return;
-    if (loopbackChip.on) applySessionLoopback(false);
-    else setLoopbackConfirmOpen(true);
+    if (loopbackChip) applySessionLoopback(false);
   };
   const changeComposerPermission = (profile: RuntimePermissionProfileId) => {
     if (needsFullAccessConfirmation(composerMode, profile)) setFullAccessConfirmOpen(true);
@@ -2027,16 +2027,6 @@ export function App({ transport: hostTransport }: { transport: ControlTransport 
           onDelete={() => void deleteSession(deleteTarget)}
         />
       ) : null}
-
-      {loopbackConfirmOpen ? (
-        <SessionLoopbackConfirmDialog
-          disabled={working}
-          note={sessionLoopbackDescription(sessionConfig?.permission.sessionLoopback)}
-          onClose={() => !working && setLoopbackConfirmOpen(false)}
-          onConfirm={() => { setLoopbackConfirmOpen(false); applySessionLoopback(true); }}
-        />
-      ) : null}
-
       {fullAccessConfirmOpen ? (
         <FullAccessConfirmDialog
           disabled={working}
@@ -2282,23 +2272,6 @@ function DeleteTaskDialog({
   );
 }
 
-function SessionLoopbackConfirmDialog({ disabled, note, onClose, onConfirm }: {
-  disabled: boolean;
-  note: string | undefined;
-  onClose: () => void;
-  onConfirm: () => void;
-}) {
-  useDialogEscape(onClose, disabled);
-  return (
-    <ModalFrame labelId="session-loopback-title" className="compact-dialog" onClose={onClose} closeDisabled={disabled}>
-      <div>
-        <header className="modal-heading"><div><h2 id="session-loopback-title">打开会话回环？</h2></div></header>
-        <div className="compact-dialog-body archive-warning"><Icon name="shield" /><p>{SESSION_LOOPBACK_WARNING}{note ? `（${note}）` : ""}</p></div>
-        <footer className="modal-actions"><span /><div><button autoFocus data-modal-initial-focus="true" className="secondary" type="button" disabled={disabled} onClick={onClose}>取消</button><button className="primary" type="button" disabled={disabled} onClick={onConfirm}>打开会话回环</button></div></footer>
-      </div>
-    </ModalFrame>
-  );
-}
 
 function FullAccessConfirmDialog({ disabled, onClose, onConfirm }: {
   disabled: boolean;

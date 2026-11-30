@@ -144,10 +144,9 @@ export function ComposerPermissionChip({ profiles, value, disabled, onChange, lo
       </button>)}
       {loopback && onToggleLoopback ? <>
         <div className="composer-chip-menu-divider" role="separator" />
-        <button type="button" role="menuitemcheckbox" aria-checked={loopback.on} title={loopback.title}
+        <button type="button" role="menuitem" title={loopback.title}
           onClick={() => { close(); onToggleLoopback(); }}>
-          <span><strong>会话回环</strong><small>{loopback.on ? "已开启 · 允许命令连接本机服务" : "允许命令连接本机回环服务"}</small></span>
-          {loopback.on ? <span className="composer-chip-check" aria-hidden="true">✓</span> : null}
+          <span><strong>关闭会话回环</strong><small>此前已开启：本会话的命令可连接本机服务</small></span>
         </button>
       </> : null}
       <p>仅适用于当前会话</p>
