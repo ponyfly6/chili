@@ -35,7 +35,7 @@ import { basename, dirname, resolve } from "node:path";
 import { bindInControlPortPool, outOfPoolPortWarning, RuntimeSessionNotFoundError, reserveHostOwnedPort } from "@chili/core";
 import type { ForkSessionInput, ChiliEvent, EventEnvelope, DelegationPolicy, RuntimeInterruptResult, RuntimeDelegationConfig, RuntimeModelConfig, RuntimeModelDescriptor, RuntimeMcpAddServerRequest, RuntimeMcpControlService, RuntimeMcpScopeInput, RuntimeMcpAuthRequest, RuntimeMcpListResponse, RuntimeMcpServerDescriptor, RuntimeMcpStatusResponse, RuntimeMcpTransport, MessageImageContent, RuntimePermissionConfig, RuntimePermissionProfileId, RuntimePermissionUpdateOptions, RuntimePromptAccepted, RuntimePromptResult, RuntimeSessionRef, RuntimeTurnResult, RuntimeSkillMention, ModelSelection, ReasoningLevel, ServiceTier, SessionId, PendingUserInputRequest, UserInputAnswers, UserInputId } from "@chili/protocol";
 import type { AgentControlService, RuntimeBackgroundErrorHandler, SubmitPromptInput, SubmitPromptResult } from "@chili/core";
-import { SessionInputConflictError } from "@chili/store";
+import { HistoryMessageNotFoundError, SessionInputConflictError } from "@chili/store";
 import { eventStream, type EventStreamOptions } from "./event-stream.js";
 import { approvalPresenceResponse, resolveApprovalOverHttp, type RuntimeApprovalController } from "./approvals-http.js";
 import { correctDeniedCallOverHttp, type RuntimeCorrectionController } from "./corrections-http.js";
@@ -455,9 +455,9 @@ export function createRuntimeHttpHandler(options: RuntimeHttpHandlerOptions): (r
         return json((await options.store.messages(route.sessionId)).map(compactRuntimeMessage));
       }
 
-      if (route.name === "conversationHistory" || route.name === "sessionStats") {
+      if (route.name === "conversationHistory" || route.name === "conversationOutline" || route.name === "sessionStats") {
         await options.service.assertSessionReadAllowed(route.sessionId);
-        rejectUnknownQueryParameters(url, route.name === "sessionStats" ? ["targetSessionId"] : ["targetSessionId", "beforeMessageId", "limit", "messageId", "partOffset", "kind", "id", "field", "offset", "parentCallId", "afterToolId"]);
+        rejectUnknownQueryParameters(url, route.name !== "conversationHistory" ? ["targetSessionId"] : ["targetSessionId", "beforeMessageId", "throughMessageId", "limit", "messageId", "partOffset", "kind", "id", "field", "offset", "parentCallId", "afterToolId"]);
         const id = (name: string) => url.searchParams.has(name) ? parseRuntimeIdentifier(url.searchParams.get(name), name) : undefined;
         const integer = (name: string, fallback: number, max: number) => {
           const raw = url.searchParams.get(name);
@@ -482,6 +482,10 @@ export function createRuntimeHttpHandler(options: RuntimeHttpHandlerOptions): (r
           if (!options.store.sessionStats) return jsonError(501, "Session stats are unavailable");
           return json(await options.store.sessionStats({ sessionId }));
         }
+        if (route.name === "conversationOutline") {
+          if (!options.store.conversationOutline) return jsonError(501, "Conversation outline is unavailable");
+          return json(await options.store.conversationOutline({ sessionId }));
+        }
         if (!options.store.conversationPage || !options.store.historyMessage || !options.store.historyContent || !options.store.historyTools) return jsonError(501, "Message history is unavailable");
         const kind = url.searchParams.get("kind");
         if (kind) {
@@ -496,7 +500,12 @@ export function createRuntimeHttpHandler(options: RuntimeHttpHandlerOptions): (r
         if (messageId) return json(await options.store.historyMessage({ sessionId, messageId, partOffset: integer("partOffset", 0, Number.MAX_SAFE_INTEGER) }));
         const limit = url.searchParams.has("limit") ? integer("limit", 20, 50) : undefined;
         if (limit !== undefined && limit < 1) throw badRequest("Invalid history limit");
-        return json(await options.store.conversationPage({ sessionId, ...(limit !== undefined ? { limit } : {}), ...(id("beforeMessageId") ? { beforeMessageId: id("beforeMessageId")! } : {}) }));
+        const beforeMessageId = id("beforeMessageId");
+        const throughMessageId = id("throughMessageId");
+        return json(await options.store.conversationPage({
+          sessionId, ...(limit !== undefined ? { limit } : {}),
+          ...(beforeMessageId ? { beforeMessageId } : {}), ...(throughMessageId ? { throughMessageId } : {}),
+        }));
       }
 
       if (route.name === "sessionEvents") {
@@ -1108,6 +1117,7 @@ type Route =
   | { name: "stopSessionProcesses"; sessionId: SessionId }
   | { name: "messages"; sessionId: SessionId }
   | { name: "sessionStats"; sessionId: SessionId }
+  | { name: "conversationOutline"; sessionId: SessionId }
   | { name: "conversationHistory"; sessionId: SessionId }
   | { name: "sessionEvents"; sessionId: SessionId }
   | { name: "eventSnapshot" }
@@ -1385,6 +1395,7 @@ function routeRequest(method: string, pathname: string): Route {
   if (method === "PATCH" && action === "permissions") return { name: "patchPermissions", sessionId };
   if (method === "GET" && action === "messages") return { name: "messages", sessionId };
   if (method === "GET" && action === "stats") return { name: "sessionStats", sessionId };
+  if (method === "GET" && action === "outline") return { name: "conversationOutline", sessionId };
   if (method === "GET" && action === "history") return { name: "conversationHistory", sessionId };
   if (method === "GET" && action === "events") return { name: "sessionEvents", sessionId };
   if (method === "POST" && action === "fork") return { name: "forkSession", sessionId };
@@ -2346,6 +2357,7 @@ function notFound(message: string): HttpError {
 }
 
 function toHttpError(error: unknown): HttpError {
+  if (error instanceof HistoryMessageNotFoundError) return notFound(error.message);
   if (error instanceof SessionInputConflictError) return { status: 409, message: normalizeDiagnosticText(error.message) };
   if (error instanceof RuntimeValidationError) {
     return { status: 400, message: error.message };

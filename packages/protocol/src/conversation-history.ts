@@ -47,6 +47,23 @@ export interface HistoryMessage {
   partCount?: number;
   nextPartOffset?: number;
 }
+export const MAX_CONVERSATION_OUTLINE_TURNS = 2000;
+export const MAX_CONVERSATION_JUMP_MESSAGES = 600;
+export const OUTLINE_PROMPT_CHARS = 160;
+export const OUTLINE_REPLY_CHARS = 240;
+
+export interface ConversationOutlineTurn {
+  id: string;
+  messageId: string;
+  createdAt: number;
+  prompt: string;
+  reply?: string;
+}
+export interface ConversationOutline {
+  sessionId: string;
+  turns: ConversationOutlineTurn[];
+  truncated?: boolean;
+}
 export interface ConversationPage {
   sessionId: string;
   messages: HistoryMessage[];
@@ -78,10 +95,26 @@ export interface HistoryContent {
   nextOffset?: number;
 }
 
+export function parseConversationOutline(value: unknown): ConversationOutline {
+  const outline = record(value);
+  string(outline.sessionId);
+  if (!Array.isArray(outline.turns) || outline.turns.length > MAX_CONVERSATION_OUTLINE_TURNS) throw new TypeError("Invalid outline turns");
+  if (outline.truncated !== undefined && typeof outline.truncated !== "boolean") throw new TypeError("Invalid outline truncation flag");
+  for (const item of outline.turns) {
+    const turn = record(item);
+    string(turn.id);
+    string(turn.messageId);
+    number(turn.createdAt);
+    string(turn.prompt, OUTLINE_PROMPT_CHARS, true);
+    if (turn.reply !== undefined) string(turn.reply, OUTLINE_REPLY_CHARS, true);
+  }
+  return value as ConversationOutline;
+}
+
 export function parseConversationPage(value: unknown): ConversationPage {
   const page = record(value);
   string(page.sessionId);
-  if (!Array.isArray(page.messages) || page.messages.length > 200) throw new TypeError("Invalid history messages");
+  if (!Array.isArray(page.messages) || page.messages.length > MAX_CONVERSATION_JUMP_MESSAGES) throw new TypeError("Invalid history messages");
   for (const message of page.messages) {
     parseHistoryMessage(message);
     if (message.sessionId !== page.sessionId) throw new TypeError("History message belongs to another session");

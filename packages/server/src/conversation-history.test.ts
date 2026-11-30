@@ -24,10 +24,20 @@ test("HTTP history reads the requested descendant only and rejects unrelated ses
     expect((await client.historyContent({ sessionId: root, targetSessionId: "child", kind: "part", id: "p_child", field: "text" })).text).toBe("child");
     await expect(client.conversationPage({ sessionId: root, targetSessionId: "other" })).rejects.toThrow();
     await expect(client.historyContent({ sessionId: root, targetSessionId: "child", kind: "part", id: "p_other", field: "text" })).rejects.toThrow();
+    expect(await client.conversationOutline({ sessionId: root, targetSessionId: "child" })).toEqual({
+      sessionId: "child", turns: [{ id: "m_child", messageId: "m_child", createdAt: 1, prompt: "", reply: "child" }],
+    });
+    expect((await client.conversationOutline({ sessionId: root })).turns[0]?.messageId).toBe("m_root");
+    expect((await handler(new Request("http://test/sessions/root/outline?targetSessionId=other"))).status).toBe(403);
+    expect((await handler(new Request("http://test/sessions/root/outline?limit=1"))).status).toBe(400);
+    expect((await handler(new Request("http://test/sessions/root/history?throughMessageId=m_child"))).status).toBe(404);
+    await append("next", "child", "message.created", { messageId: "second_child", role: "assistant" });
+    const jump = await client.conversationPage({ sessionId: root, targetSessionId: "child", throughMessageId: "second_child", limit: 1 });
+    expect(jump.messages.map((message) => message.id)).toEqual(["m_child", "second_child"]);
     expect(new Set(reads)).toEqual(new Set(["root"]));
     const controls = await client.eventSnapshot({ sessionId: root, controlsOnly: true });
     expect(controls.events.some((event) => event.type.startsWith("message."))).toBe(false);
-    for (const query of ["limit=0", "limit=51", "partOffset=-1", "kind=tool&id=x&field=bogus", "unknown=1"]) {
+    for (const query of ["throughMessageId=", "limit=0", "limit=51", "partOffset=-1", "kind=tool&id=x&field=bogus", "unknown=1"]) {
       const response = await handler(new Request(`http://test/sessions/root/history?${query}`));
       expect(response.ok).toBe(false);
     }

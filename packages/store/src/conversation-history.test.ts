@@ -347,3 +347,46 @@ test("stats collapse cumulative metadata, ignore incomplete requests and count f
     averageFirstTokenMs: 10, modelTimeMs: 60, toolTimeMs: 50, outputTokensPerSecond: 20,
   });
 }));
+
+test("outline matches consecutive history work IDs and reads first user and last assistant text", async () => fixture(async (store) => {
+  await message(store, "prelude", "Welcome");
+  await store.append(event("user", "message.created", { messageId: "u", role: "user" }));
+  const part = async (id: string, messageId: string, text: string, displayText?: string) => {
+    await store.append(event(id, "message.part_added", { messageId, part: { id, sessionId: sid, messageId, type: "text", text, displayText } }));
+  };
+  await part("prompt", "u", "raw prompt", "# **A**  [link](https://example.test)");
+  await part("later_prompt", "u", "second part");
+  await message(store, "draft", "Earlier reasoning");
+  await message(store, "answer", "Earlier text part");
+  await part("final_part", "answer", "🙂".repeat(50_000));
+  await store.append(event("empty_assistant", "message.created", { messageId: "empty", role: "assistant" }));
+  await store.append(event("next_user", "message.created", { messageId: "next", role: "user" }));
+  const page = await store.conversationPage({ sessionId: sid });
+  const starts = page.messages.filter((m, i, all) => m.workId !== all[i - 1]?.workId);
+  const outline = await store.conversationOutline({ sessionId: sid });
+  expect(outline.turns.map((t) => [t.id, t.messageId, t.createdAt])).toEqual(starts.map((m) => [m.workId ?? m.id, m.id, m.createdAt]));
+  expect(outline.turns).toEqual([
+    { id: "prelude", messageId: "prelude", createdAt: 1, prompt: "", reply: "Welcome" },
+    { id: "u", messageId: "u", createdAt: 1, prompt: "A link", reply: "🙂".repeat(119) + "…" },
+    { id: "next", messageId: "next", createdAt: 1, prompt: "" },
+  ]);
+  const jump = await store.conversationPage({ sessionId: sid, throughMessageId: "answer", beforeMessageId: "next", limit: 1 });
+  expect(jump.messages.map((m) => m.id)).toEqual(["u", "draft", "answer", "empty"]);
+  expect(jump.nextBeforeMessageId).toBe("u");
+  expect((await store.conversationPage({ sessionId: sid, beforeMessageId: jump.nextBeforeMessageId! })).messages.map((m) => m.id)).toEqual(["prelude"]);
+  expect((await store.conversationPage({ sessionId: sid, throughMessageId: "prelude" })).nextBeforeMessageId).toBeUndefined();
+  await expect(store.conversationPage({ sessionId: sid, throughMessageId: "missing" })).rejects.toThrow("Unknown message cursor");
+}));
+
+test("outline keeps the newest 2000 tasks and a capped jump continues at its oldest returned message", async () => fixture(async (store) => {
+  const ids = Array.from({ length: 2001 }, (_, i) => `u_${i}`);
+  await store.appendMany(ids.map((id) => event(id, "message.created", { messageId: id, role: "user" })));
+  const outline = await store.conversationOutline({ sessionId: sid });
+  expect(outline.truncated).toBe(true);
+  expect(outline.turns.map((t) => t.id)).toEqual(ids.slice(1));
+  const jump = await store.conversationPage({ sessionId: sid, throughMessageId: ids[0]! });
+  expect(jump.messages.map((m) => m.id)).toEqual(ids.slice(-600));
+  expect(jump.nextBeforeMessageId).toBe(ids.at(-600)!);
+  const older = await store.conversationPage({ sessionId: sid, throughMessageId: ids[0]!, beforeMessageId: jump.nextBeforeMessageId! });
+  expect(older.messages.map((m) => m.id)).toEqual(ids.slice(-1200, -600));
+}));

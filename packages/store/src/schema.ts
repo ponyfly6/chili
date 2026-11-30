@@ -51,6 +51,7 @@ export const SQLITE_SCHEMA = [
     created_event_seq integer not null
   )`,
   `create index if not exists messages_session_time_idx on messages(session_id, created_at, id)`,
+  `create index if not exists messages_user_anchor_idx on messages(session_id, created_event_seq, created_at, id) where role = 'user'`,
   `create index if not exists messages_turn_idx on messages(turn_id)`,
   `create index if not exists messages_session_created_seq_idx on messages(session_id, created_event_seq, created_at, id)`,
 

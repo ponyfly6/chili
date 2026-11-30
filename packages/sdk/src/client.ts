@@ -6,8 +6,8 @@ import {
 export type { CreateProviderRequest, CustomProviderDefinition, CustomProviderModel, CustomProviderProtocol,
   DiscoverProviderModelsRequest, RuntimeProvider, RuntimeProviderList } from "@chili/protocol";
 import { parseRuntimeAgentProgress } from "@chili/protocol";
-import { parseSessionUsageStats, type SessionUsageStats, parseConversationPage, parseHistoryMessage, parseHistoryContent, parseHistoryToolPage,
-  type ConversationPage, type HistoryMessage, type HistoryContent, type HistoryToolPage } from "@chili/protocol";
+import { parseSessionUsageStats, type SessionUsageStats, parseConversationOutline, parseConversationPage, parseHistoryMessage, parseHistoryContent, parseHistoryToolPage,
+  type ConversationOutline, type ConversationPage, type HistoryMessage, type HistoryContent, type HistoryToolPage } from "@chili/protocol";
 import type {
   ChiliEvent,
   ForkSessionInput,
@@ -120,6 +120,7 @@ export interface RuntimeClient {
   deleteProviderCredential(input: ProviderIdRequest): Promise<void>;
   discoverProviderModels(input: DiscoverProviderModelsRequest & ProviderRequestOptions): Promise<{ models: string[] }>;
   sessionStats?(input: SessionStatsRequest): Promise<SessionUsageStats>;
+  conversationOutline?(input: ConversationOutlineRequest): Promise<ConversationOutline>;
   conversationPage?(input: ConversationPageRequest): Promise<ConversationPage>;
   historyMessage?(input: HistoryMessageRequest): Promise<HistoryMessage>;
   historyContent?(input: HistoryContentRequest): Promise<HistoryContent>;
@@ -392,8 +393,9 @@ export interface SessionEventsRequest {
   signal?: AbortSignal;
 }
 
-export type SessionStatsRequest = Pick<ConversationPageRequest, "sessionId" | "targetSessionId" | "signal">;
-export interface ConversationPageRequest { sessionId: SessionId; targetSessionId?: string; beforeMessageId?: string; limit?: number; signal?: AbortSignal; }
+export interface ConversationOutlineRequest { sessionId: SessionId; targetSessionId?: string; signal?: AbortSignal; }
+export type SessionStatsRequest = ConversationOutlineRequest;
+export interface ConversationPageRequest extends ConversationOutlineRequest { beforeMessageId?: string; throughMessageId?: string; limit?: number; }
 export interface HistoryMessageRequest { sessionId: SessionId; targetSessionId?: string; messageId: string; partOffset?: number; signal?: AbortSignal; }
 export interface HistoryContentRequest { sessionId: SessionId; targetSessionId?: string; kind: "part" | "tool"; id: string; field: HistoryContent["field"]; offset?: number; signal?: AbortSignal; }
 export interface HistoryToolsRequest { sessionId: SessionId; targetSessionId?: string; parentCallId: string; afterToolId?: string; signal?: AbortSignal; }
@@ -1021,6 +1023,7 @@ export class HttpRuntimeClient implements RuntimeClient {
   }
 
   sessionStats(input: SessionStatsRequest): Promise<SessionUsageStats> { return this.get(historyPath(input, "stats"), input.signal, parseSessionUsageStats); }
+  conversationOutline(input: ConversationOutlineRequest): Promise<ConversationOutline> { return this.get(historyPath(input, "outline"), input.signal, parseConversationOutline); }
   conversationPage(input: ConversationPageRequest): Promise<ConversationPage> { return this.get(historyPath(input), input.signal, parseConversationPage); }
   historyMessage(input: HistoryMessageRequest): Promise<HistoryMessage> { return this.get(historyPath(input), input.signal, parseHistoryMessage); }
   historyContent(input: HistoryContentRequest): Promise<HistoryContent> { return this.get(historyPath(input), input.signal, parseHistoryContent); }
@@ -1357,7 +1360,7 @@ function sessionScopedRequestPath(path: string, sessionId: SessionId | undefined
   return `${path}?sessionId=${encodeURIComponent(commandCatalogSessionId(sessionId))}`;
 }
 
-function historyPath(input: ConversationPageRequest | HistoryMessageRequest | HistoryContentRequest | HistoryToolsRequest, action: "history" | "stats" = "history"): string {
+function historyPath(input: ConversationPageRequest | HistoryMessageRequest | HistoryContentRequest | HistoryToolsRequest, action: "history" | "stats" | "outline" = "history"): string {
   const params = new URLSearchParams();
   for (const [key, value] of Object.entries(input)) {
     if (key !== "sessionId" && key !== "signal" && value !== undefined) params.set(key, String(value));

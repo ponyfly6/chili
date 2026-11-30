@@ -343,6 +343,11 @@ test("unread joined supplements recover with their original execution and revoke
     const beforeSettlement = await reopened.conversationPage({ sessionId });
     expect(beforeSettlement.messages.every((message) => message.workEndedAt === undefined)).toBe(true);
     const settlement = reopened.mutateSessionInputs({ kind: "settle", sessionId, inputId: next.inputId, claimId: "next", outcome: "completed" }).input!;
+    expect((await reopened.conversationOutline({ sessionId })).turns).toEqual([{
+      id: original.inputId, messageId: next.messageId!, createdAt: beforeSettlement.messages[0]!.createdAt, prompt: "original",
+    }]);
+    const joinedJump = await reopened.conversationPage({ sessionId, throughMessageId: extra.messageId! });
+    expect(joinedJump.messages.map((message) => message.id)).toEqual(beforeSettlement.messages.map((message) => message.id));
     // A joined supplement belongs to, and dates from, the task it joined.
     const page = await reopened.conversationPage!({ sessionId });
     expect(page.messages.find((m) => m.id === extra.messageId)).toMatchObject({ workId: original.inputId, workStartedAt: original.acceptedAt, workEndedAt: settlement.updatedAt });

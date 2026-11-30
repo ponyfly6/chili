@@ -1197,6 +1197,7 @@ export class SqliteEventStore
   }
 
   async sessionStats({ sessionId }: { sessionId: string }) { return this.usage.read(sessionId); }
+  async conversationOutline(query: { sessionId: string }) { return new ConversationHistoryReader(this.db, this.content).outline(query.sessionId); }
   async conversationPage(query: ConversationQuery) { return new ConversationHistoryReader(this.db, this.content).page(query); }
   async historyMessage(query: HistoryMessageQuery) { return new ConversationHistoryReader(this.db, this.content).messagePage(query); }
   async historyContent(query: HistoryContentQuery) { return new ConversationHistoryReader(this.db, this.content).read(query); }

@@ -1,10 +1,11 @@
 import type { Database } from "bun:sqlite";
-import { runtimeInputNotice, agentInputSender, modernizeFailureCheckpointText } from "@chili/protocol";
-import type { ConversationPage, HistoryMessage, HistoryContent, HistoryToolDenialKind, HistoryToolPage, HistoryPart, MessageRole } from "@chili/protocol";
+import { MAX_CONVERSATION_JUMP_MESSAGES, MAX_CONVERSATION_OUTLINE_TURNS, OUTLINE_PROMPT_CHARS, OUTLINE_REPLY_CHARS, runtimeInputNotice, agentInputSender, modernizeFailureCheckpointText } from "@chili/protocol";
+import type { ConversationOutline, ConversationOutlineTurn, ConversationPage, HistoryMessage, HistoryContent, HistoryToolDenialKind, HistoryToolPage, HistoryPart, MessageRole } from "@chili/protocol";
 import type { StoredContentCodec } from "./content-store.js";
 import { INTERRUPTED_TOOL_ERROR } from "./session-inputs.js";
+import { markdownPreview } from "./markdown-preview.js";
 
-export interface ConversationQuery { sessionId: string; beforeMessageId?: string; limit?: number; }
+export interface ConversationQuery { sessionId: string; beforeMessageId?: string; throughMessageId?: string; limit?: number; }
 export interface HistoryMessageQuery { sessionId: string; messageId: string; partOffset?: number; }
 export interface HistoryContentQuery { sessionId: string; kind: "part" | "tool"; id: string; field: HistoryContent["field"]; offset?: number; }
 export interface HistoryToolsQuery { sessionId: string; parentCallId: string; afterToolId?: string; }
@@ -16,15 +17,97 @@ const DEFAULT_PAGE_USER_TURNS = 10;
 const DEFAULT_PAGE_TEXT_BUDGET_BYTES = 256_000;
 const MAX_EXPLICIT_PAGE_MESSAGES = 50;
 const MESSAGE_PREVIEW_BYTES = 64_000;
+const OUTLINE_PREVIEW_BYTES = 4096;
+
+function displayTextFields(limit: number): string[] {
+  return ["text", "displayText", "summary"].map((field) => `'${field}', case when json_type(data_json, '$.${field}') = 'text'
+    then substr(json_extract(data_json, '$.${field}'), 1, ${limit + 4}) else json_extract(data_json, '$.${field}') end`);
+}
+
+/** Keep a large jump within desktop transport budgets; full text remains available by part cursor. */
+export function jumpMessageTextBudget(messages: number): number {
+  return Math.min(MESSAGE_PREVIEW_BYTES, Math.floor(1_000_000 / Math.max(1, messages)));
+}
+
+type MessagePosition = Pick<MessageRow, "id" | "created_event_seq" | "created_at">;
+type TaskStart = MessagePosition & { work_id: string };
+const POSITION = "(m.created_event_seq, m.created_at, m.id)";
+const USER_ANCHOR = "m.role = 'user' and not exists (select 1 from message_parts p where p.message_id = m.id and p.type = 'compaction')";
+const WORK_ID = "coalesce(i.parent_input_id, i.input_id, m.id)";
+
+function position(row: MessagePosition): [number, number, string] {
+  return [row.created_event_seq, row.created_at, row.id];
+}
+
+export class HistoryMessageNotFoundError extends Error {
+  constructor() { super("Unknown message cursor"); }
+}
 
 /** Page the materialized message index, never the size-dependent event replay window. */
 export class ConversationHistoryReader {
   constructor(private readonly db: Database, private readonly content: StoredContentCodec) {}
 
+  outline(sessionId: string): ConversationOutline {
+    return this.db.transaction(() => {
+      const turns: ConversationOutlineTurn[] = [];
+      let end: TaskStart | undefined;
+      for (const start of this.taskStarts(sessionId)) {
+        if (turns.length === MAX_CONVERSATION_OUTLINE_TURNS) return { sessionId, turns: turns.reverse(), truncated: true };
+        const prompt = this.taskPreview(sessionId, start, end, "user");
+        const reply = this.taskPreview(sessionId, start, end, "assistant");
+        turns.push({ id: start.work_id, messageId: start.id, createdAt: start.created_at, prompt: prompt ?? "",
+          ...(reply !== undefined ? { reply } : {}) });
+        end = start;
+      }
+      return { sessionId, turns: turns.reverse() };
+    })();
+  }
+
+  /** Walk just the user anchors, merging adjacent receipts for the same work. */
+  private *taskStarts(sessionId: string, through?: MessagePosition): Generator<TaskStart> {
+    const anchors = this.db.prepare<TaskStart, (string | number)[]>(`select m.id, m.created_at, m.created_event_seq, ${WORK_ID} as work_id
+      from messages m left join session_inputs i on i.session_id = m.session_id and i.message_id = m.id
+      where m.session_id = ? and ${USER_ANCHOR} ${through ? `and ${POSITION} <= (?, ?, ?)` : ""}
+      order by m.created_event_seq desc, m.created_at desc, m.id desc`);
+    let start: TaskStart | undefined;
+    try {
+      for (const row of anchors.iterate(sessionId, ...(through ? position(through) : []))) {
+        if (start && start.work_id !== row.work_id) yield start;
+        start = row;
+      }
+    } finally {
+      anchors.finalize();
+    }
+    // Before the first user anchor, message() uses the session's very first message as workId.
+    const first = this.db.query<TaskStart, [string]>(`select id, created_at, created_event_seq, id as work_id
+      from messages where session_id = ? order by created_event_seq, created_at, id limit 1`).get(sessionId);
+    if (first && start?.id !== first.id) {
+      if (start && start.work_id !== first.work_id) yield start;
+      start = first;
+    }
+    if (start) yield start;
+  }
+
+  private taskPreview(sessionId: string, start: TaskStart, end: TaskStart | undefined, role: "user" | "assistant"): string | undefined {
+    const order = role === "user" ? "asc" : "desc";
+    const part = this.db.query<PartRow, (string | number)[]>(`select p.id, p.type,
+      json_patch('{}', json_object(${displayTextFields(OUTLINE_PREVIEW_BYTES).join(",")})) as data_json, p.content_version, p.delta_event_seq
+      from messages m join message_parts p on p.id = (
+        select t.id from message_parts t where t.message_id = m.id and t.type = 'text'
+        order by t.ordinal ${order}, t.id ${order} limit 1)
+      where m.session_id = ? and ${role === "user" ? USER_ANCHOR : "m.role = 'assistant'"} and ${POSITION} >= (?, ?, ?) ${end ? `and ${POSITION} < (?, ?, ?)` : ""}
+      order by m.created_event_seq ${order}, m.created_at ${order}, m.id ${order} limit 1`)
+      .get(sessionId, ...position(start), ...(end ? position(end) : []));
+    if (!part) return undefined;
+    const chunk = this.partChunk(sessionId, part, 0, OUTLINE_PREVIEW_BYTES);
+    return markdownPreview(chunk.text, role === "user" ? OUTLINE_PROMPT_CHARS : OUTLINE_REPLY_CHARS, chunk.nextOffset !== undefined);
+  }
+
   page(query: ConversationQuery): ConversationPage {
     const explicitLimit = query.limit !== undefined ? Math.min(MAX_EXPLICIT_PAGE_MESSAGES, Math.max(1, query.limit)) : undefined;
     return this.db.transaction(() => {
       const cursor = query.beforeMessageId ? this.messageRow(query.sessionId, query.beforeMessageId) : undefined;
+      if (query.throughMessageId !== undefined) return this.jumpPage(query.sessionId, query.throughMessageId, cursor);
       if (explicitLimit !== undefined) {
         const rows = this.db.query<MessageRow, (string | number)[]>(`select * from messages where session_id = ?
           ${cursor ? "and (created_event_seq, created_at, id) < (?, ?, ?)" : ""}
@@ -59,6 +142,21 @@ export class ConversationHistoryReader {
       return { sessionId: query.sessionId, messages: selected,
         ...(hasMore && selected[0] ? { nextBeforeMessageId: selected[0].id } : {}) };
     })();
+  }
+
+  private jumpPage(sessionId: string, throughMessageId: string, cursor?: MessageRow): ConversationPage {
+    const through = this.messageRow(sessionId, throughMessageId);
+    const [start] = this.taskStarts(sessionId, through);
+    const rows = this.db.query<MessageRow, (string | number)[]>(`select m.* from messages m
+      where m.session_id = ? and ${POSITION} >= (?, ?, ?) ${cursor ? `and ${POSITION} < (?, ?, ?)` : ""}
+      order by m.created_event_seq desc, m.created_at desc, m.id desc limit ?`)
+      .all(sessionId, ...position(start!), ...(cursor ? position(cursor) : []), MAX_CONVERSATION_JUMP_MESSAGES).reverse();
+    const first = rows[0];
+    const hasOlder = first && this.db.query(`select 1 from messages m where m.session_id = ? and ${POSITION} < (?, ?, ?) limit 1`)
+      .get(sessionId, ...position(first));
+    const textBudget = jumpMessageTextBudget(rows.length);
+    return { sessionId, messages: rows.map((row) => this.message(row, 0, textBudget)),
+      ...(hasOlder ? { nextBeforeMessageId: first.id } : {}) };
   }
 
   messagePage(query: HistoryMessageQuery): HistoryMessage {
@@ -116,7 +214,7 @@ export class ConversationHistoryReader {
 
   private messageRow(sessionId: string, id: string): MessageRow {
     const row = this.db.query<MessageRow, [string, string]>("select * from messages where session_id = ? and id = ?").get(sessionId, id);
-    if (!row) throw new Error("Unknown message cursor");
+    if (!row) throw new HistoryMessageNotFoundError();
     return row;
   }
 
@@ -166,16 +264,15 @@ export class ConversationHistoryReader {
     return { text, ...(position < total ? { nextOffset: position } : {}) };
   }
 
-  private message(row: MessageRow, offset = 0): HistoryMessage {
+  private message(row: MessageRow, offset = 0, textBudget = MESSAGE_PREVIEW_BYTES): HistoryMessage {
     // Project legacy inline rows inside SQLite too: image/provider/tool bodies
     // must not be transferred or JSON-decoded merely to list a message.
-    const fields = ["text", "displayText", "summary"].map((field) => `'${field}', case when json_type(data_json, '$.${field}') = 'text'
-      then substr(json_extract(data_json, '$.${field}'), 1, ${MESSAGE_PREVIEW_BYTES + 4}) else json_extract(data_json, '$.${field}') end`);
+    const fields = displayTextFields(textBudget);
     fields.push(...["callId", "toolName", "status", "completion", "filename", "mimeType", "phase", "synthetic"].map((field) => `'${field}', json_extract(data_json, '$.${field}')`));
     const rows = this.db.query<PartRow, [string, number]>(`select id, type,
       json_patch('{}', json_object(${fields.join(",")})) as data_json, content_version, delta_event_seq
       from message_parts where message_id = ? order by ordinal, id limit 33 offset ?`).all(row.id, offset);
-    let remaining = MESSAGE_PREVIEW_BYTES;
+    let remaining = textBudget;
     const contextSummary = Boolean(this.db.query("select 1 from message_parts where message_id = ? and type = 'compaction' limit 1").get(row.id));
     const parts = rows.slice(0, 32).map((part): HistoryPart => {
       const stored = JSON.parse(part.data_json) as Record<string, unknown>;
@@ -211,7 +308,7 @@ export class ConversationHistoryReader {
     });
     // A page may start in the middle of a task. Find only its nearest user
     // anchor using the message index; never load preceding conversation bodies.
-    const anchor = this.db.query<{ work_id: string; work_started_at: number; work_ended_at: number | null }, [string, number, number, string]>(`select coalesce(i.parent_input_id, i.input_id, m.id) as work_id,
+    const anchor = this.db.query<{ work_id: string; work_started_at: number; work_ended_at: number | null }, [string, number, number, string]>(`select ${WORK_ID} as work_id,
       coalesce(parent.accepted_at, i.accepted_at, m.created_at) as work_started_at,
       case when coalesce(parent.state, i.state) = 'settled' then coalesce(parent.updated_at, i.updated_at)
         when i.input_id is null then (
@@ -227,7 +324,7 @@ export class ConversationHistoryReader {
         end as work_ended_at
       from messages m left join session_inputs i on i.session_id = m.session_id and i.message_id = m.id
       left join session_inputs parent on parent.session_id = m.session_id and parent.input_id = i.parent_input_id
-      where m.session_id = ? and m.role = 'user' and not exists (select 1 from message_parts p where p.message_id = m.id and p.type = 'compaction') and (m.created_event_seq, m.created_at, m.id) <= (?, ?, ?) order by m.created_event_seq desc, m.created_at desc, m.id desc limit 1`)
+      where m.session_id = ? and ${USER_ANCHOR} and ${POSITION} <= (?, ?, ?) order by m.created_event_seq desc, m.created_at desc, m.id desc limit 1`)
       .get(row.session_id, row.created_event_seq, row.created_at, row.id);
     const first = anchor ? undefined : this.db.query<{ id: string; created_at: number }, [string]>("select id, created_at from messages where session_id = ? order by created_event_seq, created_at, id limit 1").get(row.session_id);
     const workId = anchor?.work_id ?? first?.id;

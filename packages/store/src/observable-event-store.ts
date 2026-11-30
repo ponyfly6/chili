@@ -1,3 +1,4 @@
+import { jumpMessageTextBudget } from "./conversation-history.js";
 import {
   RUNTIME_STATE_SNAPSHOT_MAX_BYTES,
   type ProcessEvent, type RuntimeSessionProcess, type TimestampMs,
@@ -50,6 +51,7 @@ export class ObservableEventStore
   readonly forkSession?: NonNullable<EventStore["forkSession"]>;
   readonly deleteSession?: NonNullable<EventStore["deleteSession"]>;
   readonly sessionStats?: NonNullable<EventStore["sessionStats"]>;
+  readonly conversationOutline?: NonNullable<EventStore["conversationOutline"]>;
   readonly conversationPage?: NonNullable<EventStore["conversationPage"]>;
   readonly historyMessage?: NonNullable<EventStore["historyMessage"]>;
   readonly historyContent?: NonNullable<EventStore["historyContent"]>;
@@ -60,6 +62,7 @@ export class ObservableEventStore
     private readonly options: ObservableEventStoreOptions = {},
   ) {
     if (inner.sessionStats) this.sessionStats = (query) => inner.sessionStats!(query);
+    if (inner.conversationOutline) this.conversationOutline = (query) => inner.conversationOutline!(query);
     if (inner.conversationPage) this.conversationPage = async (query) => {
       const page = await inner.conversationPage!(query);
       for (const message of page.messages) {
@@ -71,7 +74,7 @@ export class ObservableEventStore
           if (index >= 0) message.parts[index] = preview;
           else if (message.parts.length < 32) message.parts.push(preview);
         }
-        let remaining = 64_000;
+        let remaining = query.throughMessageId !== undefined ? jumpMessageTextBudget(page.messages.length) : 64_000;
         for (const part of message.parts) {
           const bytes = Buffer.from(part.text);
           let end = Math.min(bytes.length, remaining);
