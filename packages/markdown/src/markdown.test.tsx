@@ -140,13 +140,17 @@ describe("code, math and diagrams", () => {
     expect(html).toContain("$PATH 和 $5");
   });
 
-  test("shows Mermaid source with diagram tools while it renders", () => {
+  test("a complete diagram that is still rendering holds a box instead of its source; a streaming one shows its source", () => {
     const html = render("```mermaid\ngraph LR\n  A --> B\n```");
     expect(html).toContain('class="md-diagram"');
-    expect(html).toContain("graph LR");
     expect(html).toContain("正在绘制");
+    expect(html).toContain("md-diagram-placeholder");
+    expect(html).not.toContain("graph LR");
+    expect(html).toContain('aria-label="复制源码"');
     const streaming = render("```mermaid\ngraph LR\n  A --> B", { streaming: true });
     expect(streaming).toContain("图表生成中");
+    expect(streaming).toContain("graph LR");
+    expect(streaming).not.toContain("md-diagram-placeholder");
   });
 });
 

@@ -22,9 +22,17 @@ export async function preloadMarkdownFeatures(): Promise<void> {
   await Promise.all([htmlSupport.load(), highlighter.load(), mathRenderer.load(), ...diagrams]);
 }
 
-/** Warms the parts most replies need (HTML tags, code highlighting) when the app is idle. */
-export function preloadMarkdownCore(): void {
-  const load = () => { void htmlSupport.load().catch(() => undefined); void highlighter.load().catch(() => undefined); };
-  if (typeof requestIdleCallback === "function") requestIdleCallback(load, { timeout: 3_000 });
-  else setTimeout(load, 500);
+/**
+ * Warms the parts most replies need (HTML tags, code highlighting) when the app is idle.
+ * `diagrams` also warms Mermaid (a large chunk; worthwhile where it loads from disk), so
+ * conversations opened later draw their diagrams in the first frame.
+ */
+export function preloadMarkdownCore(options: { diagrams?: boolean } = {}): void {
+  const idle = (run: () => void, timeout: number) => typeof requestIdleCallback === "function"
+    ? requestIdleCallback(run, { timeout }) : setTimeout(run, 500);
+  idle(() => {
+    void htmlSupport.load().catch(() => undefined);
+    void highlighter.load().catch(() => undefined);
+    if (options.diagrams && typeof document !== "undefined") idle(() => { void diagramRenderer.load().catch(() => undefined); }, 8_000);
+  }, 3_000);
 }

@@ -80,14 +80,20 @@ async function renderOfficial(source: string, theme: DiagramTheme): Promise<Rend
   return result;
 }
 
-export async function renderDiagram(source: string, theme: DiagramTheme): Promise<RenderedDiagram> {
-  if (NATIVE_HEADER.test(diagramHeader(source))) {
-    try {
-      return renderNative(source, theme);
-    } catch {
-      // Valid Mermaid the native renderer does not cover falls through.
-    }
+/** Synchronous, for the diagram kinds the native renderer covers; undefined for the rest. */
+export function renderDiagramNow(source: string, theme: DiagramTheme): RenderedDiagram | undefined {
+  if (!NATIVE_HEADER.test(diagramHeader(source))) return undefined;
+  try {
+    return renderNative(source, theme);
+  } catch {
+    // Valid Mermaid the native renderer does not cover falls through to the official one.
+    return undefined;
   }
+}
+
+export async function renderDiagram(source: string, theme: DiagramTheme): Promise<RenderedDiagram> {
+  const native = renderDiagramNow(source, theme);
+  if (native) return native;
   if (typeof document === "undefined" || typeof document.createElement !== "function") throw new Error("此类图表需要在界面中渲染");
   return renderOfficial(source, theme);
 }

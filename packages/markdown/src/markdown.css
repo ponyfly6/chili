@@ -393,3 +393,8 @@
   font-size: 12px;
   text-align: center;
 }
+
+/* A diagram that is still rendering keeps its final box (when known) instead of its source. */
+.md .md-diagram-placeholder { cursor: default; }
+.md .md-diagram-slot { display: block; max-width: 100%; width: 100%; height: 160px; border-radius: 6px; background: var(--md-line-color); opacity: 0.35; }
+.md .md-diagram-slot[style] { height: auto; }
