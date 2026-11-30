@@ -13,7 +13,10 @@ export function normalizeSessionTitle(title: string): string {
   return normalized;
 }
 
+export type SessionRenderer = "desktop";
+
 export interface ForkSessionInput {
+  renderer?: SessionRenderer;
   sessionId: SessionId;
   title?: string;
 }

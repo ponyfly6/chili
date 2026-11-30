@@ -532,7 +532,7 @@ export class SqliteEventStore
     };
     const envelope = () => ({ id: crypto.randomUUID(), sessionId, time });
     const identity = latest("session.created")?.identity;
-    write({ ...envelope(), type: "session.created", payload: { sessionId, cwd: source.cwd, ...(identity ? { identity } : {}) } });
+    write({ ...envelope(), type: "session.created", payload: { sessionId, cwd: source.cwd, ...(input.renderer ? { renderer: input.renderer } : {}), ...(identity ? { identity } : {}) } });
 
     const permission = latest("session.permission_mode_changed");
     if (permission) {

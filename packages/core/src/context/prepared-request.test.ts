@@ -306,3 +306,33 @@ function message(id: string, text: string): Message {
   const sessionId = "session" as SessionId;
   return { id: id as MessageId, sessionId, role: "user", createdAt: 1 as TimestampMs, parts: [{ id: `${id}-part` as PartId, messageId: id as MessageId, sessionId, type: "text", text }] };
 }
+
+test("desktop rendering instructions persist across turns and terminal sessions omit them", async () => {
+  const sent: ModelStreamInput[] = [];
+  const f = await fixture({
+    async *stream(input): AsyncIterable<ModelStreamEvent> {
+      sent.push(input);
+      yield { type: "text_delta", text: "Done." };
+      yield { type: "finish", reason: "stop" };
+    },
+  });
+  const createService = () => new RuntimeService({ runtime: f.runtime, store: f.store, cwd: f.cwd });
+  let service = createService();
+  try {
+    const desktop = await service.createSession({ renderer: "desktop" });
+    const terminal = await service.createSession();
+    await service.submitPrompt({ ...desktop, text: "First desktop turn" });
+    await service.shutdown();
+    service = createService();
+    await service.submitPrompt({ ...desktop, text: "Continue from the phone" });
+    await service.submitPrompt({ ...terminal, text: "Terminal turn" });
+    expect(sent).toHaveLength(3);
+    const instructions = sent.map(({ system, developer }) => JSON.stringify([system, developer]));
+    expect(instructions[0]).toContain("desktop app that renders GitHub-flavoured Markdown");
+    expect(instructions[0]).toBe(instructions[1]!);
+    expect(instructions[2]).not.toContain("desktop app that renders");
+    const fork = await service.forkSession({ sessionId: terminal.sessionId, renderer: "desktop" });
+    await service.submitPrompt({ sessionId: fork.id, text: "Continue this fork in desktop" });
+    expect(sent[3]?.developer).toEqual(sent[0]!.developer);
+  } finally { await service.shutdown(); }
+});

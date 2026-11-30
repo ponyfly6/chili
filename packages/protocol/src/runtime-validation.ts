@@ -1044,6 +1044,7 @@ function validateRuntimeEventPayload(
       parseRuntimeInputQueue(payload, path);
       return;
     case "session.created":
+      if (payload.renderer !== undefined) parseRuntimeEnum(payload.renderer, ["desktop"], `${path}.renderer`);
       matchingEventSessionId(payload.sessionId, envelopeSessionId, `${path}.sessionId`);
       parseRuntimeString(payload.cwd, `${path}.cwd`);
       if (payload.identity !== undefined) parseRuntimeExecutionIdentity(payload.identity, `${path}.identity`);

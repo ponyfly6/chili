@@ -43,3 +43,20 @@ test("HTTP history reads the requested descendant only and rejects unrelated ses
     }
   } finally { store.close(); }
 });
+
+test("HTTP session creation forwards the desktop renderer and rejects unsupported values", async () => {
+  const store = new SqliteEventStore(":memory:");
+  const created: unknown[] = [];
+  const service = {
+    async createSession(input) { created.push(input); return { sessionId: "new" as SessionId }; },
+  } as RuntimeHttpService;
+  const handler = createRuntimeHttpHandler({ store: new ObservableEventStore(store), service });
+  const client = new HttpRuntimeClient({ baseUrl: "http://test", fetch: (async (url, init) => handler(new Request(url, init))) as typeof fetch });
+  try {
+    await client.createSession({ renderer: "desktop" });
+    await client.createSession();
+    const bad = await handler(new Request("http://test/sessions", { method: "POST", body: JSON.stringify({ renderer: "typo" }) }));
+    expect(bad.status).toBe(400);
+    expect(created).toEqual([{ renderer: "desktop" }, {}]);
+  } finally { store.close(); }
+});

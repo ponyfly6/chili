@@ -34,7 +34,7 @@ import { realpath } from "node:fs/promises";
 import { basename, dirname, resolve } from "node:path";
 import { bindInControlPortPool, outOfPoolPortWarning, RuntimeSessionNotFoundError, reserveHostOwnedPort } from "@chili/core";
 import type { ForkSessionInput, ChiliEvent, EventEnvelope, DelegationPolicy, RuntimeInterruptResult, RuntimeDelegationConfig, RuntimeModelConfig, RuntimeModelDescriptor, RuntimeMcpAddServerRequest, RuntimeMcpControlService, RuntimeMcpScopeInput, RuntimeMcpAuthRequest, RuntimeMcpListResponse, RuntimeMcpServerDescriptor, RuntimeMcpStatusResponse, RuntimeMcpTransport, MessageImageContent, RuntimePermissionConfig, RuntimePermissionProfileId, RuntimePermissionUpdateOptions, RuntimePromptAccepted, RuntimePromptResult, RuntimeSessionRef, RuntimeTurnResult, RuntimeSkillMention, ModelSelection, ReasoningLevel, ServiceTier, SessionId, PendingUserInputRequest, UserInputAnswers, UserInputId } from "@chili/protocol";
-import type { AgentControlService, RuntimeBackgroundErrorHandler, SubmitPromptInput, SubmitPromptResult } from "@chili/core";
+import type { AgentControlService, CreateRuntimeSessionInput, RuntimeBackgroundErrorHandler, SubmitPromptInput, SubmitPromptResult } from "@chili/core";
 import { HistoryMessageNotFoundError, SessionInputConflictError } from "@chili/store";
 import { eventStream, type EventStreamOptions } from "./event-stream.js";
 import { approvalPresenceResponse, resolveApprovalOverHttp, type RuntimeApprovalController } from "./approvals-http.js";
@@ -70,7 +70,7 @@ export interface RuntimeHttpService {
     sessionId: SessionId,
     fn: (operation: RuntimeHttpSessionOperation) => Promise<T> | T,
   ): Promise<T>;
-  createSession(input?: { sessionId?: SessionId; cwd?: string; permissionProfile?: RuntimePermissionProfileId }): Promise<RuntimeSessionRef>;
+  createSession(input?: CreateRuntimeSessionInput): Promise<RuntimeSessionRef>;
   acquireSession?(sessionId: SessionId): Promise<void>;
   listModels?(input?: { provider?: string }): Promise<RuntimeModelDescriptor[]>;
   getModelConfig?(sessionId: SessionId): Promise<RuntimeModelConfig>;
@@ -406,8 +406,9 @@ export function createRuntimeHttpHandler(options: RuntimeHttpHandlerOptions): (r
       }
 
       if (route.name === "createSession") {
-        const body = await readJson<CreateSessionBody>(request, ["sessionId", "cwd", "permissionProfile"]);
-        const input: { sessionId?: SessionId; cwd?: string; permissionProfile?: RuntimePermissionProfileId } = {};
+        const body = await readJson<CreateSessionBody>(request, ["sessionId", "cwd", "permissionProfile", "renderer"]);
+        const input: CreateRuntimeSessionInput = {};
+        if (body.renderer !== undefined) input.renderer = parseRuntimeEnum(body.renderer, ["desktop"], "body.renderer");
         if (body.permissionProfile !== undefined) input.permissionProfile = parseRuntimeEnum(body.permissionProfile, RUNTIME_PERMISSION_PROFILE_IDS, "body.permissionProfile");
         if (body.sessionId !== undefined) input.sessionId = requestSessionId(body.sessionId);
         if (body.cwd !== undefined) input.cwd = await requestWorkspaceCwd(body.cwd);
@@ -551,9 +552,10 @@ export function createRuntimeHttpHandler(options: RuntimeHttpHandlerOptions): (r
       if (route.name === "forkSession") {
         if (!options.service.forkSession) return jsonError(501, "Session fork is not available from this runtime");
         await options.service.assertSessionReadAllowed(route.sessionId);
-        const body = await readJson<RenameSessionBody>(request, ["title"]);
+        const body = await readJson<{ title?: unknown; renderer?: unknown }>(request, ["title", "renderer"]);
+        const renderer = body.renderer === undefined ? undefined : parseRuntimeEnum(body.renderer, ["desktop"] as const, "body.renderer");
         const title = body.title === undefined ? undefined : normalizeSessionTitle(parseRuntimeString(body.title, "body.title", { allowEmpty: true }));
-        return json(await options.service.forkSession({ sessionId: route.sessionId, ...(title !== undefined ? { title } : {}) }), 201);
+        return json(await options.service.forkSession({ sessionId: route.sessionId, ...(renderer ? { renderer } : {}), ...(title !== undefined ? { title } : {}) }), 201);
       }
 
       if (route.name === "renameSession") {
@@ -1147,6 +1149,7 @@ type Route =
   | { name: "notFound" };
 
 interface CreateSessionBody {
+  renderer?: unknown;
   permissionProfile?: unknown;
   sessionId?: unknown;
   cwd?: unknown;

@@ -203,7 +203,7 @@ export class SingleAgentRuntime implements AgentRunner {
     const created = this.event(
       { sessionId },
       "session.created",
-      { sessionId, cwd: input.cwd, ...(input.identity ? { identity: input.identity } : {}) },
+      { sessionId, cwd: input.cwd, ...(input.renderer ? { renderer: input.renderer } : {}), ...(input.identity ? { identity: input.identity } : {}) },
     );
     const permissions = this.options.permissionDefaults?.(input.permissionProfile);
     if (permissions) {

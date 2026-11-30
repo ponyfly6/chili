@@ -7,6 +7,7 @@ import type {
   DelegationPolicy,
   EventEnvelope,
   ExecutionIdentity,
+  SessionRenderer,
   ForkSessionInput,
   Message,
   MessageImageContent,
@@ -80,6 +81,7 @@ import {
   type PromptFragment,
   type RenderedPromptFragment,
   delegationPolicyPromptFragment,
+  desktopRenderingPromptFragment,
 } from "./prompt/index.js";
 import { resolveDelegationConfig } from "./delegation.js";
 import { buildFailureCheckpoint } from "./failure-checkpoint.js";
@@ -177,6 +179,7 @@ export interface RuntimePromptTurnContext {
 }
 
 export interface CreateRuntimeSessionInput {
+  renderer?: SessionRenderer;
   permissionProfile?: RuntimePermissionProfileId;
   sessionId?: SessionId;
   cwd?: string;
@@ -521,6 +524,7 @@ export class RuntimeService {
 
       const createInput = {
         sessionId, cwd, ...(identity ? { identity } : {}),
+        ...(input.renderer ? { renderer: input.renderer } : {}),
         ...(input.permissionProfile ? { permissionProfile: input.permissionProfile } : {}),
       };
       try {
@@ -1653,7 +1657,10 @@ export class RuntimeService {
         `Recorded outcome: ${saved.outcome ?? "resumed interrupted execution"}`,
       ].join("\n"),
     } : undefined;
+    const [created] = await this.options.store.events({ sessionId: input.sessionId, type: "session.created", limit: 1 });
+    const desktop = isRecord(created?.payload) && created.payload.renderer === "desktop";
     return new PromptAssembler()
+      .add(desktop ? desktopRenderingPromptFragment() : undefined)
       .addMany(fragments)
       .add(delegationPolicyPromptFragment(delegation.policy))
       .addMany(input.extraFragments)
@@ -2161,7 +2168,7 @@ export class RuntimeService {
     });
   }
 
-  async forkSession({ sessionId, title }: ForkSessionInput): Promise<SessionRow> {
+  async forkSession({ sessionId, title, renderer }: ForkSessionInput): Promise<SessionRow> {
     return this.withMutationAdmission(async () => {
       if (this.options.sessionAccess === "child") throw new RuntimeSessionAccessError(sessionId, "Only root sessions can be forked");
       const store = this.options.store;
@@ -2173,6 +2180,7 @@ export class RuntimeService {
         await this.options.ensureSessionPermissions?.(sessionId);
         const result = await store.forkSession({
           sessionId, newSessionId: this.id<SessionId>("session"),
+          ...(renderer ? { renderer } : {}),
           ...(title !== undefined ? { title: normalizeSessionTitle(title) } : {}),
           defaults: { ...defaults, delegationPolicy: this.options.defaultDelegationPolicy ?? "proactive" },
         });

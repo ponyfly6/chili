@@ -18,7 +18,7 @@ import type {
   McpServerStatusChangedPayload,
   McpToolsChangedPayload,
 } from "./mcp.js";
-import type { RuntimePermissionSnapshot, RuntimePermissionProfileId, DelegationPolicy, ModelSelection, ReasoningLevel, ServiceTier, ModelMetadataPayload, RuntimeStatusPayload } from "./runtime.js";
+import type { SessionRenderer, RuntimePermissionSnapshot, RuntimePermissionProfileId, DelegationPolicy, ModelSelection, ReasoningLevel, ServiceTier, ModelMetadataPayload, RuntimeStatusPayload } from "./runtime.js";
 import type { ApprovalDecisionAction, ApprovalScope, ToolDeclaration, ToolCallStatus, ToolOutputStream } from "./tool.js";
 import type { PersistedErrorDetails } from "./persisted-error.js";
 import type { ApprovalCard, ApprovalClosureReason } from "./approval.js";
@@ -143,7 +143,7 @@ export type SessionEvent =
   | SessionScopedEventEnvelope<"session.tool_order_changed", { sessionId: SessionId; names: string[]; declaration?: ToolDeclaration }>
   | SessionScopedEventEnvelope<"session.tools_loaded", { sessionId: SessionId; turnId: TurnId; callId: ToolCallId; names: string[] }>
   | SessionScopedEventEnvelope<"session.input_queue_changed", RuntimeInputQueue>
-  | SessionScopedEventEnvelope<"session.created", { sessionId: SessionId; cwd: string; identity?: ExecutionIdentity; agent?: SessionAgentMetadata }>
+  | SessionScopedEventEnvelope<"session.created", { sessionId: SessionId; cwd: string; renderer?: SessionRenderer; identity?: ExecutionIdentity; agent?: SessionAgentMetadata }>
   | SessionScopedEventEnvelope<"session.identity_bound", { sessionId: SessionId; identity: ExecutionIdentity }>
   | SessionScopedEventEnvelope<"session.forked", { sessionId: SessionId; sourceSessionId: SessionId }>
   | SessionScopedEventEnvelope<"session.renamed", { sessionId: SessionId; title: string }>

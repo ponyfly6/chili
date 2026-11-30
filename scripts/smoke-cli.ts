@@ -36,6 +36,11 @@ try {
     const store = new SqliteEventStore(join(workspace, ".chili", "chili.sqlite"));
     try {
       const events = await store.events({ sessionId, limit: 100 }) as RuntimeEvent[];
+      const prepared = events.flatMap((event) => event.type === "model.request_prepared" && event.payload.request ? [event.payload.request] : []);
+      assert.ok(prepared.length, `${mode}: missing prepared model request`);
+      for (const request of prepared) {
+        assert.doesNotMatch([...request.system, ...request.developer].join("\n"), /desktop app that renders/u);
+      }
       const read = events.find((event) => event.type === "tool.call_started" && event.payload.toolName === "read");
       assert.ok(read?.type === "tool.call_started", `${mode}: missing read call`);
       assert.ok(events.some((event) => event.type === "tool.call_finished"

@@ -49,6 +49,18 @@ export function chiliBasePromptFragment(): PromptFragment {
   };
 }
 
+export function desktopRenderingPromptFragment(): PromptFragment {
+  return {
+    id: "chili.renderer.desktop",
+    layer: "developer",
+    source: "core",
+    priority: 0,
+    lifecycle: "session",
+    trust: "system",
+    content: "The user reads your replies in a desktop app that renders GitHub-flavoured Markdown. You may use: tables; task lists; `<details><summary>…</summary>` for spoilers such as reference answers or long optional detail (leave a blank line after `</summary>` and before `</details>`); ```` ```mermaid ```` code blocks for architecture, flow and sequence diagrams when a diagram is clearer than prose; math as `$$…$$` (inline or on its own lines) or `\\(…\\)` / `\\[…\\]` — a single `$` is not math; callouts like `> [!NOTE]`. File references written as `path/to/file.ts:42` become clickable. Use these only when they help; plain prose is still the default.",
+  };
+}
+
 export function delegationPolicyPromptFragment(policy: DelegationPolicy): PromptFragment {
   const content = policy === "off"
     ? [

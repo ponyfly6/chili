@@ -10,6 +10,7 @@ import { parseSessionUsageStats, type SessionUsageStats, parseConversationOutlin
   type ConversationOutline, type ConversationPage, type HistoryMessage, type HistoryContent, type HistoryToolPage } from "@chili/protocol";
 import type {
   ChiliEvent,
+  SessionRenderer,
   ForkSessionInput,
   RuntimeInputMode,
   RuntimeInputQueue,
@@ -199,6 +200,7 @@ export interface RuntimeClient {
 }
 
 export interface CreateSessionRequest {
+  renderer?: SessionRenderer;
   permissionProfile?: RuntimePermissionProfileId;
   sessionId?: SessionId;
   cwd?: string;
@@ -976,7 +978,7 @@ export class HttpRuntimeClient implements RuntimeClient {
   }
 
   forkSession(input: ForkSessionRequest): Promise<RuntimeSessionSummary> {
-    return this.post(`sessions/${encodeURIComponent(input.sessionId)}/fork`, { title: input.title }, input.signal, parseRuntimeSessionSummary);
+    return this.post(`sessions/${encodeURIComponent(input.sessionId)}/fork`, { title: input.title, renderer: input.renderer }, input.signal, parseRuntimeSessionSummary);
   }
 
   renameSession(input: RenameSessionRequest): Promise<RuntimeSessionSummary> {
