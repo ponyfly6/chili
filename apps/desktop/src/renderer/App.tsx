@@ -101,6 +101,8 @@ import {
   workspaceSelectionChangesScope,
 } from "./interaction-model.js";
 import { IndependentRefreshScheduler } from "./refresh-scheduler.js";
+import { carrySidePanel, type ConversationPanel, type SidePanelState } from "./side-panel-model.js";
+import { historyKey, prefetchHistory } from "./message-history.js";
 import {
   appendRuntimeEvent,
   desktopTimelineItems,
@@ -135,7 +137,6 @@ import {
 type DesktopProjection = CoordinatedProjection<DesktopState, RuntimeSessionSummary, RuntimeSnapshot>;
 const MAX_OUTER_RESYNC_RETRIES = 4;
 const OUTER_RESYNC_RETRY_DELAY_MS = 500;
-type ConversationPanel = "progress" | "files" | "changes" | "processes";
 
 const ActionNoticeContext = createContext<ReactNode>(null);
 
@@ -163,7 +164,7 @@ export function App({ transport: hostTransport }: { transport: ControlTransport 
   const [quoteDrafts, setQuoteDrafts] = useState<Record<string, ComposerQuote[]>>({});
   const [composer, setComposer] = useState("");
   const [inputDrafts, setInputDrafts] = useState<Record<string, UserInputDraft>>({});
-  const [sidePanel, setSidePanel] = useState<{ scope: string; view: ConversationPanel; path?: string; line?: number; reference?: boolean }>();
+  const [sidePanel, setSidePanel] = useState<SidePanelState>();
   const panelReturnFocus = useRef<HTMLElement | null>(null);
   const [resultTargets, setResultTargets] = useState<Record<string, string>>({});
   const [viewportWidth, setViewportWidth] = useState(() => window.innerWidth);
@@ -205,6 +206,8 @@ export function App({ transport: hostTransport }: { transport: ControlTransport 
   const [draftMode, setDraftMode] = useState<RuntimePermissionProfileId>();
   const [newTaskPermissionConfig, setNewTaskPermissionConfig] = useState<RuntimePermissionConfig>();
   const [sessionConfigState, setSessionConfig] = useState<DesktopSessionConfig>();
+  const knownSessionConfigs = useRef(new Map<string, DesktopSessionConfig>());
+  const lastShownSessionConfig = useRef<DesktopSessionConfig | undefined>(undefined);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [renameTarget, setRenameTarget] = useState<RuntimeSessionSummary>();
   const [archiveTarget, setArchiveTarget] = useState<RuntimeSessionSummary>();
@@ -368,7 +371,10 @@ export function App({ transport: hostTransport }: { transport: ControlTransport 
     () => timelinePresentation ? desktopTimelineItems(timelinePresentation.chat, timelinePresentation.runtime) : [],
     [timelinePresentation],
   );
-  const sessionStats = useSessionStats(projectTransport(desktop), selectedId, snapshot, presentation?.chat.status === "running");
+  // One transport per project: a new one each render would restart the timeline's
+  // transport-keyed reads (outline, tool details) on every parent update.
+  const conversationTransport = useMemo(() => projectTransport(desktop), [projectTransport, desktop.projectId]);
+  const sessionStats = useSessionStats(conversationTransport, selectedId, snapshot, presentation?.chat.status === "running");
   const sessionBusy = presentation?.chat.status === "running"
     || presentation?.chat.status === "waiting_for_approval"
     || presentation?.chat.status === "cancelling";
@@ -376,6 +382,9 @@ export function App({ transport: hostTransport }: { transport: ControlTransport 
   const selectedReadOnly = isSessionReadOnly(selectedSession);
   const healthy = desktop.sidecar.phase === "healthy";
   const actionsDisabled = working || resyncing || loadingSession;
+  // Opening another task while one loads simply supersedes it, so navigation stays enabled
+  // (and undimmed) during a switch; mutations still wait for the selection to settle.
+  const navigationDisabled = working || resyncing;
   const runtimeActionsDisabled = actionsDisabled || !healthy || selectedReadOnly;
   const composerEditable = canEditComposer({ selectedId: selectedId ?? (healthy ? "new" : undefined), healthy, resyncing, loadingSession, working: working && !readingImages, readOnly: selectedReadOnly });
   const workspaceSwitchEnabled = canSwitchWorkspace({ working, loadingSession, resyncing, resyncRetryAvailable });
@@ -451,7 +460,7 @@ export function App({ transport: hostTransport }: { transport: ControlTransport 
   const processes = useMemo(() => presentation && selectedId
     ? processList({ runtime: presentation.runtime, rootSessionId: selectedId, agents: descendantAgents }) : undefined,
   [descendantAgents, presentation, selectedId]);
-  const activePanel = sidePanel?.scope === conversationScope ? sidePanel : undefined;
+  const activePanel = useMemo(() => carrySidePanel(sidePanel, conversationScope), [conversationScope, sidePanel]);
   const narrowPanel = viewportWidth <= 1000;
   const workItems = useMemo(() => timelineItems.filter((item): item is DesktopWorkItem => item.kind === "work"), [timelineItems]);
   const deliveriesByItem = useMemo(() => {
@@ -480,7 +489,7 @@ export function App({ transport: hostTransport }: { transport: ControlTransport 
     const target = panelReturnFocus.current;
     requestAnimationFrame(() => { if (target?.isConnected) target.focus({ preventScroll: true }); });
   };
-  useEffect(() => { setSidePanel(undefined); }, [conversationScope]);
+  useEffect(() => { setSidePanel((current) => carrySidePanel(current, conversationScope)); }, [conversationScope]);
   const commands = commandsOpen && !images.length && !quotes.length && !selectedReadOnly ? matchingDesktopCommands(composer.startsWith("/") ? composer : "/") : [];
   useEffect(() => {
     setCommandsOpen(false);
@@ -492,9 +501,16 @@ export function App({ transport: hostTransport }: { transport: ControlTransport 
     setCommandsOpen(false);
   };
 
-  useEffect(() => {
-    if (!composer && composerRef.current) composerRef.current.style.height = "";
-  }, [composer]);
+  // Sized before paint for typed text and for drafts restored by a task switch alike, so a tall
+  // draft never lingers (or shrinks a frame late) in another task.
+  useLayoutEffect(() => {
+    const field = composerRef.current;
+    if (!field) return;
+    field.style.height = "";
+    if (!composer) return;
+    field.style.height = "auto";
+    field.style.height = `${Math.min(field.scrollHeight, 190)}px`;
+  }, [composer, conversationScope]);
 
   useEffect(() => {
     let previousWidth = window.innerWidth;
@@ -658,6 +674,19 @@ export function App({ transport: hostTransport }: { transport: ControlTransport 
       }
     }
   }, [coordinator, setSelectedId, setSnapshot, projectTransport]);
+
+  // Hovering a task reads its latest messages, so opening it paints them in the first frame.
+  const prefetchTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const prefetchSession = useCallback((sessionId: string | undefined) => {
+    clearTimeout(prefetchTimer.current);
+    const state = projectionRef.current.state;
+    const transport = projectTransport(state);
+    if (!sessionId || sessionId === selectedRef.current || !transport.conversationPage || sidecarPhaseRef.current !== "healthy") return;
+    prefetchTimer.current = setTimeout(() => {
+      void prefetchHistory(historyKey(state.projectId ?? state.workspace, sessionId), () => transport.conversationPage!({ sessionId }));
+    }, 60);
+  }, [projectTransport]);
+  useEffect(() => () => clearTimeout(prefetchTimer.current), []);
 
   const refreshSessions = useCallback(async (preferredId?: string) => {
     if (preferredId) requestedProjectSession.current.request(projectionRef.current.state.projectId, preferredId);
@@ -1024,7 +1053,7 @@ export function App({ transport: hostTransport }: { transport: ControlTransport 
   };
 
   const openNewTask = useCallback(() => {
-    if (!healthy || actionsDisabled) return;
+    if (!healthy || navigationDisabled) return;
     // The first message creates the session, so abandoned drafts never pile up in the sidebar.
     draftingNewRef.current = true;
     requestedProjectSession.current.clear();
@@ -1041,7 +1070,7 @@ export function App({ transport: hostTransport }: { transport: ControlTransport 
     setComposer(projectViews.current.readDraft(workspaceRef.current, undefined) ?? "");
     if (window.innerWidth <= 640) closeSidebar();
     requestAnimationFrame(() => composerRef.current?.focus());
-  }, [healthy, actionsDisabled, history, setSelectedId, setSnapshot, closeSidebar]);
+  }, [healthy, navigationDisabled, history, setSelectedId, setSnapshot, closeSidebar]);
   const openNewTaskRef = useRef(openNewTask);
   openNewTaskRef.current = openNewTask;
 
@@ -1397,23 +1426,29 @@ export function App({ transport: hostTransport }: { transport: ControlTransport 
     });
   };
 
-  const permissionConfig = selectedId ? sessionConfig?.permission : newTaskPermissionConfig;
+  // A task's settings load after it is opened. Until then the composer (still disabled) keeps
+  // showing the task's last known settings, or the previous task's, instead of collapsing to
+  // placeholders for a frame and shifting its controls.
+  if (selectedId && sessionConfig) rememberSessionConfig(knownSessionConfigs.current, selectedId, sessionConfig);
+  const shownSessionConfig = sessionConfig ?? (selectedId ? knownSessionConfigs.current.get(selectedId) ?? lastShownSessionConfig.current : undefined);
+  lastShownSessionConfig.current = shownSessionConfig;
+  const permissionConfig = selectedId ? shownSessionConfig?.permission : newTaskPermissionConfig;
   const composerMode = selectedId ? permissionConfig?.profile : draftMode ?? permissionConfig?.profile;
   const bashNotice = selectedReadOnly ? undefined : bashDisabledNotice(permissionConfig, composerMode);
-  const composerCatalog = models.length ? models : sessionConfig?.model.models ?? [];
-  const localModel = sessionConfig?.model.modelSelection;
+  const composerCatalog = models.length ? models : shownSessionConfig?.model.models ?? [];
+  const localModel = shownSessionConfig?.model.modelSelection;
   const missingLocalModel = localModel && !composerCatalog.some((model) => modelKey(model) === modelKey(localModel)) ? localModel : undefined;
   const unregisteredNotice = selectedId && !selectedReadOnly ? unregisteredModelNotice(sessionConfig?.model) : undefined;
   const suggestedModelKey = unregisteredNotice?.suggestedModel ? modelKey(unregisteredNotice.suggestedModel) : undefined;
   const suggestedModelEntry = suggestedModelKey ? modelFromKey(composerCatalog, suggestedModelKey) : undefined;
   const composerModelKey = selectedId
-    ? sessionConfig ? createSessionModelSettingsDraft(composerCatalog, sessionConfig.model).modelKey : ""
+    ? shownSessionConfig ? createSessionModelSettingsDraft(composerCatalog, shownSessionConfig.model).modelKey : ""
     : newChatChoice?.modelKey ?? createNewTaskDraft(composerCatalog).modelKey;
-  const composerReasoning = selectedId ? sessionConfig?.model.reasoningLevel ?? "" : newChatChoice?.reasoningLevel ?? "";
+  const composerReasoning = selectedId ? shownSessionConfig?.model.reasoningLevel ?? "" : newChatChoice?.reasoningLevel ?? "";
   const composerReasoningLevels = missingLocalModel && composerModelKey === modelKey(missingLocalModel)
-    ? sessionConfig?.model.availableReasoningLevels ?? []
+    ? shownSessionConfig?.model.availableReasoningLevels ?? []
     : composerModelKey ? availableReasoningLevels(composerCatalog, composerModelKey) : [];
-  const composerServiceTier = selectedId ? sessionConfig?.model.serviceTier ?? "" : newChatChoice?.serviceTier ?? "";
+  const composerServiceTier = selectedId ? shownSessionConfig?.model.serviceTier ?? "" : newChatChoice?.serviceTier ?? "";
   const composerServiceTiers = composerModelKey ? availableServiceTiers(composerCatalog, composerModelKey) : [];
   const composerChoicesDisabled = runtimeActionsDisabled || (selectedId ? !sessionConfig : !healthy);
 
@@ -1589,7 +1624,7 @@ export function App({ transport: hostTransport }: { transport: ControlTransport 
             {buildInfo.channel === "preview" ? <small className="desktop-build-label" data-testid="desktop-build-label" title={buildInfo.label}>{buildInfo.label}</small> : null}
           </div>
           <div className="sidebar-actions">
-            <button className="new-task-button" aria-label="New task" disabled={!healthy || actionsDisabled} onClick={openNewTask}>
+            <button className="new-task-button" aria-label="New task" disabled={!healthy || navigationDisabled} onClick={openNewTask}>
               <span><Icon name="plus" />新建会话</span>
               <kbd aria-hidden="true">⌘N</kbd>
             </button>
@@ -1664,7 +1699,10 @@ export function App({ transport: hostTransport }: { transport: ControlTransport 
                   }}>
                   <button
                     className={`session-row ${selectedId === session.id ? "selected" : ""}`}
-                    disabled={actionsDisabled || !canOpenSession({ healthy, resyncing })}
+                    disabled={navigationDisabled || !canOpenSession({ healthy, resyncing })}
+                    onPointerEnter={() => prefetchSession(session.id)}
+                    onPointerLeave={() => prefetchSession(undefined)}
+                    onFocus={() => prefetchSession(session.id)}
                     onClick={() => {
                       setTaskMenuId(undefined);
                       void openSession(session.id);
@@ -1744,7 +1782,7 @@ export function App({ transport: hostTransport }: { transport: ControlTransport 
           <div className="conversation-dialogue">
           <div className="conversation-body">
           <div className="chat-surface">
-          {transport.conversationPage && selectedId && !emptyConversation ? <ConversationTimeline key={conversationScope} transport={projectTransport(desktop)} sessionId={selectedId} revision={snapshot} workspace={desktop.workspace} projectId={desktop.projectId}
+          {transport.conversationPage && selectedId && !emptyConversation ? <ConversationTimeline key={conversationScope} transport={conversationTransport} sessionId={selectedId} revision={snapshot} workspace={desktop.workspace} projectId={desktop.projectId}
             inputQueue={snapshot?.inputQueue} statusNote={conversationStatusNote(snapshot?.events ?? [], selectedId, presentation?.chat.status, presentation?.chat.statusReason)}
             agents={agentChips(descendantAgents)} onOpenAgents={() => openPanel("progress")} onQuote={composerEditable ? addQuote : undefined}
             status={presentation?.chat.status} liveTool={liveTool} livePartText={livePartText} expandWork={preferences.expandWork} onOpenResult={(path) => openPanel("files", path)}
@@ -1843,8 +1881,6 @@ export function App({ transport: hostTransport }: { transport: ControlTransport 
                   setComposer(event.target.value);
                   setCommandsOpen(event.target.value.startsWith("/"));
                   setCommandIndex(0);
-                  event.target.style.height = "auto";
-                  event.target.style.height = `${Math.min(event.target.scrollHeight, 190)}px`;
                 }}
                 onKeyDown={(event) => {
                   if (isCompositionKey(event.nativeEvent)) return;
@@ -1919,16 +1955,16 @@ export function App({ transport: hostTransport }: { transport: ControlTransport 
             ].map(([label, prompt]) => <button key={label} disabled={!composerEditable} onClick={() => { setComposer(prompt!); composerRef.current?.focus(); }}>{label}</button>)}</div> : null}
           </div>
           </div>
-          {activePanel && selectedId ? <ConversationSidePanel key={conversationScope} title={activePanel.view === "progress" ? "进展" : activePanel.view === "files" ? (activePanel.reference ? "文件" : "交付文件") : activePanel.view === "processes" ? "后台进程" : "改动"}
+          {activePanel && selectedId ? <ConversationSidePanel title={activePanel.view === "progress" ? "进展" : activePanel.view === "files" ? (activePanel.reference ? "文件" : "交付文件") : activePanel.view === "processes" ? "后台进程" : "改动"}
             narrow={narrowPanel} onClose={closePanel} returnFocus={panelReturnFocus.current}>
-            {activePanel.view === "progress" ? <ProgressPanel projectId={desktop.projectId} sessionId={selectedId} agents={descendantAgents}
-              renderHistory={transport.conversationPage ? (agentId) => <ConversationTimeline key={`${conversationScope}:${agentId}`} transport={projectTransport(desktop)} sessionId={selectedId} targetSessionId={agentId} revision={snapshot} /> : undefined}
+            {activePanel.view === "progress" ? <ProgressPanel key={conversationScope} projectId={desktop.projectId} sessionId={selectedId} agents={descendantAgents}
+              renderHistory={transport.conversationPage ? (agentId) => <ConversationTimeline key={`${conversationScope}:${agentId}`} transport={conversationTransport} sessionId={selectedId} targetSessionId={agentId} revision={snapshot} /> : undefined}
               workItems={workItems} pendingQuestions={presentation?.pendingInputs.length ?? 0} {...(presentation ? { runtime: presentation.runtime } : {})}
               inputQueues={Object.fromEntries(Object.entries(presentation?.runtime.sessions ?? {})
                 .flatMap(([id, session]) => session.inputQueue ? [[id, session.inputQueue]] : []))} /> : null}
-            {activePanel.view === "processes" && processes ? <ProcessList list={processes} stop={transport.stopProcess && !selectedReadOnly
+            {activePanel.view === "processes" && processes ? <ProcessList key={conversationScope} list={processes} stop={transport.stopProcess && !selectedReadOnly
               ? async (row) => { await transport.stopProcess!(row.sessionId, row.id); } : undefined} /> : null}
-            {activePanel.view === "changes" ? <ChangesPanel transport={transport} sessionId={changeTarget?.sessionId ?? selectedId}
+            {activePanel.view === "changes" ? <ChangesPanel key={conversationScope} transport={transport} sessionId={changeTarget?.sessionId ?? selectedId}
               {...(changeTarget ? { turnId: changeTarget.turnId } : {})} revision={projection.diffRevision} /> : null}
             {activePanel.view === "files" && desktop.workspace ? <ResultsPanel key={conversationScope} transport={transport} sessionId={selectedId} workspace={desktop.workspace}
               results={results} {...(activePanel.path ? { selectedPath: activePanel.path } : {})} {...(activePanel.line ? { selectedLine: activePanel.line } : {})} {...(activePanel.reference && activePanel.path ? { referencedPath: activePanel.path } : {})}
@@ -2397,6 +2433,14 @@ function useDialogEscape(close: () => void, disabled: boolean): void {
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
   }, [close, disabled]);
+}
+
+const KNOWN_SESSION_CONFIGS = 32;
+function rememberSessionConfig(known: Map<string, DesktopSessionConfig>, sessionId: string, config: DesktopSessionConfig): void {
+  if (known.get(sessionId) === config) return;
+  known.delete(sessionId);
+  known.set(sessionId, config);
+  if (known.size > KNOWN_SESSION_CONFIGS) known.delete(known.keys().next().value!);
 }
 
 function ConversationSidePanel({ title, narrow, onClose, returnFocus, children }: {

@@ -11,7 +11,8 @@ import "./work-presentation.css";
 import "./desktop-workspace.css";
 import "./appearance.css";
 
-preloadMarkdownCore();
+// The desktop loads chunks from disk, so Mermaid is warmed too.
+preloadMarkdownCore({ diagrams: true });
 const root = document.getElementById("root");
 if (!root) throw new Error("Missing Chili desktop root");
 

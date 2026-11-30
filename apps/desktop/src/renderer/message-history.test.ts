@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import type { ConversationPage, HistoryMessage } from "@chili/protocol";
-import { MessageHistory } from "./message-history.js";
+import { forgetHistories, historyKey, MessageHistory, pendingHistory, prefetchHistory, rememberedHistory, rememberHistory } from "./message-history.js";
 const message = (id: string): HistoryMessage => ({ id, sessionId: "s", role: "user", createdAt: 1, parts: [] });
 const page = (ids: string[], nextBeforeMessageId?: string): ConversationPage => ({ sessionId: "s", messages: ids.map(message), ...(nextBeforeMessageId ? { nextBeforeMessageId } : {}) });
 
@@ -30,4 +30,57 @@ test("unmounted project cannot publish a delayed page", async () => {
   const history = new MessageHistory(() => new Promise((done) => { resolve = done; }), () => { publications++; });
   const pending = history.refresh(); history.dispose(); resolve(page(["old_project"])); await pending;
   expect(publications).toBe(1); expect(history.state.messages).toEqual([]);
+});
+
+test("a reopened task starts from its remembered history and refreshes it in place", async () => {
+  forgetHistories();
+  const key = historyKey("p", "s");
+  rememberHistory(key, { messages: [message("old"), message("a"), message("b")], before: "old" });
+  const remembered = rememberedHistory(key)!;
+  const history = new MessageHistory(async () => page(["a", "b", "c"], "a"), () => {}, remembered);
+  expect(history.state.messages.map((item) => item.id)).toEqual(["old", "a", "b"]);
+  await history.refresh();
+  expect(history.state.messages.map((item) => item.id)).toEqual(["old", "a", "b", "c"]);
+  expect(history.state.before).toBe("old");
+});
+
+test("hover prefetch reads once while fresh, then merges a newer page with what is remembered", async () => {
+  forgetHistories();
+  let now = 1_000;
+  let reads = 0;
+  const key = historyKey("p", "s");
+  await prefetchHistory(key, async () => { reads += 1; return page(["a", "b"], "a"); }, 3_000, () => now);
+  await prefetchHistory(key, async () => { reads += 1; return page(["a", "b"], "a"); }, 3_000, () => now);
+  expect(reads).toBe(1);
+  expect(rememberedHistory(key)?.messages.map((item) => item.id)).toEqual(["a", "b"]);
+  now += 5_000;
+  await prefetchHistory(key, async () => { reads += 1; return page(["b", "c"], "b"); }, 3_000, () => now);
+  expect(reads).toBe(2);
+  expect(rememberedHistory(key)).toMatchObject({ before: "a", at: now });
+  expect(rememberedHistory(key)?.messages.map((item) => item.id)).toEqual(["a", "b", "c"]);
+  await prefetchHistory(historyKey("p", "empty"), async () => page([]), 3_000, () => now);
+  expect(rememberedHistory(historyKey("p", "empty"))).toBeUndefined();
+  forgetHistories();
+});
+
+test("opening a task while its prefetch is in flight joins that read and adopts its page", async () => {
+  forgetHistories();
+  const key = historyKey("p", "s");
+  let resolve!: (value: ConversationPage) => void;
+  let reads = 0;
+  const first = prefetchHistory(key, () => { reads += 1; return new Promise((done) => { resolve = done; }); });
+  const second = prefetchHistory(key, async () => { reads += 1; return page(["x"]); });
+  expect(second).toBe(first);
+  expect(pendingHistory(key)).toBe(first);
+  const shown: string[][] = [];
+  const history = new MessageHistory(async () => page(["a", "b"], "a"), (state) => { shown.push(state.messages.map((item) => item.id)); });
+  resolve(page(["a", "b"], "a"));
+  await pendingHistory(key);
+  history.adopt(rememberedHistory(key)!);
+  expect(reads).toBe(1);
+  expect(shown[0]).toEqual(["a", "b"]);
+  expect(pendingHistory(key)).toBeUndefined();
+  history.adopt({ messages: [message("other")], at: 0 });
+  expect(history.state.messages.map((item) => item.id)).toEqual(["a", "b"]);
+  forgetHistories();
 });

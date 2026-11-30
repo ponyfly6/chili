@@ -241,6 +241,9 @@ textarea:disabled,
 input:disabled {
   cursor: not-allowed;
   opacity: 0.42;
+  /* Controls disabled only briefly (switching tasks, a request in flight) must not flash:
+     dimming waits a moment, and re-enabling first cancels it. */
+  transition: opacity 120ms ease 220ms;
 }
 
 .icon {

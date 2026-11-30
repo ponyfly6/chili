@@ -2,7 +2,7 @@ import { useVisibleClock } from "./visible-clock.js";
 import { Fragment, useEffect, useMemo, useState, useRef, useSyncExternalStore, type ReactNode } from "react";
 import { agentInputBody, type AgentPath, type ConversationOutline, type HistoryContent, type HistoryMessage, type HistoryPart, type HistoryTool, type RuntimeInputNotice, type RuntimeInputQueue, type RuntimeSessionInput, type RuntimeSessionStatus } from "@chili/protocol";
 import type { ControlTransport } from "./transport.js";
-import { MessageHistory, type MessageHistoryState } from "./message-history.js";
+import { historyKey, MessageHistory, pendingHistory, rememberedHistory, rememberHistory, type MessageHistoryState } from "./message-history.js";
 import { TimelineViewport } from "./TimelineViewport.js";
 import { ConversationRail } from "./ConversationRail.js";
 import { ConversationFind } from "./ConversationFind.js";
@@ -47,7 +47,15 @@ interface HistoryProps { transport: ControlTransport; sessionId: string; targetS
 /** The parent remounts this component on project/session changes. */
 export function ConversationTimeline(props: HistoryProps) {
   const { transport, sessionId, targetSessionId, revision } = props;
-  const [state, setState] = useState<MessageHistoryState>({ messages: [], loading: false });
+  const cacheKey = historyKey(props.projectId ?? props.workspace, sessionId, targetSessionId);
+  // A remembered history paints in the first frame; a task never seen before starts as loading,
+  // not as an empty conversation.
+  // A task opened without a remembered history fades its first page in rather than popping in.
+  const [coldStart] = useState(() => !rememberedHistory(cacheKey));
+  const [state, setState] = useState<MessageHistoryState>(() => {
+    const known = rememberedHistory(cacheKey);
+    return known ? { messages: known.messages, before: known.before, loading: false } : { messages: [], loading: true };
+  });
   const readerRef = useRef(transport);
   const refreshTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const quoteRootRef = useRef<HTMLDivElement>(null);
@@ -55,10 +63,22 @@ export function ConversationTimeline(props: HistoryProps) {
   const historyRef = useRef<MessageHistory | undefined>(undefined);
   useEffect(() => {
     const history = new MessageHistory((beforeMessageId, throughMessageId) => readerRef.current.conversationPage!({ sessionId,
-      ...(targetSessionId ? { targetSessionId } : {}), ...(beforeMessageId ? { beforeMessageId } : {}), ...(throughMessageId ? { throughMessageId } : {}) }), setState);
+      ...(targetSessionId ? { targetSessionId } : {}), ...(beforeMessageId ? { beforeMessageId } : {}), ...(throughMessageId ? { throughMessageId } : {}) }), (next) => {
+      setState(next);
+      if (!next.loading && !next.error) rememberHistory(cacheKey, next);
+    }, rememberedHistory(cacheKey));
     historyRef.current = history;
-    void history.refresh();
+    // Opened while a hover prefetch is still reading: show that page as soon as it lands, then refresh.
+    const prefetch = rememberedHistory(cacheKey) ? undefined : pendingHistory(cacheKey);
+    if (prefetch) {
+      void prefetch.then(() => {
+        const known = rememberedHistory(cacheKey);
+        if (known) history.adopt(known);
+        void history.refresh();
+      });
+    } else void history.refresh();
     return () => { history.dispose(); clearTimeout(refreshTimer.current); refreshTimer.current = undefined; };
+    // The cache key only changes with the session, and the parent remounts on session changes.
   }, [sessionId, targetSessionId]);
   useEffect(() => {
     if (refreshTimer.current !== undefined) return;
@@ -93,7 +113,7 @@ export function ConversationTimeline(props: HistoryProps) {
   }
   const content = <>
     {state.before ? <button className="secondary history-load" disabled={state.loading} onClick={() => void historyRef.current?.older()}>加载更早的消息</button> : null}
-    {state.loading && !state.messages.length ? <p role="status">正在读取消息…</p> : null}
+    {state.loading && !state.messages.length ? <p className="timeline-loading" role="status">正在读取消息…</p> : null}
     {state.error ? <p role="alert">{state.error} <button onClick={() => void historyRef.current?.refresh()}>重试</button></p> : null}
     {tasks.map((task, index) => <TaskHistory key={task.id} task={task} {...props} agents={taskAgents[index]} refreshed={state} active={busy && index === tasks.length - 1}
       latest={index === tasks.length - 1} deliveryOwners={deliveryOwners} loadParts={loadParts} partLoads={partLoads} />)}
@@ -112,7 +132,7 @@ export function ConversationTimeline(props: HistoryProps) {
     {!targetSessionId ? <ConversationFind /> : null}
   </>;
   return <TimelineViewport scopeKey={`${sessionId}:${targetSessionId ?? "root"}`} firstItemKey={state.messages[0]?.id} overlay={rail} onReachTop={state.before && !state.loading && !state.error ? () => { void historyRef.current?.older(); } : undefined}>
-    <div className="conversation-quote-scope" ref={quoteRootRef}>{content}</div>
+    <div className={`conversation-quote-scope${coldStart && state.messages.length ? " timeline-enter" : ""}`} ref={quoteRootRef}>{content}</div>
     {props.onQuote ? <QuoteSelection rootRef={quoteRootRef} onQuote={props.onQuote} /> : null}
   </TimelineViewport>;
 }

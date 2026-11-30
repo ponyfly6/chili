@@ -103,3 +103,11 @@ code.history-tool-subject { padding: 1px 7px; border-radius: 6px; background: va
 .history-tool-correction p[role="alert"] { color: light-dark(var(--red), #e99a8d); }
 
 .conversation-task[data-waiting-for-approval] :is(.step-spinner, .agent-chip-indicator) { animation: none; }
+
+/* A quick load shows nothing; the notice only fades in when reading takes a while. */
+.timeline-loading { color: var(--muted); font-size: 13px; animation: timeline-loading-in 160ms ease 400ms both; }
+@keyframes timeline-loading-in { from { opacity: 0; } to { opacity: 1; } }
+@media (prefers-reduced-motion: reduce) { .timeline-loading { animation-duration: 1ms; } }
+.timeline-enter { animation: timeline-enter 140ms ease-out both; }
+@keyframes timeline-enter { from { opacity: 0; } to { opacity: 1; } }
+@media (prefers-reduced-motion: reduce) { .timeline-enter { animation: none; } }
