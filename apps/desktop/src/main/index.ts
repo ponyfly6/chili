@@ -234,6 +234,9 @@ async function bootstrap(): Promise<void> {
       else if (savedProjectId) await desktopProjects.activate(savedProjectId);
       if (!bootstrapLifecycle.canContinue()) return;
       smokeStage("sidecar-healthy");
+      if (process.env.CHILI_DESKTOP_SMOKE !== "1") {
+        setTimeout(() => { void desktopProjects.prewarm(); }, 1_500).unref();
+      }
     } catch (error) {
       if (!bootstrapLifecycle.canContinue()) return;
       console.error("Failed to start project runtime", safeLogMessage(error));

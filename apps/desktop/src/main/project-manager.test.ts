@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { expect, mock, spyOn, test } from "bun:test";
 import { mkdir, mkdtemp, readFile, realpath, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
@@ -267,6 +267,112 @@ test("migrates the previous single-workspace settings without losing its directo
   } finally { await f.close(); }
 });
 
+test("prewarm loads up to eight cold projects in saved order and publishes their tasks without selecting them", async () => {
+  const ids = [..."abcdefghijk"];
+  const f = await fixture(undefined, ids);
+  try {
+    await f.manager.activate("b");
+    await f.manager.activate("a");
+    const list = { type: "sessions.list", status: "all" } as const;
+    expect(f.runtimes.get("a")!.calls).toEqual([list]);
+    const writes = spyOn(f.settings, "write");
+    const loads: string[][] = [];
+    f.beforeStart = async () => {
+      loads.push(f.manager.state().projects!.filter((p) => p.tasksLoaded).map((p) => p.id));
+    };
+    f.events.length = 0;
+    await f.manager.prewarm();
+    const warmed = ids.slice(2, 10);
+    expect(loads).toEqual(warmed.map((_, i) => ids.slice(0, i + 2)));
+    expect([...f.runtimes.keys()]).toEqual(["b", "a", ...warmed]);
+    for (const id of warmed) expect(f.runtimes.get(id)!.calls).toEqual([list]);
+    expect(f.events.at(-1)).toMatchObject({ type: "state.changed", state: { projectId: "a",
+      projects: ids.map((id) => id === "k" ? { id, phase: "idle", tasksLoaded: false }
+        : { id, phase: "healthy", tasksLoaded: true, recentTasks: [{ id: `session_${id}` }] }) } });
+    expect(f.manager.activeProjectId()).toBe("a");
+    expect(f.activated).toHaveBeenCalledTimes(2);
+    expect(f.resync).toHaveBeenCalledTimes(2);
+    expect(writes).not.toHaveBeenCalled();
+  } finally { await f.close(); }
+});
+
+test("activation joins a prewarming sidecar launch without waiting for its task list", async () => {
+  const f = await fixture(undefined, ["a", "b"]);
+  const started = deferred<void>();
+  const healthy = deferred<void>();
+  const selected = deferred<void>();
+  try {
+    await f.manager.activate("a");
+    f.beforeStart = () => { started.resolve(); return healthy.promise; };
+    const warming = f.manager.prewarm();
+    await started.promise;
+    const runtime = f.runtimes.get("b")!;
+    const listing = runtime.holdNextRequest();
+    f.activated.mockImplementationOnce(() => selected.resolve());
+    const activation = f.manager.activate("b");
+    await selected.promise;
+    expect(f.manager.activeProjectId()).toBe("b");
+    expect(f.runtimes.get("b")).toBe(runtime);
+    expect(runtime.starts).toBe(1);
+    healthy.resolve();
+    await activation;
+    expect(runtime.calls).toEqual([{ type: "sessions.list", status: "all" }]);
+    listing.resolve();
+    await warming;
+    expect(f.manager.state().projects?.find((p) => p.id === "b")?.tasksLoaded).toBe(true);
+  } finally { healthy.resolve(); await f.close(); }
+});
+
+test("removing a prewarming project stops its runtime and skips its task list", async () => {
+  const f = await fixture(undefined, ["a", "b", "c"]);
+  const started = deferred<void>();
+  const healthy = deferred<void>();
+  try {
+    f.beforeStart = () => { started.resolve(); return healthy.promise; };
+    const warming = f.manager.prewarm();
+    await started.promise;
+    const removed = await f.manager.invoke({ type: "project.remove", id: "b" });
+    const runtime = f.runtimes.get("b")!;
+    expect(runtime.stops).toBe(1);
+    expect(runtime.containments).toBe(1);
+    expect(removed.projects?.map((p) => p.id)).toEqual(["a", "c"]);
+    healthy.resolve();
+    await warming;
+    expect(runtime.calls).toEqual([]);
+    expect(f.runtimes.get("c")?.starts).toBe(1);
+  } finally { healthy.resolve(); await f.close(); }
+});
+
+test("shutdown during prewarm contains the launch and skips remaining work", async () => {
+  const f = await fixture(undefined, ["a", "b", "c"]);
+  const started = deferred<void>();
+  const healthy = deferred<void>();
+  try {
+    f.beforeStart = () => { started.resolve(); return healthy.promise; };
+    const warming = f.manager.prewarm();
+    await started.promise;
+    await f.manager.stop();
+    healthy.resolve();
+    await warming;
+    expect([...f.runtimes.keys()]).toEqual(["b"]);
+    expect(f.runtimes.get("b")).toMatchObject({ stops: 1, containments: 1, calls: [] });
+    expect(f.events).toEqual([]);
+  } finally { healthy.resolve(); await f.close(); }
+});
+
+test("a failed prewarm leaves the project available and continues to the next project", async () => {
+  const f = await fixture(undefined, ["a", "b", "c"]);
+  const log = spyOn(console, "error").mockImplementation(() => {});
+  try {
+    f.failPath = f.b;
+    await f.manager.prewarm();
+    expect(log).toHaveBeenCalledWith("Failed to prewarm project", "fixture launch failure");
+    expect(f.manager.state().projects).toMatchObject([
+      { id: "a", phase: "idle" }, { id: "b", phase: "error", tasksLoaded: false }, { id: "c", phase: "healthy", tasksLoaded: true },
+    ]);
+  } finally { log.mockRestore(); await f.close(); }
+});
+
 test("a failed project launch does not stop an existing project", async () => {
   const f = await fixture();
   try {
@@ -364,13 +470,14 @@ class FakeRuntime implements DesktopProjectRuntime {
   sessions: RuntimeSessionSummary[] = [];
   private state: DesktopState = { sidecar: { phase: "idle", attempt: 0 }, queuedBySession: {} };
   private held: Promise<void> | undefined;
-  constructor(private readonly fail: boolean) {}
+  constructor(private readonly fail: boolean, private readonly beforeStart: () => Promise<void>) {}
   holdNextRequest() { const held = deferred<void>(); this.held = held.promise; return held; }
   sidecar = {
     state: () => this.state,
     switchWorkspace: async (path: string) => {
       if (this.state.workspace === path && this.state.sidecar.phase === "healthy") return;
       this.starts += 1;
+      await this.beforeStart();
       this.state = { workspace: path, sidecar: { phase: this.fail ? "error" : "healthy", attempt: 0 }, queuedBySession: {} };
       if (this.fail) throw new Error("fixture launch failure");
     },
@@ -391,27 +498,35 @@ class FakeRuntime implements DesktopProjectRuntime {
   };
 }
 
-async function fixture(installed: DesktopProjectOpener[] = ["terminal"]) {
+async function fixture(installed: DesktopProjectOpener[] = ["terminal"], savedIds: string[] = []) {
   const directory = await realpath(await mkdtemp(join(tmpdir(), "chili-projects-")));
   const a = join(directory, "project-a");
   const b = join(directory, "project-b");
-  await Promise.all([mkdir(a), mkdir(b)]);
+  const projects = savedIds.map((id) => ({ id, path: join(directory, `project-${id}`) }));
+  await Promise.all([...new Set([a, b, ...projects.map((p) => p.path)])].map((path) => mkdir(path)));
   const settingsPath = join(directory, "desktop-state.json");
   const settings = new DesktopProjectSettings(settingsPath);
+  if (projects.length) await settings.write({ projects, activeProjectId: "a" });
   const events: DesktopEvent[] = [];
   const runtimes = new Map<string, FakeRuntime>();
-  const config = { failPath: "", choose: async (): Promise<string | undefined> => undefined };
+  const config = { failPath: "", beforeStart: async () => {}, choose: async (): Promise<string | undefined> => undefined };
+  const activated = mock(() => {});
+  const resync = mock(() => {});
   const opened: string[] = [];
   const makeManager = () => new DesktopProjectManager({
     settings, chooseDirectory: () => config.choose(), beforeActivate: async () => undefined,
-    activated: () => undefined, publish: (event) => events.push(event), resync: () => undefined,
+    activated, publish: (event) => events.push(event), resync,
     reveal: async (path) => { opened.push(`finder:${path}`); },
     openIn: async (path, app) => { opened.push(`${app}:${path}`); },
     openExternal: async (url) => { opened.push(url); },
     openers: async () => installed,
     openProviderConfig: async (path) => { opened.push(`config:${path}`); },
     createRuntime: (project) => {
-      const runtime = new FakeRuntime(project.path === config.failPath);
+      const runtime = new FakeRuntime(project.path === config.failPath, () => config.beforeStart());
+      if (savedIds.includes(project.id)) runtime.sessions = [{
+        id: `session_${project.id}` as RuntimeSessionSummary["id"], cwd: project.path, status: "active",
+        createdAt: 1 as RuntimeSessionSummary["createdAt"], updatedAt: 1 as RuntimeSessionSummary["updatedAt"],
+      }];
       runtimes.set(project.id, runtime);
       return runtime;
     },
@@ -419,7 +534,8 @@ async function fixture(installed: DesktopProjectOpener[] = ["terminal"]) {
   const manager = makeManager();
   await manager.initialize();
   return {
-    directory, a, b, manager, runtimes, settings, settingsPath, events, makeManager, opened,
+    directory, a, b, manager, runtimes, settings, settingsPath, events, makeManager, opened, activated, resync,
+    set beforeStart(value: () => Promise<void>) { config.beforeStart = value; },
     set failPath(value: string) { config.failPath = value; },
     set choose(value: () => Promise<string | undefined>) { config.choose = value; },
     close: async () => { await manager.stop(); await rm(directory, { recursive: true, force: true }); },

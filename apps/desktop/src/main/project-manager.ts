@@ -4,6 +4,7 @@ import type { ChiliEvent } from "@chili/protocol";
 import type { RuntimeSessionSummary } from "@chili/sdk";
 import { MAX_PINNED_TASKS, type DesktopEvent, type DesktopProject, type DesktopProjectOpener, type DesktopRequest, type DesktopResponse,
   type DesktopState } from "../shared/contracts.js";
+import { safeDesktopErrorMessage } from "../shared/safe-error.js";
 import type { DesktopControlService } from "./control-service.js";
 import type { SidecarManager } from "./sidecar-manager.js";
 import { DesktopProjectSettings, type SavedDesktopProject, type SavedPinnedTask } from "./project-settings.js";
@@ -18,13 +19,14 @@ export interface DesktopProjectRuntime {
 interface ProjectEntry {
   saved: SavedDesktopProject;
   runtime?: DesktopProjectRuntime;
+  starting?: Promise<void>;
   tasks: DesktopProject["recentTasks"];
   tasksLoaded: boolean;
   tasksRevision: number;
   running: Set<string>;
   inputs: Map<string, string>;
   refresh?: ReturnType<typeof setTimeout>;
-  refreshing: boolean;
+  refreshing?: Promise<void>;
   refreshAgain: boolean;
 }
 
@@ -34,6 +36,7 @@ export class DesktopProjectManager {
   private selection: Promise<void> = Promise.resolve();
   private selecting = 0;
   private closing = false;
+  private prewarming?: Promise<void>;
 
   constructor(private readonly options: {
     settings: DesktopProjectSettings;
@@ -165,6 +168,38 @@ export class DesktopProjectManager {
     return this.serializeSelection(() => this.activateInside(id));
   }
 
+  /** One startup pass in saved order, independent of the selection queue. */
+  prewarm(): Promise<void> {
+    return this.prewarming ??= this.prewarmSavedProjects();
+  }
+
+  private async prewarmSavedProjects(): Promise<void> {
+    // Take the snapshot after any pending settings change has settled.
+    await this.selection;
+    let attempted = 0;
+    for (const entry of [...this.entries.values()]) {
+      if (this.closing || attempted >= 8) break;
+      const { id } = entry.saved;
+      if (id === this.activeId || this.entries.get(id) !== entry || entry.runtime?.sidecar.state().sidecar.phase === "healthy") continue;
+      attempted++;
+      try {
+        const runtime = entry.runtime ??= this.options.createRuntime(entry.saved);
+        await this.startProject(entry, runtime);
+        await this.refreshTasks(id);
+      } catch (error) {
+        if (!this.closing && this.entries.get(id) === entry) {
+          console.error("Failed to prewarm project", safeDesktopErrorMessage(error));
+          this.publishState();
+        }
+      }
+    }
+  }
+
+  private startProject(entry: ProjectEntry, runtime: DesktopProjectRuntime): Promise<void> {
+    // A second switchWorkspace would supersede an in-flight launch for the same directory.
+    return entry.starting ??= runtime.sidecar.switchWorkspace(entry.saved.path).finally(() => { delete entry.starting; });
+  }
+
   observeState(id: string): void {
     const entry = this.entries.get(id);
     if (!entry || this.closing) return;
@@ -259,19 +294,21 @@ export class DesktopProjectManager {
     this.assertOpen();
     await this.options.settings.write({ projects: [...this.entries.values()].map((entry) => entry.saved), activeProjectId: id });
     this.assertOpen();
-    entry.runtime ??= this.options.createRuntime(entry.saved);
+    const runtime = entry.runtime ??= this.options.createRuntime(entry.saved);
+    const cold = runtime.sidecar.state().sidecar.phase !== "healthy";
     this.activeId = id;
-    this.options.activated(entry.runtime);
+    this.options.activated(runtime);
     this.publishState();
     try {
       // Each SidecarManager only ever owns this one directory. Re-selecting a
       // healthy project reuses its process and queues without stopping either.
-      await entry.runtime.sidecar.switchWorkspace(entry.saved.path);
+      await this.startProject(entry, runtime);
     } finally {
       if (!this.closing) {
         this.publishState();
         this.options.resync();
-        this.scheduleTasks(id);
+        if (cold) void this.refreshTasks(id).catch(() => undefined);
+        else this.scheduleTasks(id);
       }
     }
     return this.state();
@@ -336,7 +373,7 @@ export class DesktopProjectManager {
 
   private assertOpen(): void { if (this.closing) throw new Error("Desktop is closing"); }
   private entry(saved: SavedDesktopProject): ProjectEntry {
-    return { saved, tasks: [], tasksLoaded: false, tasksRevision: 0, running: new Set(), inputs: new Map(), refreshing: false, refreshAgain: false };
+    return { saved, tasks: [], tasksLoaded: false, tasksRevision: 0, running: new Set(), inputs: new Map(), refreshAgain: false };
   }
   private publishState(): void { if (!this.closing) this.options.publish({ type: "state.changed", state: this.state() }); }
 
@@ -346,17 +383,26 @@ export class DesktopProjectManager {
     if (entry.refreshing) { entry.refreshAgain = true; return; }
     entry.refresh = setTimeout(() => {
       delete entry.refresh;
-      if (!entry.runtime || this.closing || entry.runtime.sidecar.state().sidecar.phase !== "healthy") return;
-      entry.refreshing = true;
-      const tasksRevision = entry.tasksRevision;
-      void entry.runtime.control.invoke({ type: "sessions.list", status: "all" })
-        .then((sessions) => { if (entry.tasksRevision === tasksRevision) this.updateTasks(id, sessions); })
-        .catch(() => undefined)
-        .finally(() => {
-          entry.refreshing = false;
-          if (entry.refreshAgain) { entry.refreshAgain = false; this.scheduleTasks(id); }
-        });
+      void this.refreshTasks(id).catch(() => undefined);
     }, 150);
+  }
+
+  private async refreshTasks(id: string): Promise<void> {
+    const entry = this.entries.get(id);
+    if (!entry || this.closing) return;
+    if (entry.refresh) {
+      clearTimeout(entry.refresh);
+      delete entry.refresh;
+    }
+    if (entry.runtime?.sidecar.state().sidecar.phase !== "healthy") return;
+    if (entry.refreshing) return entry.refreshing;
+    const tasksRevision = entry.tasksRevision;
+    return entry.refreshing = entry.runtime.control.invoke({ type: "sessions.list", status: "all" })
+      .then((sessions) => { if (entry.tasksRevision === tasksRevision) this.updateTasks(id, sessions); })
+      .finally(() => {
+        delete entry.refreshing;
+        if (entry.refreshAgain) { entry.refreshAgain = false; this.scheduleTasks(id); }
+      });
   }
 
   private updateTasks(id: string, sessions: RuntimeSessionSummary[]): void {
