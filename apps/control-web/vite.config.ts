@@ -12,5 +12,7 @@ export default defineConfig({
       : "dist",
     emptyOutDir: true,
     sourcemap: false,
+    // Fonts are never inlined: the CSP allows font-src 'self', not data: URLs (KaTeX ships small fonts).
+    assetsInlineLimit: (file: string) => /\.(?:woff2?|ttf|otf)$/i.test(file) ? false : undefined,
   },
 });

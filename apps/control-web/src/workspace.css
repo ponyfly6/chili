@@ -101,10 +101,22 @@
 .chili-message .message-content strong { font-weight: 600; }
 .chili-message .message-content a { color: var(--p-accent); text-decoration: underline; text-underline-offset: 3px; overflow-wrap: anywhere; }
 .chili-message .message-content :not(pre) > code { font-family: ui-monospace, "SFMono-Regular", Menlo, monospace; font-size: .85em; background: var(--p-panel); border-radius: 4px; padding: 2px 5px; overflow-wrap: anywhere; }
-.chili-message .message-code-block { max-width: 100%; min-width: 0; background: var(--p-panel); border: 1px solid var(--p-line); border-radius: 13px; overflow: hidden; margin: 19px 0; }
-.chili-message .message-code-language { font-size: 11px; padding: 8px 13px; color: var(--p-muted); border-bottom: 1px solid var(--p-line); }
-.chili-message pre.message-code { max-width: 100%; min-width: 0; overflow-x: auto; overscroll-behavior-x: contain; white-space: pre; margin: 0; padding: 14px; font-size: 13px; line-height: 1.7; font-family: ui-monospace, "SFMono-Regular", Menlo, monospace; }
-.chili-message pre.message-code code { white-space: pre; font: inherit; }
+.chili-message .md {
+  --md-text: var(--p-text); --md-text-secondary: var(--p-muted); --md-muted: var(--p-muted); --md-line: var(--p-line); --md-line-strong: var(--p-line);
+  --md-surface: var(--p-panel); --md-surface-raised: var(--p-bg); --md-surface-hover: var(--p-soft); --md-accent: var(--p-accent); --md-accent-line: var(--p-accent);
+  --md-green: var(--p-green); --md-red: var(--p-red);
+  --md-diagram-bg: var(--p-bg); --md-diagram-fg: var(--p-text); --md-diagram-line: var(--p-muted); --md-diagram-accent: var(--p-accent);
+  --md-diagram-muted: var(--p-muted); --md-diagram-surface: var(--p-panel); --md-diagram-border: var(--p-line);
+}
+.chili-message .md .md-code, .chili-message .md .md-diagram { border-radius: 13px; margin: 19px 0; }
+.chili-message .md .md-code pre { font-size: 13px; line-height: 1.7; overscroll-behavior-x: contain; }
+.chili-message .md .md-tool-button, .chili-message .md .md-segmented button, .chili-message .md .md-code-toggle { min-height: 36px; }
+.chili-message .md .md-table-wrap { margin: 16px 0; border: 1px solid var(--p-line); border-radius: 10px; }
+.chili-message .md table { width: 100%; border-collapse: collapse; font-size: 14px; }
+.chili-message .md th, .chili-message .md td { padding: 8px 10px; border-bottom: 1px solid var(--p-line); text-align: left; vertical-align: top; }
+.chili-message .md th { background: var(--p-panel); font-weight: 600; }
+.chili-message .md tr:last-child td { border-bottom: 0; }
+.chili-message .md blockquote { margin: 14px 0; padding: 2px 0 2px 14px; border-left: 2px solid var(--p-line); color: var(--p-muted); }
 .chili-read-time { text-align: center; font-size: 10px; color: var(--p-muted); margin: 28px 0 0; }
 .chili-workspace .chili-latest { display: flex; align-items: center; gap: 7px; position: absolute; bottom: 13px; left: 50%; transform: translateX(-50%); min-height: 44px; padding: 0 14px; border: 1px solid var(--p-line); border-radius: 23px; background: var(--p-bg); color: var(--p-text); font-size: 12px; box-shadow: 0 3px 15px #0000000b; white-space: nowrap; }
 
