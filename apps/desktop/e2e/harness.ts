@@ -1074,7 +1074,7 @@ async function assertMultipleProjects(launch: DesktopLaunch): Promise<void> {
   await page.screenshot({ path: join(artifacts, "multiple-projects.png") });
   const backgroundProject = page.locator(".project-group").filter({ has: page.getByRole("button", { name: "Open project workspace", exact: true }) });
   await backgroundProject.getByRole("button", { name: "收起 workspace 的会话", exact: true }).click();
-  assert.equal(await backgroundProject.locator(".project-task-preview").count(), 0);
+  assert.equal(await backgroundProject.locator(".project-preview").count(), 0);
   await waitForTaskTitle(page, PROJECT_B_TITLE);
   assert.equal(await activeComposer(page).inputValue(), PROJECT_B_DRAFT, "Collapsing another directory preserves the active chat and draft");
   await backgroundProject.getByRole("button", { name: "展开 workspace 的会话", exact: true }).click();

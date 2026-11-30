@@ -21,6 +21,12 @@ interface ProjectSidebarProps {
   activeId: string | undefined;
   /** The project being switched to; the current one stays shown until it is ready. */
   pendingId?: string | undefined;
+  /** The task being opened in the pending project, highlighted as soon as it is clicked. */
+  pendingSessionId?: string | undefined;
+  /** How many tasks each project listed when it was last open, for its 展开更多会话 count. */
+  taskTotals?: ReadonlyMap<string, number>;
+  /** Warm a background project's task before it is clicked. */
+  onPrefetch?: (projectId: string, sessionId: string | undefined) => void;
   selectedSessionId: string | undefined;
   revealKey: string;
   disabled: boolean;
@@ -40,17 +46,23 @@ export function projectName(path: string): string {
   return path.split(/[\\/]/).filter(Boolean).at(-1) ?? path;
 }
 
-export function ProjectSidebar({ projects, activeId, pendingId, ...props }: ProjectSidebarProps) {
+export function ProjectSidebar({ projects, activeId, pendingId, pendingSessionId, taskTotals, ...props }: ProjectSidebarProps) {
   const { children } = props;
   if (projects.length === 0) return <>{children(SESSION_PAGE_SIZE)}</>;
   return <div className="project-list" aria-label="Projects">
-    {projects.map((project) => <ProjectGroup key={project.id} project={project} active={project.id === activeId} pending={project.id === pendingId && project.id !== activeId}
-      onlyProject={projects.length === 1} {...props} />)}
+    {projects.map((project) => {
+      const pending = project.id === pendingId && project.id !== activeId;
+      return <ProjectGroup key={project.id} project={project} active={project.id === activeId} pending={pending}
+        {...(pending && pendingSessionId ? { pendingSessionId } : {})} {...(taskTotals?.has(project.id) ? { taskTotal: taskTotals.get(project.id)! } : {})}
+        onlyProject={projects.length === 1} {...props} />;
+    })}
   </div>;
 }
 
-function ProjectGroup({ project, active, pending, onlyProject, selectedSessionId, revealKey, disabled, onActivate, onNewSession, actions, children }:
-  Omit<ProjectSidebarProps, "projects" | "activeId" | "pendingId"> & { project: DesktopProject; active: boolean; pending: boolean; onlyProject: boolean }) {
+function ProjectGroup({ project, active, pending, pendingSessionId, taskTotal, onlyProject, selectedSessionId, revealKey, disabled, onActivate, onNewSession, onPrefetch, actions, children }:
+  Omit<ProjectSidebarProps, "projects" | "activeId" | "pendingId" | "pendingSessionId" | "taskTotals"> & {
+    project: DesktopProject; active: boolean; pending: boolean; pendingSessionId?: string; taskTotal?: number; onlyProject: boolean;
+  }) {
   const [expanded, setExpanded] = useState(active);
   const [initialLimit, setInitialLimit] = useState(SESSION_PAGE_SIZE);
   const [menuAt, setMenuAt] = useState<{ x: number; y: number }>();
@@ -104,7 +116,8 @@ function ProjectGroup({ project, active, pending, onlyProject, selectedSessionId
       </button>
       <button className="project-heading" type="button" aria-label={`Open project ${name}`} aria-current={active ? "true" : undefined}
         aria-expanded={expanded} aria-controls={contentId}
-        disabled={disabled} title={project.path} onClick={() => { if (active) toggle(); else { setInitialLimit(SESSION_PAGE_SIZE); activate(); } }}>
+        disabled={disabled} title={project.path} onClick={() => { if (active) toggle(); else { setInitialLimit(SESSION_PAGE_SIZE); activate(); } }}
+        onPointerEnter={() => { if (!active) onPrefetch?.(project.id, undefined); }}>
         <span className="project-name"><strong>{name}</strong></span>
         {pending ? <span className="project-switching" role="status" aria-label={`正在打开 ${name}`} /> : null}
         {project.attentionCount > 0 ? <span className="project-badge attention" title={`${project.attentionCount} 个会话需要你处理`}>待处理 {project.attentionCount}</span>
@@ -131,18 +144,53 @@ function ProjectGroup({ project, active, pending, onlyProject, selectedSessionId
     </div>
     {menuAt ? <SidebarMenu ref={menuRef} label={`${name} 的目录操作`} entries={entries} at={menuAt} onClose={closeMenu} /> : null}
     <div id={contentId} hidden={!expanded}>
-      {expanded ? active ? children(initialLimit) : <div className="project-task-preview">
-        {recentTasks.slice(0, SESSION_PAGE_SIZE).map((task) => <button key={task.id} className="project-task-row"
-          type="button" disabled={disabled} title={task.title} aria-label={`Open ${task.title} in ${name}`}
-          onClick={() => { setInitialLimit(SESSION_PAGE_SIZE); activate(task.id); }}>
-          <span className="project-task-title">{task.title}</span>
-          <span className="project-task-time">{formatRelativeTime(task.updatedAt)}</span>
-        </button>)}
-        {project.tasksLoaded && recentTasks.length === 0 ? <span className="project-task-empty">还没有会话</span> : null}
-        {project.tasksLoaded && (recentTasks.length > SESSION_PAGE_SIZE || project.recentTasks.length === 8) ? <button className="session-list-more" type="button"
-          disabled={disabled} onClick={() => { setInitialLimit(SESSION_PAGE_SIZE * 2); activate(); }}>展开更多会话</button> : null}
-      </div> : null}
+      {expanded ? active ? children(initialLimit) : <ProjectTaskPreview project={project} name={name} tasks={recentTasks} disabled={disabled}
+        {...(pendingSessionId ? { pendingSessionId } : {})} {...(taskTotal !== undefined ? { taskTotal } : {})}
+        {...(onPrefetch ? { onPrefetch: (sessionId: string) => onPrefetch(project.id, sessionId) } : {})}
+        onOpen={(sessionId) => { setInitialLimit(SESSION_PAGE_SIZE); activate(sessionId); }}
+        onMore={() => { setInitialLimit(SESSION_PAGE_SIZE * 2); activate(); }} /> : null}
     </div>
+  </section>;
+}
+
+/**
+ * A background folder's recent tasks, drawn with the open folder's rows, sizes and controls so
+ * switching folders restyles nothing. Nothing is drawn until the folder's tasks have loaded.
+ */
+export function ProjectTaskPreview({ project, name, tasks, pendingSessionId, taskTotal, disabled, onOpen, onMore, onPrefetch }: {
+  project: DesktopProject;
+  name: string;
+  tasks: DesktopProject["recentTasks"];
+  /** The task a pending switch will open, highlighted as soon as it is clicked. */
+  pendingSessionId?: string;
+  /** How many tasks the folder listed when it was last open. */
+  taskTotal?: number;
+  disabled: boolean;
+  onOpen: (sessionId: string) => void;
+  onMore: () => void;
+  onPrefetch?: (sessionId: string) => void;
+}) {
+  if (!project.tasksLoaded && tasks.length === 0) return null;
+  return <section className="session-section project-preview">
+    <div className="session-list">
+      {tasks.slice(0, SESSION_PAGE_SIZE).map((task) => <div className="session-entry" key={task.id}>
+        <button className={`session-row ${task.id === pendingSessionId ? "selected" : ""}`} type="button" disabled={disabled}
+          title={task.title} aria-label={`Open ${task.title} in ${name}`}
+          onPointerEnter={() => onPrefetch?.(task.id)} onClick={() => onOpen(task.id)}>
+          <span className="session-glyph" aria-hidden="true"><Icon name="message" /></span>
+          <span className="session-copy">
+            <span className="session-title">{task.title}</span>
+            <span className="session-meta">{formatRelativeTime(task.updatedAt)}</span>
+          </span>
+        </button>
+      </div>)}
+    </div>
+    {project.tasksLoaded && tasks.length === 0 ? <span className="project-task-empty">还没有会话</span> : null}
+    {project.tasksLoaded && (tasks.length > SESSION_PAGE_SIZE || project.recentTasks.length === 8) ? <div className="session-list-controls">
+      <button className="session-list-more" type="button" aria-label="展开更多会话" disabled={disabled} onClick={onMore}>
+        展开更多会话{taskTotal !== undefined && taskTotal > SESSION_PAGE_SIZE ? <span>{taskTotal - SESSION_PAGE_SIZE}</span> : null}
+      </button>
+    </div> : null}
   </section>;
 }
 

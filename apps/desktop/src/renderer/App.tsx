@@ -22,7 +22,7 @@ import { ProcessList } from "./ProcessList.js";
 import { processList } from "./process-list-model.js";
 import { createUserInputDraft, type UserInputDraft } from "./user-input-drafts.js";
 import { ComposerAddMenu, ComposerModelChip, ComposerPermissionChip, ComposerSubmitButton } from "./ComposerControls.js";
-import { ComposerStats, useSessionStats } from "./ComposerStats.js";
+import { ComposerStats, hasSessionStats, prefetchSessionStats, useSessionStats } from "./ComposerStats.js";
 import { bashDisabledNotice, composerSubmitMode, FULL_ACCESS_WARNING, needsFullAccessConfirmation, sessionLoopbackChip, unregisteredModelNotice } from "./composer-controls-model.js";
 import { conversationActivity } from "./conversation-activity.js";
 import { ResultsPanel } from "./ResultsPanel.js";
@@ -137,8 +137,11 @@ import {
 type DesktopProjection = CoordinatedProjection<DesktopState, RuntimeSessionSummary, RuntimeSnapshot>;
 const MAX_OUTER_RESYNC_RETRIES = 4;
 const OUTER_RESYNC_RETRY_DELAY_MS = 500;
-/** Longest a project switch keeps showing the previous project before it shows the new one loading. */
-const PROJECT_SWITCH_HOLD_MS = 1_500;
+/**
+ * Longest a project switch keeps showing the previous project before it shows the new one
+ * loading. Generous on purpose: the wipe-and-rebuild it falls back to is what reads as a flash.
+ */
+const PROJECT_SWITCH_HOLD_MS = 8_000;
 /** Longest a project switch waits for the destination's first page and settings. */
 const PROJECT_SWITCH_WARM_MS = 250;
 /** Longest a task switch keeps the current conversation while the new one's first page loads. */
@@ -216,6 +219,10 @@ export function App({ transport: hostTransport }: { transport: ControlTransport 
   // A project switch keeps the previous project's view until the resync barrier publishes the
   // new project's complete first view (sessions, selection, snapshot, settings, first page).
   const [pendingProjectId, setPendingProjectId] = useState<string>();
+  /** The task the pending project will open, highlighted in the sidebar as soon as it is clicked. */
+  const [pendingSessionId, setPendingSessionId] = useState<string>();
+  /** Each project's task count when it was last open, so its 展开更多会话 keeps its number. */
+  const taskTotals = useRef(new Map<string, number>());
   // `published`: the new project is on screen; the switch ends once its sync settles.
   const pendingProject = useRef<{ state?: DesktopState; fallback?: ReturnType<typeof setTimeout>; published?: boolean }>({});
   const applyPendingProjectRef = useRef<() => void>(() => undefined);
@@ -273,6 +280,12 @@ export function App({ transport: hostTransport }: { transport: ControlTransport 
     return () => { void transport.selectApprovalRoot?.().catch(() => undefined); };
   }, [desktop.sidecar.phase, transport, selectedId]);
   const snapshot = projection.snapshot;
+  // The last snapshot seen (or prefetched) for recent tasks. Opening one shows it while the fresh
+  // snapshot loads, so the header, agent strip and change count land with the transcript.
+  const knownSnapshots = useRef(new Map<string, KnownSnapshot>());
+  if (selectedId && snapshot?.sessionId === selectedId) {
+    rememberSnapshot(knownSnapshots.current, historyKey(projection.state.projectId ?? projection.state.workspace, selectedId), snapshot);
+  }
   const descendantAgents = useMemo(() => sessionDescendantAgents(snapshot?.agents, selectedId), [snapshot?.agents, selectedId]);
   // The agent strip comes from the snapshot, which lands just after a remembered transcript;
   // a revisited task shows its last known strip until then instead of growing a frame later.
@@ -456,6 +469,9 @@ export function App({ transport: hostTransport }: { transport: ControlTransport 
   // While a project switch is held, the layout (new-conversation or transcript) stays as it was
   // until the new project's view replaces it in one commit.
   const holdingProjectLayout = Boolean(pendingProjectId) && !pendingProject.current.published;
+  if (desktop.projectId && sessionListStatus === "active" && !sessionQuery.trim() && sessions.length) {
+    taskTotals.current.set(desktop.projectId, visibleSessions.length);
+  }
   const heldEmptyConversation = useRef(settledEmptyConversation);
   if (!holdingProjectLayout) heldEmptyConversation.current = settledEmptyConversation;
   const emptyConversation = holdingProjectLayout ? heldEmptyConversation.current : settledEmptyConversation;
@@ -709,7 +725,8 @@ export function App({ transport: hostTransport }: { transport: ControlTransport 
     draftingNewRef.current = false;
     setSelectedId(sessionId);
     if (!options.background) {
-      setSnapshot(undefined);
+      const state = projectionRef.current.state;
+      setSnapshot(freshSnapshot(knownSnapshots.current, historyKey(state.projectId ?? state.workspace, sessionId), SNAPSHOT_SEED_MAX_AGE_MS));
       setLoadingSession(true);
     }
     setError(undefined);
@@ -731,17 +748,36 @@ export function App({ transport: hostTransport }: { transport: ControlTransport 
     }
   }, [coordinator, setSelectedId, setSnapshot, projectTransport]);
 
-  // Hovering a task reads its latest messages, so opening it paints them in the first frame.
+  // Hovering a task reads what its first frame needs (latest messages, settings, usage strip),
+  // so opening it paints all of them at once.
+  const warmTask = useCallback((transport: ControlTransport, scope: string | undefined, sessionId: string) => {
+    const key = historyKey(scope, sessionId);
+    return Promise.allSettled([
+      warmSession(transport, key, sessionId, knownSessionConfigs.current.has(sessionId),
+        (config) => rememberSessionConfig(knownSessionConfigs.current, sessionId, config)),
+      freshSnapshot(knownSnapshots.current, key, SNAPSHOT_REFRESH_AGE_MS) ? undefined : transport.snapshot(sessionId).then((next) => {
+        if (next.sessionId === sessionId) rememberSnapshot(knownSnapshots.current, key, next);
+      }),
+    ]);
+  }, []);
   const prefetchTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const prefetchSession = useCallback((sessionId: string | undefined) => {
     clearTimeout(prefetchTimer.current);
     const state = projectionRef.current.state;
     const transport = projectTransport(state);
-    if (!sessionId || sessionId === selectedRef.current || !transport.conversationPage || sidecarPhaseRef.current !== "healthy") return;
-    prefetchTimer.current = setTimeout(() => {
-      void prefetchHistory(historyKey(state.projectId ?? state.workspace, sessionId), () => transport.conversationPage!({ sessionId }));
-    }, 60);
-  }, [projectTransport]);
+    if (!sessionId || sessionId === selectedRef.current || sidecarPhaseRef.current !== "healthy") return;
+    prefetchTimer.current = setTimeout(() => void warmTask(transport, state.projectId ?? state.workspace, sessionId), 60);
+  }, [projectTransport, warmTask]);
+  // Hovering another folder (or one of its tasks) warms the task a switch would open there.
+  const prefetchProject = useCallback((projectId: string, sessionId: string | undefined) => {
+    clearTimeout(prefetchTimer.current);
+    const project = projectionRef.current.state.projects?.find((candidate) => candidate.id === projectId);
+    if (!project || project.phase !== "healthy" || !hostTransport.forProject || projectId === projectionRef.current.state.projectId) return;
+    const target = sessionId ?? projectViews.current.read(project.path)?.sessionId ?? project.recentTasks[0]?.id;
+    if (!target) return;
+    const scoped = hostTransport.forProject(projectId);
+    prefetchTimer.current = setTimeout(() => void warmTask(scoped, projectId, target), 60);
+  }, [hostTransport, warmTask]);
   useEffect(() => () => clearTimeout(prefetchTimer.current), []);
 
   // Opening a task whose messages were never read keeps the current conversation on screen until
@@ -754,17 +790,19 @@ export function App({ transport: hostTransport }: { transport: ControlTransport 
     const state = projectionRef.current.state;
     const scoped = projectTransport(state);
     const key = historyKey(state.projectId ?? state.workspace, sessionId);
-    if (sessionId !== selectedRef.current && !rememberedHistory(key) && scoped.conversationPage && sidecarPhaseRef.current === "healthy") {
+    const cold = !rememberedHistory(key) || !knownSessionConfigs.current.has(sessionId) || !hasSessionStats(sessionId)
+      || !freshSnapshot(knownSnapshots.current, key, SNAPSHOT_SEED_MAX_AGE_MS);
+    if (sessionId !== selectedRef.current && cold && sidecarPhaseRef.current === "healthy") {
       setOpeningSessionId(sessionId);
       await Promise.race([
-        prefetchHistory(key, () => scoped.conversationPage!({ sessionId })),
+        warmTask(scoped, state.projectId ?? state.workspace, sessionId),
         new Promise((resolve) => setTimeout(resolve, SESSION_OPEN_HOLD_MS)),
       ]);
       if (request !== openingRequest.current) return;
       setOpeningSessionId(undefined);
     }
     await openSession(sessionId);
-  }, [openSession, projectTransport]);
+  }, [openSession, projectTransport, warmTask]);
 
   const refreshSessions = useCallback(async (preferredId?: string) => {
     if (preferredId) requestedProjectSession.current.request(projectionRef.current.state.projectId, preferredId);
@@ -1050,6 +1088,8 @@ export function App({ transport: hostTransport }: { transport: ControlTransport 
     // Immediate feedback on the target while the current project stays on screen.
     if (projectId && projectId !== projectionRef.current.state.projectId) {
       pendingProject.current.published = false;
+      const target = projectionRef.current.state.projects?.find((project) => project.id === projectId);
+      setPendingSessionId(options.newTask ? undefined : sessionId ?? (target ? projectViews.current.read(target.path)?.sessionId : undefined));
       setPendingProjectId(projectId);
     }
     coordinator.invalidateRequests();
@@ -1643,7 +1683,8 @@ export function App({ transport: hostTransport }: { transport: ControlTransport 
   return (
     <ActionNoticeContext.Provider value={actionNotice}>
     <MarkdownHostProvider value={markdownHost}>
-    <div className="app-shell" data-switching-project={pendingProjectId ? "true" : undefined}>
+    <div className="app-shell" data-settling={pendingProjectId || openingSessionId || loadingSession || resyncing
+      || (selectedId && !sessionConfig && shownSessionConfig) ? "true" : undefined}>
       {migrationNotice ? <aside className="floating-alert migration-notice" role="status"><span>{PERMISSION_MIGRATION_NOTICE}</span>
         <button type="button" className="secondary" aria-label="确认迁移提示" onClick={confirmMigrationNotice}>知道了</button></aside> : null}
       <header className="titlebar">
@@ -1760,6 +1801,7 @@ export function App({ transport: hostTransport }: { transport: ControlTransport 
             onCopyId={(sessionId) => copyText(sessionId, "已复制会话 ID")} />
           <div className="directory-heading"><span>目录</span><div><button className="icon-button" aria-label="Add project" title="打开目录" disabled={!workspaceSwitchEnabled} onClick={() => void chooseWorkspace()}><Icon name="plus" /></button></div></div>
           <ProjectSidebar projects={desktop.projects ?? []} activeId={desktop.projectId} pendingId={pendingProjectId} disabled={!workspaceSwitchEnabled}
+            pendingSessionId={pendingSessionId} taskTotals={taskTotals.current} onPrefetch={prefetchProject}
             selectedSessionId={selectedId} revealKey={JSON.stringify([sessionQuery, sessionListStatus])}
             onActivate={(id, sessionId) => void chooseWorkspace(id, sessionId)}
             onNewSession={openNewTask}
@@ -1786,7 +1828,7 @@ export function App({ transport: hostTransport }: { transport: ControlTransport 
                     setTaskMenuId(String(session.id));
                   }}>
                   <button
-                    className={`session-row ${selectedId === session.id ? "selected" : ""}`}
+                    className={`session-row ${(holdingProjectLayout ? undefined : openingSessionId ?? selectedId) === session.id ? "selected" : ""}`}
                     aria-busy={openingSessionId === session.id || undefined}
                     disabled={navigationDisabled || !canOpenSession({ healthy, resyncing })}
                     onPointerEnter={() => prefetchSession(session.id)}
@@ -2503,14 +2545,43 @@ function useDialogEscape(close: () => void, disabled: boolean): void {
  */
 async function warmSessionView(transport: ControlTransport, key: string, sessionId: string,
   remember: (config: DesktopSessionConfig) => void): Promise<void> {
-  const reads = Promise.allSettled([
-    transport.conversationPage ? prefetchHistory(key, () => transport.conversationPage!({ sessionId })) : Promise.resolve(),
-    transport.sessionConfig(sessionId).then((config) => {
+  await Promise.race([warmSession(transport, key, sessionId, false, remember),
+    new Promise((resolve) => setTimeout(resolve, PROJECT_SWITCH_WARM_MS))]);
+}
+
+/** Reads what a task's first frame needs: its latest page, its settings and its usage strip. */
+function warmSession(transport: ControlTransport, key: string, sessionId: string, haveConfig: boolean,
+  remember: (config: DesktopSessionConfig) => void): Promise<unknown> {
+  return Promise.allSettled([
+    transport.conversationPage ? prefetchHistory(key, () => transport.conversationPage!({ sessionId })) : undefined,
+    haveConfig ? undefined : transport.sessionConfig(sessionId).then((config) => {
       const accepted = sessionConfigResponseForSelection(sessionId, config);
       if (accepted) remember(accepted);
     }),
+    hasSessionStats(sessionId) ? undefined : prefetchSessionStats(transport, sessionId),
   ]);
-  await Promise.race([reads, new Promise((resolve) => setTimeout(resolve, PROJECT_SWITCH_WARM_MS))]);
+}
+
+/**
+ * A task's last seen snapshot, shown while its fresh one loads. Only a recent one is shown, so a
+ * task that finished in the background does not flash its old running state; hovering refreshes
+ * one older than a few seconds.
+ */
+interface KnownSnapshot { snapshot: RuntimeSnapshot; at: number }
+const KNOWN_SNAPSHOTS = 16;
+const SNAPSHOT_SEED_MAX_AGE_MS = 15_000;
+const SNAPSHOT_REFRESH_AGE_MS = 3_000;
+function rememberSnapshot(known: Map<string, KnownSnapshot>, key: string, snapshot: RuntimeSnapshot): void {
+  // The open task's snapshot stays current through events, so seeing it again refreshes its age.
+  const entry = known.get(key);
+  if (entry?.snapshot === snapshot) { entry.at = Date.now(); return; }
+  known.delete(key);
+  known.set(key, { snapshot, at: Date.now() });
+  if (known.size > KNOWN_SNAPSHOTS) known.delete(known.keys().next().value!);
+}
+function freshSnapshot(known: Map<string, KnownSnapshot>, key: string, maxAgeMs: number): RuntimeSnapshot | undefined {
+  const entry = known.get(key);
+  return entry && Date.now() - entry.at <= maxAgeMs ? entry.snapshot : undefined;
 }
 
 const KNOWN_SESSION_CONFIGS = 32;

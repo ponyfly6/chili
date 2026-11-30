@@ -255,13 +255,12 @@ input:disabled {
   }
 }
 
-/* While a project switch is held, the window is momentarily inert rather than disabled-looking:
-   nothing dims, and the cursor says it is busy. */
-.app-shell[data-switching-project] :is(button, textarea, input):disabled,
-.app-shell[data-switching-project] .composer-chip:disabled,
-.app-shell[data-switching-project] .model-picker-chip .model-picker-trigger:disabled {
+/* While a switch or a task's first load settles, controls are briefly inert rather than
+   disabled-looking: nothing dims and the pointer does not change. */
+.app-shell[data-settling] :is(button, textarea, input):disabled,
+.app-shell[data-settling] .composer-chip:disabled,
+.app-shell[data-settling] .model-picker-chip .model-picker-trigger:disabled {
   opacity: 1;
-  cursor: progress;
 }
 
 .icon {

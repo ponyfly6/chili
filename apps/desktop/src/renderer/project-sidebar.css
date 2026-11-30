@@ -59,11 +59,13 @@
 .sidebar .session-entry .session-title { color: var(--text); }
 .sidebar .session-row.selected .session-title { font-weight: 500; }
 
-/* The project being opened: a small spinner, only once the switch takes a noticeable moment. */
-.sidebar .project-switching { flex: none; width: 12px; height: 12px; border: 1.5px solid color-mix(in srgb, var(--text) 18%, transparent);
+/* The project being opened. A normal switch finishes well before this appears; it only shows when
+   the folder's service is genuinely slow to start, and it never changes the row's size. */
+.sidebar .project-switching { box-sizing: border-box; flex: none; width: 12px; height: 12px; margin: -4px 0;
+  border: 1.5px solid color-mix(in srgb, var(--text) 18%, transparent);
   border-top-color: var(--text-secondary); border-radius: 50%; opacity: 0;
-  animation: work-spin 760ms linear infinite, project-switching-in 160ms ease 180ms forwards; }
+  animation: work-spin 760ms linear infinite, project-switching-in 160ms ease 1s forwards; }
 @keyframes project-switching-in { to { opacity: 1; } }
-@media (prefers-reduced-motion: reduce) { .sidebar .project-switching { animation: project-switching-in 1ms 180ms forwards; } }
-/* A task whose first page is still loading: the current conversation stays until it is ready. */
-.sidebar .session-row[aria-busy="true"] { background: var(--panel-hover); cursor: progress; }
+@media (prefers-reduced-motion: reduce) { .sidebar .project-switching { animation: project-switching-in 1ms 1s forwards; } }
+/* Background folders list their tasks with the open folder's rows (.session-section). */
+.sidebar .project-preview .project-task-empty { display: block; }

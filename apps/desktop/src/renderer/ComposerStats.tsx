@@ -4,6 +4,25 @@ import type { ControlTransport } from "./transport.js";
 import { contextRatio, statsDetailGroups, statsStripSegments } from "./composer-stats-model.js";
 import "./composer-stats.css";
 
+/** Recently shown or prefetched stats, so a task switch shows its strip in the first frame. */
+const knownStats = new Map<string, SessionUsageStats>();
+const KNOWN_STATS = 64;
+function rememberStats(sessionId: string, value: SessionUsageStats): void {
+  knownStats.delete(sessionId);
+  knownStats.set(sessionId, value);
+  if (knownStats.size > KNOWN_STATS) knownStats.delete(knownStats.keys().next().value!);
+}
+
+export function hasSessionStats(sessionId: string): boolean {
+  return knownStats.has(sessionId);
+}
+
+/** Read a task's stats ahead of opening it (hover, or while the switch is held). */
+export function prefetchSessionStats(transport: ControlTransport, sessionId: string): Promise<void> {
+  if (!transport.sessionStats) return Promise.resolve();
+  return transport.sessionStats({ sessionId }).then((value) => rememberStats(sessionId, value), () => undefined);
+}
+
 /**
  * Re-read when the snapshot changes, throttled like the history refresh: while a task runs at
  * most about once a second, so a streaming reply does not become a query per delta.
@@ -23,10 +42,14 @@ export function useSessionStats(transport: ControlTransport, sessionId: string |
       const current = sessionRef.current;
       if (!current) return;
       transportRef.current.sessionStats?.({ sessionId: current })
-        .then((value) => { if (sessionRef.current === current) setStats({ sessionId: current, value }); }, () => undefined);
+        .then((value) => {
+          rememberStats(current, value);
+          if (sessionRef.current === current) setStats({ sessionId: current, value });
+        }, () => undefined);
     }, running ? 1000 : 250);
   }, [sessionId, revision, running]);
-  return stats && stats.sessionId === sessionId ? stats.value : undefined;
+  if (!sessionId) return undefined;
+  return stats && stats.sessionId === sessionId ? stats.value : knownStats.get(sessionId);
 }
 
 export function ComposerStats({ stats }: { stats: SessionUsageStats }) {
