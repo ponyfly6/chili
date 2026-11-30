@@ -20,6 +20,7 @@
     "@capacitor/core": "8.5.2",
     "@capacitor/ios": "8.5.2",
     "@chili/control-web": "workspace:*",
+    "@chili/markdown": "workspace:*",
     "@chili/remote-control": "workspace:*",
     "react": "19.2.8",
     "react-dom": "19.2.8"
