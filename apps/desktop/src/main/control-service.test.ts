@@ -287,6 +287,36 @@ describe("desktop prompt controls", () => {
 });
 
 describe("desktop task controls", () => {
+  test("navigation releases stalled configuration and session list reads and allows a retry", async () => {
+    let stall = true;
+    const signals: AbortSignal[] = [];
+    const read = async <T>(signal: AbortSignal, value: T): Promise<T> => {
+      signals.push(signal);
+      if (stall) return new Promise<never>(() => {});
+      return value;
+    };
+    const client = {
+      ...snapshotClientMethods(),
+      getModelConfig: ({ signal }: { signal: AbortSignal }) => read(signal, { sessionId: "saved" }),
+      getSessionPermissions: ({ signal }: { signal: AbortSignal }) => read(signal, permissionConfig("auto-review")),
+      getDelegationConfig: ({ signal }: { signal: AbortSignal }) => read(signal, { sessionId: "saved" }),
+      mcpStatus: ({ signal }: { signal: AbortSignal }) => read(signal, {}),
+      listSessions: ({ signal }: { signal: AbortSignal }) => read(signal, [sessionSummary("saved")]),
+    } as unknown as RuntimeClient;
+    const service = serviceFor(client, undefined, 40);
+    const config = { type: "session.config.get", sessionId: "saved" } as const;
+    const list = { type: "sessions.list" } as const;
+    const open = { type: "session.open", sessionId: "saved" } as const;
+    await Promise.all([config, list, open].map((request) => expect(service.invoke(request)).rejects.toThrow("Control read timed out")));
+    expect(signals).toHaveLength(6);
+    expect(signals.every((signal) => signal.aborted)).toBe(true);
+
+    stall = false;
+    expect(await service.invoke(config)).toMatchObject({ model: { sessionId: "saved" } });
+    expect(await service.invoke(list)).toHaveLength(1);
+    expect((await service.invoke(open)).sessionId).toBe("saved");
+  });
+
   test("preserves archived task session scope when aggregating readable configuration", async () => {
     const mcpScopes: Array<string | undefined> = [];
     const client = {
@@ -1413,7 +1443,7 @@ test("desktop history rejects foreign events and stale sidecar generations", asy
   await expect(reading).rejects.toThrow();
 });
 
-function serviceFor(client: RuntimeClient, onError: (error: Error) => void = () => undefined): DesktopControlService {
+function serviceFor(client: RuntimeClient, onError: (error: Error) => void = () => undefined, controlReadTimeoutMs = 5_000): DesktopControlService {
   client.openSession ??= async () => undefined;
   client.inputQueue ??= async ({ sessionId }) => emptyInputQueue(sessionId);
   client.getInput ??= async () => undefined;
@@ -1428,6 +1458,7 @@ function serviceFor(client: RuntimeClient, onError: (error: Error) => void = () 
     setQueuedCount: () => undefined,
   };
   return new DesktopControlService({
+    controlReadTimeoutMs,
     sidecar: sidecar as never,
     selectWorkspace: async () => undefined,
     persistWorkspace: async () => undefined,

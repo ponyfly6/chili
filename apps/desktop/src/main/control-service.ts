@@ -566,7 +566,7 @@ export class DesktopControlService {
 
     if (request.type === "sessions.list") {
       const lease = this.captureClientLease();
-      const sessions = await lease.client.listSessions();
+      const sessions = await boundedControlRead(lease, (signal) => lease.client.listSessions({ signal }));
       this.assertClientLease(lease);
       for (const session of sessions) {
         if (!isChildAgentSession(session) && session.status === "active") this.knownRoots.add(String(session.id));
@@ -679,7 +679,7 @@ export class DesktopControlService {
     if (request.type === "session.open") {
       const lease = this.captureClientLease();
       return this.withSessionActor(request.sessionId, async () => {
-        const sessions = await lease.client.listSessions();
+        const sessions = await boundedControlRead(lease, (signal) => lease.client.listSessions({ signal }));
         this.assertClientLease(lease);
         const session = sessions.find((candidate) => String(candidate.id) === request.sessionId);
         if (!session) throw new Error(`Saved task not found: ${request.sessionId}`);
@@ -772,12 +772,12 @@ export class DesktopControlService {
     if (request.type === "session.config.get") {
       const lease = this.captureClientLease();
       const sessionId = request.sessionId as SessionId;
-      const [model, permission, delegation, mcp] = await Promise.all([
-        lease.client.getModelConfig({ sessionId, signal: lease.signal }),
-        lease.client.getSessionPermissions({ sessionId, signal: lease.signal }),
-        lease.client.getDelegationConfig({ sessionId, signal: lease.signal }),
-        lease.client.mcpStatus({ sessionId, signal: lease.signal }),
-      ]);
+      const [model, permission, delegation, mcp] = await boundedControlRead(lease, (signal) => Promise.all([
+        lease.client.getModelConfig({ sessionId, signal }),
+        lease.client.getSessionPermissions({ sessionId, signal }),
+        lease.client.getDelegationConfig({ sessionId, signal }),
+        lease.client.mcpStatus({ sessionId, signal }),
+      ]));
       this.assertClientLease(lease);
       return { model, permission, delegation, mcp } satisfies DesktopSessionConfig;
     }
