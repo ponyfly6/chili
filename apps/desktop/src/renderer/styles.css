@@ -246,6 +246,24 @@ input:disabled {
   transition: opacity 120ms ease 220ms;
 }
 
+/* Controls inserted already disabled get the same delay instead of painting dimmed at once. */
+@starting-style {
+  button:disabled,
+  textarea:disabled,
+  input:disabled {
+    opacity: 1;
+  }
+}
+
+/* While a project switch is held, the window is momentarily inert rather than disabled-looking:
+   nothing dims, and the cursor says it is busy. */
+.app-shell[data-switching-project] :is(button, textarea, input):disabled,
+.app-shell[data-switching-project] .composer-chip:disabled,
+.app-shell[data-switching-project] .model-picker-chip .model-picker-trigger:disabled {
+  opacity: 1;
+  cursor: progress;
+}
+
 .icon {
   width: 16px;
   height: 16px;

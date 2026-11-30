@@ -19,6 +19,8 @@ export interface ProjectActions {
 interface ProjectSidebarProps {
   projects: readonly DesktopProject[];
   activeId: string | undefined;
+  /** The project being switched to; the current one stays shown until it is ready. */
+  pendingId?: string | undefined;
   selectedSessionId: string | undefined;
   revealKey: string;
   disabled: boolean;
@@ -38,17 +40,17 @@ export function projectName(path: string): string {
   return path.split(/[\\/]/).filter(Boolean).at(-1) ?? path;
 }
 
-export function ProjectSidebar({ projects, activeId, ...props }: ProjectSidebarProps) {
+export function ProjectSidebar({ projects, activeId, pendingId, ...props }: ProjectSidebarProps) {
   const { children } = props;
   if (projects.length === 0) return <>{children(SESSION_PAGE_SIZE)}</>;
   return <div className="project-list" aria-label="Projects">
-    {projects.map((project) => <ProjectGroup key={project.id} project={project} active={project.id === activeId}
+    {projects.map((project) => <ProjectGroup key={project.id} project={project} active={project.id === activeId} pending={project.id === pendingId && project.id !== activeId}
       onlyProject={projects.length === 1} {...props} />)}
   </div>;
 }
 
-function ProjectGroup({ project, active, onlyProject, selectedSessionId, revealKey, disabled, onActivate, onNewSession, actions, children }:
-  Omit<ProjectSidebarProps, "projects" | "activeId"> & { project: DesktopProject; active: boolean; onlyProject: boolean }) {
+function ProjectGroup({ project, active, pending, onlyProject, selectedSessionId, revealKey, disabled, onActivate, onNewSession, actions, children }:
+  Omit<ProjectSidebarProps, "projects" | "activeId" | "pendingId"> & { project: DesktopProject; active: boolean; pending: boolean; onlyProject: boolean }) {
   const [expanded, setExpanded] = useState(active);
   const [initialLimit, setInitialLimit] = useState(SESSION_PAGE_SIZE);
   const [menuAt, setMenuAt] = useState<{ x: number; y: number }>();
@@ -90,7 +92,7 @@ function ProjectGroup({ project, active, onlyProject, selectedSessionId, revealK
     ...(actions?.onRemove ? ["separator" as const, { id: "remove", label: "从侧栏移除", icon: "remove", hint: onlyProject ? "至少要保留一个目录" : "不会删除文件和会话",
       disabled: disabled || onlyProject, onSelect: () => actions.onRemove!(project.id) } satisfies SidebarMenuItem] : []),
   ];
-  return <section className={`project-group ${active ? "project-active" : ""} ${expanded ? "expanded" : ""}`}>
+  return <section className={`project-group ${active ? "project-active" : ""} ${expanded ? "expanded" : ""}`} aria-busy={pending || undefined}>
     <div className={`project-heading-row ${menuAt ? "menu-open" : ""}`} onContextMenu={(event) => {
       if (!actions) return;
       event.preventDefault();
@@ -104,6 +106,7 @@ function ProjectGroup({ project, active, onlyProject, selectedSessionId, revealK
         aria-expanded={expanded} aria-controls={contentId}
         disabled={disabled} title={project.path} onClick={() => { if (active) toggle(); else { setInitialLimit(SESSION_PAGE_SIZE); activate(); } }}>
         <span className="project-name"><strong>{name}</strong></span>
+        {pending ? <span className="project-switching" role="status" aria-label={`正在打开 ${name}`} /> : null}
         {project.attentionCount > 0 ? <span className="project-badge attention" title={`${project.attentionCount} 个会话需要你处理`}>待处理 {project.attentionCount}</span>
           : project.runningCount > 0 ? <span className="project-badge running" role="img"
             aria-label={`${project.runningCount} 个会话正在处理`} title={`${project.runningCount} 个会话正在处理`}>

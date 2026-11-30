@@ -26,6 +26,7 @@
 .model-picker-chip .model-picker-trigger[aria-expanded="true"] { border-color: color-mix(in srgb, var(--accent) 55%, var(--line)); background: var(--accent-soft); color: var(--text); }
 .composer-chip:disabled,
 .model-picker-chip .model-picker-trigger:disabled { opacity: .55; cursor: default; transition: opacity 120ms ease 220ms; }
+@starting-style { .composer-chip:disabled, .model-picker-chip .model-picker-trigger:disabled { opacity: 1; } }
 .composer-chip svg { flex: none; width: 14px; height: 14px; fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; }
 .model-picker-chip { flex: 0 1 auto; min-width: 0; max-width: 100%; }
 .model-picker-chip .model-picker-trigger { max-width: min(280px, 100%); overflow: hidden; }
