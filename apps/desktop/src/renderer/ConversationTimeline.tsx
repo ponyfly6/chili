@@ -1,13 +1,16 @@
 import { useVisibleClock } from "./visible-clock.js";
-import { Fragment, useEffect, useState, useRef, useSyncExternalStore, type ReactNode } from "react";
-import { agentInputBody, type AgentPath, type HistoryContent, type HistoryMessage, type HistoryPart, type HistoryTool, type RuntimeInputNotice, type RuntimeInputQueue, type RuntimeSessionInput, type RuntimeSessionStatus } from "@chili/protocol";
+import { Fragment, useEffect, useMemo, useState, useRef, useSyncExternalStore, type ReactNode } from "react";
+import { agentInputBody, type AgentPath, type ConversationOutline, type HistoryContent, type HistoryMessage, type HistoryPart, type HistoryTool, type RuntimeInputNotice, type RuntimeInputQueue, type RuntimeSessionInput, type RuntimeSessionStatus } from "@chili/protocol";
 import type { ControlTransport } from "./transport.js";
 import { MessageHistory, type MessageHistoryState } from "./message-history.js";
 import { TimelineViewport } from "./TimelineViewport.js";
+import { ConversationRail } from "./ConversationRail.js";
+import { ConversationFind } from "./ConversationFind.js";
+import { mergeRailTurns, railTurnsFromTasks } from "./conversation-rail-model.js";
 import { MarkdownText } from "./App.js";
 import { DeliveryCard } from "./DeliveryCard.js";
 import { localResultPath } from "./result-model.js";
-import { agentSenderName, agentsByTask, assessToolFailures, codeModeHeadline, mergeHistoryParts, conversationTasks, formatElapsed, historyToolStatus, historyToolTitle, messageTime, noticeDisplay, outputTail, partTool,
+import { agentSenderName, agentsByTask, overlayLiveText, assessToolFailures, codeModeHeadline, mergeHistoryParts, conversationTasks, formatElapsed, historyToolStatus, historyToolTitle, messageTime, noticeDisplay, outputTail, partTool,
   processActivity, processEntries, processGroupSummary, processOverview, reasoningSnippet, stepCategory, taskSegments,
   type ConversationTask, type FailureAssessment, type ProcessEntry, type ProcessState, type StepCategory, type TaskSegment } from "./conversation-timeline-model.js";
 import "./conversation-timeline.css";
@@ -37,7 +40,9 @@ interface HistoryProps { transport: ControlTransport; sessionId: string; targetS
   /** A summary card shown at the end of the task that produced the given turn. */
   changeCard?: { turnId: string; node: ReactNode } | undefined;
   /** Open process groups by default instead of showing only their one-line summary. */
-  expandWork?: boolean | undefined; }
+  expandWork?: boolean | undefined;
+  /** Newer text for a still-streaming part, from the live runtime projection. */
+  livePartText?: ((messageId: string, partId: string) => string | undefined) | undefined; }
 
 /** The parent remounts this component on project/session changes. */
 export function ConversationTimeline(props: HistoryProps) {
@@ -49,8 +54,8 @@ export function ConversationTimeline(props: HistoryProps) {
   readerRef.current = transport;
   const historyRef = useRef<MessageHistory | undefined>(undefined);
   useEffect(() => {
-    const history = new MessageHistory((beforeMessageId) => readerRef.current.conversationPage!({ sessionId,
-      ...(targetSessionId ? { targetSessionId } : {}), ...(beforeMessageId ? { beforeMessageId } : {}) }), setState);
+    const history = new MessageHistory((beforeMessageId, throughMessageId) => readerRef.current.conversationPage!({ sessionId,
+      ...(targetSessionId ? { targetSessionId } : {}), ...(beforeMessageId ? { beforeMessageId } : {}), ...(throughMessageId ? { throughMessageId } : {}) }), setState);
     historyRef.current = history;
     void history.refresh();
     return () => { history.dispose(); clearTimeout(refreshTimer.current); refreshTimer.current = undefined; };
@@ -61,7 +66,7 @@ export function ConversationTimeline(props: HistoryProps) {
   }, [sessionId, targetSessionId, revision]);
   const [expanded, setExpanded] = useState<Record<string, HistoryMessage>>({});
   const [partLoads, setPartLoads] = useState<Record<string, { loading?: boolean; error?: string }>>({});
-  const messages = state.messages.map((message) => mergeHistoryParts(message, expanded[message.id]));
+  const messages = state.messages.map((message) => overlayLiveText(mergeHistoryParts(message, expanded[message.id]), props.livePartText));
   async function loadParts(message: HistoryMessage) {
     if (message.nextPartOffset === undefined || partLoads[message.id]?.loading) return;
     setPartLoads((previous) => ({ ...previous, [message.id]: { loading: true } }));
@@ -75,6 +80,10 @@ export function ConversationTimeline(props: HistoryProps) {
   }
   const busy = props.status === "running" || props.status === "cancelling" || props.status === "waiting_for_approval";
   const tasks = conversationTasks(messages);
+  const outline = useConversationOutline(transport, sessionId, targetSessionId, tasks.length, tasks.at(-1)?.id, busy);
+  const railTurns = useMemo(() => mergeRailTurns(outline, railTurnsFromTasks(tasks)),
+    // Tasks are rebuilt every render; the rail only changes with turns, their latest reply, or the outline.
+    [outline, railSignature(tasks)]);
   const taskAgents = agentsByTask(props.agents ?? [], tasks);
   const visibleMessages = tasks.flatMap((task) => task.messages);
   const deliveryOwners = new Map<string, string>();
@@ -97,10 +106,39 @@ export function ConversationTimeline(props: HistoryProps) {
     {!targetSessionId ? <UnconfirmedMessages {...props} messages={state.messages} /> : null}
     {!state.loading && !state.error && state.messages.length === 0 && !props.inputQueue?.items.length ? <p className="empty-copy">暂无消息</p> : null}
   </>;
-  return <TimelineViewport scopeKey={`${sessionId}:${targetSessionId ?? "root"}`} firstItemKey={state.messages[0]?.id} onReachTop={state.before && !state.loading && !state.error ? () => { void historyRef.current?.older(); } : undefined}>
+  const rail = <>
+    <ConversationRail turns={railTurns} loadThrough={(messageId) => historyRef.current?.through(messageId) ?? Promise.resolve()} />
+    {/* One find bar per window: the main conversation owns ⌘F, agent transcripts do not. */}
+    {!targetSessionId ? <ConversationFind /> : null}
+  </>;
+  return <TimelineViewport scopeKey={`${sessionId}:${targetSessionId ?? "root"}`} firstItemKey={state.messages[0]?.id} overlay={rail} onReachTop={state.before && !state.loading && !state.error ? () => { void historyRef.current?.older(); } : undefined}>
     <div className="conversation-quote-scope" ref={quoteRootRef}>{content}</div>
     {props.onQuote ? <QuoteSelection rootRef={quoteRootRef} onQuote={props.onQuote} /> : null}
   </TimelineViewport>;
+}
+
+/** Changes when a turn is added or its latest reply grows, which is all the rail shows. */
+function railSignature(tasks: readonly ConversationTask[]): string {
+  return tasks.map((task) => {
+    const last = task.messages.at(-1);
+    return `${task.id}:${last?.id ?? ""}:${last?.parts.reduce((length, part) => length + part.text.length, 0) ?? 0}`;
+  }).join("|");
+}
+
+/** The runtime's list of every turn, refreshed when turns are added or a task settles. */
+function useConversationOutline(transport: ControlTransport, sessionId: string, targetSessionId: string | undefined,
+  turnCount: number, latestTurn: string | undefined, busy: boolean): ConversationOutline | undefined {
+  const [outline, setOutline] = useState<ConversationOutline>();
+  useEffect(() => {
+    if (!transport.conversationOutline) return;
+    let active = true;
+    const timer = setTimeout(() => {
+      transport.conversationOutline!({ sessionId, ...(targetSessionId ? { targetSessionId } : {}) })
+        .then((next) => { if (active) setOutline(next); }, () => undefined);
+    }, 400);
+    return () => { active = false; clearTimeout(timer); };
+  }, [transport, sessionId, targetSessionId, turnCount, latestTurn, busy]);
+  return outline;
 }
 
 const VISIBLE_AGENT_CHIPS = 2;
@@ -378,7 +416,8 @@ function HistoryPartView({ part, ...props }: HistoryProps & { part: HistoryPart 
   if (part.callId) {
     return <ToolHistory {...props} tool={partTool(part)} />;
   }
-  return <>{part.text ? <MarkdownText text={part.text} /> : part.type === "image" ? <p className="attachment">图片附件 · {part.filename ?? part.mimeType}</p> : null}
+  const streaming = !part.completion && (props.status === "running" || props.status === "cancelling");
+  return <>{part.text ? <MarkdownText text={part.text} streaming={streaming} /> : part.type === "image" ? <p className="attachment">图片附件 · {part.filename ?? part.mimeType}</p> : null}
     {part.completion === "cancelled" || part.completion === "failed" ? <p className="work-history-note">{incompleteNote(part.completion)}</p> : null}
     {part.hasMore ? <FullPartText {...props} part={part} /> : null}</>;
 }

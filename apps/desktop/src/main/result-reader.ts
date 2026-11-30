@@ -1,6 +1,7 @@
 import { constants } from "node:fs";
 import { open, readlink, realpath, stat } from "node:fs/promises";
-import { isAbsolute, relative, resolve } from "node:path";
+import { relative, resolve } from "node:path";
+import { isWithinProject } from "./project-file.js";
 import { MAX_RESULT_IMAGE_BYTES, MAX_RESULT_TEXT_BYTES, resultFileType, type DesktopResultRead } from "../shared/result-preview.js";
 
 // Darwin's O_NOFOLLOW_ANY is not exposed by Node's fs.constants. Unlike
@@ -16,9 +17,9 @@ export async function readDesktopResult(workspace: string, requestedPath: string
   try {
     const root = await realpath(workspace);
     const target = resolve(root, requestedPath);
-    if (!within(root, target)) return { status: "unavailable", reason: "outside_workspace" };
+    if (!isWithinProject(root, target)) return { status: "unavailable", reason: "outside_workspace" };
     const canonical = await realpath(target);
-    if (!within(root, canonical)) return { status: "unavailable", reason: "outside_workspace" };
+    if (!isWithinProject(root, canonical)) return { status: "unavailable", reason: "outside_workspace" };
     const type = resultFileType(canonical);
     if (!type) return { status: "unavailable", reason: "unsupported" };
     const initial = await stat(canonical);
@@ -55,7 +56,7 @@ export async function readDesktopResult(workspace: string, requestedPath: string
       const currentPath = await realpath(target);
       const current = await stat(currentPath);
       const after = await file.stat();
-      if (!within(root, currentPath) || currentPath !== canonical || current.dev !== opened.dev
+      if (!isWithinProject(root, currentPath) || currentPath !== canonical || current.dev !== opened.dev
         || current.ino !== opened.ino || after.size !== opened.size || after.mtimeMs !== opened.mtimeMs) {
         return { status: "unavailable", reason: "unavailable" };
       }
@@ -80,11 +81,6 @@ export async function readDesktopResult(workspace: string, requestedPath: string
     const code = (error as NodeJS.ErrnoException).code;
     return { status: "unavailable", reason: code === "ENOENT" || code === "ENOTDIR" ? "missing" : "unavailable" };
   }
-}
-
-function within(root: string, path: string): boolean {
-  const remainder = relative(root, path);
-  return remainder !== "" && remainder !== ".." && !remainder.startsWith(`..${process.platform === "win32" ? "\\" : "/"}`) && !isAbsolute(remainder);
 }
 
 function matchesImageSignature(bytes: Buffer, mime: string): boolean {

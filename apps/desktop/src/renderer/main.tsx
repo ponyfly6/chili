@@ -1,14 +1,17 @@
 import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
+import { preloadMarkdownCore } from "@chili/markdown";
 import { App } from "./App.js";
 import { createElectronTransport } from "./electron-transport.js";
 import { applyDesktopAppearance } from "./theme.js";
+import "@chili/markdown/markdown.css";
 import "./styles.css";
 import "./conversation-design.css";
 import "./work-presentation.css";
 import "./desktop-workspace.css";
 import "./appearance.css";
 
+preloadMarkdownCore();
 const root = document.getElementById("root");
 if (!root) throw new Error("Missing Chili desktop root");
 

@@ -4,7 +4,8 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { parseChiliEvent, type ChiliEvent } from "@chili/protocol";
 import type { RuntimeSessionSummary } from "@chili/sdk";
-import type { DesktopEvent, DesktopRequest, DesktopResponse, DesktopState } from "../shared/contracts.js";
+import type { DesktopEvent, DesktopProjectOpener, DesktopRequest, DesktopResponse, DesktopState } from "../shared/contracts.js";
+import { createDesktopRequestDispatcher } from "./ipc-dispatcher.js";
 import { DesktopProjectManager, type DesktopProjectRuntime } from "./project-manager.js";
 import { DesktopProjectSettings } from "./project-settings.js";
 
@@ -27,6 +28,49 @@ test("keeps both project runtimes alive and routes captured requests to their ow
     expect(aRuntime.starts).toBe(1);
     expect(f.runtimes.get(b.projectId!)!.stops).toBe(0);
     await expect(f.manager.invoke({ type: "sessions.list", projectId: "unknown" })).rejects.toThrow("Open the project");
+  } finally { await f.close(); }
+});
+
+test("opens a referenced file in its owning project with an encoded editor URL", async () => {
+  const f = await fixture(["cursor", "vscode"]);
+  try {
+    const { projectId: id } = await f.manager.add(f.a);
+    await f.manager.add(f.b);
+    const dir = "source files";
+    const name = "雪 #?%20.ts";
+    await mkdir(join(f.a, dir));
+    const file = join(f.a, dir, name);
+    await writeFile(file, "");
+    await symlink(file, join(f.a, "link.ts"));
+    const invoke = createDesktopRequestDispatcher(f.manager, { completeResync: () => ({ status: "completed" }) });
+    const open = { type: "project.openFile", id, app: "cursor" };
+    expect(await invoke({ ...open, path: `${dir}/${name}`, line: 42 })).toEqual({ opened: true });
+    expect(await invoke({ ...open, path: join(f.a, "link.ts"), app: "vscode" })).toEqual({ opened: true });
+    const encodedRoot = f.a.split("/").map(encodeURIComponent).join("/");
+    const path = `${encodedRoot}/source%20files/%E9%9B%AA%20%23%3F%2520.ts`;
+    expect(f.opened).toEqual([`cursor://file${path}:42`, `vscode://file${path}`]);
+  } finally { await f.close(); }
+});
+
+test("refuses invalid project file requests before launching an editor", async () => {
+  const f = await fixture(["vscode", "terminal"]);
+  try {
+    const { projectId: id } = await f.manager.add(f.a);
+    await writeFile(join(f.a, "local.ts"), "");
+    const outside = join(f.b, "outside.ts");
+    await writeFile(outside, "");
+    await symlink(outside, join(f.a, "link.ts"));
+    await symlink(f.b, join(f.a, "other"));
+    await mkdir(join(f.a, "directory"));
+    const invoke = createDesktopRequestDispatcher(f.manager, { completeResync: () => ({ status: "completed" }) });
+    const open = { type: "project.openFile", id, app: "vscode", path: "local.ts" };
+    for (const path of ["../project-b/outside.ts", outside, "link.ts", "other/outside.ts", "missing.ts", "directory"]) {
+      await expect(invoke({ ...open, path })).rejects.toThrow();
+    }
+    for (const change of [{ id: "missing" }, { line: 0 }, { line: 10_000_001 }, { app: "terminal" }, { app: "cursor" }]) {
+      await expect(invoke({ ...open, ...change })).rejects.toThrow();
+    }
+    expect(f.opened).toEqual([]);
   } finally { await f.close(); }
 });
 
@@ -347,7 +391,7 @@ class FakeRuntime implements DesktopProjectRuntime {
   };
 }
 
-async function fixture() {
+async function fixture(installed: DesktopProjectOpener[] = ["terminal"]) {
   const directory = await realpath(await mkdtemp(join(tmpdir(), "chili-projects-")));
   const a = join(directory, "project-a");
   const b = join(directory, "project-b");
@@ -363,7 +407,8 @@ async function fixture() {
     activated: () => undefined, publish: (event) => events.push(event), resync: () => undefined,
     reveal: async (path) => { opened.push(`finder:${path}`); },
     openIn: async (path, app) => { opened.push(`${app}:${path}`); },
-    openers: async () => ["terminal"],
+    openExternal: async (url) => { opened.push(url); },
+    openers: async () => installed,
     openProviderConfig: async (path) => { opened.push(`config:${path}`); },
     createRuntime: (project) => {
       const runtime = new FakeRuntime(project.path === config.failPath);

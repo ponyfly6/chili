@@ -29,6 +29,7 @@ export function createElectronTransport(api: ChiliDesktopApi, projectId?: string
   };
   return {
     sessionStats: (input) => invokeAfterWorkspaceSelection({ type: "session.stats", ...input }),
+    conversationOutline: (input) => invokeAfterWorkspaceSelection({ type: "conversation.outline", ...input }),
     conversationPage: (input) => invokeAfterWorkspaceSelection({ type: "conversation.page", ...input }),
     historyMessage: (input) => invokeAfterWorkspaceSelection({ type: "conversation.message", ...input }),
     historyContent: (input) => invokeAfterWorkspaceSelection({ type: "conversation.content", ...input }),
@@ -49,6 +50,11 @@ export function createElectronTransport(api: ChiliDesktopApi, projectId?: string
     },
     revealProject: (id) => invoke({ type: "project.reveal", id }),
     openProject: (id, app) => invoke({ type: "project.open", id, app }),
+    openProjectFile: async (input) => {
+      const id = projectId ?? (await invokeAfterWorkspaceSelection({ type: "app.state" })).projectId;
+      if (!id) throw new Error("Select a project before opening a file");
+      return invokeAfterWorkspaceSelection({ ...input, type: "project.openFile", id });
+    },
     projectOpeners: () => invoke({ type: "project.openers" }),
     state: () => invoke({ type: "app.state" }),
     selectWorkspace,

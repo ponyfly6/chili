@@ -1,14 +1,29 @@
-import { useCallback, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { createContext, useCallback, useContext, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { shouldFollowTimeline } from "./interaction-model.js";
 import "./timeline-viewport.css";
 
+/** Lets overlays (the conversation rail) read and move the timeline's scroll position. */
+export interface TimelineScroll {
+  viewport(): HTMLDivElement | null;
+  /** Scrolls `element` to the top of the view and stops following new messages. */
+  reveal(element: HTMLElement, behavior?: ScrollBehavior): void;
+  /** Scrolls to a content offset and stops following new messages. */
+  revealOffset(top: number, behavior?: ScrollBehavior): void;
+}
+const TimelineScrollContext = createContext<TimelineScroll | undefined>(undefined);
+export function useTimelineScroll(): TimelineScroll | undefined {
+  return useContext(TimelineScrollContext);
+}
+
 /** A new project/task starts at its latest message, including an async history restore. */
-interface TimelineProps { children: ReactNode; firstItemKey?: string | undefined; onReachTop?: (() => void) | undefined; }
+interface TimelineProps { children: ReactNode; firstItemKey?: string | undefined; onReachTop?: (() => void) | undefined;
+  /** Rendered over the timeline, outside its scrolling content. */
+  overlay?: ReactNode | undefined; }
 export function TimelineViewport({ scopeKey, ...props }: TimelineProps & { scopeKey: string }) {
   return <ScopedTimelineViewport key={scopeKey} {...props} />;
 }
 
-function ScopedTimelineViewport({ children, firstItemKey, onReachTop }: TimelineProps) {
+function ScopedTimelineViewport({ children, firstItemKey, onReachTop, overlay }: TimelineProps) {
   const viewportRef = useRef<HTMLDivElement>(null);
   const contentRef = useRef<HTMLDivElement>(null);
   const followingRef = useRef(true);
@@ -56,6 +71,27 @@ function ScopedTimelineViewport({ children, firstItemKey, onReachTop }: Timeline
     return () => observer.disconnect();
   }, [updateLayout]);
 
+  const scroll = useMemo<TimelineScroll>(() => ({
+    viewport: () => viewportRef.current,
+    reveal(element, behavior = "smooth") {
+      const viewport = viewportRef.current;
+      if (!viewport) return;
+      followingRef.current = false;
+      automaticTopRef.current = undefined;
+      const top = element.getBoundingClientRect().top - viewport.getBoundingClientRect().top + viewport.scrollTop - 16;
+      viewport.scrollTo({ top: Math.max(0, top), behavior });
+      setShowJump(true);
+    },
+    revealOffset(top, behavior = "smooth") {
+      const viewport = viewportRef.current;
+      if (!viewport) return;
+      followingRef.current = false;
+      automaticTopRef.current = undefined;
+      viewport.scrollTo({ top: Math.max(0, top), behavior });
+      setShowJump(true);
+    },
+  }), []);
+
   const jumpToLatest = () => {
     followingRef.current = true;
     updateLayout();
@@ -64,6 +100,7 @@ function ScopedTimelineViewport({ children, firstItemKey, onReachTop }: Timeline
   };
 
   return (
+    <TimelineScrollContext.Provider value={scroll}>
     <div className="timeline-viewport">
       <div
         className="timeline"
@@ -99,9 +136,11 @@ function ScopedTimelineViewport({ children, firstItemKey, onReachTop }: Timeline
           <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
             <path d="M8 2.5v9m-3.5-3L8 12l3.5-3.5M3 14h10" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round" />
           </svg>
-          Jump to latest
+          回到最新
         </button>
       ) : null}
+      {overlay}
     </div>
+    </TimelineScrollContext.Provider>
   );
 }

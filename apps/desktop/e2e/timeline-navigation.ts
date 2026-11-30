@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import type { Page } from "playwright-core";
 
-const LATEST_BUTTON_NAME = "Jump to latest";
+const LATEST_BUTTON_NAME = "回到最新";
 
 /** Exercise native scrolling and ResizeObserver without sending a model request. */
 export async function assertTimelineNavigation(page: Page): Promise<void> {

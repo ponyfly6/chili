@@ -1,7 +1,7 @@
 import type { DesktopPromptImage } from "../shared/prompt-images.js";
 import {
   normalizeSessionTitle, parseUserInputAnswers, parseUserInputQuestions,
-  type ChiliEvent, type PendingUserInputRequest, type UserInputQuestion, type RuntimeInputQueue, type SessionId,
+  type ConversationPage, type ChiliEvent, type PendingUserInputRequest, type UserInputQuestion, type RuntimeInputQueue, type SessionId,
 } from "@chili/protocol";
 import { resolve } from "node:path";
 import { conversationDisplayEvents, reduceRuntimeEvents, ReplayableRuntimeEventWindowAccumulator, RuntimeHttpError } from "@chili/sdk";
@@ -617,13 +617,21 @@ export class DesktopControlService {
     if (request.type === "session.snapshot") {
       return this.sessionSnapshot(request.sessionId as SessionId, this.captureClientLease());
     }
-    if (request.type === "session.stats" || request.type === "conversation.page" || request.type === "conversation.message" || request.type === "conversation.content" || request.type === "conversation.tools") {
+    if (request.type === "session.stats" || request.type === "conversation.outline" || request.type === "conversation.page" || request.type === "conversation.message" || request.type === "conversation.content" || request.type === "conversation.tools") {
       const lease = this.captureClientLease();
       const sessionId = request.sessionId as SessionId;
       const common = { sessionId, ...(request.targetSessionId ? { targetSessionId: request.targetSessionId } : {}) };
       const result = await boundedControlRead<DesktopResponse<typeof request>>(lease, (signal) => {
         if (request.type === "session.stats" && lease.client.sessionStats) return lease.client.sessionStats({ ...common, signal });
-        if (request.type === "conversation.page" && lease.client.conversationPage) return lease.client.conversationPage({ ...common, signal, ...(request.beforeMessageId ? { beforeMessageId: request.beforeMessageId } : {}) });
+        if (request.type === "conversation.outline" && lease.client.conversationOutline) return lease.client.conversationOutline({ ...common, signal });
+        if (request.type === "conversation.page" && lease.client.conversationPage) {
+          const page = lease.client.conversationPage({
+            ...common, signal,
+            ...(request.beforeMessageId ? { beforeMessageId: request.beforeMessageId } : {}),
+            ...(request.throughMessageId ? { throughMessageId: request.throughMessageId } : {}),
+          });
+          return request.throughMessageId ? page.then(fitDesktopJumpPage) : page;
+        }
         if (request.type === "conversation.message" && lease.client.historyMessage) return lease.client.historyMessage({ ...common, signal, messageId: request.messageId, ...(request.partOffset !== undefined ? { partOffset: request.partOffset } : {}) });
         if (request.type === "conversation.content" && lease.client.historyContent) return lease.client.historyContent({ ...common, signal, kind: request.kind, id: request.id, field: request.field, ...(request.offset !== undefined ? { offset: request.offset } : {}) });
         if (request.type === "conversation.tools" && lease.client.historyTools) return lease.client.historyTools({ ...common, signal, parentCallId: request.parentCallId, ...(request.afterToolId ? { afterToolId: request.afterToolId } : {}) });
@@ -723,7 +731,7 @@ export class DesktopControlService {
       const lease = this.captureClientLease();
       return this.withSessionActor(request.sessionId, async () => {
         if (await this.isBusy(request.sessionId, lease)) throw new Error("会话正在处理，停止后才能分叉");
-        const forked = await lease.client.forkSession({ sessionId: request.sessionId as SessionId, signal: lease.signal });
+        const forked = await lease.client.forkSession({ renderer: "desktop", sessionId: request.sessionId as SessionId, signal: lease.signal });
         this.assertClientLease(lease);
         return forked;
       });
@@ -1030,7 +1038,7 @@ export class DesktopControlService {
       : normalizeSessionTitle(request.title);
     const lease = this.captureClientLease();
     const cwd = this.requireWorkspace();
-    const created = await lease.client.createSession({ cwd, signal: lease.signal, ...(request.permissionProfile ? { permissionProfile: request.permissionProfile } : {}) });
+    const created = await lease.client.createSession({ cwd, renderer: "desktop", signal: lease.signal, ...(request.permissionProfile ? { permissionProfile: request.permissionProfile } : {}) });
     this.assertClientLease(lease);
     const sessionId = created.sessionId;
     let stage: DesktopCreateSessionStage = "rename";
@@ -1688,6 +1696,23 @@ class BoundedUniqueRows<T extends { id: string } | { agentId: string }> {
   values(): T[] {
     return [...this.rows.values()].map((row) => row.value);
   }
+}
+
+/** Tool-heavy jumps can exceed the IPC envelope even with bounded text. Defer parts, preserving every message. */
+function fitDesktopJumpPage(page: ConversationPage): ConversationPage {
+  const budget = 8_000_000; // Leave headroom for the preload's structural validation budget.
+  const sizes = page.messages.map(jsonByteLength);
+  if (sizes.reduce((total, size) => total + size, 0) <= budget) return page;
+  const perMessage = Math.floor(budget / page.messages.length);
+  return { ...page, messages: page.messages.map((message, index) => {
+    if (sizes[index]! <= perMessage) return message;
+    let bytes = jsonByteLength({ ...message, parts: [] });
+    const offset = message.parts.findIndex((part) => {
+      bytes += jsonByteLength(part) + 1;
+      return bytes > perMessage;
+    });
+    return offset < 0 ? message : { ...message, parts: message.parts.slice(0, offset), nextPartOffset: offset };
+  }) };
 }
 
 function jsonByteLength(value: unknown): number {

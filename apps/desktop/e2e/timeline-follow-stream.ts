@@ -97,7 +97,7 @@ export async function assertTimelineFollowStream(page: Page, fixture: TimelineFo
   const hideSidebar = page.getByRole("button", { name: "Hide sidebar", exact: true });
   if (await hideSidebar.isVisible()) await hideSidebar.click();
   const timeline = page.locator(".timeline");
-  const jump = page.getByRole("button", { name: "Jump to latest", exact: true });
+  const jump = page.getByRole("button", { name: "回到最新", exact: true });
   const contains = async (text: string): Promise<boolean> => (await timeline.innerText()).includes(text);
   const bottom = async (): Promise<boolean> => timeline.evaluate((element) =>
     element.scrollHeight - element.scrollTop - element.clientHeight <= 2);

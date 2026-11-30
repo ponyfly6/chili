@@ -1,0 +1,110 @@
+/* Conversation rail: one tick per request along the timeline's left edge. */
+.conversation-rail {
+  position: absolute;
+  z-index: 3;
+  top: 10px;
+  bottom: 10px;
+  left: 6px;
+  width: 34px;
+  pointer-events: none;
+}
+
+.conversation-rail[data-visible] { pointer-events: auto; cursor: pointer; }
+
+.conversation-rail-tick {
+  position: absolute;
+  left: 6px;
+  height: 8px;
+  min-height: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  transform: translateY(-50%);
+  transition: width 140ms var(--ease, ease-out);
+  cursor: pointer;
+}
+
+.conversation-rail-tick::before {
+  position: absolute;
+  top: 50%;
+  left: 0;
+  width: 100%;
+  height: 2px;
+  border-radius: 1px;
+  background: var(--line-strong);
+  transform: translateY(-50%);
+  transition: background-color 140ms ease;
+  content: "";
+}
+
+.conversation-rail-tick[data-state="near"]::before { background: color-mix(in srgb, var(--text) 32%, transparent); }
+.conversation-rail-tick[data-state="current"]::before,
+.conversation-rail-tick[data-state="hovered"]::before { background: var(--text); }
+.conversation-rail-tick:focus-visible { outline: none; }
+.conversation-rail-tick:focus-visible::before { background: var(--accent); }
+
+.conversation-rail-card {
+  position: absolute;
+  left: 40px;
+  width: 300px;
+  padding: 11px 14px 9px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--panel-raised);
+  box-shadow: var(--shadow-float);
+  pointer-events: none;
+  transform: translateY(-50%);
+  animation: conversation-rail-card-in 120ms var(--ease, ease-out);
+}
+
+.conversation-rail-card strong {
+  display: block;
+  overflow: hidden;
+  color: var(--text);
+  font-size: 13px;
+  font-weight: 620;
+  line-height: 1.45;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.conversation-rail-card p {
+  display: -webkit-box;
+  margin: 5px 0 0;
+  overflow: hidden;
+  color: var(--text-secondary);
+  font-size: 12px;
+  line-height: 1.6;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+}
+
+.conversation-rail-card .conversation-rail-pending { color: var(--faint); }
+
+.conversation-rail-card small {
+  display: block;
+  margin-top: 6px;
+  color: var(--faint);
+  font-size: 11px;
+  text-align: right;
+}
+
+@keyframes conversation-rail-card-in {
+  from { opacity: 0; transform: translate(-4px, -50%); }
+  to { opacity: 1; transform: translate(0, -50%); }
+}
+
+/* The request a jump landed on glows briefly. */
+.conversation-task[data-rail-target] .message-user .message-body {
+  animation: conversation-rail-target 1.6s var(--ease, ease-out);
+}
+
+@keyframes conversation-rail-target {
+  0%, 30% { box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 28%, transparent); }
+  100% { box-shadow: 0 0 0 3px transparent; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .conversation-rail-tick, .conversation-rail-tick::before { transition: none; }
+  .conversation-rail-card, .conversation-task[data-rail-target] .message-user .message-body { animation: none; }
+}

@@ -6,7 +6,7 @@ export class MessageHistory {
   state: MessageHistoryState = { messages: [], loading: false };
   private disposed = false;
   private refreshRequested = false;
-  constructor(private readonly read: (before?: string) => Promise<ConversationPage>, private readonly changed: (state: MessageHistoryState) => void) {}
+  constructor(private readonly read: (before?: string, through?: string) => Promise<ConversationPage>, private readonly changed: (state: MessageHistoryState) => void) {}
   dispose(): void { this.disposed = true; }
   async refresh(): Promise<void> {
     this.refreshRequested = true;
@@ -43,6 +43,24 @@ export class MessageHistory {
       this.publish({ messages: unique([...page.messages, ...this.state.messages]), before: page.nextBeforeMessageId, loading: false });
     } catch (error) { this.fail(error); }
     if (this.refreshRequested) await this.refresh();
+  }
+  /** Loads every older message back to the task containing `messageId`, contiguous with what is loaded. */
+  async through(messageId: string): Promise<void> {
+    for (let pages = 0; pages < 20; pages += 1) {
+      const before = this.state.before;
+      if (this.state.messages.some((message) => message.id === messageId) || !before || this.state.loading || this.disposed) return;
+      this.publish({ ...this.state, loading: true, error: undefined });
+      try {
+        const page = await this.read(before, messageId);
+        if (page.nextBeforeMessageId === before) throw new Error("历史分页游标没有前进");
+        this.publish({ messages: unique([...page.messages, ...this.state.messages]), before: page.nextBeforeMessageId, loading: false });
+      } catch (error) {
+        this.fail(error);
+        return;
+      } finally {
+        if (this.refreshRequested && !this.state.loading) await this.refresh();
+      }
+    }
   }
   private fail(error: unknown): void { this.publish({ ...this.state, loading: false, error: error instanceof Error ? error.message : "历史读取失败，请重试。" }); }
   private publish(state: MessageHistoryState): void { if (!this.disposed) { this.state = state; this.changed(state); } }

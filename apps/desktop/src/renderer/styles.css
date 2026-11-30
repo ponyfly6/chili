@@ -1173,30 +1173,7 @@ kbd {
   color: var(--text-secondary);
 }
 
-.markdown-code {
-  position: relative;
-  margin: 12px 0 16px;
-}
-
-.markdown-code > span {
-  position: absolute;
-  z-index: 1;
-  top: 7px;
-  right: 10px;
-  color: var(--faint);
-  font-family: ui-monospace, "SFMono-Regular", Menlo, monospace;
-  font-size: 12px;
-  text-transform: lowercase;
-}
-
-.markdown-code pre {
-  max-height: 420px;
-  margin: 0;
-  padding: 13px 14px;
-  white-space: pre;
-}
-
-.markdown-table-wrap {
+.markdown .md-table-wrap {
   max-width: 100%;
   overflow: auto;
   margin: 12px 0 16px;

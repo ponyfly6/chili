@@ -7,6 +7,7 @@ import { MAX_PINNED_TASKS, type DesktopEvent, type DesktopProject, type DesktopP
 import type { DesktopControlService } from "./control-service.js";
 import type { SidecarManager } from "./sidecar-manager.js";
 import { DesktopProjectSettings, type SavedDesktopProject, type SavedPinnedTask } from "./project-settings.js";
+import { projectFileUrl } from "./project-file.js";
 import { projectRendererRuntimeEvent } from "./renderer-event-projection.js";
 
 export interface DesktopProjectRuntime {
@@ -45,6 +46,7 @@ export class DesktopProjectManager {
     /** Show the folder in Finder. */
     reveal(path: string): Promise<void>;
     openIn(path: string, app: DesktopProjectOpener): Promise<void>;
+    openExternal(url: string): Promise<void>;
     openers(): Promise<DesktopProjectOpener[]>;
     /** Open the custom model endpoint file in the user's editor. */
     openProviderConfig(path: string): Promise<void>;
@@ -93,11 +95,15 @@ export class DesktopProjectManager {
     }
     if (request.type === "workspace.activate") return this.activate(request.id) as Promise<DesktopResponse<Request>>;
     if (request.type === "project.openers") return this.options.openers() as Promise<DesktopResponse<Request>>;
-    if (request.type === "project.reveal" || request.type === "project.open") {
+    if (request.type === "project.reveal" || request.type === "project.open" || request.type === "project.openFile") {
       const entry = this.entries.get(request.id);
       if (!entry) throw new Error("Project is no longer available");
       if (request.type === "project.reveal") await this.options.reveal(entry.saved.path);
-      else await this.options.openIn(entry.saved.path, request.app);
+      else if (request.type === "project.open") await this.options.openIn(entry.saved.path, request.app);
+      else {
+        if (!(await this.options.openers()).includes(request.app)) throw new Error("The selected editor is not installed");
+        await this.options.openExternal(await projectFileUrl(entry.saved.path, request));
+      }
       return { opened: true } as DesktopResponse<Request>;
     }
     if (request.type === "project.pin") {

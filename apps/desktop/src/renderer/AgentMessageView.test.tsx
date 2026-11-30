@@ -8,7 +8,7 @@ test("agent messages read as collaboration from a named agent, not the person's 
   expect(html).toContain("engineering-health");
   expect(html).toContain("发来消息");
   expect(html).toContain("等待读取");
-  expect(html).toContain("__probe__");
+  expect(html).toContain("probe");
   expect(html).not.toContain("[Agent ");
   expect(html).not.toContain("message-user");
   expect(html).not.toContain("撤回");

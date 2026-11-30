@@ -22,7 +22,7 @@ export async function assertHistoryPagination(page: Page, workspace: string, rep
 
   await timeline.hover();
   await page.mouse.wheel(0, -500);
-  await page.getByRole("button", { name: "Jump to latest", exact: true }).waitFor();
+  await page.getByRole("button", { name: "回到最新", exact: true }).waitFor();
   await page.waitForTimeout(150);
   const anchor = await timeline.evaluate((element) => {
     const top = element.getBoundingClientRect().top;

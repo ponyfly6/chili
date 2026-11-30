@@ -45,6 +45,8 @@ export default defineConfig({
     plugins: [react(), externalReactPreamble()],
     build: {
       ...(isolatedBuildRoot ? { outDir: resolve(isolatedBuildRoot, "out/renderer") } : {}),
+      // Fonts are never inlined: the CSP allows font-src 'self', not data: URLs (KaTeX ships small fonts).
+      assetsInlineLimit: (file: string) => /\.(?:woff2?|ttf|otf)$/i.test(file) ? false : undefined,
       rollupOptions: {
         input: resolve(import.meta.dirname, "src/renderer/index.html"),
       },

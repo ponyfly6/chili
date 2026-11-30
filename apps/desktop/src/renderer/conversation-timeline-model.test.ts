@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import type { HistoryMessage } from "@chili/protocol";
 import type { HistoryPart } from "@chili/protocol";
-import { agentsByTask, assessToolFailures, codeModeHeadline, conversationStatusNote, failureReasonText, mergeHistoryParts, conversationTasks, formatElapsed, formatStepDuration, historyToolStatus, historyToolTitle, isProcessPart, messageTime, outputTail, processActivity, processEntries, processGroupSummary, processOverview, reasoningSnippet, taskSegments } from "./conversation-timeline-model.js";
+import { agentsByTask, assessToolFailures, codeModeHeadline, conversationStatusNote, failureReasonText, mergeHistoryParts, overlayLiveText, conversationTasks, formatElapsed, formatStepDuration, historyToolStatus, historyToolTitle, isProcessPart, messageTime, outputTail, processActivity, processEntries, processGroupSummary, processOverview, reasoningSnippet, taskSegments } from "./conversation-timeline-model.js";
 
 const message = (id: string, workId: string, role: HistoryMessage["role"] = "assistant"): HistoryMessage => ({ id, workId, sessionId: "s", role, createdAt: 1, parts: [{ id: `${id}_text`, type: "text", text: id, hasMore: false }] });
 test("loading an earlier page extends the same task without reordering supplements or requiring the whole task", () => {
@@ -267,4 +267,17 @@ test("message times show the clock today and the date otherwise", () => {
   expect(messageTime(new Date(2026, 10, 24, 9, 5).getTime(), now)).toBe("09:05");
   expect(messageTime(new Date(2026, 10, 2, 13, 58).getTime(), now)).toBe("11月2日 13:58");
   expect(messageTime(new Date(2025, 0, 3, 8, 0).getTime(), now)).toBe("2025年1月3日 08:00");
+});
+
+test("streaming parts grow from the live projection only when it extends history", () => {
+  const base: HistoryMessage = { id: "m", sessionId: "s", role: "assistant", createdAt: 1, parts: [
+    { id: "t", type: "text", text: "Hello", hasMore: false },
+    { id: "done", type: "text", text: "Fixed", hasMore: false, completion: "completed" },
+    { id: "cut", type: "text", text: "Long", hasMore: true },
+  ] };
+  const live = (_message: string, part: string) => ({ t: "Hello world", done: "Fixed and more", cut: "Long and longer" } as Record<string, string>)[part];
+  const merged = overlayLiveText(base, live);
+  expect(merged.parts.map((part) => part.text)).toEqual(["Hello world", "Fixed", "Long"]);
+  expect(overlayLiveText(base, () => "Different")).toBe(base);
+  expect(overlayLiveText(base, undefined)).toBe(base);
 });

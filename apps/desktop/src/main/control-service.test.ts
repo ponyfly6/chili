@@ -22,6 +22,24 @@ test("message history snapshot reads root previews and controls without replayin
   expect(reads).toMatchObject([{ sessionId: "root", controlsOnly: true }, { sessionId: "root" }]);
 });
 
+test("a large desktop jump keeps every message and supplies part cursors within the preload budget", async () => {
+  const messages = Array.from({ length: 600 }, (_, i) => ({
+    id: String(i), role: "assistant", sessionId: "child", createdAt: i,
+    parts: Array.from({ length: 4 }, (_, j) => ({ id: `p_${i}_${j}`, type: "text", text: "x".repeat(6000), hasMore: false })),
+  }));
+  const client = {
+    conversationPage: async (input: unknown) => {
+      expect(input).toMatchObject({ sessionId: "root", targetSessionId: "child", throughMessageId: "0", beforeMessageId: "600" });
+      return { sessionId: "child", messages, nextBeforeMessageId: "0" };
+    },
+  } as unknown as RuntimeClient;
+  const request = { type: "conversation.page", sessionId: "root", targetSessionId: "child", throughMessageId: "0", beforeMessageId: "600" } as const;
+  const page = parseDesktopResponse(request, await serviceFor(client).invoke(request));
+  expect(page.messages.map((m) => m.id)).toEqual(messages.map((m) => m.id));
+  expect(page.nextBeforeMessageId).toBe("0");
+  expect(page.messages.every((m) => m.parts.length > 0 && m.parts.length < 4 && m.nextPartOffset === m.parts.length)).toBe(true);
+});
+
 test("archived message history retains descendant entry points without Agent control or child replay", async () => {
   const client = {
     conversationPage: async () => ({ sessionId: "root", messages: [] }),
@@ -404,7 +422,8 @@ describe("desktop task controls", () => {
     const order: string[] = [];
     let promptSubmissions = 0;
     const client = {
-      createSession: async (input: { permissionProfile: string }) => {
+      createSession: async (input: { permissionProfile: string; renderer?: string }) => {
+        expect(input.renderer).toBe("desktop");
         expect(input.permissionProfile).toBe("full-access");
         order.push("create");
         return { sessionId: "session_created" };

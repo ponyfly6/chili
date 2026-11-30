@@ -69,3 +69,20 @@ test("uncontrolled or removed selections fall back to an available delivery", ()
     expect(html).toContain("已经交付的说明。");
   }
 });
+
+test("a file referenced in a reply opens in a temporary tab with editor actions", () => {
+  const html = renderToStaticMarkup(<ResultsPanel transport={{} as ControlTransport} sessionId="session" workspace="/work" results={deliveries}
+    selectedPath="src/app.ts" referencedPath="src/app.ts" selectedLine={12} editors={["vscode", "cursor"]} onOpenInEditor={async () => ({ opened: true })} />);
+  expect(html).toContain("<h2>app.ts</h2>");
+  expect(html).toContain("回复中引用的文件");
+  expect(html).toContain('aria-pressed="true" title="src/app.ts"');
+  expect(html).toContain('title="first.md"');
+});
+
+test("a referenced line is numbered and marked in the source", () => {
+  const code = { ...htmlResult, kind: "code" as const, path: "a.ts", content: "one\ntwo\nthree" };
+  const html = renderToStaticMarkup(<ResultPreviewContent result={code} label="代码" line={2} />);
+  expect(html).toContain('<span class="results-line" data-current="">');
+  expect(html).toContain('<span class="results-line-number" aria-hidden="true">2</span>two');
+  expect(html.match(/results-line-number/g)).toHaveLength(3);
+});

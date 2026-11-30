@@ -89,6 +89,7 @@ export function configureSessionSecurity(): void {
       "script-src 'self' 'unsafe-eval'",
       "style-src 'self' 'unsafe-inline'",
       "img-src 'self' data:",
+      "font-src 'self'",
       "frame-src chili-result:",
       `connect-src ${url.origin} ${url.protocol === "https:" ? `wss://${url.host}` : `ws://${url.host}`}`,
       "object-src 'none'",

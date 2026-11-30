@@ -1,6 +1,9 @@
-import { expect, test } from "bun:test";
+import { beforeAll, expect, test } from "bun:test";
+import { preloadMarkdownFeatures } from "@chili/markdown";
 import { renderToStaticMarkup } from "react-dom/server";
 import { MarkdownText, MessagePart } from "./App.js";
+
+beforeAll(async () => { await preloadMarkdownFeatures(); });
 
 test("renders common assistant markdown as semantic React content", () => {
   const html = renderToStaticMarkup(
@@ -22,20 +25,29 @@ test("renders common assistant markdown as semantic React content", () => {
   expect(html).toContain("<strong>one path</strong>");
   expect(html).toContain("<code>bun test</code>");
   expect(html).toContain("<ol>");
-  expect(html).toContain("<pre><code>const ready = true;</code></pre>");
+  expect(html).toContain('<span class="md-code-lang">ts</span>');
+  expect(html.replace(/<[^>]+>/g, "")).toContain("const ready = true;");
+  expect(html).toContain("hljs-keyword");
   expect(html).not.toContain("## Result");
   expect(html).not.toContain("```ts");
 });
 
 test("escapes model text and only activates explicit http links", () => {
   const html = renderToStaticMarkup(
-    <MarkdownText text={'<script>alert("no")</script> [safe](https://example.com) [local](file:///tmp/no)'} />,
+    <MarkdownText text={'<script>alert("no")</script>\n\n[safe](https://example.com) [local](file:///tmp/no)'} />,
   );
 
   expect(html).toContain("&lt;script&gt;");
   expect(html).not.toContain("<script>");
-  expect(html).toContain('href="https://example.com"');
+  expect(html).toContain('href="https://example.com/"');
   expect(html).not.toContain('href="file:///tmp/no"');
+});
+
+test("folds a reference answer written with details and summary", () => {
+  const html = renderToStaticMarkup(<MarkdownText text={"题目\n\n<details><summary>参考答案</summary>\n**B**\n</details>"} />);
+  expect(html).toContain("<details><summary>参考答案</summary>");
+  expect(html).toContain("<strong>B</strong>");
+  expect(html).not.toContain("&lt;details&gt;");
 });
 
 test("keeps an orphaned raw tool result collapsed by default", () => {

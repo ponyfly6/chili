@@ -4,8 +4,8 @@ import { DESKTOP_FONTS, DESKTOP_PALETTES, DESKTOP_TEXT_SIZES, type DesktopAppear
 import { isResultPreviewUrl, MAX_RESULT_IMAGE_BYTES, MAX_RESULT_TEXT_BYTES, resultFileType, type DesktopResultRead } from "./result-preview.js";
 import {
   parseSessionUsageStats, parseModelStepTiming, parseContextBreakdown, type SessionUsageStats,
-  parseRuntimeAgentProgress, parseConversationPage, parseHistoryMessage, parseHistoryContent, parseHistoryToolPage,
-  type ConversationPage, type HistoryMessage, type HistoryContent, type HistoryToolPage,
+  parseRuntimeAgentProgress, parseConversationOutline, parseConversationPage, parseHistoryMessage, parseHistoryContent, parseHistoryToolPage,
+  type ConversationOutline, type ConversationPage, type HistoryMessage, type HistoryContent, type HistoryToolPage,
   TOOL_ERROR_SUMMARY_CHARS,
   normalizeSessionTitle,
   parseChiliEvent,
@@ -106,8 +106,10 @@ export interface DesktopProject {
   pinnedTasks: Array<{ id: string; title: string }>;
 }
 
+const PROJECT_FILE_EDITORS = ["vscode", "cursor"] as const;
+export type DesktopProjectFileEditor = (typeof PROJECT_FILE_EDITORS)[number];
 /** Apps a project folder can be opened in from the sidebar. */
-export const DESKTOP_PROJECT_OPENERS = ["vscode", "cursor", "terminal"] as const;
+export const DESKTOP_PROJECT_OPENERS = [...PROJECT_FILE_EDITORS, "terminal"] as const;
 export type DesktopProjectOpener = (typeof DESKTOP_PROJECT_OPENERS)[number];
 export const MAX_PINNED_TASKS = 50;
 
@@ -207,7 +209,8 @@ export type DesktopMcpConnectionState = Pick<RuntimeMcpServerDescriptor, "name" 
 
 type DesktopOperation =
   | { type: "session.stats"; sessionId: string; targetSessionId?: string }
-  | { type: "conversation.page"; sessionId: string; targetSessionId?: string; beforeMessageId?: string }
+  | { type: "conversation.outline"; sessionId: string; targetSessionId?: string }
+  | { type: "conversation.page"; sessionId: string; targetSessionId?: string; beforeMessageId?: string; throughMessageId?: string }
   | { type: "conversation.message"; sessionId: string; targetSessionId?: string; messageId: string; partOffset?: number }
   | { type: "conversation.content"; sessionId: string; targetSessionId?: string; kind: "part" | "tool"; id: string; field: HistoryContent["field"]; offset?: number }
   | { type: "conversation.tools"; sessionId: string; targetSessionId?: string; parentCallId: string; afterToolId?: string }
@@ -222,6 +225,7 @@ type DesktopOperation =
   | { type: "project.remove"; id: string }
   | { type: "project.reveal"; id: string }
   | { type: "project.open"; id: string; app: DesktopProjectOpener }
+  | { type: "project.openFile"; id: string; path: string; line?: number; app: DesktopProjectFileEditor }
   | { type: "project.openers" }
   | { type: "sessions.list"; query?: string; status?: SessionListStatus }
   | ({ type: "sessions.create" } & DesktopCreateSessionOptions)
@@ -305,6 +309,7 @@ export type DesktopRequest = DesktopOperation & { projectId?: string };
 
 export interface DesktopResponseMap {
   "session.stats": SessionUsageStats;
+  "conversation.outline": ConversationOutline;
   "conversation.page": ConversationPage;
   "conversation.message": HistoryMessage;
   "conversation.content": HistoryContent;
@@ -320,6 +325,7 @@ export interface DesktopResponseMap {
   "project.remove": DesktopState;
   "project.reveal": { opened: boolean };
   "project.open": { opened: boolean };
+  "project.openFile": { opened: boolean };
   "project.openers": DesktopProjectOpener[];
   "sessions.list": RuntimeSessionSummary[];
   "sessions.create": DesktopCreateSessionResult;
@@ -417,6 +423,14 @@ function parseDesktopOperation(value: unknown): DesktopOperation {
   }
   if (type === "project.remove" || type === "project.reveal") return { type, id: requireProjectId(record.id, "id") };
   if (type === "project.open") return { type, id: requireProjectId(record.id, "id"), app: requireEnum(record.app, DESKTOP_PROJECT_OPENERS, "app") as DesktopProjectOpener };
+  if (type === "project.openFile") {
+    const path = requireString(record.path, "path", 4_096, true);
+    if (!path.trim() || /\p{Cc}/u.test(path)) throw new TypeError("Invalid project file path");
+    const line = record.line === undefined ? undefined : requirePositiveInteger(record.line, "line");
+    if (line !== undefined && line > 10_000_000) throw new TypeError("line exceeds 10000000");
+    return { type, id: requireProjectId(record.id, "id"), path, ...(line === undefined ? {} : { line }),
+      app: requireEnum(record.app, PROJECT_FILE_EDITORS, "app") as DesktopProjectFileEditor };
+  }
   if (type === "project.openers") return { type };
   if (type === "reading.get") return { type };
   if (type === "reading.set") return { type, expandWork: requireBoolean(record.expandWork, "expandWork"), autoOpenResults: requireBoolean(record.autoOpenResults, "autoOpenResults") };
@@ -455,13 +469,17 @@ function parseDesktopOperation(value: unknown): DesktopOperation {
   if (type === "session.stats" || type.startsWith("conversation.")) {
     const common = { sessionId: requireIdentifier(record.sessionId, "sessionId"),
       ...(record.targetSessionId === undefined ? {} : { targetSessionId: requireIdentifier(record.targetSessionId, "targetSessionId") }) };
-    if (type === "session.stats") return { type, ...common };
+    if (type === "session.stats" || type === "conversation.outline") return { type, ...common };
     const offset = (key: string) => {
       const value = record[key];
       if (value !== undefined && (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0)) throw new TypeError(`Invalid ${key}`);
       return value as number | undefined;
     };
-    if (type === "conversation.page") return { type, ...common, ...(record.beforeMessageId === undefined ? {} : { beforeMessageId: requireIdentifier(record.beforeMessageId, "beforeMessageId") }) };
+    if (type === "conversation.page") return {
+      type, ...common,
+      ...(record.beforeMessageId === undefined ? {} : { beforeMessageId: requireIdentifier(record.beforeMessageId, "beforeMessageId") }),
+      ...(record.throughMessageId === undefined ? {} : { throughMessageId: requireIdentifier(record.throughMessageId, "throughMessageId") }),
+    };
     if (type === "conversation.message") return { type, ...common, messageId: requireIdentifier(record.messageId, "messageId"), ...(offset("partOffset") === undefined ? {} : { partOffset: offset("partOffset")! }) };
     if (type === "conversation.tools") return { type, ...common, parentCallId: requireIdentifier(record.parentCallId, "parentCallId"), ...(record.afterToolId === undefined ? {} : { afterToolId: requireIdentifier(record.afterToolId, "afterToolId") }) };
     if (type === "conversation.content") {
@@ -801,7 +819,7 @@ export function parseDesktopResponse<Request extends DesktopRequest>(
   } else if (request.type === "app.state" || request.type === "workspace.select" || request.type === "workspace.activate"
     || request.type === "project.pin" || request.type === "project.remove") {
     response = parseDesktopState(value);
-  } else if (request.type === "project.reveal" || request.type === "project.open") {
+  } else if (request.type === "project.reveal" || request.type === "project.open" || request.type === "project.openFile") {
     const record = requireRecord(value, "project open response");
     assertOnlyKeys(record, ["opened"]);
     response = { opened: requireBoolean(record.opened, "opened") };
@@ -828,6 +846,8 @@ export function parseDesktopResponse<Request extends DesktopRequest>(
     response = { opened: requireBoolean(record.opened, "opened") };
   } else if (request.type === "session.stats") {
     response = parseSessionUsageStats(value);
+  } else if (request.type === "conversation.outline") {
+    response = parseConversationOutline(value);
   } else if (request.type === "conversation.page") {
     response = parseConversationPage(value);
   } else if (request.type === "conversation.message") {
@@ -983,8 +1003,8 @@ export function parseDesktopInvokeResponse<Request extends DesktopRequest>(
 }
 
 function assertDesktopResponseScope(request: DesktopRequest, response: unknown): void {
-  if (request.type === "conversation.page" || request.type === "conversation.message" || request.type === "conversation.content" || request.type === "conversation.tools") {
-    const value = response as ConversationPage & HistoryMessage & HistoryContent & HistoryToolPage;
+  if (request.type === "conversation.outline" || request.type === "conversation.page" || request.type === "conversation.message" || request.type === "conversation.content" || request.type === "conversation.tools") {
+    const value = response as ConversationOutline & ConversationPage & HistoryMessage & HistoryContent & HistoryToolPage;
     requireMatchingSessionId(request.targetSessionId ?? request.sessionId, value.sessionId, "history.sessionId");
     if (request.type === "conversation.message" && value.id !== request.messageId) throw new TypeError("History belongs to another message");
     if (request.type === "conversation.content" && (value.id !== request.id || value.field !== request.field || value.offset !== (request.offset ?? 0))) throw new TypeError("History content does not match request");
@@ -1428,6 +1448,7 @@ function requestKeys(type: string): readonly string[] {
   if (type === "workspace.activate" || type === "project.remove" || type === "project.reveal") return ["type", "id"];
   if (type === "project.pin") return ["type", "id", "sessionId", "title", "pinned"];
   if (type === "project.open") return ["type", "id", "app"];
+  if (type === "project.openFile") return ["type", "id", "path", "line", "app"];
   if (type === "project.openers") return ["type"];
   if (type === "reading.get") return ["type"];
   if (type === "reading.set") return ["type", "expandWork", "autoOpenResults"];
@@ -1455,8 +1476,8 @@ function requestKeys(type: string): readonly string[] {
   if (type === "providers.list" || type === "providers.config.open") return ["type"];
   if (type === "providers.change") return ["type", "change"];
   if (type === "providers.discover") return ["type", "discovery"];
-  if (type === "session.stats") return ["type", "sessionId", "targetSessionId"];
-  if (type === "conversation.page") return ["type", "sessionId", "targetSessionId", "beforeMessageId"];
+  if (type === "session.stats" || type === "conversation.outline") return ["type", "sessionId", "targetSessionId"];
+  if (type === "conversation.page") return ["type", "sessionId", "targetSessionId", "beforeMessageId", "throughMessageId"];
   if (type === "conversation.message") return ["type", "sessionId", "targetSessionId", "messageId", "partOffset"];
   if (type === "conversation.content") return ["type", "sessionId", "targetSessionId", "kind", "id", "field", "offset"];
   if (type === "conversation.tools") return ["type", "sessionId", "targetSessionId", "parentCallId", "afterToolId"];

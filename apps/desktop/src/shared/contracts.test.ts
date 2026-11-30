@@ -28,6 +28,21 @@ describe("desktop IPC contracts", () => {
     expect(() => parseDesktopRequest({ ...request, limit: 100_000 })).toThrow();
   });
 
+  test("preload accepts scoped outline and jump requests and validates their replies", () => {
+    const scope = { projectId: "proj", sessionId: "root", targetSessionId: "child" };
+    const outline = { type: "conversation.outline", ...scope } as const;
+    const jump = { type: "conversation.page", ...scope, throughMessageId: "start", beforeMessageId: "end" } as const;
+    expect(parseDesktopRequest(outline)).toEqual(outline);
+    expect(parseDesktopRequest(jump)).toEqual(jump);
+    expect(() => parseDesktopRequest({ ...jump, throughMessageId: "" })).toThrow();
+    expect(() => parseDesktopInvokeResponse(outline, { sessionId: "root", turns: [] })).toThrow("sessionId");
+    expect(parseDesktopInvokeResponse(outline, { sessionId: "child", turns: [] }).turns).toEqual([]);
+    const message = { sessionId: "child", id: "m", role: "assistant", createdAt: 0, parts: [] };
+    const messages = Array.from({ length: 600 }, (_, i) => ({ ...message, id: String(i) }));
+    expect(parseDesktopInvokeResponse(jump, { sessionId: "child", messages }).messages).toHaveLength(600);
+    expect(() => parseDesktopInvokeResponse(jump, { sessionId: "child", messages: [...messages, message] })).toThrow();
+  });
+
   test("identifies child sessions through Agent metadata", () => {
     const row = { id: "session_1", cwd: "/repo", status: "active", createdAt: 1, updatedAt: 2 };
     const agent = { parentSessionId: "root", name: "child", path: "/root/child", policy: {} };
@@ -118,6 +133,27 @@ describe("desktop IPC contracts", () => {
     expect(() => parseDesktopResponse({ type: "project.openers" }, ["finder"])).toThrow();
     expect(parseDesktopEvent({ type: "queue.changed", projectId: "project-b", sessionId: "session-1", count: 2 }))
       .toEqual({ type: "queue.changed", projectId: "project-b", sessionId: "session-1", count: 2 });
+  });
+
+  test("parses project file requests and validates the editor, literal path, line and open result", () => {
+    const request = { type: "project.openFile", id: "project-a", app: "vscode", path: " source #1.ts " } as const;
+    expect(parseDesktopRequest(request)).toEqual(request);
+    for (const line of [1, 10_000_000]) {
+      const absolute = { ...request, app: "cursor", path: "/repo/雪.ts", line } as const;
+      expect(parseDesktopRequest(absolute)).toEqual(absolute);
+    }
+    for (const change of [
+      { id: undefined }, { id: "../repo" }, { app: "terminal" }, { path: "" }, { path: "   " }, { path: 1 },
+      { path: "a".repeat(4_097) }, { path: "\nfile.ts" }, { path: "file.ts\t" }, { path: "a\u0085b" }, { url: "file:///repo" },
+    ]) expect(() => parseDesktopRequest({ ...request, ...change })).toThrow();
+    for (const line of [0, -1, 1.5, NaN, Infinity, 10_000_001, 2 ** 53, "42", null]) {
+      expect(() => parseDesktopRequest({ ...request, line })).toThrow();
+    }
+    expect(parseDesktopResponse(request, { opened: true })).toEqual({ opened: true });
+    expect(parseDesktopResponse(request, { opened: false })).toEqual({ opened: false });
+    for (const value of [{}, { opened: "yes" }, { opened: true, path: "/repo" }]) {
+      expect(() => parseDesktopResponse(request, value)).toThrow();
+    }
   });
 
   test("validates appearance preferences and rejects arbitrary settings at the IPC boundary", () => {

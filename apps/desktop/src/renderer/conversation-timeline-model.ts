@@ -21,6 +21,24 @@ export function agentsByTask<T extends { createdAt?: number }>(agents: readonly 
   return groups;
 }
 /** Group only the loaded page slice. A stable server anchor joins page boundaries. */
+/**
+ * History pages refresh on a debounce, while the runtime projection updates on every stream
+ * event. A still-streaming text or reasoning part shows the projection's newer text when it
+ * extends what history already has, so replies grow smoothly instead of in page-sized steps.
+ */
+export function overlayLiveText(message: HistoryMessage, live: ((messageId: string, partId: string) => string | undefined) | undefined): HistoryMessage {
+  if (!live) return message;
+  let changed = false;
+  const parts = message.parts.map((part) => {
+    if ((part.type !== "text" && part.type !== "reasoning") || part.completion || part.hasMore || part.callId) return part;
+    const text = live(message.id, part.id);
+    if (text === undefined || text.length <= part.text.length || !text.startsWith(part.text)) return part;
+    changed = true;
+    return { ...part, text };
+  });
+  return changed ? { ...message, parts } : message;
+}
+
 export function conversationTasks(messages: readonly HistoryMessage[]): ConversationTask[] {
   const tasks: ConversationTask[] = [];
   const seenTools = new Set<string>();

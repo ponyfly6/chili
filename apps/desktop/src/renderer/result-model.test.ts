@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import type { ChatTranscriptItem } from "@chili/sdk";
-import { discoverDesktopResults, localResultPath } from "./result-model.js";
+import { discoverDesktopResults, localResultPath, referencedWorkspacePath } from "./result-model.js";
 
 type ToolRow = Extract<ChatTranscriptItem, { kind: "tool" }>;
 function tool(toolName: string, input: unknown, output?: string, overrides: Partial<ToolRow> = {}): ChatTranscriptItem {
@@ -92,4 +92,14 @@ test("keeps earlier explicit deliveries through long conversations and bounds di
   expect(files).toHaveLength(1);
   expect(files[0]?.label).toHaveLength(120);
   expect(files[0]?.description).toHaveLength(500);
+});
+
+test("paths mentioned in replies resolve inside the workspace only", () => {
+  expect(referencedWorkspacePath("./src/app.ts", "/work")).toBe("src/app.ts");
+  expect(referencedWorkspacePath("src\\win\\a.ts", "/work")).toBe("src/win/a.ts");
+  expect(referencedWorkspacePath("/work/pkg/a.ts", "/work")).toBe("pkg/a.ts");
+  expect(referencedWorkspacePath("/elsewhere/a.ts", "/work")).toBeUndefined();
+  expect(referencedWorkspacePath("../secret.ts", "/work")).toBeUndefined();
+  expect(referencedWorkspacePath("src/../../x.ts", "/work")).toBeUndefined();
+  expect(referencedWorkspacePath("~/x.ts", "/work")).toBeUndefined();
 });

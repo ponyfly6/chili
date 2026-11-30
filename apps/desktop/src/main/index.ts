@@ -151,6 +151,7 @@ async function bootstrap(): Promise<void> {
       if (error) throw new Error(error);
     },
     openIn: openProjectIn,
+    openExternal: (url) => shell.openExternal(url),
     openers: installedProjectOpeners,
     openProviderConfig,
     createRuntime: (project) => {

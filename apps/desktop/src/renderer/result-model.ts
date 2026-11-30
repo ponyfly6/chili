@@ -46,6 +46,19 @@ export function localResultPath(rawPath: string, workspace: string): string | un
   return relative;
 }
 
+/**
+ * A path a reply mentions, as a workspace-relative path the file panel can read.
+ * Absolute paths must lie inside the workspace; `..` segments are refused.
+ */
+export function referencedWorkspacePath(rawPath: string, workspace: string): string | undefined {
+  const path = rawPath.trim().replace(/^(?:\.\/)+/u, "");
+  if (!path || path.length > 4_096 || /[\u0000-\u001f\u007f]/u.test(path) || path.startsWith("~")) return undefined;
+  if (/^(?:\/|[a-z]:[\\/])/iu.test(path)) return localResultPath(path, workspace);
+  const segments = path.replaceAll("\\", "/").split("/");
+  if (segments.some((segment) => !segment || segment === "." || segment === "..")) return undefined;
+  return segments.join("/");
+}
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }

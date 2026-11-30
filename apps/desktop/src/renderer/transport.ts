@@ -6,6 +6,7 @@ import type {
   DesktopCreateSessionOptions,
   DesktopRuntimeFeatures,
   DesktopEventEnvelope,
+  DesktopProjectFileEditor,
   DesktopProjectOpener,
   DesktopProviderChange,
   DesktopResponseMap,
@@ -32,6 +33,7 @@ import type {
  */
 export interface ControlTransport {
   sessionStats?(input: { sessionId: string; targetSessionId?: string }): Promise<SessionUsageStats>;
+  conversationOutline?(input: Omit<Extract<import("../shared/contracts.js").DesktopRequest, { type: "conversation.outline" }>, "type">): Promise<DesktopResponseMap["conversation.outline"]>;
   conversationPage?(input: Omit<Extract<import("../shared/contracts.js").DesktopRequest, { type: "conversation.page" }>, "type">): Promise<DesktopResponseMap["conversation.page"]>;
   historyMessage?(input: Omit<Extract<import("../shared/contracts.js").DesktopRequest, { type: "conversation.message" }>, "type">): Promise<DesktopResponseMap["conversation.message"]>;
   historyContent?(input: Omit<Extract<import("../shared/contracts.js").DesktopRequest, { type: "conversation.content" }>, "type">): Promise<DesktopResponseMap["conversation.content"]>;
@@ -43,6 +45,7 @@ export interface ControlTransport {
   removeProject?(projectId: string): Promise<DesktopState>;
   revealProject?(projectId: string): Promise<DesktopResponseMap["project.reveal"]>;
   openProject?(projectId: string, app: DesktopProjectOpener): Promise<DesktopResponseMap["project.open"]>;
+  openProjectFile?(input: { path: string; line?: number; app: DesktopProjectFileEditor }): Promise<DesktopResponseMap["project.openFile"]>;
   projectOpeners?(): Promise<DesktopProjectOpener[]>;
   state(): Promise<DesktopState>;
   selectWorkspace(): Promise<DesktopState>;

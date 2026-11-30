@@ -33,9 +33,10 @@ import { ChangesPanel } from "./ChangesPanel.js";
 import { latestFileChange } from "./latest-file-change.js";
 import { useTurnChanges } from "./useTurnChanges.js";
 import { ChangeSummaryCard } from "./ChangeSummaryCard.js";
-import { discoverDesktopResults } from "./result-model.js";
+import { discoverDesktopResults, referencedWorkspacePath } from "./result-model.js";
 import { TimelineViewport } from "./TimelineViewport.js";
 import { Icon } from "./icons.js";
+import { Markdown, MarkdownHostProvider, type FileReference, type MarkdownHost } from "@chili/markdown";
 import { formatRelativeTime } from "./relative-time.js";
 import { ConversationTimeline, ReasoningDisclosure, type LiveToolState } from "./ConversationTimeline.js";
 import { conversationStatusNote, failureReasonText } from "./conversation-timeline-model.js";
@@ -162,7 +163,7 @@ export function App({ transport: hostTransport }: { transport: ControlTransport 
   const [quoteDrafts, setQuoteDrafts] = useState<Record<string, ComposerQuote[]>>({});
   const [composer, setComposer] = useState("");
   const [inputDrafts, setInputDrafts] = useState<Record<string, UserInputDraft>>({});
-  const [sidePanel, setSidePanel] = useState<{ scope: string; view: ConversationPanel; path?: string }>();
+  const [sidePanel, setSidePanel] = useState<{ scope: string; view: ConversationPanel; path?: string; line?: number; reference?: boolean }>();
   const panelReturnFocus = useRef<HTMLElement | null>(null);
   const [resultTargets, setResultTargets] = useState<Record<string, string>>({});
   const [viewportWidth, setViewportWidth] = useState(() => window.innerWidth);
@@ -443,6 +444,10 @@ export function App({ transport: hostTransport }: { transport: ControlTransport 
     return { ...(output ? { output } : {}), ...(finished && call.startedAt ? { durationMs: Math.max(0, call.updatedAt - call.startedAt) } : {}),
       ...(correctable || corrected ? { correction: { status: corrected ?? { kind: "available" }, correct: () => void correctDeniedCall(callId) } } : {}) };
   }, [conversationScope, correctDeniedCall, corrections, presentation, runtimeFeatures, selectedReadOnly]);
+  const livePartText = useCallback((messageId: string, partId: string): string | undefined => {
+    const part = presentation?.runtime.messages[messageId]?.parts.find((candidate) => String(candidate.id) === partId);
+    return part && (part.type === "text" || part.type === "reasoning") ? part.text : undefined;
+  }, [presentation]);
   const processes = useMemo(() => presentation && selectedId
     ? processList({ runtime: presentation.runtime, rootSessionId: selectedId, agents: descendantAgents }) : undefined,
   [descendantAgents, presentation, selectedId]);
@@ -458,6 +463,18 @@ export function App({ transport: hostTransport }: { transport: ControlTransport 
     panelReturnFocus.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     setSidePanel({ scope: conversationScope, view, ...(path ? { path } : {}) });
   };
+  /** File references in replies open in the files panel, at their line. */
+  const openFileReference = (reference: FileReference) => {
+    panelReturnFocus.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const path = desktop.workspace ? referencedWorkspacePath(reference.path, desktop.workspace) ?? reference.path : reference.path;
+    setSidePanel({ scope: conversationScope, view: "files", path, reference: true, ...(reference.line ? { line: reference.line } : {}) });
+  };
+  const openFileReferenceRef = useRef(openFileReference);
+  openFileReferenceRef.current = openFileReference;
+  const markdownHost = useMemo<MarkdownHost>(() => ({
+    openFile: (reference) => openFileReferenceRef.current(reference),
+    copyText: async (text) => { if (!(await writeClipboard(text))) throw new Error("复制失败"); },
+  }), []);
   const closePanel = () => {
     setSidePanel(undefined);
     const target = panelReturnFocus.current;
@@ -1502,6 +1519,7 @@ export function App({ transport: hostTransport }: { transport: ControlTransport 
 
   return (
     <ActionNoticeContext.Provider value={actionNotice}>
+    <MarkdownHostProvider value={markdownHost}>
     <div className="app-shell">
       {migrationNotice ? <aside className="floating-alert migration-notice" role="status"><span>{PERMISSION_MIGRATION_NOTICE}</span>
         <button type="button" className="secondary" aria-label="确认迁移提示" onClick={confirmMigrationNotice}>知道了</button></aside> : null}
@@ -1729,7 +1747,7 @@ export function App({ transport: hostTransport }: { transport: ControlTransport 
           {transport.conversationPage && selectedId && !emptyConversation ? <ConversationTimeline key={conversationScope} transport={projectTransport(desktop)} sessionId={selectedId} revision={snapshot} workspace={desktop.workspace} projectId={desktop.projectId}
             inputQueue={snapshot?.inputQueue} statusNote={conversationStatusNote(snapshot?.events ?? [], selectedId, presentation?.chat.status, presentation?.chat.statusReason)}
             agents={agentChips(descendantAgents)} onOpenAgents={() => openPanel("progress")} onQuote={composerEditable ? addQuote : undefined}
-            status={presentation?.chat.status} liveTool={liveTool} expandWork={preferences.expandWork} onOpenResult={(path) => openPanel("files", path)}
+            status={presentation?.chat.status} liveTool={liveTool} livePartText={livePartText} expandWork={preferences.expandWork} onOpenResult={(path) => openPanel("files", path)}
             changeCard={changeTarget && turnChanges?.files.length ? { turnId: changeTarget.turnId,
               node: <ChangeSummaryCard summary={turnChanges} onOpen={() => openPanel("changes")} /> } : undefined} /> : <>
             {historyPage ? <div className="conversation-history" role="navigation" aria-label="会话历史">
@@ -1901,7 +1919,7 @@ export function App({ transport: hostTransport }: { transport: ControlTransport 
             ].map(([label, prompt]) => <button key={label} disabled={!composerEditable} onClick={() => { setComposer(prompt!); composerRef.current?.focus(); }}>{label}</button>)}</div> : null}
           </div>
           </div>
-          {activePanel && selectedId ? <ConversationSidePanel key={conversationScope} title={activePanel.view === "progress" ? "进展" : activePanel.view === "files" ? "交付文件" : activePanel.view === "processes" ? "后台进程" : "改动"}
+          {activePanel && selectedId ? <ConversationSidePanel key={conversationScope} title={activePanel.view === "progress" ? "进展" : activePanel.view === "files" ? (activePanel.reference ? "文件" : "交付文件") : activePanel.view === "processes" ? "后台进程" : "改动"}
             narrow={narrowPanel} onClose={closePanel} returnFocus={panelReturnFocus.current}>
             {activePanel.view === "progress" ? <ProgressPanel projectId={desktop.projectId} sessionId={selectedId} agents={descendantAgents}
               renderHistory={transport.conversationPage ? (agentId) => <ConversationTimeline key={`${conversationScope}:${agentId}`} transport={projectTransport(desktop)} sessionId={selectedId} targetSessionId={agentId} revision={snapshot} /> : undefined}
@@ -1913,7 +1931,9 @@ export function App({ transport: hostTransport }: { transport: ControlTransport 
             {activePanel.view === "changes" ? <ChangesPanel transport={transport} sessionId={changeTarget?.sessionId ?? selectedId}
               {...(changeTarget ? { turnId: changeTarget.turnId } : {})} revision={projection.diffRevision} /> : null}
             {activePanel.view === "files" && desktop.workspace ? <ResultsPanel key={conversationScope} transport={transport} sessionId={selectedId} workspace={desktop.workspace}
-              results={results} {...(activePanel.path ? { selectedPath: activePanel.path } : {})}
+              results={results} {...(activePanel.path ? { selectedPath: activePanel.path } : {})} {...(activePanel.line ? { selectedLine: activePanel.line } : {})} {...(activePanel.reference && activePanel.path ? { referencedPath: activePanel.path } : {})}
+              editors={projectOpeners.filter((opener): opener is "vscode" | "cursor" => opener === "vscode" || opener === "cursor")}
+              {...(transport.openProjectFile ? { onOpenInEditor: (path: string, line: number | undefined, app: "vscode" | "cursor") => transport.openProjectFile!({ path, ...(line ? { line } : {}), app }) } : {})}
               onSelect={(path) => setSidePanel({ scope: conversationScope, view: "files", path })} renderMarkdown={(text) => <MarkdownText text={text} />}
               {...(!runtimeActionsDisabled ? { onContinue: (path: string) => {
                 setResultTargets((current) => ({ ...current, [conversationScope]: path }));
@@ -2002,6 +2022,7 @@ export function App({ transport: hostTransport }: { transport: ControlTransport 
       {actionNotice}
       {copyNotice ? <div className="copy-toast" role="status">{copyNotice}</div> : null}
     </div>
+    </MarkdownHostProvider>
     </ActionNoticeContext.Provider>
   );
 }
@@ -2544,174 +2565,9 @@ export function MessagePart({ part, compact = false }: { part: ChatMessagePart; 
   );
 }
 
-export function MarkdownText({ text, compact = false }: { text: string; compact?: boolean }) {
-  const lines = text.replaceAll("\r\n", "\n").split("\n");
-  const blocks: ReactNode[] = [];
-  let index = 0;
-
-  while (index < lines.length) {
-    const line = lines[index] ?? "";
-    if (!line.trim()) {
-      index += 1;
-      continue;
-    }
-
-    const fence = line.match(/^\s*```([^`]*)$/);
-    if (fence) {
-      const language = fence[1]?.trim();
-      const body: string[] = [];
-      index += 1;
-      while (index < lines.length && !/^\s*```\s*$/.test(lines[index] ?? "")) {
-        body.push(lines[index] ?? "");
-        index += 1;
-      }
-      if (index < lines.length) index += 1;
-      blocks.push(
-        <div className="markdown-code" key={`code:${index}`}>
-          {language ? <span>{language}</span> : null}
-          <pre><code>{body.join("\n")}</code></pre>
-        </div>,
-      );
-      continue;
-    }
-
-    const heading = line.match(/^\s*(#{1,6})\s+(.+)$/);
-    if (heading) {
-      const level = heading[1]?.length ?? 3;
-      const content = inlineMarkdown(heading[2] ?? "", `heading:${index}`);
-      blocks.push(level === 1
-        ? <h2 key={`heading:${index}`}>{content}</h2>
-        : level === 2
-          ? <h3 key={`heading:${index}`}>{content}</h3>
-          : <h4 key={`heading:${index}`}>{content}</h4>);
-      index += 1;
-      continue;
-    }
-
-    if (/^\s*[-*_](?:\s*[-*_]){2,}\s*$/.test(line)) {
-      blocks.push(<hr key={`rule:${index}`} />);
-      index += 1;
-      continue;
-    }
-
-    if (isMarkdownTable(lines, index)) {
-      const headers = tableCells(line);
-      index += 2;
-      const rows: string[][] = [];
-      while (index < lines.length && (lines[index] ?? "").includes("|") && (lines[index] ?? "").trim()) {
-        rows.push(tableCells(lines[index] ?? ""));
-        index += 1;
-      }
-      blocks.push(
-        <div className="markdown-table-wrap" key={`table:${index}`}>
-          <table>
-            <thead><tr>{headers.map((cell, cellIndex) => <th key={cellIndex}>{inlineMarkdown(cell, `th:${index}:${cellIndex}`)}</th>)}</tr></thead>
-            <tbody>{rows.map((row, rowIndex) => <tr key={rowIndex}>{headers.map((_, cellIndex) => <td key={cellIndex}>{inlineMarkdown(row[cellIndex] ?? "", `td:${index}:${rowIndex}:${cellIndex}`)}</td>)}</tr>)}</tbody>
-          </table>
-        </div>,
-      );
-      continue;
-    }
-
-    const unordered = line.match(/^\s*[-*+]\s+(.+)$/);
-    if (unordered) {
-      const items: string[] = [];
-      while (index < lines.length) {
-        const item = (lines[index] ?? "").match(/^\s*[-*+]\s+(.+)$/);
-        if (!item) break;
-        items.push(item[1] ?? "");
-        index += 1;
-      }
-      blocks.push(<ul key={`list:${index}`}>{items.map((item, itemIndex) => <li key={itemIndex}>{inlineMarkdown(item, `li:${index}:${itemIndex}`)}</li>)}</ul>);
-      continue;
-    }
-
-    const ordered = line.match(/^\s*\d+[.)]\s+(.+)$/);
-    if (ordered) {
-      const items: string[] = [];
-      while (index < lines.length) {
-        const item = (lines[index] ?? "").match(/^\s*\d+[.)]\s+(.+)$/);
-        if (!item) break;
-        items.push(item[1] ?? "");
-        index += 1;
-      }
-      blocks.push(<ol key={`list:${index}`}>{items.map((item, itemIndex) => <li key={itemIndex}>{inlineMarkdown(item, `li:${index}:${itemIndex}`)}</li>)}</ol>);
-      continue;
-    }
-
-    if (/^\s*>\s?/.test(line)) {
-      const quote: string[] = [];
-      while (index < lines.length && /^\s*>\s?/.test(lines[index] ?? "")) {
-        quote.push((lines[index] ?? "").replace(/^\s*>\s?/, ""));
-        index += 1;
-      }
-      blocks.push(<blockquote key={`quote:${index}`}>{inlineMarkdownLines(quote, `quote:${index}`)}</blockquote>);
-      continue;
-    }
-
-    const paragraph: string[] = [line];
-    index += 1;
-    while (index < lines.length && (lines[index] ?? "").trim() && !isMarkdownBlockStart(lines, index)) {
-      paragraph.push(lines[index] ?? "");
-      index += 1;
-    }
-    blocks.push(<p key={`paragraph:${index}`}>{inlineMarkdownLines(paragraph, `paragraph:${index}`)}</p>);
-  }
-
-  return <div className={compact ? "markdown markdown-compact" : "markdown"}>{blocks}</div>;
-}
-
-function isMarkdownBlockStart(lines: readonly string[], index: number): boolean {
-  const line = lines[index] ?? "";
-  return /^\s*```/.test(line)
-    || /^\s*#{1,6}\s+/.test(line)
-    || /^\s*[-*+]\s+/.test(line)
-    || /^\s*\d+[.)]\s+/.test(line)
-    || /^\s*>\s?/.test(line)
-    || /^\s*[-*_](?:\s*[-*_]){2,}\s*$/.test(line)
-    || isMarkdownTable(lines, index);
-}
-
-function isMarkdownTable(lines: readonly string[], index: number): boolean {
-  const header = lines[index] ?? "";
-  const divider = lines[index + 1] ?? "";
-  return header.includes("|") && /^\s*\|?\s*:?-{3,}:?\s*(?:\|\s*:?-{3,}:?\s*)+\|?\s*$/.test(divider);
-}
-
-function tableCells(line: string): string[] {
-  return line.trim().replace(/^\|/, "").replace(/\|$/, "").split("|").map((cell) => cell.trim());
-}
-
-function inlineMarkdownLines(lines: readonly string[], keyPrefix: string): ReactNode[] {
-  return lines.flatMap((line, index) => [
-    ...(index > 0 ? [<br key={`${keyPrefix}:br:${index}`} />] : []),
-    ...inlineMarkdown(line, `${keyPrefix}:${index}`),
-  ]);
-}
-
-function inlineMarkdown(text: string, keyPrefix: string): ReactNode[] {
-  const pattern = /(`[^`\n]+`|\*\*[^*\n]+\*\*|\[[^\]\n]+\]\(https?:\/\/[^)\s]+\))/g;
-  const nodes: ReactNode[] = [];
-  let cursor = 0;
-  let match: RegExpExecArray | null;
-  while ((match = pattern.exec(text))) {
-    if (match.index > cursor) nodes.push(text.slice(cursor, match.index));
-    const token = match[0];
-    const key = `${keyPrefix}:${match.index}`;
-    if (token.startsWith("`")) {
-      nodes.push(<code key={key}>{token.slice(1, -1)}</code>);
-    } else if (token.startsWith("**")) {
-      nodes.push(<strong key={key}>{token.slice(2, -2)}</strong>);
-    } else {
-      const link = token.match(/^\[([^\]]+)\]\((https?:\/\/[^)]+)\)$/);
-      nodes.push(link
-        ? <a key={key} href={link[2]} target="_blank" rel="noreferrer">{link[1]}</a>
-        : token);
-    }
-    cursor = match.index + token.length;
-  }
-  if (cursor < text.length) nodes.push(text.slice(cursor));
-  return nodes;
+/** Assistant Markdown, rendered by the shared sanitized renderer (see @chili/markdown). */
+export function MarkdownText({ text, compact = false, streaming = false }: { text: string; compact?: boolean; streaming?: boolean }) {
+  return <Markdown text={text} streaming={streaming} headingOffset={1} className={compact ? "markdown markdown-compact" : "markdown"} />;
 }
 
 function ChiliMark() {
