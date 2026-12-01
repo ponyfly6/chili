@@ -48,19 +48,40 @@ function Code({ node, children, className }: WithNode<ComponentProps<"code">>) {
   return <code className={className}>{children}</code>;
 }
 
-function Anchor({ node: _node, children, href, ...props }: WithNode<ComponentProps<"a">>) {
+function Anchor({ node, children, href, ...props }: WithNode<ComponentProps<"a">>) {
   const host = useMarkdownHost();
   const file = (props as Record<string, unknown>)["data-chili-file"];
   if (typeof file === "string") {
     const line = Number((props as Record<string, unknown>)["data-chili-line"]) || undefined;
     if (!host.openFile) return <span className="md-file-ref">{children}</span>;
     const reference = { path: file, ...(line ? { line } : {}) };
-    return <a href="#" className="md-file-link" title={`在文件面板打开 ${file}${line ? `:${line}` : ""}`}
-      onClick={(event) => { event.preventDefault(); host.openFile!(reference); }}>{children}</a>;
+    // A link with its own words (`[恢复调度](src/x.ts:314)`) gets a file-type badge; a path
+    // written as code already says what it is.
+    const named = !(node?.children.length === 1 && node.children[0]!.type === "element" && node.children[0]!.tagName === "code");
+    return <a href="#" className="md-file-link" data-named={named ? "" : undefined} title={`在文件面板打开 ${file}${line ? `:${line}` : ""}`}
+      onClick={(event) => { event.preventDefault(); host.openFile!(reference); }}>{named ? <FileBadge path={file} /> : null}{children}</a>;
   }
   if (!href) return <span className="md-link-text">{children}</span>;
   if (href.startsWith("#")) return <a href={href}>{children}</a>;
   return <a href={href} target="_blank" rel="noreferrer noopener" title={href}>{children}</a>;
+}
+
+const BADGES: Record<string, string> = {
+  ts: "TS", tsx: "TS", mts: "TS", cts: "TS", js: "JS", jsx: "JS", mjs: "JS", cjs: "JS", json: "{}", md: "MD", markdown: "MD",
+  py: "PY", rs: "RS", go: "GO", css: "CSS", html: "<>", htm: "<>", sh: "SH", yml: "YML", yaml: "YML", toml: "TOML", sql: "SQL", swift: "SW", java: "JV", kt: "KT",
+};
+
+export function fileBadge(path: string): string | undefined {
+  const name = path.split(/[\\/]/).at(-1) ?? "";
+  const extension = name.includes(".") ? name.split(".").at(-1)!.toLowerCase() : "";
+  return BADGES[extension];
+}
+
+function FileBadge({ path }: { path: string }) {
+  const badge = fileBadge(path);
+  return badge
+    ? <span className="md-file-badge" data-wide={badge.length > 2 ? "" : undefined} aria-hidden="true">{badge}</span>
+    : <span className="md-file-badge md-file-badge-generic" aria-hidden="true" />;
 }
 
 function Image({ node: _node, src, alt, ...props }: WithNode<ComponentProps<"img">>) {

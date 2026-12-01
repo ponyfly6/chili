@@ -14,7 +14,7 @@ export interface DiagramTheme {
 
 /** Each colour falls back from a markdown-specific token to the app's own token. */
 const TOKENS: Record<Exclude<keyof DiagramTheme, "font" | "dark">, string> = {
-  background: "var(--md-diagram-bg, var(--panel-raised, #fffdf9))",
+  background: "var(--md-diagram-bg, var(--canvas, var(--panel-raised, #fffdf9)))",
   foreground: "var(--md-diagram-fg, var(--text, #29251f))",
   line: "var(--md-diagram-line, var(--text-secondary, #625b51))",
   accent: "var(--md-diagram-accent, var(--accent, #c73920))",

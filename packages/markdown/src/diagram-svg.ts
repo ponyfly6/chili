@@ -43,3 +43,57 @@ export function categoricalPalette(theme: DiagramTheme): string[] {
     : ["#c2643c", "#c9973f", "#5f8f63", "#4f7aa3", "#8d6aa0", "#a89068", "#7d5d4c", "#4d8a87", "#b56b7e", "#7f8a3d", "#6673b8", "#a8794f"];
 }
 
+
+const FLOWCHART_HEADER = /^(?:graph|flowchart)\b/i;
+/** `id{label}` (a decision) — not `id{{label}}` (a hexagon) or `id@{ … }` (shape metadata). */
+const DECISION = /(^|[\s>&|;-])([\p{L}\p{N}_-]+)\{(?!\{)("[^"\n]*"|[^{}"\n]*)\}(?!\})/gu;
+
+/**
+ * Decisions drawn as diamonds take as much height as their label is wide, so a two-branch
+ * flowchart becomes several times taller than its text. They are laid out as rounded boxes
+ * instead and marked so {@link polishSvg} can dash their outline.
+ */
+export function compactDecisions(source: string): { source: string; decisions: ReadonlySet<string> } {
+  const decisions = new Set<string>();
+  if (!FLOWCHART_HEADER.test(diagramHeader(source))) return { source, decisions };
+  const lines = source.split("\n").map((line) => line.trimStart().startsWith("%%") ? line
+    : line.replace(DECISION, (_match, before: string, id: string, label: string) => {
+      decisions.add(id);
+      const text = label.startsWith('"') ? label : `"${label.trim()}"`;
+      return `${before}${id}(${text})`;
+    }));
+  return decisions.size ? { source: lines.join("\n"), decisions } : { source, decisions };
+}
+
+const NUMBER = String.raw`(-?[\d.]+(?:e-?\d+)?)`;
+const LABEL_RECT = new RegExp(String.raw`(<g class="edge-label"[^>]*>\s*<rect) x="${NUMBER}" y="${NUMBER}" width="${NUMBER}" height="${NUMBER}" rx="[^"]*" ry="[^"]*"`, "g");
+const LABEL_PILL_HEIGHT = 20;
+
+/**
+ * Softens beautiful-mermaid's output toward a document look: rounded boxes, dashed decisions,
+ * edge labels in small pills, and groups as a rounded outline with a plain title.
+ */
+export function polishSvg(svg: string, decisions: ReadonlySet<string> = new Set()): string {
+  return svg
+    .replace(/(<g class="node" data-id="([^"]*)"[^>]*>\s*<)(rect|polygon)\b([^>]*?)(\s*\/?>)/g, (match, head: string, id: string, tag: string, attributes: string, end: string) => {
+      let next = tag === "rect" ? attributes.replace(/\srx="0" ry="0"/, ' rx="8" ry="8"') : attributes;
+      if (decisions.has(unescapeXml(id))) {
+        next = next.replace(/\srx="[^"]*" ry="[^"]*"/, ' rx="8" ry="8"');
+        next += ' stroke-dasharray="4 3"';
+      }
+      return next === attributes ? match : `${head}${tag}${next}${end}`;
+    })
+    .replace(LABEL_RECT, (_match, head: string, x: string, y: string, width: string, height: string) => {
+      const pill = Math.min(Number(height), LABEL_PILL_HEIGHT);
+      const top = Number(y) + (Number(height) - pill) / 2;
+      return `${head} x="${x}" y="${round(top)}" width="${width}" height="${pill}" rx="${pill / 2}" ry="${pill / 2}"`;
+    })
+    .replace(/(<g class="subgraph"[^>]*>\s*<rect\b[^>]*?)\srx="0" ry="0"([^>]*\/>\s*<rect\b[^>]*?)\sfill="[^"]*" stroke="[^"]*"/g,
+      '$1 rx="10" ry="10"$2 fill="none" stroke="none"');
+}
+
+function round(value: number): string { return String(Math.round(value * 100) / 100); }
+
+function unescapeXml(value: string): string {
+  return value.replace(/&(amp|lt|gt|quot|#39);/g, (_match, name: string) => ({ amp: "&", lt: "<", gt: ">", quot: '"', "#39": "'" })[name]!);
+}

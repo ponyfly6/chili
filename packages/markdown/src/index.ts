@@ -6,6 +6,8 @@ export { normalizeMarkdown } from "./normalize.js";
 export { markdownToHast, containsHtml } from "./pipeline.js";
 export { safeExternalHref } from "./links.js";
 export { markdownPreviewText } from "./preview.js";
+export { HighlightedCode } from "./CodeBlock.js";
+export { fileBadge } from "./Markdown.js";
 
 import { highlighter } from "./CodeBlock.js";
 import { mathRenderer } from "./MathView.js";

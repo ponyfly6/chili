@@ -84,6 +84,14 @@ describe("links and images", () => {
     expect(plain).not.toContain("md-file-link");
     expect(plain).toContain('<span class="md-file-ref"><code>packages/core/src/plugin-host.ts:42</code></span>');
   });
+
+  test("a file link with its own words shows a file-type badge; a path in code does not", () => {
+    const html = render("见 [恢复调度](packages/core/src/runtime-service.ts:314) 和 `src/app.tsx:3`，还有 [说明](docs/notes.txt)", { openFile: true });
+    expect(html).toContain('data-named=""');
+    expect(html).toContain('<span class="md-file-badge" aria-hidden="true">TS</span>恢复调度</a>');
+    expect(html).toMatch(/<a href="#" class="md-file-link" title="在文件面板打开 src\/app.tsx:3"><code>/);
+    expect(html).toContain('<span class="md-file-badge md-file-badge-generic" aria-hidden="true"></span>说明');
+  });
 });
 
 describe("GitHub-flavoured Markdown", () => {
@@ -143,7 +151,6 @@ describe("code, math and diagrams", () => {
   test("a complete diagram that is still rendering holds a box instead of its source; a streaming one shows its source", () => {
     const html = render("```mermaid\ngraph LR\n  A --> B\n```");
     expect(html).toContain('class="md-diagram"');
-    expect(html).toContain("正在绘制");
     expect(html).toContain("md-diagram-placeholder");
     expect(html).not.toContain("graph LR");
     expect(html).toContain('aria-label="复制源码"');
@@ -162,5 +169,14 @@ describe("streaming", () => {
 
   test("does not show a half-written tag", () => {
     expect(render("看这里 <deta", { streaming: true })).not.toContain("&lt;deta");
+  });
+});
+
+describe("diagram sizing", () => {
+  test("diagrams fit the column and tall ones shrink, but never below a readable scale", async () => {
+    const { diagramWidth } = await import("./MermaidBlock.js");
+    expect(diagramWidth(930, 161).width).toBe("clamp(698px, 100%, 930px)");
+    expect(diagramWidth(657, 1092).width).toBe("clamp(493px, min(100%, 385px), 657px)");
+    expect(diagramWidth(300, 120, { aspectRatio: "300 / 120" })).toEqual({ aspectRatio: "300 / 120", width: "clamp(225px, 100%, 300px)" });
   });
 });

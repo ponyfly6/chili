@@ -22,9 +22,9 @@
 
 .md .md-icon { flex: none; }
 
-/* Shared card chrome: code blocks and diagrams. */
+/* Card chrome for code blocks (and a diagram shown as source). */
 .md .md-code,
-.md .md-diagram {
+.md .md-diagram-source {
   margin: 12px 0 16px;
   overflow: hidden;
   border: 1px solid var(--md-line-color);
@@ -51,8 +51,6 @@
   white-space: nowrap;
 }
 
-.md .md-diagram-status { font-family: inherit; }
-
 .md .md-tool-group { display: inline-flex; align-items: center; gap: 2px; }
 
 .md .md-tool-button,
@@ -74,28 +72,6 @@
 
 .md .md-tool-button:hover,
 .md-viewer .md-tool-button:hover { color: var(--md-text-color, #29251f); background: var(--md-hover-color, #eee9e1); }
-
-.md .md-segmented {
-  display: inline-flex;
-  margin-right: 4px;
-  padding: 2px;
-  border-radius: 7px;
-  background: var(--md-hover-color);
-}
-
-.md .md-segmented button {
-  min-height: 22px;
-  padding: 0 9px;
-  border: 0;
-  border-radius: 5px;
-  color: var(--md-muted-color);
-  background: transparent;
-  font: inherit;
-  font-size: 12px;
-  cursor: pointer;
-}
-
-.md .md-segmented button[aria-pressed="true"] { color: var(--md-text-color); background: var(--md-raised-color); box-shadow: 0 1px 2px rgb(0 0 0 / 8%); }
 
 /* Code blocks. */
 .md .md-code pre,
@@ -155,187 +131,82 @@
 .md .hljs-section, .md .hljs-strong { font-weight: 650; }
 .md .hljs-emphasis { font-style: italic; }
 
-/* Diagrams. */
-.md .md-diagram-figure {
+/* Diagrams: no card; the figure sits in the reply and its tools appear on hover or focus. */
+.md .md-diagram { position: relative; margin: 8px 0 14px; }
+
+.md .md-diagram-tools {
+  position: absolute;
+  top: 0;
+  right: 0;
+  z-index: 1;
   display: flex;
-  justify-content: center;
+  align-items: center;
+  gap: 2px;
+  opacity: 0;
+  transition: opacity 120ms ease;
+}
+
+.md .md-diagram:hover .md-diagram-tools,
+.md .md-diagram:focus-within .md-diagram-tools,
+.md .md-diagram-tools:has(.md-diagram-status, [aria-expanded="true"]) { opacity: 1; }
+
+@media (hover: none) {
+  .md .md-diagram-tools { opacity: 1; }
+}
+
+.md .md-diagram-status { padding: 0 6px; color: var(--md-muted-color); font-size: 12px; }
+
+.md .md-diagram-figure {
+  display: block;
   width: 100%;
-  padding: 14px;
-  overflow: auto;
-  border: 0;
-  background: var(--md-diagram-bg, var(--md-raised-color));
+  padding: 28px 0 4px;
+  overflow-x: auto;
+  overflow-y: hidden;
   cursor: zoom-in;
 }
 
-.md .md-diagram-figure img { display: block; max-width: 100%; height: auto; }
+.md .md-diagram-figure img { display: block; max-width: none; height: auto; margin-inline: auto; }
+.md .md-diagram > .md-diagram-source { margin: 28px 0 0; }
 .md .md-diagram[data-state="pending"] .md-diagram-source { opacity: 0.72; }
 
 .md .md-diagram-error {
-  margin: 0;
-  padding: 8px 14px 10px;
-  border-top: 1px solid var(--md-line-color);
+  margin: 6px 0 0;
   color: var(--md-error, var(--red, #b43c2d));
   font-size: 12px;
 }
 
-/* Under `style-src 'self'` the official renderer measures labels with these rules. */
-.md-mermaid-measure {
-  position: fixed;
-  top: 0;
-  left: -20000px;
-  width: 960px;
-  font-family: system-ui, -apple-system, "PingFang SC", sans-serif;
-  font-size: 14px;
-  line-height: 1.5;
-  pointer-events: none;
-}
+.md .md-diagram-menu { position: relative; display: inline-flex; }
 
-.md-mermaid-measure text { font-family: inherit; font-size: 14px; }
-
-/* Collapsible answers. */
-.md details {
-  margin: 10px 0 14px;
-  border: 1px solid var(--md-line-color);
-  border-radius: 9px;
-  background: var(--md-surface-color);
-}
-
-.md summary {
+.md .md-menu {
+  position: absolute;
+  top: calc(100% + 4px);
+  right: 0;
   display: flex;
-  align-items: center;
-  gap: 7px;
-  padding: 7px 12px;
-  color: var(--md-text-color);
-  font-weight: 600;
-  cursor: pointer;
-  list-style: none;
-  user-select: none;
-}
-
-.md summary::-webkit-details-marker { display: none; }
-
-.md summary::before {
-  flex: none;
-  width: 0;
-  height: 0;
-  border-top: 4.5px solid transparent;
-  border-bottom: 4.5px solid transparent;
-  border-left: 6px solid var(--md-muted-color);
-  transition: transform 140ms ease;
-  content: "";
-}
-
-.md details[open] > summary::before { transform: rotate(90deg); }
-.md details[open] > summary { border-bottom: 1px solid var(--md-line-color); }
-.md details > :not(summary) { margin-right: 14px; margin-left: 14px; }
-.md details > summary + * { margin-top: 10px; }
-.md details > :last-child:not(summary) { margin-bottom: 12px; }
-
-/* GitHub alerts. */
-.md .md-callout {
-  --md-callout-color: var(--md-accent-color);
-  margin: 12px 0 16px;
-  padding: 8px 14px 9px 12px;
-  border-left: 3px solid var(--md-callout-color);
-  border-radius: 0 8px 8px 0;
-  background: color-mix(in srgb, var(--md-callout-color) 7%, transparent);
-}
-
-.md .md-callout-note { --md-callout-color: var(--md-blue, var(--blue, #346e9e)); }
-.md .md-callout-tip { --md-callout-color: var(--md-green, var(--green, #39782e)); }
-.md .md-callout-important { --md-callout-color: light-dark(#7a4aa0, #c9a2ea); }
-.md .md-callout-warning { --md-callout-color: var(--md-yellow, var(--yellow, #896013)); }
-.md .md-callout-caution { --md-callout-color: var(--md-red, var(--red, #b43c2d)); }
-
-.md .md-callout-title {
-  display: flex;
-  align-items: center;
-  gap: 7px;
-  color: var(--md-callout-color);
-  font-size: 13px;
-  font-weight: 650;
-}
-
-.md .md-callout-icon {
-  display: inline-grid;
-  place-items: center;
-  width: 14px;
-  height: 14px;
-  border: 1.5px solid currentColor;
-  border-radius: 50%;
-  font-size: 9px;
-  font-weight: 800;
-  line-height: 1;
-}
-
-.md .md-callout-icon::after { content: "i"; }
-.md .md-callout-warning .md-callout-icon::after,
-.md .md-callout-caution .md-callout-icon::after,
-.md .md-callout-important .md-callout-icon::after { content: "!"; }
-.md .md-callout-body > :first-child { margin-top: 3px; }
-.md .md-callout-body > :last-child { margin-bottom: 0; }
-
-/* Links to local files, images, task lists, math, misc. */
-.md .md-file-link {
-  color: var(--md-accent-color);
-  text-decoration: underline dotted var(--md-accent-line-color);
-  text-underline-offset: 3px;
-  cursor: pointer;
-}
-
-.md .md-file-link code { color: inherit; }
-.md .md-file-link:hover { text-decoration-style: solid; }
-
-.md .md-image-link {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  padding: 1px 8px;
-  border: 1px solid var(--md-line-color);
-  border-radius: 999px;
-  color: var(--md-secondary-color);
-  font-size: 0.88em;
-  text-decoration: none;
-}
-
-.md .md-image { max-width: 100%; height: auto; border-radius: 8px; }
-
-.md .contains-task-list { padding-left: 4px; list-style: none; }
-.md .contains-task-list .contains-task-list { padding-left: 22px; }
-.md .task-list-item input { margin: 0 7px 0 0; vertical-align: -1px; accent-color: var(--md-accent-color); }
-
-.md .md-math-display { margin: 12px 0 16px; overflow-x: auto; overflow-y: hidden; }
-.md .md-math-display .katex-display { margin: 0; }
-.md .md-math-source { color: var(--md-secondary-color); font-family: var(--md-mono-font); }
-
-.md kbd {
-  padding: 1px 5px;
+  flex-direction: column;
+  min-width: 128px;
+  padding: 4px;
   border: 1px solid var(--md-line-strong-color);
-  border-bottom-width: 2px;
-  border-radius: 5px;
-  font-family: var(--md-mono-font);
-  font-size: 0.85em;
+  border-radius: 9px;
+  background: var(--md-raised-color);
+  box-shadow: 0 8px 24px rgb(0 0 0 / 10%);
 }
 
-.md mark { padding: 0 2px; border-radius: 3px; background: light-dark(#f8e7a8, #5a4b1c); color: inherit; }
-.md del { color: var(--md-muted-color); }
-.md .md-raw { white-space: pre-wrap; }
-.md .md-table-wrap { max-width: 100%; overflow: auto; }
-
-.md .footnotes { margin-top: 18px; color: var(--md-secondary-color); font-size: 0.88em; }
-.md .footnotes h2 { font-size: 13px; }
-
-/* Full-window diagram viewer (portalled to <body>). */
-.md-viewer-backdrop {
-  position: fixed;
-  z-index: 1000;
-  inset: 0;
-  display: grid;
-  place-items: center;
-  padding: 5vh 5vw;
-  background: color-mix(in srgb, var(--canvas-deep, var(--p-bg, #f1eee8)) 72%, transparent);
-  backdrop-filter: blur(3px);
+.md .md-menu button {
+  min-height: 28px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: 6px;
+  color: var(--md-text-color);
+  background: transparent;
+  font: inherit;
+  font-size: 12.5px;
+  text-align: left;
+  white-space: nowrap;
+  cursor: pointer;
 }
+
+.md .md-menu button:hover,
+.md .md-menu button:focus-visible { background: var(--md-hover-color); outline: none; }
 
 .md-viewer {
   --md-text-color: var(--md-text, var(--text, var(--p-text, #29251f)));
@@ -396,5 +267,32 @@
 
 /* A diagram that is still rendering keeps its final box (when known) instead of its source. */
 .md .md-diagram-placeholder { cursor: default; }
-.md .md-diagram-slot { display: block; max-width: 100%; width: 100%; height: 160px; border-radius: 6px; background: var(--md-line-color); opacity: 0.35; }
+.md .md-diagram-slot { display: block; width: 100%; height: 160px; margin-inline: auto; border-radius: 8px; background: var(--md-line-color); opacity: 0.35; }
 .md .md-diagram-slot[style] { height: auto; }
+
+/* File references open in the host's file panel. */
+.md a.md-file-link { color: var(--md-accent-color); text-decoration: none; cursor: pointer; }
+.md a.md-file-link:hover { text-decoration: underline; text-decoration-color: var(--md-accent-line-color); text-underline-offset: 3px; }
+.md a.md-file-link code { color: inherit; }
+
+.md .md-file-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 15px;
+  height: 15px;
+  margin: 0 4px 0 1px;
+  padding: 0 2px;
+  border-radius: 4px;
+  color: var(--md-raised-color);
+  background: var(--md-secondary-color);
+  font-family: var(--md-mono-font);
+  font-size: 8.5px;
+  font-weight: 700;
+  line-height: 1;
+  letter-spacing: -0.02em;
+  vertical-align: 1px;
+}
+
+.md .md-file-badge[data-wide] { font-size: 7.5px; }
+.md .md-file-badge-generic { width: 12px; min-width: 12px; border: 1.3px solid var(--md-secondary-color); background: transparent; }

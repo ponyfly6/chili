@@ -30,6 +30,13 @@ function lineCount(code: string): number {
   return lines;
 }
 
+/** Highlighted source for hosts that lay code out themselves (e.g. a file viewer with line numbers). */
+export function HighlightedCode({ code, language }: { code: string; language?: string | undefined }) {
+  const module = useLazyModule(highlighter, Boolean(language));
+  const highlighted = useMemo(() => module && language ? module.highlightToReact(code, language) : undefined, [module, code, language]);
+  return <code className={language ? `hljs language-${language}` : "hljs"}>{highlighted ?? code}</code>;
+}
+
 export function CodeBlock({ code, language }: { code: string; language?: string | undefined }) {
   const complete = useBlockComplete();
   const [expanded, setExpanded] = useState(() => !complete);

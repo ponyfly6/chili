@@ -10,3 +10,4 @@ export const ExpandIcon = () => <Icon><path d="M9.5 2.5h4v4M6.5 13.5h-4v-4M13.5 
 export const DownloadIcon = () => <Icon><path d="M8 2.5v8M4.8 7.6 8 10.8l3.2-3.2M3 13.5h10" /></Icon>;
 export const CloseIcon = () => <Icon><path d="m4 4 8 8M12 4l-8 8" /></Icon>;
 export const OpenFileIcon = () => <Icon><path d="M9.5 2.5h4v4M13.5 2.5 8 8M6.5 3.5h-3a1 1 0 0 0-1 1v8a1 1 0 0 0 1 1h8a1 1 0 0 0 1-1v-3" /></Icon>;
+export const MoreIcon = () => <Icon><circle cx="3.5" cy="8" r="0.6" fill="currentColor" /><circle cx="8" cy="8" r="0.6" fill="currentColor" /><circle cx="12.5" cy="8" r="0.6" fill="currentColor" /></Icon>;

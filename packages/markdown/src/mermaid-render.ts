@@ -1,6 +1,6 @@
 import { renderMermaidSVG } from "beautiful-mermaid";
 import type { DiagramTheme } from "./diagram-theme.js";
-import { categoricalPalette, diagramHeader, finalizeSvg, NATIVE_HEADER, type RenderedDiagram } from "./diagram-svg.js";
+import { categoricalPalette, compactDecisions, diagramHeader, finalizeSvg, NATIVE_HEADER, polishSvg, type RenderedDiagram } from "./diagram-svg.js";
 
 export { categoricalPalette, diagramHeader, finalizeSvg, type RenderedDiagram } from "./diagram-svg.js";
 
@@ -20,11 +20,24 @@ function withGlobalsRestored<T>(run: () => T): T {
   }
 }
 
+/**
+ * Transparent, so a diagram sits in the reply like the text around it; the viewer and PNG
+ * export draw their own background.
+ */
 export function renderNative(source: string, theme: DiagramTheme): RenderedDiagram {
-  return finalizeSvg(withGlobalsRestored(() => renderMermaidSVG(source, {
+  const render = (text: string, decisions?: ReadonlySet<string>) => finalizeSvg(polishSvg(withGlobalsRestored(() => renderMermaidSVG(text, {
     bg: theme.background, fg: theme.foreground, line: theme.line, accent: theme.accent, muted: theme.muted,
-    surface: theme.surface, border: theme.border, font: theme.font, padding: 24,
-  })), "beautiful");
+    surface: theme.surface, border: theme.border, font: theme.font, padding: 16, transparent: true,
+  })), decisions), "beautiful");
+  const compact = compactDecisions(source);
+  if (compact.decisions.size) {
+    try {
+      return render(compact.source, compact.decisions);
+    } catch {
+      // The rewrite only changes shapes; if it trips the parser, draw the original.
+    }
+  }
+  return render(source);
 }
 
 type MermaidApi = typeof import("mermaid").default;
