@@ -112,3 +112,25 @@ test("withdrawal wins only before intake; a saved receipt is not a read receipt"
   expect((await f.store.messages(sessionId)).filter((m) => m.role === "user")).toHaveLength(1);
   expect(() => f.service.cancelInput({ sessionId, inputId: extra.inputId, expectedRevision: extra.revision })).toThrow();
 });
+
+test("a first desktop followup joins a request prepared with the desktop renderer", async () => {
+  const boundary = gate();
+  const requests: Array<{ desktop: boolean; messages: number }> = [];
+  const f = await fixture(async (input, index) => {
+    if (index === 1) await boundary.promise;
+    const turnId = input.turnId ?? `turn_${index}` as TurnId;
+    input.beforeModelRequest?.(turnId);
+    requests.push({
+      desktop: Boolean(input.developer?.some(text => text.includes("desktop app that renders"))),
+      messages: (await f.store.messages(sessionId)).filter(m => m.role === "user").length,
+    });
+    return completed(turnId);
+  });
+  f.service.submitPromptAsync({ sessionId, text: "Inspect the tools" });
+  await until(() => f.count() === 1);
+  f.service.submitPromptAsync({ sessionId, text: "Draw the architecture", mode: "followup", renderer: "desktop" });
+  expect(await f.store.events({ sessionId, type: "session.renderer_bound" })).toHaveLength(1);
+  boundary.resolve();
+  await f.service.waitForIdle();
+  expect(requests).toEqual([{ desktop: false, messages: 1 }, { desktop: true, messages: 2 }]);
+});

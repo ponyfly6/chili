@@ -47,6 +47,7 @@ test("every declared session event used alongside skills has a desktop transport
     "session.input_queue_changed": { sessionId: "session_1", paused: false, revision: 0, pendingCount: 0, interruptedCount: 0, items: [] },
     "session.created": { sessionId: "session_1", cwd: "/repo" },
     "session.forked": { sessionId: "session_1", sourceSessionId: "original" },
+    "session.renderer_bound": { sessionId: "session_1", renderer: "desktop" },
     "session.identity_bound": { sessionId: "session_1", identity },
     "session.renamed": { sessionId: "session_1", title: "Skill result" },
     "session.status_changed": { sessionId: "session_1", status: "running", turnId: "turn_1" },

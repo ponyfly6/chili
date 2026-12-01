@@ -208,6 +208,7 @@ export interface CreateSessionRequest {
 }
 
 export interface SubmitPromptRequest {
+  renderer?: SessionRenderer;
   submissionId?: string;
   mode?: RuntimeInputMode;
   expectedExecutionRef?: string;

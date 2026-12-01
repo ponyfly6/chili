@@ -1101,7 +1101,7 @@ export class DesktopControlService {
     if (request.prompt !== undefined || request.images?.length) {
       stage = "prompt";
       try {
-        await this.withApprovalWork(sessionId, lease, () => lease.client.submitPromptAsync({ sessionId,
+        await this.withApprovalWork(sessionId, lease, () => lease.client.submitPromptAsync({ sessionId, renderer: "desktop",
           text: request.prompt ?? "", ...(request.images ? { images: request.images } : {}), signal: lease.signal }));
         this.assertClientLease(lease);
         this.markOptimisticBusy(String(sessionId), lease);
@@ -1373,7 +1373,8 @@ export class DesktopControlService {
   ): Promise<{ status: "accepted" | "queued"; position?: number }> {
     this.assertClientLease(lease);
     // The first out-of-bounds call of this turn must find an interactive client.
-    const input = { sessionId: sessionId as SessionId, text, mode, submissionId, ...(images ? { images } : {}), inputSource: origin, signal: lease.signal };
+    const input = { sessionId: sessionId as SessionId, text, mode, submissionId,
+      ...(origin === "local" ? { renderer: "desktop" as const } : {}), ...(images ? { images } : {}), inputSource: origin, signal: lease.signal };
     let accepted;
     try {
       accepted = await this.withApprovalWork(sessionId, lease, () => lease.client.submitPromptAsync(input));

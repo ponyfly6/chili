@@ -82,6 +82,7 @@ import {
   type RenderedPromptFragment,
   delegationPolicyPromptFragment,
   desktopRenderingPromptFragment,
+  DESKTOP_RENDERING_FRAGMENT_ID,
 } from "./prompt/index.js";
 import { resolveDelegationConfig } from "./delegation.js";
 import { buildFailureCheckpoint } from "./failure-checkpoint.js";
@@ -190,6 +191,7 @@ export interface RuntimeSessionHandle {
 }
 
 export interface SubmitPromptInput {
+  renderer?: SessionRenderer;
   sessionId: SessionId;
   text: string;
   displayText?: string;
@@ -999,6 +1001,7 @@ export class RuntimeService {
       try {
         accepted = this.mutateSessionInputs({
           kind: "accept", sessionId: input.sessionId, submissionId, inputId: this.id("input"), mode,
+          ...(input.renderer ? { renderer: input.renderer } : {}),
           payload: canonicalInputJson(payload), text: input.displayText ?? input.text,
           source: input.inputSource ?? "local", ...(input.requestIdentity ? { identity: input.requestIdentity } : {}),
         });
@@ -1238,6 +1241,11 @@ export class RuntimeService {
         return await this.cancelledPrompt(input, turns, "Prompt aborted");
       }
       const cwd = await this.resolveExistingSessionCwd(input.sessionId, input.cwd);
+      // Durable queues bind in the admission transaction, including queued followups.
+      // Other stores serialize this write under the reserved session run.
+      if (!this.inputStore() && this.options.sessionAccess !== "child" && input.renderer && !await this.hasDesktopRenderer(input.sessionId)) {
+        await this.append(input, "session.renderer_bound", { sessionId: input.sessionId, renderer: input.renderer });
+      }
       const normalizedInput: SubmitPromptInput = { ...input, cwd };
       if (controller.signal.aborted) {
         return await this.cancelledPrompt(normalizedInput, turns, "Prompt aborted");
@@ -1432,13 +1440,14 @@ export class RuntimeService {
     toolMode?: "auto" | "disabled";
     turnId?: TurnId;
   }): Promise<RunTurnInput> {
+    const desktop = input.prompt.fragments.some(fragment => fragment.id === DESKTOP_RENDERING_FRAGMENT_ID);
     const runInput: RunTurnInput = {
       sessionId: input.input.sessionId,
       promptExecution: input.promptExecution,
       cwd: input.cwd,
       system: input.prompt.system,
       signal: input.signal,
-      beforeModelRequest: (turnId) => this.readFollowups(input.input.sessionId, input.signal, turnId),
+      beforeModelRequest: (turnId) => this.readFollowups(input.input.sessionId, input.signal, turnId, desktop),
       onModelRequestPrepared: () => {
         const run = this.running.get(input.input.sessionId);
         if (!input.signal.aborted && run?.controller.signal === input.signal && run.input?.claimId) {
@@ -1466,7 +1475,7 @@ export class RuntimeService {
     return this.inputQueue(sessionId).items.some((item) => item.mode === "followup" && item.state === "pending");
   }
 
-  private readFollowups(sessionId: SessionId, signal: AbortSignal, turnId: TurnId): boolean {
+  private readFollowups(sessionId: SessionId, signal: AbortSignal, turnId: TurnId, desktop: boolean): boolean {
     const run = this.running.get(sessionId);
     if (signal.aborted || !run?.input?.claimId || run.controller.signal !== signal) return false;
     const store = this.inputStore()!;
@@ -1474,9 +1483,11 @@ export class RuntimeService {
     if (queue.paused) return false;
     const pending = queue.items.filter((item) => item.mode === "followup" && item.state === "pending")
       .sort((left, right) => left.sequence - right.sequence);
-    for (const receipt of pending) {
+    for (const [index, receipt] of pending.entries()) {
       const saved = store.sessionInputById(sessionId, receipt.inputId)!;
       const payload = JSON.parse(saved.payload) as SubmitPromptInput;
+      // A late first desktop supplement needs the next assembly's new developer prefix.
+      if (payload.renderer === "desktop" && !desktop && this.options.sessionAccess !== "child") return index > 0;
       this.mutateSessionInputs({ kind: "join", sessionId, inputId: receipt.inputId, expectedRevision: receipt.revision,
         claimId: run.input.claimId, executionRef: run.executionRef, parentInputId: run.input.inputId, turnId,
         text: payload.text, ...(payload.displayText ? { displayText: payload.displayText } : {}),
@@ -1657,8 +1668,7 @@ export class RuntimeService {
         `Recorded outcome: ${saved.outcome ?? "resumed interrupted execution"}`,
       ].join("\n"),
     } : undefined;
-    const [created] = await this.options.store.events({ sessionId: input.sessionId, type: "session.created", limit: 1 });
-    const desktop = isRecord(created?.payload) && created.payload.renderer === "desktop";
+    const desktop = await this.hasDesktopRenderer(input.sessionId);
     return new PromptAssembler()
       .add(desktop ? desktopRenderingPromptFragment() : undefined)
       .addMany(fragments)
@@ -1667,6 +1677,13 @@ export class RuntimeService {
       .add(recovery)
       .add(conversation)
       .assemble();
+  }
+
+  private async hasDesktopRenderer(sessionId: SessionId): Promise<boolean> {
+    const [created] = await this.options.store.events({ sessionId, type: "session.created", limit: 1 });
+    if (isRecord(created?.payload) && created.payload.renderer === "desktop") return true;
+    const [bound] = await this.options.store.events({ sessionId, type: "session.renderer_bound", limit: 1 });
+    return isRecord(bound?.payload) && bound.payload.renderer === "desktop";
   }
 
   private async resolveSessionDelegationConfig(

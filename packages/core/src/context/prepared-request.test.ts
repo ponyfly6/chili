@@ -321,7 +321,7 @@ test("desktop rendering instructions persist across turns and terminal sessions 
   try {
     const desktop = await service.createSession({ renderer: "desktop" });
     const terminal = await service.createSession();
-    await service.submitPrompt({ ...desktop, text: "First desktop turn" });
+    await service.submitPrompt({ ...desktop, text: "First desktop turn", renderer: "desktop" });
     await service.shutdown();
     service = createService();
     await service.submitPrompt({ ...desktop, text: "Continue from the phone" });
@@ -331,8 +331,24 @@ test("desktop rendering instructions persist across turns and terminal sessions 
     expect(instructions[0]).toContain("desktop app that renders GitHub-flavoured Markdown");
     expect(instructions[0]).toBe(instructions[1]!);
     expect(instructions[2]).not.toContain("desktop app that renders");
+    expect(instructions[0]).toContain("directly in the reply using fenced ```mermaid blocks");
+    expect(instructions[0]).toContain("only when the user explicitly asks for a document or file");
+    expect(instructions[0]).toContain("[恢复调度](packages/core/src/runtime-service.ts:314)");
+    expect(await f.store.events({ ...desktop, type: "session.renderer_bound" })).toHaveLength(0);
+    expect(await f.store.events({ ...terminal, type: "session.renderer_bound" })).toHaveLength(0);
     const fork = await service.forkSession({ sessionId: terminal.sessionId, renderer: "desktop" });
     await service.submitPrompt({ sessionId: fork.id, text: "Continue this fork in desktop" });
     expect(sent[3]?.developer).toEqual(sent[0]!.developer);
+
+    await service.submitPrompt({ ...terminal, renderer: "desktop", text: "Draw the architecture" });
+    expect(sent[4]?.developer).toEqual(sent[0]!.developer);
+    await service.shutdown();
+    service = createService();
+    await service.submitPrompt({ ...terminal, text: "Continue in the CLI" });
+    await service.submitPrompt({ ...terminal, renderer: "desktop", text: "Back on desktop" });
+    expect(sent[5]?.developer).toEqual(sent[4]!.developer);
+    expect(sent[6]?.developer).toEqual(sent[4]!.developer);
+    const bindings = await f.store.events({ ...terminal, type: "session.renderer_bound" });
+    expect(bindings.map(event => event.payload)).toEqual([{ ...terminal, renderer: "desktop" }]);
   } finally { await service.shutdown(); }
 });

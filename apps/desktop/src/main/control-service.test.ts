@@ -125,7 +125,10 @@ describe("desktop prompt controls", () => {
     const service = serviceFor(client);
     expect(await service.invoke({ type: "session.send", sessionId: "s", text: "one", mode: "queue", submissionId: "stable_one" })).toEqual({ status: "accepted" });
     expect(await service.invoke({ type: "session.send", sessionId: "s", text: "two", mode: "steer", submissionId: "stable_two" })).toEqual({ status: "queued", position: 1 });
-    expect(submitted).toMatchObject([{ submissionId: "stable_one", mode: "queue" }, { submissionId: "stable_two", mode: "steer" }]);
+    expect(submitted).toMatchObject([
+      { submissionId: "stable_one", mode: "queue", renderer: "desktop" },
+      { submissionId: "stable_two", mode: "steer", renderer: "desktop" },
+    ]);
   });
 
   test("serializes a held admission before Stop and gives Stop separate capacity", async () => {
@@ -478,7 +481,8 @@ describe("desktop task controls", () => {
         order.push("delegation");
         return {};
       },
-      submitPromptAsync: async () => {
+      submitPromptAsync: async (input: { renderer?: string }) => {
+        expect(input.renderer).toBe("desktop");
         promptSubmissions += 1;
         order.push("prompt");
         return { status: "accepted", sessionId: "session_created" };

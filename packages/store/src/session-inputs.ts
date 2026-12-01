@@ -3,7 +3,7 @@ import { agentNoticeSource, runtimeInputNotice, agentInputSender } from "@chili/
 import type {
   ApprovalId, RuntimeEvent, MessageId, PartId, RuntimeInputMode, RuntimeInputOutcome,
   RuntimeInputQueue, RuntimeSessionInput, SessionId, TimestampMs, TurnId,
-  MessageImageContent, PersistedToolPolicy,
+  MessageImageContent, PersistedToolPolicy, SessionRenderer,
 } from "@chili/protocol";
 import type { SessionRunClaimFence } from "./types.js";
 import type { ForkIdentities } from "./session-fork.js";
@@ -26,7 +26,7 @@ export interface SessionInputMutationOptions {
 /** Maximum number of consecutive automatic notice runs between ordinary inputs. */
 export const MAX_CONSECUTIVE_NOTICE_RUNS = 3;
 
-export type SessionInputAccept = { kind: "accept"; sessionId: SessionId; submissionId: string; inputId: string; mode: RuntimeInputMode; payload: string; text: string; source: string; identity?: string };
+export type SessionInputAccept = { kind: "accept"; renderer?: SessionRenderer; sessionId: SessionId; submissionId: string; inputId: string; mode: RuntimeInputMode; payload: string; text: string; source: string; identity?: string };
 
 export type SessionInputMutation =
   | SessionInputAccept
@@ -224,6 +224,13 @@ export class SessionInputRepository {
           command.inputId, command.submissionId, sessionId, command.mode, payload,
           identity, this.options.content ? 1 : 0, command.text.slice(0, 2000), command.source, time, time,
         );
+        if (command.renderer && options.sessionAccess !== "child") {
+          const bound = this.db.query(`select 1 from events where session_id = ?
+            and type in ('session.created', 'session.renderer_bound')
+            and json_extract(payload_json, '$.renderer') is not null limit 1`).get(sessionId);
+          if (!bound) events.push({ id: crypto.randomUUID(), type: "session.renderer_bound", sessionId,
+            time: time as TimestampMs, payload: { sessionId, renderer: command.renderer } });
+        }
         input = this.get(sessionId, command.submissionId);
         changed = true;
       } else if (command.kind === "claim") {

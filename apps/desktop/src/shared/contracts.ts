@@ -1231,7 +1231,7 @@ function parseRuntimeEvent(value: unknown): ChiliEvent {
   const payload = requireRecord(event.payload, "event.payload");
   if (event.sessionId !== undefined) requireIdentifier(event.sessionId, "event.sessionId");
   assertJsonValue(payload, "event.payload", 0);
-  if (type === "session.created" || type === "session.permission_mode_changed" || type === "session.input_queue_changed" || type === "session.tools_loaded" || type === "session.tool_order_changed") {
+  if (type === "session.created" || type === "session.renderer_bound" || type === "session.permission_mode_changed" || type === "session.input_queue_changed" || type === "session.tools_loaded" || type === "session.tool_order_changed") {
     const parsed = parseChiliEvent(value);
     assertRuntimePayloadIdentifiers(type, payload);
     if (parsed.type === "session.created" && parsed.payload.agent) {
@@ -2067,6 +2067,7 @@ function requireOwnField(record: Record<string, unknown>, key: string, field: st
 
 const RUNTIME_EVENT_ID_FIELDS: Readonly<Record<string, readonly string[]>> = {
   "session.created": ["sessionId"],
+  "session.renderer_bound": ["sessionId"],
   "session.identity_bound": ["sessionId"],
   "session.input_queue_changed": ["sessionId"],
   "session.tool_order_changed": ["sessionId"],

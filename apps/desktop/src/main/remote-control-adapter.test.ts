@@ -249,6 +249,7 @@ describe("real desktop remote adapter boundary", () => {
       { ...context("session.send"), idempotencyKey: "authenticated_request_123" });
     expect(received[0]).toMatchObject({ submissionId: "authenticated_request_123", mode: "steer" });
     expect(received[0]?.inputSource?.startsWith("remote:")).toBe(true);
+    expect(received[0]).not.toHaveProperty("renderer");
     fixture.adapter.revoke();
   });
 

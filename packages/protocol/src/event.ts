@@ -144,6 +144,7 @@ export type SessionEvent =
   | SessionScopedEventEnvelope<"session.tools_loaded", { sessionId: SessionId; turnId: TurnId; callId: ToolCallId; names: string[] }>
   | SessionScopedEventEnvelope<"session.input_queue_changed", RuntimeInputQueue>
   | SessionScopedEventEnvelope<"session.created", { sessionId: SessionId; cwd: string; renderer?: SessionRenderer; identity?: ExecutionIdentity; agent?: SessionAgentMetadata }>
+  | SessionScopedEventEnvelope<"session.renderer_bound", { sessionId: SessionId; renderer: SessionRenderer }>
   | SessionScopedEventEnvelope<"session.identity_bound", { sessionId: SessionId; identity: ExecutionIdentity }>
   | SessionScopedEventEnvelope<"session.forked", { sessionId: SessionId; sourceSessionId: SessionId }>
   | SessionScopedEventEnvelope<"session.renamed", { sessionId: SessionId; title: string }>

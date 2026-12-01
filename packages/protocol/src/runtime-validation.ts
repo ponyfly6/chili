@@ -775,6 +775,7 @@ const RUNTIME_EVENT_TYPES = [
   "session.tools_loaded",
   "session.input_queue_changed",
   "session.created",
+  "session.renderer_bound",
   "session.identity_bound",
   "session.forked",
   "session.renamed",
@@ -833,6 +834,7 @@ const SESSION_SCOPED_EVENT_TYPES = new Set<ChiliEvent["type"]>([
   "session.tool_order_changed",
   "session.tools_loaded",
   "session.created",
+  "session.renderer_bound",
   "session.identity_bound",
   "session.forked",
   "session.renamed",
@@ -1054,6 +1056,10 @@ function validateRuntimeEventPayload(
           throw new RuntimeValidationError(`${path}.agent.parentSessionId`, "must identify a different session");
         }
       }
+      return;
+    case "session.renderer_bound":
+      matchingEventSessionId(payload.sessionId, envelopeSessionId, `${path}.sessionId`);
+      parseRuntimeEnum(payload.renderer, ["desktop"], `${path}.renderer`);
       return;
     case "session.identity_bound":
       matchingEventSessionId(payload.sessionId, envelopeSessionId, `${path}.sessionId`);

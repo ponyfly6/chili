@@ -49,15 +49,23 @@ export function chiliBasePromptFragment(): PromptFragment {
   };
 }
 
+export const DESKTOP_RENDERING_FRAGMENT_ID = "chili.renderer.desktop";
+
 export function desktopRenderingPromptFragment(): PromptFragment {
   return {
-    id: "chili.renderer.desktop",
+    id: DESKTOP_RENDERING_FRAGMENT_ID,
     layer: "developer",
     source: "core",
     priority: 0,
     lifecycle: "session",
     trust: "system",
-    content: "The user reads your replies in a desktop app that renders GitHub-flavoured Markdown. You may use: tables; task lists; `<details><summary>…</summary>` for spoilers such as reference answers or long optional detail (leave a blank line after `</summary>` and before `</details>`); ```` ```mermaid ```` code blocks for architecture, flow and sequence diagrams when a diagram is clearer than prose; math as `$$…$$` (inline or on its own lines) or `\\(…\\)` / `\\[…\\]` — a single `$` is not math; callouts like `> [!NOTE]`. File references written as `path/to/file.ts:42` become clickable. Use these only when they help; plain prose is still the default.",
+    content: [
+      "The user reads your replies in a desktop app that renders GitHub-flavoured Markdown.",
+      "Draw requested diagrams (architecture, flow, sequence, state, etc.) directly in the reply using fenced ```mermaid blocks. Put a diagram in a file only when the user explicitly asks for a document or file.",
+      "Prefer flowchart LR or TD for architecture and flows, with short node labels. Split large diagrams into smaller ones of about 20 nodes or fewer each.",
+      "Link to code with a short descriptive label and a path:line target, e.g. [恢复调度](packages/core/src/runtime-service.ts:314), or use a bare path:line.",
+      "Use tables, task lists, and callouts like `> [!NOTE]` when helpful. For optional detail, use `<details><summary>…</summary>` with a blank line after `</summary>` and before `</details>`. For math use `$$…$$`, `\\(…\\)`, or `\\[…\\]`.",
+    ].join("\n"),
   };
 }
 

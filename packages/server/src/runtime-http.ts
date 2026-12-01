@@ -666,7 +666,7 @@ export function createRuntimeHttpHandler(options: RuntimeHttpHandlerOptions): (r
 
       if (route.name === "prompt" || route.name === "promptAsync") {
         const body = await readJson<PromptBody>(request, [
-          "text", "displayText", "images", "skillMentions", "cwd", "maxTurns", "modelSelection", "reasoningLevel", "serviceTier", "system", "submissionId", "mode", "expectedExecutionRef", "inputSource",
+          "text", "displayText", "images", "skillMentions", "cwd", "maxTurns", "modelSelection", "reasoningLevel", "serviceTier", "system", "submissionId", "mode", "expectedExecutionRef", "inputSource", "renderer",
         ]);
         if (route.name === "prompt" && body.mode !== undefined && body.mode !== "start") throw badRequest("Use prompt_async to queue or steer input");
         rejectLegacySystemField(body);
@@ -1160,6 +1160,7 @@ interface RenameSessionBody {
 }
 
 interface PromptBody {
+  renderer?: unknown;
   submissionId?: unknown;
   mode?: unknown;
   expectedExecutionRef?: unknown;
@@ -1433,6 +1434,7 @@ function buildSubmitPromptInput(sessionId: SessionId, body: PromptBody, parsedIm
       ? ""
       : parseRuntimeString(body.text, "body.text", { allowEmpty: true }),
   };
+  if (body.renderer !== undefined) input.renderer = parseRuntimeEnum(body.renderer, ["desktop"], "body.renderer");
   if (body.submissionId !== undefined) {
     input.submissionId = parseRuntimeIdentifier(body.submissionId, "body.submissionId");
     if (!/^[^\u0000-\u0020\u007f]{1,512}$/u.test(input.submissionId)) throw badRequest("Invalid submissionId");

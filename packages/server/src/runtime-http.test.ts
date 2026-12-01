@@ -2988,6 +2988,23 @@ test("returns not implemented for MCP routes without runtime control", async () 
   expect(await response.json()).toEqual({ error: { message: "No MCP control service is configured" } });
 });
 
+test("prompt routes forward only the supported desktop renderer", async () => {
+  const store = new ObservableEventStore(new MemoryEventStore());
+  const service = new FakeRuntimeService(store);
+  const handler = createRuntimeHttpHandler({ service, store });
+  const { sessionId } = await service.createSession();
+  for (const route of ["prompt", "prompt_async"]) {
+    const send = (renderer?: unknown) => handler(new Request(`http://chili.test/sessions/${sessionId}/${route}`, {
+      method: "POST", body: JSON.stringify({ text: "diagram", renderer }),
+    }));
+    expect((await send("desktop")).ok).toBe(true);
+    expect(service.lastPrompt?.renderer).toBe("desktop");
+    expect((await send()).ok).toBe(true);
+    expect(service.lastPrompt).not.toHaveProperty("renderer");
+    for (const invalid of ["terminal", null, true]) expect((await send(invalid)).status).toBe(400);
+  }
+});
+
 test("serves model control routes and prompt model overrides", async () => {
   const baseStore = new MemoryEventStore();
   const store = new ObservableEventStore(baseStore);
