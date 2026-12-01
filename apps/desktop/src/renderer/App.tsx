@@ -192,6 +192,8 @@ export function App({ transport: hostTransport }: { transport: ControlTransport 
   const [resyncing, setResyncing] = useState(false);
   const [sidebarOpen, setSidebarOpen] = useState(() => window.innerWidth > 640);
   const [preferredSidebarWidth, setPreferredSidebarWidth] = useState<number>();
+  const [preferredPanelWidth, setPreferredPanelWidth] = useState<number | undefined>(readSidePanelWidth);
+  const [panelExpanded, setPanelExpanded] = useState(false);
   const maxSidebarWidth = Math.max(180, Math.min(400, viewportWidth - 360));
   const sidebarWidth = Math.min(maxSidebarWidth, Math.max(180, preferredSidebarWidth ?? (viewportWidth > 1080 ? 224 : 208)));
   const [resyncRetryAvailable, setResyncRetryAvailable] = useState(false);
@@ -536,6 +538,13 @@ export function App({ transport: hostTransport }: { transport: ControlTransport 
   [descendantAgents, presentation, selectedId]);
   const activePanel = useMemo(() => carrySidePanel(sidePanel, conversationScope), [conversationScope, sidePanel]);
   const narrowPanel = viewportWidth <= 1000;
+  // The side panel can be dragged wider or narrower, but the conversation keeps a usable column.
+  const stageWidth = viewportWidth - (sidebarOpen && viewportWidth > 640 ? sidebarWidth : 0);
+  const maxPanelWidth = stageWidth - MIN_CONVERSATION_WIDTH;
+  const panelResizable = !narrowPanel && maxPanelWidth >= MIN_SIDE_PANEL_WIDTH;
+  const panelWidth = panelResizable && preferredPanelWidth !== undefined
+    ? Math.min(maxPanelWidth, Math.max(MIN_SIDE_PANEL_WIDTH, preferredPanelWidth)) : undefined;
+  const showPanelExpanded = panelExpanded && Boolean(activePanel) && !narrowPanel;
   const workItems = useMemo(() => timelineItems.filter((item): item is DesktopWorkItem => item.kind === "work"), [timelineItems]);
   const deliveriesByItem = useMemo(() => {
     const bySource = new Map(results.map((result) => [result.messageId, result]));
@@ -560,6 +569,7 @@ export function App({ transport: hostTransport }: { transport: ControlTransport 
   }), []);
   const closePanel = () => {
     setSidePanel(undefined);
+    setPanelExpanded(false);
     const target = panelReturnFocus.current;
     requestAnimationFrame(() => { if (target?.isConnected) target.focus({ preventScroll: true }); });
   };
@@ -1934,8 +1944,9 @@ export function App({ transport: hostTransport }: { transport: ControlTransport 
             </div>
           ) : null}
 
-          <div className={`conversation-stage ${activePanel && !narrowPanel ? "has-side-panel" : ""}`}>
-          <div className="conversation-dialogue">
+          <div className={`conversation-stage ${activePanel && !narrowPanel ? "has-side-panel" : ""} ${showPanelExpanded ? "side-panel-expanded" : ""}`}
+            style={panelWidth !== undefined ? { "--side-panel-width": `${panelWidth}px` } as CSSProperties : undefined}>
+          <div className="conversation-dialogue" inert={showPanelExpanded} aria-hidden={showPanelExpanded || undefined}>
           <div className="conversation-body">
           <div className="chat-surface">
           {transport.conversationPage && selectedId && !emptyConversation ? <ConversationTimeline key={conversationScope} transport={conversationTransport} sessionId={selectedId} revision={snapshot} workspace={desktop.workspace} projectId={desktop.projectId}
@@ -2112,7 +2123,10 @@ export function App({ transport: hostTransport }: { transport: ControlTransport 
           </div>
           </div>
           {activePanel && selectedId ? <ConversationSidePanel title={activePanel.view === "progress" ? "进展" : activePanel.view === "files" ? (activePanel.reference ? "文件" : "交付文件") : activePanel.view === "processes" ? "后台进程" : "改动"}
-            narrow={narrowPanel} onClose={closePanel} returnFocus={panelReturnFocus.current}>
+            narrow={narrowPanel} onClose={closePanel} returnFocus={panelReturnFocus.current}
+            expanded={showPanelExpanded} onToggleExpanded={narrowPanel ? undefined : () => setPanelExpanded((value) => !value)}
+            resize={panelResizable && !showPanelExpanded ? { width: panelWidth, min: MIN_SIDE_PANEL_WIDTH, max: maxPanelWidth, onResize: setPreferredPanelWidth,
+              onCommit: rememberSidePanelWidth, onReset: () => { setPreferredPanelWidth(undefined); rememberSidePanelWidth(undefined); } } : undefined}>
             {activePanel.view === "progress" ? <ProgressPanel key={conversationScope} projectId={desktop.projectId} sessionId={selectedId} agents={descendantAgents}
               renderHistory={transport.conversationPage ? (agentId) => <ConversationTimeline key={`${conversationScope}:${agentId}`} transport={conversationTransport} sessionId={selectedId} targetSessionId={agentId} revision={snapshot} /> : undefined}
               workItems={workItems} pendingQuestions={presentation?.pendingInputs.length ?? 0} {...(presentation ? { runtime: presentation.runtime } : {})}
@@ -2617,31 +2631,86 @@ function rememberSessionConfig(known: Map<string, DesktopSessionConfig>, session
   if (known.size > KNOWN_SESSION_CONFIGS) known.delete(known.keys().next().value!);
 }
 
-function ConversationSidePanel({ title, narrow, onClose, returnFocus, children }: {
+const SIDE_PANEL_WIDTH_KEY = "chili.desktop.side-panel-width.v1";
+const MIN_SIDE_PANEL_WIDTH = 360;
+const MIN_CONVERSATION_WIDTH = 460;
+
+function readSidePanelWidth(): number | undefined {
+  try {
+    const value = Number(window.localStorage.getItem(SIDE_PANEL_WIDTH_KEY));
+    return Number.isFinite(value) && value >= MIN_SIDE_PANEL_WIDTH && value < 10_000 ? value : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function rememberSidePanelWidth(width: number | undefined): void {
+  try {
+    if (width === undefined) window.localStorage.removeItem(SIDE_PANEL_WIDTH_KEY);
+    else window.localStorage.setItem(SIDE_PANEL_WIDTH_KEY, String(width));
+  } catch {
+    // The width is a preference; losing it only restores the default.
+  }
+}
+
+interface SidePanelResize {
+  /** The chosen width, or undefined while the panel uses its default share. */
+  width: number | undefined;
+  min: number;
+  max: number;
+  onResize: (width: number) => void;
+  onCommit: (width: number) => void;
+  onReset: () => void;
+}
+
+function ConversationSidePanel({ title, narrow, onClose, returnFocus, expanded = false, onToggleExpanded, resize, children }: {
   title: string;
   narrow: boolean;
   onClose: () => void;
   returnFocus: HTMLElement | null;
+  expanded?: boolean;
+  onToggleExpanded?: (() => void) | undefined;
+  resize?: SidePanelResize | undefined;
   children: ReactNode;
 }) {
   const closeRef = useRef<HTMLButtonElement>(null);
+  const panelRef = useRef<HTMLElement>(null);
+  const [measuredWidth, setMeasuredWidth] = useState<number>();
   useDialogEscape(onClose, !narrow);
   useEffect(() => {
     window.addEventListener(RESULT_PREVIEW_ESCAPE_EVENT, onClose);
     return () => window.removeEventListener(RESULT_PREVIEW_ESCAPE_EVENT, onClose);
   }, [onClose]);
   useEffect(() => { closeRef.current?.focus({ preventScroll: true }); }, [narrow]);
+  useLayoutEffect(() => {
+    const panel = panelRef.current;
+    if (!panel || !resize) return;
+    const measure = () => setMeasuredWidth(Math.round(panel.getBoundingClientRect().width));
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(panel);
+    return () => observer.disconnect();
+  }, [Boolean(resize)]);
   const content = <>
     <header className="conversation-side-header">
       <h2 id="conversation-side-title">{title}</h2>
-      <button ref={closeRef} type="button" className="icon-button" aria-label="关闭侧栏" onClick={onClose}><Icon name="close" /></button>
+      <span className="conversation-side-actions">
+        {onToggleExpanded ? <button type="button" className="icon-button" aria-pressed={expanded} aria-label={expanded ? "还原侧栏" : "展开侧栏"}
+          title={expanded ? "还原" : "展开铺满"} onClick={onToggleExpanded}><Icon name={expanded ? "collapse" : "expand"} /></button> : null}
+        <button ref={closeRef} type="button" className="icon-button" aria-label="关闭侧栏" onClick={onClose}><Icon name="close" /></button>
+      </span>
     </header>
     <div className="conversation-side-content">{children}</div>
   </>;
   if (narrow) return <ModalFrame labelId="conversation-side-title" className="conversation-side-dialog" onClose={onClose} closeDisabled={false} returnFocus={returnFocus}>{content}</ModalFrame>;
-  return <aside className="conversation-side-panel" aria-label="会话侧栏" onKeyDown={(event) => {
+  return <aside ref={panelRef} id="conversation-side-panel" className="conversation-side-panel" aria-label="会话侧栏" onKeyDown={(event) => {
     if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); onClose(); }
-  }}>{content}</aside>;
+  }}>
+    {resize ? <SidebarResizeHandle className="side-panel-resize-handle" grows="left" width={resize.width ?? measuredWidth ?? resize.min}
+      minWidth={resize.min} maxWidth={resize.max} onResize={resize.onResize} onCommit={resize.onCommit} onReset={resize.onReset}
+      label="调整侧栏宽度" controls="conversation-side-panel" title="拖动调整宽度，双击恢复默认" /> : null}
+    {content}
+  </aside>;
 }
 
 function TimelineItem({ item, expandWork }: { item: DesktopTimelineItem; expandWork: boolean }) {

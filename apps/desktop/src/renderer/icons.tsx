@@ -1,7 +1,8 @@
 /** Line icons drawn on a 24px grid; stroke color follows currentColor. */
 export type IconName = "activity" | "archive" | "trash" | "chevron" | "close" | "folder" | "folder-open" | "message" | "more"
   | "appearance" | "pause" | "plus" | "queue" | "resume" | "search" | "send" | "settings" | "shield" | "sidebar"
-  | "steer" | "stop" | "terminal" | "warning" | "pin" | "pencil" | "fork" | "copy" | "external" | "remove" | "code" | "cursor";
+  | "steer" | "stop" | "terminal" | "warning" | "pin" | "pencil" | "fork" | "copy" | "external" | "remove" | "code" | "cursor"
+  | "expand" | "collapse" | "file" | "files" | "refresh";
 
 export function Icon({ name }: { name: IconName }) {
   const path = (() => {
@@ -24,6 +25,11 @@ export function Icon({ name }: { name: IconName }) {
       case "code": return <path d="m16 18 6-6-6-6M8 6l-6 6 6 6" />;
       case "cursor": return <path d="m4 4 7.1 17 2.5-7.4L21 11.1Z" />;
       case "chevron": return <path d="m9 6 6 6-6 6" />;
+      case "refresh": return <><path d="M20 11a8 8 0 1 0-2.3 5.7" /><path d="M20 4v7h-7" /></>;
+      case "expand": return <path d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7" />;
+      case "collapse": return <path d="M4 14h6v6M20 10h-6V4M14 10l7-7M3 21l7-7" />;
+      case "file": return <><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8Z" /><path d="M14 3v5h5" /></>;
+      case "files": return <><path d="M15 2H9a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h9a2 2 0 0 0 2-2V7Z" /><path d="M15 2v5h5" /><path d="M4 7v13a2 2 0 0 0 2 2h9" /></>;
       case "close": return <path d="m7 7 10 10M17 7 7 17" />;
       case "warning": return <path d="M10.3 4.7a2 2 0 0 1 3.4 0l7.1 12.5a2 2 0 0 1-1.7 3H4.9a2 2 0 0 1-1.7-3L10.3 4.7ZM12 9v4m0 3h.01" />;
       case "stop": return <rect x="7" y="7" width="10" height="10" rx="2" />;

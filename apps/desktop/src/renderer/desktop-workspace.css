@@ -45,7 +45,41 @@
 .conversation-panel-trigger { display: inline-flex; align-items: center; gap: 5px; min-height: 30px; padding: 5px 8px; border-radius: 6px; color: var(--text-secondary); background: none; font-size: 12px; white-space: nowrap; }
 .conversation-panel-trigger:hover, .conversation-panel-trigger[aria-pressed="true"] { background: var(--panel-hover); color: var(--text); }
 .conversation-panel-trigger .icon { width: 14px; height: 14px; }
-.has-side-panel { grid-template-columns: minmax(0, 1fr) minmax(330px, 43%); }
+.has-side-panel { grid-template-columns: minmax(0, 1fr) var(--side-panel-width, minmax(330px, 43%)); }
+/* Expanded, the panel covers the conversation, which stays laid out (and keeps its scroll) underneath. */
+.side-panel-expanded { position: relative; }
+.side-panel-expanded > .conversation-side-panel { position: absolute; inset: 0; z-index: 4; border-left: 0; }
+.side-panel-expanded > .conversation-dialogue { visibility: hidden; }
+.conversation-side-panel { position: relative; }
+.conversation-side-actions { display: inline-flex; align-items: center; gap: 2px; }
+.side-panel-resize-handle {
+  position: absolute;
+  z-index: 6;
+  top: 0;
+  bottom: 0;
+  left: 0;
+  width: 7px;
+  cursor: col-resize;
+  touch-action: none;
+  outline: none;
+}
+.side-panel-resize-handle::after {
+  content: "";
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 0;
+  width: 2px;
+  background: var(--accent);
+  opacity: 0;
+  transition: opacity 150ms ease;
+}
+.side-panel-resize-handle:hover::after,
+.side-panel-resize-handle:focus-visible::after,
+.side-panel-resize-handle[data-dragging="true"]::after { opacity: .55; }
+.conversation-stage:has(.side-panel-resize-handle[data-dragging="true"]) { cursor: col-resize; }
+.conversation-stage:has(.side-panel-resize-handle[data-dragging="true"]) * { user-select: none; cursor: col-resize; }
+.conversation-stage:has(.side-panel-resize-handle[data-dragging="true"]) iframe { pointer-events: none; }
 .has-side-panel .timeline { padding: 24px 24px; }
 .has-side-panel .composer-wrap, .has-side-panel .blocking-dock { width: calc(100% - 40px); }
 .has-side-panel .message-user .message-content { max-width: 95%; }
