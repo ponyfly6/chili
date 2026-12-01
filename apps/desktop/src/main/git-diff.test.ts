@@ -7,6 +7,7 @@ import { join } from "node:path";
 import { promisify } from "node:util";
 import type { ChiliEvent } from "@chili/protocol";
 import type { RuntimeClient } from "@chili/sdk";
+import { parseDiff, summarizeDiff } from "../renderer/diff-model.js";
 import { DetachedProcessGroupRegistry } from "./detached-process-group-registry.js";
 import { desktopDiff } from "./git-diff.js";
 import { processGroupExists } from "./process-groups.js";
@@ -106,12 +107,12 @@ test("workspace diff shows a staged modification and working-tree revert separat
   await fixtureGit(workspace, ["init", "-q"]);
   await fixtureGit(workspace, ["config", "user.email", "test@example.com"]);
   await fixtureGit(workspace, ["config", "user.name", "Test"]);
-  await writeFile(join(workspace, "tracked.txt"), "before\n", "utf8");
+  await writeFile(join(workspace, "tracked.txt"), "start\nbefore\nend\n", "utf8");
   await fixtureGit(workspace, ["add", "tracked.txt"]);
   await fixtureGit(workspace, ["commit", "-q", "-m", "baseline"]);
-  await writeFile(join(workspace, "tracked.txt"), "staged value\n", "utf8");
+  await writeFile(join(workspace, "tracked.txt"), "start\nstaged value\nend\n", "utf8");
   await fixtureGit(workspace, ["add", "tracked.txt"]);
-  await writeFile(join(workspace, "tracked.txt"), "before\n", "utf8");
+  await writeFile(join(workspace, "tracked.txt"), "start\nbefore\nend\n", "utf8");
 
   const result = await desktopDiff({
     scope: "workspace",
@@ -127,7 +128,14 @@ test("workspace diff shows a staged modification and working-tree revert separat
   expect(result.text).toContain("+staged value");
   expect(result.text).toContain("-staged value");
   expect(result.text).toContain("+before");
-  expect(result.text).not.toBe("Workspace is clean.");
+  expect(summarizeDiff(parseDiff(result.text))).toEqual({
+    files: [
+      { path: "tracked.txt", added: 1, removed: 1 },
+      { path: "tracked.txt", added: 1, removed: 1 },
+    ],
+    added: 2,
+    removed: 2,
+  });
 });
 
 test("workspace diff shows a staged add followed by a working-tree delete", async () => {
@@ -510,9 +518,9 @@ test("turn diff treats an MCP writer without semantic snapshot coverage as incom
 
 test("turn diff ignores an unsnapshotted read alongside a snapshotted edit", async () => {
   const workspace = await temporaryDirectory("chili-desktop-diff-read-edit-");
-  await writeFile(join(workspace, "executable.sh"), "echo after\n", "utf8");
+  await writeFile(join(workspace, "executable.sh"), "#!/bin/sh\necho after\n", "utf8");
   await chmod(join(workspace, "executable.sh"), 0o755);
-  await writeSnapshot(workspace, "snapshot_edit", "executable.sh", "echo before\n", 0o100755);
+  await writeSnapshot(workspace, "snapshot_edit", "executable.sh", "#!/bin/sh\necho before\n", 0o100755);
   const sessionId = "session_read_edit";
   const events = [
     event("turn.started", sessionId, { turnId: "turn_edit" }, 1),
@@ -544,6 +552,9 @@ test("turn diff ignores an unsnapshotted read alongside a snapshotted edit", asy
   });
 
   expect(result.truncated).toBe(false);
+  expect(summarizeDiff(parseDiff(result.text))).toEqual({
+    files: [{ path: "executable.sh", added: 1, removed: 1 }], added: 1, removed: 1,
+  });
   expect(result.text).toContain("-echo before");
   expect(result.text).toContain("+echo after");
   expect(result.text).not.toContain("old mode");

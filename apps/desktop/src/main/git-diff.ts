@@ -7,6 +7,7 @@ import type { ChiliEvent } from "@chili/protocol";
 import type { RuntimeClient } from "@chili/sdk";
 import type { DiffScope } from "../shared/contracts.js";
 import { DetachedProcessGroupRegistry } from "./detached-process-group-registry.js";
+import { renderUnifiedDiff } from "./line-diff.js";
 import { gitEnvironment } from "../shared/git-environment.js";
 import type { GitSupervisorLaunch } from "./git-supervisor-launch.js";
 import {
@@ -904,7 +905,8 @@ function renderFilePatch(path: string, before: FileState, after: FileState): { p
   }
   lines.push(before.kind === "missing" ? "--- /dev/null" : `--- ${quotePatchPath(`a/${path}`)}`);
   lines.push(after.kind === "missing" ? "+++ /dev/null" : `+++ ${quotePatchPath(`b/${path}`)}`);
-  lines.push(renderUnifiedReplacement(oldText, newText));
+  const hunks = renderUnifiedDiff(oldText, newText);
+  if (hunks) lines.push(hunks);
   return { patch: lines.join("\n") };
 }
 
@@ -937,27 +939,6 @@ function renderModeLines(before: FileState, after: FileState): string[] {
   if (after.kind === "missing" && beforeMode) return [`deleted file mode ${beforeMode}`];
   if (beforeMode && afterMode && beforeMode !== afterMode) return [`old mode ${beforeMode}`, `new mode ${afterMode}`];
   return [];
-}
-
-function renderUnifiedReplacement(oldText: string, newText: string): string {
-  const oldLines = textLines(oldText);
-  const newLines = textLines(newText);
-  const oldRange = oldLines.lines.length === 0 ? "-0,0" : `-1,${oldLines.lines.length}`;
-  const newRange = newLines.lines.length === 0 ? "+0,0" : `+1,${newLines.lines.length}`;
-  const output = [`@@ ${oldRange} ${newRange} @@`];
-  for (const line of oldLines.lines) output.push(`-${line}`);
-  if (!oldLines.trailingNewline && oldLines.lines.length > 0) output.push("\\ No newline at end of file");
-  for (const line of newLines.lines) output.push(`+${line}`);
-  if (!newLines.trailingNewline && newLines.lines.length > 0) output.push("\\ No newline at end of file");
-  return output.join("\n");
-}
-
-function textLines(text: string): { lines: string[]; trailingNewline: boolean } {
-  if (text.length === 0) return { lines: [], trailingNewline: true };
-  const trailingNewline = text.endsWith("\n");
-  const lines = text.split("\n");
-  if (trailingNewline) lines.pop();
-  return { lines, trailingNewline };
 }
 
 function statesEqual(left: FileState, right: FileState): boolean {
