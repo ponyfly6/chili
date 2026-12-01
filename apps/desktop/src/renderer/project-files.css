@@ -1,0 +1,88 @@
+/* Read-only project files: tabs, a lazily loaded tree, and a source/diff viewer. */
+.project-files { display: flex; flex-direction: column; height: 100%; min-height: 0; color: var(--text); }
+
+.project-files-tabs { display: flex; flex: none; gap: 4px; padding: 8px 10px 0; overflow-x: auto; scrollbar-width: none; border-bottom: 1px solid var(--line); }
+.project-files-tab { display: inline-flex; flex: none; align-items: center; max-width: 220px; border: 1px solid transparent; border-bottom: 0; border-radius: 8px 8px 0 0; }
+.project-files-tab > button:first-child { display: inline-flex; align-items: center; gap: 6px; min-width: 0; padding: 6px 4px 7px 10px; border: 0; background: none; color: var(--text-secondary); font-size: 12.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; cursor: pointer; }
+.project-files-tab[data-active] { border-color: var(--line); background: var(--canvas); margin-bottom: -1px; }
+.project-files-tab[data-active] > button:first-child { color: var(--text); }
+.project-files-tab-close { display: inline-flex; align-items: center; justify-content: center; width: 20px; height: 20px; margin-right: 5px; padding: 0; border: 0; border-radius: 5px; background: none; color: var(--muted); opacity: 0; cursor: pointer; }
+.project-files-tab:hover .project-files-tab-close, .project-files-tab[data-active] .project-files-tab-close, .project-files-tab-close:focus-visible { opacity: 1; }
+.project-files-tab-close:hover { background: var(--panel-hover); color: var(--text); }
+.project-files-tab-close .icon { width: 12px; height: 12px; }
+
+.project-files-toolbar { display: flex; flex: none; align-items: center; gap: 8px; min-height: 42px; padding: 6px 10px; border-bottom: 1px solid var(--line); }
+.project-files-tree-toggle[aria-pressed="true"] { color: var(--text); }
+.project-files-crumbs { display: flex; flex: 1; min-width: 0; align-items: center; overflow: hidden; color: var(--muted); font-family: var(--md-mono, ui-monospace, "SFMono-Regular", Menlo, monospace); font-size: 12px; white-space: nowrap; }
+/* Folders give way before the file name does. */
+.project-files-crumbs > span { flex: 0 1 auto; min-width: 1.5em; overflow: hidden; text-overflow: ellipsis; }
+.project-files-crumbs > span + span::before { content: "/"; margin: 0 5px; color: var(--line-strong, var(--muted)); }
+.project-files-crumbs > span[data-last] { flex: 0 0 auto; max-width: 100%; color: var(--text); }
+.project-files-actions { display: inline-flex; flex: none; align-items: center; gap: 4px; }
+.project-files-action .icon { width: 12px; height: 12px; margin-right: 4px; vertical-align: -1px; }
+.project-files-action { min-height: 28px; padding: 0 10px; border: 1px solid var(--line); border-radius: 7px; background: var(--panel-raised); color: var(--text-secondary); font-size: 12px; white-space: nowrap; cursor: pointer; }
+.project-files-action:hover { color: var(--text); background: var(--panel-hover); }
+.project-files-action[aria-pressed="true"] { border-color: transparent; background: var(--accent-soft); color: var(--text); }
+.project-files-modes { display: inline-flex; padding: 2px; border-radius: 7px; background: var(--panel-hover); }
+.project-files-modes button { min-height: 24px; padding: 0 9px; border: 0; border-radius: 5px; background: none; color: var(--muted); font-size: 12px; cursor: pointer; }
+.project-files-modes button[aria-pressed="true"] { background: var(--panel-raised); color: var(--text); box-shadow: 0 1px 2px rgb(0 0 0 / 8%); }
+
+.project-files-body { display: grid; flex: 1; grid-template-columns: minmax(0, 1fr); min-height: 0; }
+.project-files-body[data-tree] { grid-template-columns: clamp(180px, 34%, 280px) minmax(0, 1fr); }
+.project-files-tree { display: flex; flex-direction: column; min-width: 0; min-height: 0; border-right: 1px solid var(--line); }
+.project-files-filter { display: flex; flex: none; align-items: center; gap: 6px; margin: 8px; padding: 0 8px; border: 1px solid var(--line); border-radius: 7px; background: var(--panel-raised); color: var(--muted); }
+.project-files-filter .icon { width: 13px; height: 13px; flex: none; }
+.project-files-filter input { width: 100%; min-width: 0; height: 28px; border: 0; outline: none; background: none; color: var(--text); font: inherit; font-size: 12.5px; }
+.project-files-filter:focus-within { border-color: var(--accent-line); }
+.project-files-rows { flex: 1; min-height: 0; padding: 0 6px 12px; overflow: auto; }
+.project-files-row { display: flex; align-items: center; gap: 5px; width: 100%; min-height: 26px; padding: 0 8px 0 calc(8px + var(--indent, 0px)); border: 0; border-radius: 6px; background: none; color: var(--text-secondary); font-size: 12.5px; text-align: left; cursor: pointer; }
+.project-files-row:hover { background: var(--panel-hover); color: var(--text); }
+.project-files-row[aria-selected="true"] { background: var(--accent-soft); color: var(--text); }
+.project-files-row[data-kind="file"] { padding-left: calc(25px + var(--indent, 0px)); }
+.project-files-caret { display: inline-flex; flex: none; width: 12px; color: var(--muted); transition: transform 120ms ease; }
+.project-files-caret .icon { width: 12px; height: 12px; }
+.project-files-row[aria-expanded="true"] .project-files-caret { transform: rotate(90deg); }
+.project-files-folder, .project-files-file { display: inline-flex; flex: none; color: var(--muted); }
+.project-files-folder .icon, .project-files-file .icon { width: 14px; height: 14px; }
+.project-files-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.project-files-badge { display: inline-flex; flex: none; align-items: center; justify-content: center; min-width: 15px; height: 14px; padding: 0 2px; border-radius: 3px; background: var(--text-secondary); color: var(--canvas); font-family: var(--md-mono, ui-monospace, "SFMono-Regular", Menlo, monospace); font-size: 8px; font-weight: 700; line-height: 1; }
+.project-files-badge[data-wide] { font-size: 7px; }
+.project-files-mark { flex: none; font-family: var(--md-mono, ui-monospace, "SFMono-Regular", Menlo, monospace); font-size: 11px; font-weight: 650; color: var(--accent); }
+.project-files-mark[data-mark="A"] { color: var(--green); }
+.project-files-mark[data-mark="D"] { color: var(--red); }
+.project-files-dot { flex: none; width: 5px; height: 5px; border-radius: 50%; background: var(--accent); opacity: .7; }
+.project-files-row-note { flex: none; color: var(--red); font-size: 11px; }
+
+.project-files-viewer { position: relative; display: flex; flex-direction: column; min-width: 0; min-height: 0; overflow: hidden; }
+.project-files-empty { display: flex; flex: 1; flex-direction: column; align-items: center; justify-content: center; gap: 8px; color: var(--muted); font-size: 13px; }
+.project-files-empty .icon { width: 26px; height: 26px; opacity: .6; }
+.project-files-empty p { margin: 0; }
+.project-files-status { margin: 0; padding: 12px 14px; color: var(--muted); font-size: 12.5px; }
+.project-files-status[role="alert"] { color: var(--red); }
+/* Reads usually finish within a frame or two; only a slow one says so. */
+.project-files-loading { animation: project-files-late 1ms linear 300ms both; }
+@keyframes project-files-late { from { visibility: hidden; } to { visibility: visible; } }
+
+.project-files-source { flex: 1; min-height: 0; overflow: auto; outline: none; background: var(--canvas); }
+.project-files-source-grid { position: relative; display: grid; grid-template-columns: auto minmax(0, 1fr); min-width: max-content; padding: 10px 0; }
+.project-files-gutter, .project-files-code { margin: 0; padding: 0; border: 0; background: none; font-family: var(--md-mono, ui-monospace, "SFMono-Regular", Menlo, monospace); font-size: 12.5px; line-height: var(--files-line-height); white-space: pre; tab-size: 2; }
+.project-files-gutter { position: sticky; left: 0; z-index: 2; padding: 0 14px 0 12px; background: var(--canvas); color: color-mix(in srgb, var(--muted) 80%, transparent); text-align: right; user-select: none; }
+.project-files-code { padding-right: 24px; color: var(--text); }
+.project-files-code code { padding: 0; border: 0; background: none; font: inherit; }
+/* A translucent band over the line (gutter included), so it reads in every palette. */
+.project-files-line-mark { position: absolute; z-index: 3; left: 0; right: 0; height: var(--files-line-height); border-left: 3px solid var(--accent); background: color-mix(in srgb, var(--accent) 10%, transparent); pointer-events: none; }
+.project-files-preview { flex: 1; min-height: 0; overflow: auto; padding: 16px 20px; }
+.project-files-preview .results-html-frame { width: 100%; height: 100%; min-height: 480px; border: 0; }
+
+.project-files-diff { flex: 1; min-height: 0; overflow: auto; padding: 8px 0; outline: none; font-family: var(--md-mono, ui-monospace, "SFMono-Regular", Menlo, monospace); font-size: 12.5px; line-height: 20px; }
+.project-files-diff-line { display: grid; grid-template-columns: 44px 44px 18px minmax(0, 1fr); min-width: max-content; }
+.project-files-diff-number { padding-right: 8px; color: var(--muted); text-align: right; user-select: none; opacity: .75; }
+.project-files-diff-sign { color: var(--muted); user-select: none; }
+.project-files-diff-text { padding-right: 24px; white-space: pre; }
+.project-files-diff-line[data-kind="addition"] { background: color-mix(in srgb, var(--green) 12%, transparent); }
+.project-files-diff-line[data-kind="addition"] .project-files-diff-sign { color: var(--green); }
+.project-files-diff-line[data-kind="deletion"] { background: color-mix(in srgb, var(--red) 11%, transparent); }
+.project-files-diff-line[data-kind="deletion"] .project-files-diff-sign { color: var(--red); }
+.project-files-diff-line[data-kind="hunk"] { margin: 6px 0 2px; color: var(--muted); background: var(--panel); }
+
+.project-files-footer { flex: none; padding: 8px 14px; border-top: 1px solid var(--line); color: var(--muted); font-size: 12px; }

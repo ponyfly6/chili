@@ -24,3 +24,10 @@ test("another project, another workspace or the new-task screen closes the panel
   expect(carrySidePanel(panel, scope("p", null))).toBeUndefined();
   expect(carrySidePanel(undefined, scope("p", "b"))).toBeUndefined();
 });
+
+test("the project files view keeps its file and reveal across tasks in the project, and closes for another project", () => {
+  const scope = (project: string, session: string) => JSON.stringify([project, `/w/${project}`, session]);
+  const panel: SidePanelState = { scope: scope("p", "a"), view: "project", path: "src/a.ts", line: 4, revealKey: 7 };
+  expect(carrySidePanel(panel, scope("p", "b"))).toEqual({ ...panel, scope: scope("p", "b") });
+  expect(carrySidePanel(panel, scope("q", "b"))).toBeUndefined();
+});

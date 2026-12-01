@@ -128,7 +128,7 @@ function NumberedSource({ content, line }: { content: string; line: number }) {
       <span className="results-line-number" aria-hidden="true">{index + 1}</span>{text || " "}{"\n"}</span>)}</code></pre>;
 }
 
-function unavailableLabel(reason: Extract<DesktopResultRead, { status: "unavailable" }>["reason"]): string {
+export function unavailableLabel(reason: Extract<DesktopResultRead, { status: "unavailable" }>["reason"]): string {
   const labels = {
     outside_workspace: "只能预览当前目录中的文件。",
     missing: "没有找到这个文件，它可能已被移动或删除。",
@@ -141,4 +141,4 @@ function unavailableLabel(reason: Extract<DesktopResultRead, { status: "unavaila
   return labels[reason];
 }
 
-function formatBytes(bytes: number): string { return bytes < 1_000 ? `${bytes} B` : bytes < 1_000_000 ? `${Math.ceil(bytes / 1_000)} KB` : `${(bytes / 1_000_000).toFixed(1)} MB`; }
+export function formatBytes(bytes: number): string { return bytes < 1_000 ? `${bytes} B` : bytes < 1_000_000 ? `${Math.ceil(bytes / 1_000)} KB` : `${(bytes / 1_000_000).toFixed(1)} MB`; }

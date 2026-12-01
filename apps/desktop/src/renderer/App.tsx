@@ -13,6 +13,7 @@ import { conversationTitle, matchingDesktopCommands,
 import { PinnedTasks, ProjectSidebar } from "./ProjectSidebar.js";
 import { SidebarMenu, type SidebarMenuEntry } from "./SidebarMenu.js";
 import { SidebarResizeHandle } from "./SidebarResizeHandle.js";
+import { ProjectFilesPanel } from "./ProjectFilesPanel.js";
 import { SessionActivityBadge, SessionList } from "./SessionList.js";
 import { SidebarActivityMemory } from "./sidebar-activity-memory.js";
 import { UserInputCard } from "./UserInputCard.js";
@@ -555,10 +556,14 @@ export function App({ transport: hostTransport }: { transport: ControlTransport 
     panelReturnFocus.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     setSidePanel({ scope: conversationScope, view, ...(path ? { path } : {}) });
   };
-  /** File references in replies open in the files panel, at their line. */
+  /** File references in replies open in the project files view (or, without one, the files panel), at their line. */
   const openFileReference = (reference: FileReference) => {
     panelReturnFocus.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     const path = desktop.workspace ? referencedWorkspacePath(reference.path, desktop.workspace) ?? reference.path : reference.path;
+    if (transport.listProjectDirectory && !path.startsWith("/") && !/^[A-Za-z]:[\\/]/.test(path)) {
+      setSidePanel({ scope: conversationScope, view: "project", path, revealKey: Date.now(), ...(reference.line ? { line: reference.line } : {}) });
+      return;
+    }
     setSidePanel({ scope: conversationScope, view: "files", path, reference: true, ...(reference.line ? { line: reference.line } : {}) });
   };
   const openFileReferenceRef = useRef(openFileReference);
@@ -1760,6 +1765,7 @@ export function App({ transport: hostTransport }: { transport: ControlTransport 
         <div className="titlebar-actions">
           {selectedId ? <button type="button" className="conversation-panel-trigger" aria-pressed={activePanel?.view === "progress"} onClick={() => activePanel?.view === "progress" ? closePanel() : openPanel("progress")}><Icon name="activity" />进展</button> : null}
           {hasResults ? <button type="button" className="conversation-panel-trigger" aria-pressed={activePanel?.view === "files"} onClick={() => activePanel?.view === "files" ? closePanel() : openPanel("files")}>交付文件</button> : null}
+          {selectedId && transport.listProjectDirectory ? <button type="button" className="conversation-panel-trigger" aria-pressed={activePanel?.view === "project"} onClick={() => activePanel?.view === "project" ? closePanel() : openPanel("project")}><Icon name="files" />文件</button> : null}
           {processes?.rows.length ? <button type="button" className="conversation-panel-trigger" aria-pressed={activePanel?.view === "processes"} onClick={() => activePanel?.view === "processes" ? closePanel() : openPanel("processes")}>进程{processes.running ? ` ${processes.running}` : ""}</button> : null}
           {changeTarget ? <button type="button" className="conversation-panel-trigger" aria-pressed={activePanel?.view === "changes"} onClick={() => activePanel?.view === "changes" ? closePanel() : openPanel("changes")}>改动{turnChanges?.files.length ? ` ${turnChanges.files.length}` : ""}</button> : null}
           {selectedId && !selectedReadOnly ? <button className="icon-button" aria-label="Task runtime settings" title="会话设置" disabled={runtimeActionsDisabled || !sessionConfig} onClick={() => openSettings("models")}><Icon name="more" /></button> : null}
@@ -2122,7 +2128,7 @@ export function App({ transport: hostTransport }: { transport: ControlTransport 
             ].map(([label, prompt]) => <button key={label} disabled={!composerEditable} onClick={() => { setComposer(prompt!); composerRef.current?.focus(); }}>{label}</button>)}</div> : null}
           </div>
           </div>
-          {activePanel && selectedId ? <ConversationSidePanel title={activePanel.view === "progress" ? "进展" : activePanel.view === "files" ? (activePanel.reference ? "文件" : "交付文件") : activePanel.view === "processes" ? "后台进程" : "改动"}
+          {activePanel && selectedId ? <ConversationSidePanel title={activePanel.view === "progress" ? "进展" : activePanel.view === "files" ? (activePanel.reference ? "文件" : "交付文件") : activePanel.view === "processes" ? "后台进程" : activePanel.view === "project" ? "文件" : "改动"}
             narrow={narrowPanel} onClose={closePanel} returnFocus={panelReturnFocus.current}
             expanded={showPanelExpanded} onToggleExpanded={narrowPanel ? undefined : () => setPanelExpanded((value) => !value)}
             resize={panelResizable && !showPanelExpanded ? { width: panelWidth, min: MIN_SIDE_PANEL_WIDTH, max: maxPanelWidth, onResize: setPreferredPanelWidth,
@@ -2134,6 +2140,12 @@ export function App({ transport: hostTransport }: { transport: ControlTransport 
                 .flatMap(([id, session]) => session.inputQueue ? [[id, session.inputQueue]] : []))} /> : null}
             {activePanel.view === "processes" && processes ? <ProcessList key={conversationScope} list={processes} stop={transport.stopProcess && !selectedReadOnly
               ? async (row) => { await transport.stopProcess!(row.sessionId, row.id); } : undefined} /> : null}
+            {activePanel.view === "project" ? <ProjectFilesPanel key={JSON.stringify([desktop.projectId, desktop.workspace])} transport={transport} sessionId={selectedId}
+              projectName={projectLabel || "项目"} revision={projection.diffRevision}
+              reveal={activePanel.path && activePanel.revealKey ? { path: activePanel.path, key: activePanel.revealKey, ...(activePanel.line ? { line: activePanel.line } : {}) } : undefined}
+              editors={projectOpeners.filter((opener): opener is "vscode" | "cursor" => opener === "vscode" || opener === "cursor")}
+              {...(transport.openProjectFile ? { onOpenInEditor: (path: string, line: number | undefined, app: "vscode" | "cursor") => transport.openProjectFile!({ path, ...(line ? { line } : {}), app }) } : {})}
+              renderMarkdown={(text) => <MarkdownText text={text} />} /> : null}
             {activePanel.view === "changes" ? <ChangesPanel key={conversationScope} transport={transport} sessionId={changeTarget?.sessionId ?? selectedId}
               {...(changeTarget ? { turnId: changeTarget.turnId } : {})} revision={projection.diffRevision} /> : null}
             {activePanel.view === "files" && desktop.workspace ? <ResultsPanel key={conversationScope} transport={transport} sessionId={selectedId} workspace={desktop.workspace}
