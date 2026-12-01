@@ -25,6 +25,7 @@ import type {
 import { safeDesktopErrorMessage } from "../shared/safe-error.js";
 import { DetachedProcessGroupRegistry } from "./detached-process-group-registry.js";
 import { desktopDiff } from "./git-diff.js";
+import { listProjectDirectory } from "./project-directory.js";
 import { readDesktopResult } from "./result-reader.js";
 import { issueResultPreview } from "./result-preview-protocol.js";
 import type { SidecarManager } from "./sidecar-manager.js";
@@ -554,6 +555,13 @@ export class DesktopControlService {
     }
 
     if (this.workspaceSelectionsPending > 0) throw new Error("Workspace selection is in progress");
+
+    if (request.type === "project.listDirectory") {
+      const workspace = this.requireWorkspace();
+      const listing = await listProjectDirectory(workspace, request.path);
+      if (this.closing || this.requireWorkspace() !== workspace) throw new Error("File tree project is no longer selected");
+      return listing;
+    }
 
     if (request.type === "result.read") {
       const workspace = this.requireWorkspace();

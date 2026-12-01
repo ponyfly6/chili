@@ -123,6 +123,7 @@ export function createElectronTransport(api: ChiliDesktopApi, projectId?: string
       sessionId,
       ...(turnId ? { turnId } : {}),
     }),
+    listProjectDirectory: (path) => invokeAfterWorkspaceSelection({ type: "project.listDirectory", path }),
     readResult: (path) => invokeAfterWorkspaceSelection({ type: "result.read", path }),
     subscribe: (listener) => api.subscribe(listener),
   };

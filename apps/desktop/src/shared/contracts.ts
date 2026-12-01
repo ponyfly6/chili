@@ -113,6 +113,19 @@ export const DESKTOP_PROJECT_OPENERS = [...PROJECT_FILE_EDITORS, "terminal"] as 
 export type DesktopProjectOpener = (typeof DESKTOP_PROJECT_OPENERS)[number];
 export const MAX_PINNED_TASKS = 50;
 
+export const MAX_DIRECTORY_ENTRIES = 2_000;
+
+export interface DesktopDirectoryListing {
+  path: string;
+  entries: Array<{ name: string; kind: "directory" | "file" }>;
+  truncated: boolean;
+}
+
+export function isProjectDirectoryPath(value: unknown): value is string {
+  return typeof value === "string" && value.length <= 4_096 && !value.startsWith("/")
+    && !/^[A-Za-z]:[/\\]/u.test(value) && !/[\\\p{Cc}]/u.test(value) && !value.split("/").includes("..");
+}
+
 export interface DesktopState {
   projectId?: string;
   projects?: DesktopProject[];
@@ -269,6 +282,7 @@ type DesktopOperation =
   | { type: "process.stop"; sessionId: string; processId: string }
   | { type: "runtime.features" }
   | { type: "events.resync.complete"; barrierId: string }
+  | { type: "project.listDirectory"; path: string }
   | { type: "result.read"; path: string }
   | { type: "diff.get"; scope: DiffScope; sessionId: string; turnId?: string };
 
@@ -369,6 +383,7 @@ export interface DesktopResponseMap {
   "process.stop": { stopped: boolean };
   "runtime.features": DesktopRuntimeFeatures;
   "events.resync.complete": { status: "completed" | "retry" };
+  "project.listDirectory": DesktopDirectoryListing;
   "result.read": DesktopResultRead;
   "diff.get": { scope: DiffScope; text: string; truncated: boolean };
 }
@@ -434,6 +449,10 @@ function parseDesktopOperation(value: unknown): DesktopOperation {
   if (type === "project.openers") return { type };
   if (type === "reading.get") return { type };
   if (type === "reading.set") return { type, expandWork: requireBoolean(record.expandWork, "expandWork"), autoOpenResults: requireBoolean(record.autoOpenResults, "autoOpenResults") };
+  if (type === "project.listDirectory") {
+    if (!isProjectDirectoryPath(record.path)) throw new TypeError("Invalid project directory path");
+    return { type, path: record.path };
+  }
   if (type === "result.read") {
     const path = requireString(record.path, "path", 4_096);
     if (/[\u0000-\u001f\u007f]/u.test(path)) throw new TypeError("Invalid result path");
@@ -931,6 +950,25 @@ export function parseDesktopResponse<Request extends DesktopRequest>(
     const status = requireRecord(value, "resync completion response").status;
     if (status !== "completed" && status !== "retry") throw new TypeError("Invalid resync completion status");
     response = { status };
+  } else if (request.type === "project.listDirectory") {
+    const record = requireRecord(value, "directory listing");
+    assertOnlyKeys(record, ["path", "entries", "truncated"]);
+    if (!isProjectDirectoryPath(record.path) || record.path !== request.path) throw new TypeError("Invalid directory listing path");
+    if (!Array.isArray(record.entries) || record.entries.length > MAX_DIRECTORY_ENTRIES) throw new TypeError("Invalid directory entries");
+    response = {
+      path: record.path,
+      entries: record.entries.map((value: unknown) => {
+        const entry = requireRecord(value, "directory entry");
+        assertOnlyKeys(entry, ["name", "kind"]);
+        const name = entry.name;
+        if (!isProjectDirectoryPath(name) || !name || name.includes("/") || name === "." || name === ".git") {
+          throw new TypeError("Invalid directory entry name");
+        }
+        if (entry.kind !== "directory" && entry.kind !== "file") throw new TypeError("Invalid directory entry kind");
+        return { name, kind: entry.kind };
+      }),
+      truncated: requireBoolean(record.truncated, "truncated"),
+    } satisfies DesktopDirectoryListing;
   } else if (request.type === "result.read") {
     response = parseResultRead(value);
   } else if (request.type === "diff.get") {
@@ -1452,7 +1490,7 @@ function requestKeys(type: string): readonly string[] {
   if (type === "project.openers") return ["type"];
   if (type === "reading.get") return ["type"];
   if (type === "reading.set") return ["type", "expandWork", "autoOpenResults"];
-  if (type === "result.read") return ["type", "path"];
+  if (type === "result.read" || type === "project.listDirectory") return ["type", "path"];
   if (type === "appearance.get") return ["type"];
   if (type === "appearance.set") return ["type", "theme", "palette", "font", "textSize"];
   if (type === "app.state" || type === "workspace.select" || type === "permissions.notice.consume" || type === "permissions.get"

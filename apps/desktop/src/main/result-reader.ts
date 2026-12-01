@@ -1,13 +1,8 @@
 import { constants } from "node:fs";
 import { open, readlink, realpath, stat } from "node:fs/promises";
 import { relative, resolve } from "node:path";
-import { isWithinProject } from "./project-file.js";
+import { DARWIN_O_NOFOLLOW_ANY, isWithinProject } from "./project-file.js";
 import { MAX_RESULT_IMAGE_BYTES, MAX_RESULT_TEXT_BYTES, resultFileType, type DesktopResultRead } from "../shared/result-preview.js";
-
-// Darwin's O_NOFOLLOW_ANY is not exposed by Node's fs.constants. Unlike
-// O_NOFOLLOW, it rejects symlinks in every component of the canonical path.
-// The two flags cannot be combined on Darwin (the kernel returns EINVAL).
-const DARWIN_O_NOFOLLOW_ANY = 0x20000000;
 
 /** No filesystem URL reaches the renderer. Reads are confined to the chosen project. */
 export async function readDesktopResult(workspace: string, requestedPath: string): Promise<DesktopResultRead> {

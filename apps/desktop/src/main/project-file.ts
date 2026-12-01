@@ -2,6 +2,11 @@ import { realpath, stat } from "node:fs/promises";
 import { isAbsolute, relative, resolve, sep } from "node:path";
 import type { DesktopRequest } from "../shared/contracts.js";
 
+// Darwin's O_NOFOLLOW_ANY is not exposed by Node's fs.constants. Unlike
+// O_NOFOLLOW, it rejects symlinks in every component of the canonical path.
+// The two flags cannot be combined on Darwin (the kernel returns EINVAL).
+export const DARWIN_O_NOFOLLOW_ANY = 0x20000000;
+
 export function isWithinProject(root: string, path: string): boolean {
   const remainder = relative(root, path);
   return remainder !== "" && remainder !== ".." && !remainder.startsWith(`..${sep}`) && !isAbsolute(remainder);

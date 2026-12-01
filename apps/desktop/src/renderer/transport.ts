@@ -4,6 +4,7 @@ import type {
   DesktopApprovalDecision,
   DesktopApprovalResolveResult,
   DesktopCreateSessionOptions,
+  DesktopDirectoryListing,
   DesktopRuntimeFeatures,
   DesktopEventEnvelope,
   DesktopProjectFileEditor,
@@ -95,6 +96,7 @@ export interface ControlTransport {
   runtimeFeatures?(): Promise<DesktopRuntimeFeatures>;
   completeResync(barrierId: string): Promise<DesktopResponseMap["events.resync.complete"]>;
   diff(scope: DiffScope, sessionId: string, turnId?: string): Promise<DesktopResponseMap["diff.get"]>;
+  listProjectDirectory?(path: string): Promise<DesktopDirectoryListing>;
   readResult?(path: string): Promise<DesktopResponseMap["result.read"]>;
   subscribe(listener: (event: DesktopEventEnvelope) => void): () => void;
 }
