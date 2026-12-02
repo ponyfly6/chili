@@ -73,7 +73,7 @@ interface CodexStreamPayload {
   delta?: string;
   text?: string;
   refusal?: string;
-  part?: { text?: string; status?: string };
+  part?: { type?: string; text?: string; status?: string };
   arguments?: string;
   output_index?: number;
   content_index?: number;
@@ -348,7 +348,7 @@ export class ResponsesModel implements ChiliModel {
         ...(payload.item_id === undefined ? {} : { itemId: payload.item_id }),
         ...(payload.output_index === undefined ? {} : { outputIndex: payload.output_index }),
       });
-      if (suffix) yield { type: "reasoning_delta", text: suffix, index };
+      if (suffix) yield { type: "reasoning_delta", text: suffix, index, snapshot: true };
       if (incompleteReasoningSections.has(index)) return;
       openReasoningSections.delete(index);
       reasoningSectionTexts.delete(index);
@@ -467,6 +467,7 @@ export class ResponsesModel implements ChiliModel {
       if (payload.type === "response.output_item.added" && payload.item) {
         if (payload.item.type === "message") {
           recordCodexAssistantPhase(messagePhases, payload.output_index, payload.item.phase, this.provider, response, this.options.requireAssistantPhase ?? true);
+          if (reasoningSectionIndexes.size > endedReasoningSections.size) yield { type: "content_start", partType: "text" };
         }
         if (payload.item.type === "function_call") {
           sawToolCall = true;
@@ -481,6 +482,12 @@ export class ResponsesModel implements ChiliModel {
           activeToolKey = key;
           if (state.name) yield startToolEvent(state);
         }
+        continue;
+      }
+
+      if (payload.type === "response.reasoning_summary_part.added" || (payload.type === "response.content_part.added" && payload.part?.type === "reasoning_text")) {
+        const field = payload.type === "response.reasoning_summary_part.added" ? "summary" : this.options.reasoningTextField ?? "content";
+        yield { type: "content_start", partType: "reasoning", index: reasoningSectionEventIndex(payload, reasoningSectionIndexes, field) };
         continue;
       }
 

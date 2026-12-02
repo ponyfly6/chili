@@ -110,6 +110,7 @@ export type ModelStreamEvent =
   | ModelMetadataEvent
   | ModelTextDeltaEvent
   | ModelTextEndEvent
+  | ModelContentStartEvent
   | ModelReasoningDeltaEvent
   | ModelReasoningEndEvent
   | ModelReasoningItemEvent
@@ -143,11 +144,20 @@ export interface ModelTextEndEvent {
   phase?: AssistantMessagePhase;
 }
 
+/** A provider opened a content block before sending its first delta. */
+export interface ModelContentStartEvent {
+  type: "content_start";
+  partType: "reasoning" | "text";
+  index?: number;
+}
+
 export interface ModelReasoningDeltaEvent {
   type: "reasoning_delta";
   text: string;
   index?: number;
   redacted?: boolean;
+  /** Text recovered from a completed payload, with no live delta timestamp. */
+  snapshot?: true;
 }
 
 /** The provider explicitly completed this reasoning block. */

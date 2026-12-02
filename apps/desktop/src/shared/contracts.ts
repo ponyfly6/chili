@@ -38,6 +38,7 @@ import {
   parseRuntimeClassifierSettings,
   parseApprovalCard,
   validateApprovalRequestedExtension,
+  validateReasoningDuration,
   validateApprovalResolvedExtension,
   APPROVAL_LIMITS,
   HUMAN_APPROVAL_ACTIONS,
@@ -1834,6 +1835,7 @@ function assertMessagePartSchema(part: Record<string, unknown>, field: string): 
   requirePayloadString(part.id, `${field}.id`);
   requirePayloadString(part.messageId, `${field}.messageId`);
   requirePayloadString(part.sessionId, `${field}.sessionId`);
+  validateReasoningDuration(part, field);
   if (part.ordinal !== undefined) requireNonNegativeInteger(part.ordinal, `${field}.ordinal`);
   const type = requirePayloadString(part.type, `${field}.type`);
   if (type === "text") {

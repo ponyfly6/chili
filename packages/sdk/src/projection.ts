@@ -231,7 +231,7 @@ export interface ChatMessageRow {
 export type ChatMessagePart =
   | { type: "text"; id: PartId; text: string; phase?: AssistantMessagePhase; completion?: Extract<MessagePart, { type: "text" }>["completion"]; rawText?: string; synthetic?: boolean }
   | { type: "image"; id: PartId; mimeType: string; filename?: string; sourcePath?: string; displayText?: string }
-  | { type: "reasoning"; id: PartId; text: string; redacted?: boolean; completion?: Extract<MessagePart, { type: "reasoning" }>["completion"] }
+  | { type: "reasoning"; id: PartId; text: string; redacted?: boolean; durationMs?: number; completion?: Extract<MessagePart, { type: "reasoning" }>["completion"] }
   | { type: "tool_call"; id: PartId; callId: ToolCallId; toolName: string; status: ToolPartStatus; input?: unknown; displayStatus?: ChatToolDisplayStatus }
   | { type: "tool_result"; id: PartId; callId: ToolCallId; output: string; content?: Extract<MessagePart, { type: "tool_result" }>["content"]; error?: string; executionContext?: ChatToolExecutionContext; synthetic?: boolean }
   | { type: "summary"; id: PartId; text: string };
@@ -1223,6 +1223,7 @@ function chatMessagePart(part: MessagePart, toolCalls: ChiliRuntimeView["toolCal
   if (part.type === "reasoning") {
     const output: ChatMessagePart = { type: "reasoning", id: part.id, text: part.text };
     assignOptional(output, "redacted", part.redacted);
+    assignOptional(output, "durationMs", part.durationMs);
     assignOptional(output, "completion", part.completion);
     return output;
   }

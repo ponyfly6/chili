@@ -177,7 +177,8 @@ export function readRuntimeStateSnapshot(
             markTruncated();
             // Preserve identity/type anchors even when an image, tool result or text is huge.
             const fields = db.query<Row, [string]>(`select ${["text", "displayText", "output", "error", "callId", "providerCallId", "toolName", "status", "phase", "mimeType", "filename", "sourcePath", "agentPath", "summary", "artifactId", "boundaryMessageId", "reason", "completion"].map((field) =>
-              `substr(json_extract(data_json, '$.${field}'), 1, ${FIELD_CHARS}) as ${field}`).join(", ")}
+              `substr(json_extract(data_json, '$.${field}'), 1, ${FIELD_CHARS}) as ${field}`).join(", ")},
+              json_extract(data_json, '$.durationMs') as durationMs
               from message_parts where id = ?`).get(String(partRow.id))!;
             part = { id: partRow.id, type: partRow.type, messageId: id, sessionId, ordinal: Number(partRow.ordinal),
               ...Object.fromEntries(Object.entries(fields).filter(([, value]) => value !== null)) };

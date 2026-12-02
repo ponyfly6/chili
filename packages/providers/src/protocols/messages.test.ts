@@ -579,7 +579,8 @@ test("ends Anthropic text and thinking only at their explicit block stops", asyn
       event("content_block_start", { index: 0, content_block: { type: "thinking", thinking: "" } }),
       event("content_block_delta", { index: 0, delta: { type: "thinking_delta", thinking: "Check " } }),
       event("content_block_delta", { index: 0, delta: { type: "thinking_delta", thinking: "the files." } }),
-      event("content_block_start", { index: 1, content_block: { type: "text", text: "Working " } }),
+      event("content_block_start", { index: 1, content_block: { type: "text", text: "" } }),
+      event("content_block_delta", { index: 1, delta: { type: "text_delta", text: "Working " } }),
       event("content_block_delta", { index: 1, delta: { type: "text_delta", text: "on it." } }),
       event("content_block_stop", { index: 0 }),
       event("content_block_stop", { index: 0 }),
@@ -592,8 +593,10 @@ test("ends Anthropic text and thinking only at their explicit block stops", asyn
 
   const events = await collect(model.stream({ messages: [] }));
   expect(events.slice(0, -1)).toEqual([
+    { type: "content_start", partType: "reasoning", index: 0 },
     { type: "reasoning_delta", text: "Check ", index: 0 },
     { type: "reasoning_delta", text: "the files.", index: 0 },
+    { type: "content_start", partType: "text", index: 1 },
     { type: "text_delta", text: "Working ", index: 1 },
     { type: "text_delta", text: "on it.", index: 1 },
     { type: "reasoning_end", index: 0 },
@@ -621,9 +624,9 @@ test("keeps separate completed Anthropic JSON content blocks", async () => {
 
   const events = await collect(model.stream({ messages: [] }));
   expect(events.filter((streamEvent) => streamEvent.type !== "metadata" && streamEvent.type !== "finish")).toEqual([
-    { type: "reasoning_delta", text: "First thought.", index: 0 },
+    { type: "reasoning_delta", text: "First thought.", index: 0, snapshot: true },
     { type: "reasoning_end", index: 0 },
-    { type: "reasoning_delta", text: "Second thought.", index: 1 },
+    { type: "reasoning_delta", text: "Second thought.", index: 1, snapshot: true },
     { type: "reasoning_end", index: 1 },
     { type: "text_delta", text: "First answer.", index: 2 },
     { type: "text_end", index: 2 },

@@ -16,6 +16,17 @@ async function message(store: SqliteEventStore, id: string, text: string, synthe
   await store.append(event(`p_${id}`, "message.part_added", { messageId: id, part: { id: `part_${id}`, messageId: id, sessionId: sid, type: "text", text, ...(synthetic ? { synthetic } : {}) } }));
 }
 
+test("legacy reasoning rows with delta events omit unknown durations", async () => fixture(async (store) => {
+  const messageId = "legacy";
+  const part = { id: "reason", messageId, sessionId: sid, type: "reasoning", text: "old" };
+  await store.append(event("message", "message.created", { messageId, role: "assistant" }));
+  await store.append(event("part", "message.part_added", { messageId, part }));
+  await store.append(event("delta", "message.part_delta", { messageId, partId: part.id, field: "text", delta: " thought" }));
+  expect((await store.historyMessage({ sessionId: sid, messageId })).parts).toEqual([
+    { id: "reason", type: "reasoning", text: "old thought", hasMore: false },
+  ]);
+}));
+
 test("history replaces obsolete outage wording only on synthetic checkpoints", async () => fixture(async (store) => {
   const text = "Incomplete partial result saved before the model request failed. This is not a complete answer.\n\n- tool_search: completed\n\nThe task remains incomplete. Continue after the model service recovers.";
   await message(store, "legacy_checkpoint", text, true);

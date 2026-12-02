@@ -1149,6 +1149,7 @@ test("leaves truncated or filtered Chat Completions content unfinished", async (
       const events = await collect(model.stream({ messages: [] }));
       expect(events.filter((streamEvent) => streamEvent.type === "text_end" || streamEvent.type === "reasoning_end")).toEqual([]);
       expect(events.filter((streamEvent) => streamEvent.type === "text_delta" || streamEvent.type === "reasoning_delta")).toHaveLength(2);
+      expect(events.find((event) => event.type === "reasoning_delta")?.snapshot).toBe(stream ? undefined : true);
       expect(events.at(-1)?.type).toBe("finish");
     }
   }

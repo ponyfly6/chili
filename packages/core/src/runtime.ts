@@ -17,7 +17,10 @@ import type {
   ToolDefinition,
   TurnId,
 } from "@chili/protocol";
+import type { ModelContentStartEvent, ModelReasoningDeltaEvent } from "@chili/providers";
 import type { PromptDebugManifest } from "./prompt/index.js";
+
+export type { ModelContentStartEvent, ModelReasoningDeltaEvent } from "@chili/providers";
 
 export interface RuntimeConfig {
   cwd: string;
@@ -105,6 +108,7 @@ export type ModelStreamEvent =
   | ModelMetadataEvent
   | ModelTextDeltaEvent
   | ModelTextEndEvent
+  | ModelContentStartEvent
   | ModelReasoningDeltaEvent
   | ModelReasoningEndEvent
   | ModelReasoningItemEvent
@@ -137,13 +141,6 @@ export interface ModelTextEndEvent {
   type: "text_end";
   index?: number;
   phase?: AssistantMessagePhase;
-}
-
-export interface ModelReasoningDeltaEvent {
-  type: "reasoning_delta";
-  text: string;
-  index?: number;
-  redacted?: boolean;
 }
 
 /** The provider explicitly completed this reasoning block. */

@@ -269,6 +269,7 @@ export class ConversationHistoryReader {
     // must not be transferred or JSON-decoded merely to list a message.
     const fields = displayTextFields(textBudget);
     fields.push(...["callId", "toolName", "status", "completion", "filename", "mimeType", "phase", "synthetic"].map((field) => `'${field}', json_extract(data_json, '$.${field}')`));
+    fields.push("'durationMs', case when type = 'reasoning' and json_type(data_json, '$.durationMs') = 'integer' then json_extract(data_json, '$.durationMs') end");
     const rows = this.db.query<PartRow, [string, number]>(`select id, type,
       json_patch('{}', json_object(${fields.join(",")})) as data_json, content_version, delta_event_seq
       from message_parts where message_id = ? order by ordinal, id limit 33 offset ?`).all(row.id, offset);
@@ -301,6 +302,7 @@ export class ConversationHistoryReader {
       remaining -= Buffer.byteLength(chunk.text);
       const text = stored.synthetic === 1 && part.type === "text" ? modernizeFailureCheckpointText(chunk.text) : chunk.text;
       return { id: part.id, type: part.type, ...(contextSummary ? { process: true } : {}), text, hasMore: chunk.nextOffset !== undefined,
+        ...(typeof stored.durationMs === "number" && Number.isSafeInteger(stored.durationMs) && stored.durationMs >= 0 ? { durationMs: stored.durationMs } : {}),
         ...(stored.phase === "commentary" || stored.phase === "final_answer" ? { phase: stored.phase } : {}),
         ...(["completed", "cancelled", "failed"].includes(String(stored.completion)) ? { completion: stored.completion as NonNullable<HistoryPart["completion"]> } : {}),
         ...(typeof stored.filename === "string" && stored.filename ? { filename: stored.filename.slice(0, 512) } : {}),

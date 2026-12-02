@@ -301,12 +301,14 @@ export class AnthropicCompatibleModel implements ChiliModel {
         if (block.type === "text") {
           contentBlocks.set(payload.index, "text");
           if (block.text) yield { type: "text_delta", text: block.text, index: payload.index };
+          else if ([...contentBlocks.values()].includes("reasoning")) yield { type: "content_start", partType: "text", index: payload.index };
           continue;
         }
         if (block.type === "thinking") {
           if (this.options.compatibility?.supportsThinkingReplay) thinkingBlocks.set(payload.index, { ...block });
           contentBlocks.set(payload.index, "reasoning");
           if (block.thinking) yield { type: "reasoning_delta", text: block.thinking, index: payload.index };
+          else yield { type: "content_start", partType: "reasoning", index: payload.index };
           continue;
         }
         if (block.type === "redacted_thinking") {
@@ -446,11 +448,11 @@ export class AnthropicCompatibleModel implements ChiliModel {
         if (complete) yield { type: "text_end", index: blockIndex };
       } else if (block.type === "thinking") {
         if (complete && this.options.compatibility?.supportsThinkingReplay) yield this.thinkingItemEvent(block, blockIndex, response);
-        yield { type: "reasoning_delta", text: block.thinking, index: blockIndex };
+        yield { type: "reasoning_delta", text: block.thinking, index: blockIndex, snapshot: true };
         if (complete) yield { type: "reasoning_end", index: blockIndex };
       } else if (block.type === "redacted_thinking") {
         if (complete && this.options.compatibility?.supportsThinkingReplay) yield this.thinkingItemEvent(block, blockIndex, response);
-        yield { type: "reasoning_delta", text: "[Reasoning redacted]", redacted: true, index: blockIndex };
+        yield { type: "reasoning_delta", text: "[Reasoning redacted]", redacted: true, index: blockIndex, snapshot: true };
         if (complete) yield { type: "reasoning_end", index: blockIndex };
       } else if (block.type === "tool_use") {
         const toolCallId = normalizeToolCallId(block.id, blockIndex);

@@ -1430,11 +1430,18 @@ function validateRuntimeEventPayload(
   }
 }
 
+export function validateReasoningDuration(part: Record<string, unknown>, path: string): void {
+  if (part.durationMs === undefined) return;
+  if (part.type !== "reasoning") throw new RuntimeValidationError(`${path}.durationMs`, "requires a reasoning part");
+  parseRuntimeNonNegativeInteger(part.durationMs, `${path}.durationMs`);
+}
+
 function validateMessagePart(value: unknown, path: string): void {
   const part = parseRuntimeRecord(value, path);
   parseRuntimeIdentifier(part.id, `${path}.id`);
   parseRuntimeIdentifier(part.messageId, `${path}.messageId`);
   parseRuntimeIdentifier(part.sessionId, `${path}.sessionId`);
+  validateReasoningDuration(part, path);
   optionalEventNonNegativeInteger(part.ordinal, `${path}.ordinal`);
   const type = parseRuntimeEnum(part.type, [
     "text",

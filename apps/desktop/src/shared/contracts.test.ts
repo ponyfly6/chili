@@ -43,6 +43,32 @@ describe("desktop IPC contracts", () => {
     expect(() => parseDesktopInvokeResponse(jump, { sessionId: "child", messages: [...messages, message] })).toThrow();
   });
 
+  test("reasoning duration round-trips through history and live IPC", () => {
+    const sessionId = "session_1";
+    const messageId = "message_1";
+    const request = { type: "conversation.message", sessionId, messageId } as const;
+    const history = (part: Record<string, unknown>) => parseDesktopResponse(request, {
+      id: messageId, sessionId, role: "assistant", createdAt: 0, parts: [{ id: "p", text: "thought", hasMore: false, ...part }],
+    });
+    const live = (event: string, part: Record<string, unknown>) => parseDesktopEvent({
+      type: "runtime.event", event: runtimeEnvelope(event, { messageId, part: { id: "p", messageId, sessionId, text: "thought", completion: "completed", ...part } }, "e"),
+    });
+    for (const durationMs of [0, 6000]) {
+      const part = { type: "reasoning", durationMs };
+      expect(history(part)).toMatchObject({ parts: [part] });
+      expect(live("message.part_committed", part)).toMatchObject({ event: { payload: { part } } });
+    }
+    expect(history({ type: "reasoning" }).parts[0]).not.toHaveProperty("durationMs");
+    for (const part of [
+      ...[-1, 1.5, "6000", null, Infinity, NaN, Number.MAX_SAFE_INTEGER + 1].map((durationMs) => ({ type: "reasoning", durationMs })),
+      { type: "text", durationMs: 0 },
+    ]) {
+      expect(() => history(part)).toThrow();
+      expect(() => live("message.part_added", part)).toThrow();
+      expect(() => live("message.part_committed", part)).toThrow();
+    }
+  });
+
   test("identifies child sessions through Agent metadata", () => {
     const row = { id: "session_1", cwd: "/repo", status: "active", createdAt: 1, updatedAt: 2 };
     const agent = { parentSessionId: "root", name: "child", path: "/root/child", policy: {} };

@@ -2396,6 +2396,15 @@ test("live tool rows and inline parts distinguish a review rejection from an ord
   }
 });
 
+test("the chat projection preserves reasoning duration from a history page", () => {
+  const events = conversationDisplayEvents({ sessionId: "s", messages: [{
+    id: "m", sessionId: "s", role: "assistant", createdAt: 1,
+    parts: [{ id: "p", type: "reasoning", text: "thinking", hasMore: false, durationMs: 0, completion: "completed" }],
+  }] });
+  const message = chatSessionView(reduceRuntimeEvents(events)).items.find((item) => item.kind === "message");
+  expect(message?.parts).toMatchObject([{ type: "reasoning", durationMs: 0 }]);
+});
+
 test("a history page restores a rejected call as terminal with its reason", () => {
   const events = conversationDisplayEvents({ sessionId: "s", messages: [{ id: "m", sessionId: "s", role: "assistant", createdAt: 1,
     parts: [{ id: "p", callId: "call", toolName: "bash", type: "tool_call", text: "", hasMore: true,

@@ -67,6 +67,7 @@ export interface ReasoningPart extends BasePart {
   type: "reasoning";
   text: string;
   redacted?: boolean;
+  durationMs?: number;
   modelOutput?: PersistedModelOutput;
   completion?: "completed" | "cancelled" | "failed";
 }

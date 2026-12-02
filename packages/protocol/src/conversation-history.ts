@@ -1,4 +1,4 @@
-import { parseRuntimeInputNotice } from "./runtime-validation.js";
+import { parseRuntimeInputNotice, validateReasoningDuration } from "./runtime-validation.js";
 import type { RuntimeInputNotice } from "./runtime-notice.js";
 import { normalizeAgentPath, type AgentPath } from "./agent-path.js";
 import type { MessageRole } from "./message.js";
@@ -14,6 +14,8 @@ export interface HistoryPart {
   callId?: string;
   toolName?: string;
   status?: string;
+  /** Observed streaming time for a reasoning part with known boundaries. */
+  durationMs?: number;
   completion?: "completed" | "cancelled" | "failed";
   filename?: string;
   mimeType?: string;
@@ -146,6 +148,7 @@ export function parseHistoryMessage(value: unknown): HistoryMessage {
   for (const value of message.parts) {
     const part = record(value);
     string(part.id); string(part.type); string(part.text, 64_000, true);
+    validateReasoningDuration(part, "history part");
     if (typeof part.hasMore !== "boolean") throw new TypeError("Invalid history part completeness");
     for (const name of ["callId", "toolName", "status", "filename", "mimeType", "subject", "errorSummary"]) if (part[name] !== undefined) string(part[name]);
     if (part.process !== undefined && typeof part.process !== "boolean") throw new TypeError("Invalid history process flag");

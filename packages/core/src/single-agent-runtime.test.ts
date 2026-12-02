@@ -2,7 +2,7 @@ import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { MessagePart, ModelUsage, RuntimeEvent, SessionId } from "@chili/protocol";
+import type { MessagePart, ModelUsage, RuntimeEvent, SessionId, TimestampMs } from "@chili/protocol";
 import { CodexApiResponsesModel, createMiniMaxM3Model, ProviderBackpressureCoordinator } from "@chili/providers";
 import { SqliteEventStore } from "@chili/store";
 import { createReadFileTool, InMemoryToolRegistry, ToolExecutor } from "@chili/tools";
@@ -21,7 +21,7 @@ afterEach(async () => {
   }
 });
 
-function harness(model: ModelRouter, doomLoopGuard?: DoomLoopGuardOptions) {
+function harness(model: ModelRouter, doomLoopGuard?: DoomLoopGuardOptions, now?: () => TimestampMs) {
   const store = new SqliteEventStore(":memory:");
   const emitted: RuntimeEvent[] = [];
   const append = store.append.bind(store);
@@ -52,6 +52,7 @@ function harness(model: ModelRouter, doomLoopGuard?: DoomLoopGuardOptions) {
       gate: { review: async () => ({ decision: "allow" }) },
     }),
     retryPolicy: { maxAttempts: 3, initialDelayMs: 0 },
+    ...(now ? { now } : {}),
     ...(doomLoopGuard ? { doomLoopGuard } : {}),
   });
   const service = new RuntimeService({ runtime, store, cwd: tmpdir(), maxTurns: 8 });
@@ -506,20 +507,85 @@ test("keeps live fragments in memory and commits each completed content block in
   expect(durable.filter((event) => event.type === "message.part_added")).toHaveLength(0);
 });
 
+test("history measures each streamed reasoning block through its observed output boundary", async () => {
+  let time = 10;
+  const fixture = harness({
+    async *stream(): AsyncIterable<ModelStreamEvent> {
+      time = 100;
+      yield { type: "content_start", partType: "reasoning", index: 0 };
+      time = 4100;
+      yield { type: "reasoning_delta", index: 0, text: "First" };
+      time = 6100;
+      yield { type: "reasoning_end", index: 0 };
+      time = 8000;
+      yield { type: "reasoning_delta", index: 1, text: "Second" };
+      time = 9000;
+      yield { type: "reasoning_delta", index: 1, text: " thought" };
+      time = 10400;
+      yield { type: "content_start", partType: "text" };
+      time = 11000;
+      yield { type: "text_delta", text: "Answer" };
+      time = 21000;
+      yield { type: "reasoning_end", index: 1 };
+      yield { type: "reasoning_delta", index: 2, text: "Terminal snapshot", snapshot: true };
+      yield { type: "reasoning_end", index: 2 };
+      yield { type: "reasoning_item", output: { apiFamily: "test", item: {} } };
+      time = 22000;
+      yield { type: "reasoning_delta", index: 3, text: "Last" };
+      time = 22100;
+      yield { type: "finish", reason: "stop" };
+    },
+  }, undefined, () => time as TimestampMs);
+  const sessionId = await fixture.runtime.createSession({ cwd: tmpdir() });
+  expect((await fixture.runtime.runTurn({ sessionId, cwd: tmpdir() })).status).toBe("completed");
+  const { messages } = await fixture.store.conversationPage({ sessionId });
+  const parts = messages.flatMap((message) => message.parts);
+  expect(parts.map((part) => [part.text, part.durationMs])).toEqual([
+    ["First", 6000], ["Second thought", 2400], ["Answer", undefined],
+    ["Terminal snapshot", undefined], ["", undefined], ["Last", 100],
+  ]);
+  for (const index of [2, 3, 4]) expect(parts[index]).not.toHaveProperty("durationMs");
+});
+
+test("a tool start bounds reasoning even if the next reasoning block is interrupted", async () => {
+  let time = 0;
+  const fixture = harness({
+    async *stream(): AsyncIterable<ModelStreamEvent> {
+      yield { type: "reasoning_delta", index: 0, text: "Inspect" };
+      time = 400;
+      yield { type: "tool_call_start", toolCallId: "t", name: "inspect" };
+      time = 1000;
+      yield { type: "tool_call_end", toolCallId: "t", name: "inspect", input: {} };
+      yield { type: "reasoning_delta", index: 1, text: "Interrupted" };
+      time = 8000;
+      yield { type: "error", error: Object.assign(new Error("failed"), { retryable: false }) };
+    },
+  }, undefined, () => time as TimestampMs);
+  const sessionId = await fixture.runtime.createSession({ cwd: tmpdir() });
+  expect((await fixture.runtime.runTurn({ sessionId, cwd: tmpdir() })).status).toBe("failed");
+  const page = await fixture.store.conversationPage({ sessionId });
+  const parts = page.messages.flatMap((message) => message.parts).filter((part) => part.type === "reasoning");
+  expect(parts[0]?.durationMs).toBe(400);
+  expect(parts[1]).not.toHaveProperty("durationMs");
+});
+
 test("flushes complete text and reasoning at response finish when block end signals are unavailable", async () => {
+  let time = 0;
   const fixture = harness({
     async *stream(): AsyncIterable<ModelStreamEvent> {
       yield { type: "reasoning_delta", text: "Preserve " };
       yield { type: "reasoning_delta", text: "all thinking." };
+      time = 5000;
       yield { type: "text_delta", text: "Full " };
       yield { type: "text_delta", text: "answer." };
+      time = 20000;
       yield { type: "finish", reason: "stop" };
     },
-  });
+  }, undefined, () => time as TimestampMs);
   const sessionId = await fixture.runtime.createSession({ cwd: tmpdir() });
   expect((await fixture.runtime.runTurn({ sessionId, cwd: tmpdir() })).status).toBe("completed");
   expect((await fixture.store.messages(sessionId)).flatMap((message) => message.parts)).toMatchObject([
-    { type: "reasoning", text: "Preserve all thinking.", completion: "completed" },
+    { type: "reasoning", text: "Preserve all thinking.", durationMs: 5000, completion: "completed" },
     { type: "text", text: "Full answer.", completion: "completed" },
   ]);
 });

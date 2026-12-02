@@ -114,9 +114,16 @@ interface StreamingToolCall {
 type AssistantContentPart = TextPart | ReasoningPart;
 type ContentCompletion = "completed" | "cancelled" | "failed";
 
+interface ReasoningInterval {
+  startedAt: number;
+  endedAt?: number;
+}
+
 interface AssistantStreamState {
   textParts: Map<number, TextPart>;
   reasoningParts: Map<number, ReasoningPart>;
+  reasoningTiming: Map<number, ReasoningInterval>;
+  activeReasoningIndex?: number;
   /** In first-observed order across text and reasoning blocks. Never persisted as a draft. */
   pendingContent: Map<PartId, AssistantContentPart>;
   toolCalls: PendingToolCall[];
@@ -750,6 +757,7 @@ export class SingleAgentRuntime implements AgentRunner {
       const state: AssistantStreamState = {
         textParts: new Map(),
         reasoningParts: new Map(),
+        reasoningTiming: new Map(),
         pendingContent: new Map(),
         toolCalls: [],
         streamingToolCalls: new Map(),
@@ -777,14 +785,22 @@ export class SingleAgentRuntime implements AgentRunner {
         let firstTokenAt: number | undefined;
         for await (const event of observeProviderFailures(this.options.model, executionInput, (error) => { providerFailure = { error }; })) {
           if (input.signal?.aborted) throw abortError("Turn aborted");
-          if (firstTokenAt === undefined && isModelOutput(event)) firstTokenAt = Math.max(requestStartedAt, this.now());
+          const receivedAt = this.now();
+          if (firstTokenAt === undefined && isModelOutput(event)) firstTokenAt = Math.max(requestStartedAt, receivedAt);
+          if (event.type === "content_start") {
+            if (event.partType === "reasoning") observeReasoningStart(state, event.index ?? 0, receivedAt);
+            else endActiveReasoning(state, receivedAt);
+            continue;
+          }
           if (event.type === "text_delta") {
             assistantMutated = true;
+            if (!state.textParts.has(event.index ?? 0)) endActiveReasoning(state, receivedAt);
             await this.appendTextDelta(input, assistantMessageId, state, event.text, event.index, event.phase);
             continue;
           }
 
           if (event.type === "reasoning_delta") {
+            if (!event.snapshot && event.text) observeReasoningStart(state, event.index ?? 0, receivedAt);
             assistantMutated = true;
             await this.appendReasoningDelta(input, assistantMessageId, state, event.text, event.index, event.redacted);
             continue;
@@ -800,8 +816,13 @@ export class SingleAgentRuntime implements AgentRunner {
           }
 
           if (event.type === "reasoning_end") {
-            const part = state.reasoningParts.get(event.index ?? 0);
-            if (part) await this.commitContentPart(input, assistantMessageId, state, part, "completed");
+            const index = event.index ?? 0;
+            if (state.activeReasoningIndex === index) endActiveReasoning(state, receivedAt);
+            const part = state.reasoningParts.get(index);
+            if (part) {
+              setReasoningDuration(part, state.reasoningTiming.get(index));
+              await this.commitContentPart(input, assistantMessageId, state, part, "completed");
+            }
             continue;
           }
 
@@ -812,6 +833,7 @@ export class SingleAgentRuntime implements AgentRunner {
           }
 
           if (event.type === "tool_call") {
+            endActiveReasoning(state, receivedAt);
             assistantMutated = true;
             await this.queueToolCall(
               input,
@@ -830,6 +852,7 @@ export class SingleAgentRuntime implements AgentRunner {
           }
 
           if (event.type === "tool_call_start") {
+            endActiveReasoning(state, receivedAt);
             assistantMutated = true;
             if (state.streamingToolCalls.has(toolCallKey(event.toolCallId, event.index))) {
               throw incompleteModelStreamError("Model reused a live tool call stream identifier before completing it");
@@ -851,6 +874,7 @@ export class SingleAgentRuntime implements AgentRunner {
             const key = toolCallKey(event.toolCallId, event.index);
             let toolCall = state.streamingToolCalls.get(key);
             if (!toolCall && event.name) {
+              endActiveReasoning(state, receivedAt);
               assistantMutated = true;
               toolCall = {
                 ordinal: this.nextAssistantPartOrdinal(assistantMessageId),
@@ -875,6 +899,7 @@ export class SingleAgentRuntime implements AgentRunner {
             assistantMutated = true;
             const key = toolCallKey(event.toolCallId, event.index);
             const existing = state.streamingToolCalls.get(key);
+            if (!existing) endActiveReasoning(state, receivedAt);
             state.streamingToolCalls.delete(key);
             const toolCall = {
               ordinal: existing?.ordinal ?? this.nextAssistantPartOrdinal(assistantMessageId),
@@ -897,7 +922,7 @@ export class SingleAgentRuntime implements AgentRunner {
           }
 
           if (event.type === "finish") {
-            const streamEndedAt = Math.max(firstTokenAt ?? requestStartedAt, this.now());
+            const streamEndedAt = Math.max(firstTokenAt ?? requestStartedAt, receivedAt);
             const metadata = modelMetadataPayload(turnId, event);
             if (metadata.usage) latestUsage = { ...latestUsage, ...metadata.usage };
             let finishReason: string;
@@ -923,6 +948,7 @@ export class SingleAgentRuntime implements AgentRunner {
                 ? { contextBreakdown: { system: fixedInputTokens - toolSchemaTokens, tools: toolSchemaTokens, messages: contextTokens } }
                 : {}),
             });
+            endActiveReasoning(state, receivedAt);
             await this.commitPendingContent(input, assistantMessageId, state, "completed");
             const usage = addModelUsage(previousAttemptUsage, latestUsage);
             return {
@@ -1248,6 +1274,9 @@ export class SingleAgentRuntime implements AgentRunner {
     state: AssistantStreamState,
     completion: ContentCompletion,
   ): Promise<void> {
+    for (const [index, part] of state.reasoningParts) {
+      if (state.pendingContent.has(part.id)) setReasoningDuration(part, state.reasoningTiming.get(index));
+    }
     for (const part of state.pendingContent.values()) {
       await this.commitContentPart(input, messageId, state, part, completion);
     }
@@ -2020,6 +2049,31 @@ function modelMetadataPayload(
     ...(contextWindowTokens !== undefined ? { contextWindowTokens } : {}),
     ...(maxOutputTokens !== undefined ? { maxOutputTokens } : {}),
   };
+}
+
+function observeReasoningStart(state: AssistantStreamState, index: number, time: number): void {
+  if (state.activeReasoningIndex === index) return;
+  endActiveReasoning(state, time);
+  const interval = state.reasoningTiming.get(index);
+  // A resumed block proves its previous output boundary was provisional.
+  if (interval) delete interval.endedAt;
+  else state.reasoningTiming.set(index, { startedAt: time });
+  state.activeReasoningIndex = index;
+}
+
+// Some providers delay reasoning_end until the entire answer has streamed.
+function endActiveReasoning(state: AssistantStreamState, time: number): void {
+  const index = state.activeReasoningIndex;
+  if (index === undefined) return;
+  const timing = state.reasoningTiming.get(index)!;
+  timing.endedAt = time;
+  delete state.activeReasoningIndex;
+}
+
+function setReasoningDuration(part: ReasoningPart, timing?: ReasoningInterval): void {
+  if (timing?.endedAt === undefined) return;
+  const elapsed = timing.endedAt - timing.startedAt;
+  if (Number.isSafeInteger(elapsed) && elapsed >= 0) part.durationMs = elapsed;
 }
 
 function isModelOutput(event: ModelStreamEvent): boolean {

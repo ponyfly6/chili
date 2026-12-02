@@ -346,7 +346,7 @@ export class OpenAICompletionsModel implements ChiliModel {
         yield this.encryptedReasoningEvent(message.encrypted_content, index);
       }
       if (message?.reasoning_content) {
-        yield { type: "reasoning_delta", text: message.reasoning_content, index };
+        yield { type: "reasoning_delta", text: message.reasoning_content, index, snapshot: true };
         if (isCompleteFinishReason(choice.finish_reason ?? "stop")) yield { type: "reasoning_end", index };
       }
       if (message?.content) {

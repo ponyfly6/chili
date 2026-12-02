@@ -75,6 +75,7 @@ test("Responses tracks raw content and reasoning summary as independent sections
   const events = await collect(modelFor([
     added(0, { id: item.id, type: "reasoning" }),
     { type: "response.reasoning_text.delta", item_id: item.id, output_index: 0, content_index: 0, delta: "Detailed " },
+    { type: "response.reasoning_summary_part.added", item_id: item.id, output_index: 0, summary_index: 0 },
     { type: "response.reasoning_summary_text.delta", item_id: item.id, output_index: 0, summary_index: 0, delta: "Compared " },
     done(0, item),
     completed(),
@@ -83,6 +84,7 @@ test("Responses tracks raw content and reasoning summary as independent sections
   for (const event of events) {
     if (event.type === "reasoning_delta") sections.set(event.index, (sections.get(event.index) ?? "") + event.text);
   }
+  expect(events.find((event) => event.type === "content_start")?.index).toBe(1);
   expect([...sections.values()]).toEqual(["Detailed calculation.", "Compared approaches."]);
   expect(events.filter((event) => event.type === "reasoning_end")).toHaveLength(2);
   expect(reasoningItems(events)[0]?.output.item).toEqual(item);
@@ -95,6 +97,7 @@ test("Responses persists a reasoning item supplied only in final response output
   };
   const events = await collect(modelFor([completed([item])]).stream({ messages: [] }));
   expect(reasoningText(events)).toBe("Only final content.");
+  expect(events.find((event) => event.type === "reasoning_delta")).toMatchObject({ snapshot: true });
   expect(reasoningItems(events)).toHaveLength(1);
   expect(reasoningItems(events)[0]?.output).toMatchObject({ outputIndex: 0, item });
   expect(events.at(-1)).toMatchObject({ type: "finish", reason: "stop" });
