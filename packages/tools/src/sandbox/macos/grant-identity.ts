@@ -1,6 +1,6 @@
 import { lstatSync, watch, type FSWatcher, type Stats } from "node:fs";
 import { dirname, join } from "node:path";
-import type { SandboxGrantViolation, SandboxObjectIdentity } from "../contract.js";
+import { SandboxLaunchRefusedError, type SandboxGrantViolation, type SandboxObjectIdentity } from "../contract.js";
 import { normalizeTopLevelAlias } from "./paths.js";
 
 /**
@@ -46,9 +46,15 @@ export function snapshot(path: string): Snapshot {
   }
 }
 
+/** Called only for named targets. A directory grant does not inventory its contents. */
+export function assertSingleLinkFile(path: string, current = snapshot(path)): void {
+  if (current.state === "existing" && current.type === "file" && current.nlink > 1) {
+    throw new SandboxLaunchRefusedError("not_authorizable", `Cannot grant writes to a file with hard-link aliases: ${path}`);
+  }
+}
+
 /** Why `path` no longer is the object `identity` was approved for, or undefined when it still is. */
-export function identityMismatch(path: string, identity: SandboxObjectIdentity): string | undefined {
-  const current = snapshot(path);
+export function identityMismatch(path: string, identity: SandboxObjectIdentity, current = snapshot(path)): string | undefined {
   if (identity.state === "existing") {
     if (current.state === "absent") return `${path} no longer exists`;
     if (current.type !== identity.type) return `${path} is now a ${current.type}, approved as a ${identity.type}`;

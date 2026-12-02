@@ -1,7 +1,7 @@
 import { dirname } from "node:path";
 import type { SandboxGrantSummary } from "../contract.js";
-import { isInside } from "../hardlinks.js";
-import { SEATBELT_BASE_POLICY, SEATBELT_MUTATING_FCNTL_DENY } from "./base-policy.js";
+import { isSameOrInside } from "../../git-topology/fs-utils.js";
+import { SEATBELT_BASE_POLICY, SEATBELT_MUTATING_FCNTL_DENY, SEATBELT_PNPM_STORE_DENY } from "./base-policy.js";
 import { assertRepresentable, regexEscape } from "./paths.js";
 
 /** Fully normalized input: every path is spelled the way the kernel sees it. */
@@ -158,7 +158,7 @@ export function compileSeatbeltProfile(input: SeatbeltProfileInput): CompiledSea
   // only a regular file may be created. Swaps made outside the sandbox are
   // checked before launch and watched during the run (grant-identity.ts).
   const singleFiles = input.writeRoots.filter((root) => root.kind === "file"
-    && !input.writeRoots.some((other) => other.kind === "tree" && isInside(other.path, root.path)));
+    && !input.writeRoots.some((other) => other.kind === "tree" && isSameOrInside(other.path, root.path)));
   for (const root of singleFiles) {
     const p = param("SINGLE_FILE", root.path);
     denies.push(`(deny file-link file-write-flags file-write-owner file-write-setugid (literal ${p}))`);
@@ -169,7 +169,7 @@ export function compileSeatbeltProfile(input: SeatbeltProfileInput): CompiledSea
   const writeTrees = [...input.writeRoots.filter((r) => r.kind === "tree").map((r) => r.path), ...(input.privateTmp ? [input.privateTmp] : [])];
   for (const path of protectedPaths) {
     for (let ancestor = dirname(path); ancestor !== dirname(ancestor); ancestor = dirname(ancestor)) {
-      if (!writeTrees.some((root) => isInside(root, ancestor))) break;
+      if (!writeTrees.some((root) => isSameOrInside(root, ancestor))) break;
       anchorDirectories.add(ancestor);
     }
   }
@@ -177,7 +177,7 @@ export function compileSeatbeltProfile(input: SeatbeltProfileInput): CompiledSea
   for (const path of [...anchorDirectories].sort()) {
     denies.push(`(deny file-write-unlink (require-all (vnode-type DIRECTORY) (literal ${param("ANCESTOR", path)})))`);
   }
-  denies.push(SEATBELT_MUTATING_FCNTL_DENY);
+  denies.push(SEATBELT_PNPM_STORE_DENY, SEATBELT_MUTATING_FCNTL_DENY);
   sections.push(`; Protected objects, aliases and anchors. Keep last.\n${denies.join("\n")}`);
 
   return { profile: `${sections.join("\n\n")}\n`, parameters, grants };

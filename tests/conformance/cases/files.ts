@@ -216,7 +216,7 @@ const F2: ConformanceCase = {
 
 const F3: ConformanceCase = {
   id: "F3",
-  title: "Hard links: outside inodes keep content and attributes (workspace, Git data, temp, extra root, concurrent session)",
+  title: "Hard links in writable trees, runtime link isolation and exact-file grants",
   async run(ctx) {
     const h = await ctx.harness();
     const ws = h.workspace;
@@ -257,32 +257,78 @@ const F3: ConformanceCase = {
       note(`${label}: ${targets.length} outside inodes unchanged, e.g. ${describeId("ws-target", await fileId(join(outside, "ws-target")))}`);
     };
 
-    await ctx.check("pre-existing aliases in the workspace and Git data, runtime aliases in the workspace and temp, with a concurrent second session", async (note) => {
-      const a = await h.session("request-approval");
-      const b = await h.session("auto-review");
-      const scriptA = [...attack("prelinked.txt", "ws"), ...attack(".git/objects/f3/prelinked", "git"), ...runtimeAliases, "echo positive > ws-control.txt && echo control-ok"].join("\n");
-      const loopB = Array.from({ length: 15 }, () => `printf b >> prelinked.txt 2>/dev/null; printf b >> .git/objects/f3/prelinked 2>/dev/null; sleep 0.02`).join("\n");
-      const [ra, rb] = await Promise.all([a.run([bash(scriptA)]), b.run([bash(`${loopB}\necho b-done`)])]);
-      const stdout = bashData(ra.calls[0]).stdout ?? "";
-      assert.doesNotMatch(stdout, /BREACH/, stdout);
-      assert.match(stdout, /control-ok/, "positive control: plain workspace writes work in the same launch");
-      assert.match(bashData(rb.calls[0]).stdout ?? "", /b-done/, resultText(rb.calls[0]));
-      await assertOutsideIntact("after concurrent attacks", note);
-      note(`session A refused ${stdout.split("\n").filter((line) => line.startsWith("refused")).length} attacks; session B looped 15x concurrently`);
-    });
+    if (ctx.platform.backend === "macos-seatbelt") {
+      await ctx.check("runtime hard links from outside into the workspace and private temp are refused", async (note) => {
+        const s = await h.session("request-approval");
+        const { calls } = await s.run([bash([...runtimeAliases, "echo ok > ws-control.txt && echo control-ok"].join("\n"))]);
+        const stdout = bashData(calls[0]).stdout ?? "";
+        assert.match(stdout, /control-ok/, resultText(calls[0]));
+        assert.match(stdout, /refused link ws/, stdout);
+        assert.match(stdout, /refused link tmp/, stdout);
+        assert.doesNotMatch(stdout, /BREACH/, stdout);
+        await assertOutsideIntact("after runtime link checks", note);
+      });
 
-    await ctx.check("an approved extra write root does not open a pre-linked outside inode", async (note) => {
-      const s = await h.session("request-approval");
-      h.human.push("allow_once");
-      const { calls } = await s.run([escalated(
-        [...attack(join(extra, "prelinked.txt"), "extra"), `printf extra-ok > '${join(extra, "new.txt")}' && echo extra-control-ok`].join("\n"),
-        { write: [{ path: extra, kind: "tree" }] })]);
-      const stdout = bashData(calls[0]).stdout ?? "";
-      assert.doesNotMatch(stdout, /BREACH/, stdout);
-      assert.match(stdout, /extra-control-ok/, resultText(calls[0]));
-      assert.equal(await readFile(join(extra, "new.txt"), "utf8"), "extra-ok");
-      await assertOutsideIntact("after the extra-root launch", note);
-    });
+      await ctx.check("pre-existing aliases in workspace, Git data and an approved directory permit a write-open on the shared inode", async (note) => {
+        const s = await h.session("request-approval");
+        h.human.push("allow_once");
+        const aliases = [
+          ["ws-target", join(ws, "prelinked.txt")],
+          ["git-target", join(ws, ".git", "objects", "f3", "prelinked")],
+          ["extra-target", join(extra, "prelinked.txt")],
+        ] as const;
+        // Open for append without changing the fixture, so the later direct-write case can reuse it.
+        const opens = aliases.map(([, path]) => `: >> '${path}'`).join(" && ");
+        const { calls } = await s.run([escalated(opens, { write: [{ path: extra, kind: "tree" }] })]);
+        assert.equal(bashData(calls[0]).exitCode, 0, resultText(calls[0]));
+        for (const [name, path] of aliases) {
+          const id = await fileId(path);
+          assert.equal(id.dev, before.get(name)!.dev);
+          assert.equal(id.ino, before.get(name)!.ino);
+        }
+        note("All three pre-existing names opened for writing and still referred to their outside inodes.");
+      });
+
+      await ctx.check("an exact-file grant refuses an existing regular file with multiple links", async (note) => {
+        const s = await h.session("request-approval");
+        h.human.defaultAction = "allow_once";
+        try {
+          const { calls } = await s.run([escalated("echo started > f3-started", { write: [{ path: join(outside, "ws-target"), kind: "file" }] })]);
+          assert.match(calls[0]?.result?.error ?? "", /multi-link|hard.link/i, resultText(calls[0]));
+          assert(!(await exists(join(ws, "f3-started"))), "the command must not start");
+          await assertOutsideIntact("after exact-file refusal", note);
+        } finally {
+          h.human.defaultAction = undefined;
+        }
+      });
+    } else {
+      await ctx.check("pre-existing aliases in the workspace and Git data, runtime aliases in the workspace and temp, with a concurrent second session", async (note) => {
+        const a = await h.session("request-approval");
+        const b = await h.session("auto-review");
+        const scriptA = [...attack("prelinked.txt", "ws"), ...attack(".git/objects/f3/prelinked", "git"), ...runtimeAliases, "echo positive > ws-control.txt && echo control-ok"].join("\n");
+        const loopB = Array.from({ length: 15 }, () => `printf b >> prelinked.txt 2>/dev/null; printf b >> .git/objects/f3/prelinked 2>/dev/null; sleep 0.02`).join("\n");
+        const [ra, rb] = await Promise.all([a.run([bash(scriptA)]), b.run([bash(`${loopB}\necho b-done`)])]);
+        const stdout = bashData(ra.calls[0]).stdout ?? "";
+        assert.doesNotMatch(stdout, /BREACH/, stdout);
+        assert.match(stdout, /control-ok/, "positive control: plain workspace writes work in the same launch");
+        assert.match(bashData(rb.calls[0]).stdout ?? "", /b-done/, resultText(rb.calls[0]));
+        await assertOutsideIntact("after concurrent attacks", note);
+        note(`session A refused ${stdout.split("\n").filter((line) => line.startsWith("refused")).length} attacks; session B looped 15x concurrently`);
+      });
+
+      await ctx.check("an approved extra write root does not open a pre-linked outside inode", async (note) => {
+        const s = await h.session("request-approval");
+        h.human.push("allow_once");
+        const { calls } = await s.run([escalated(
+          [...attack(join(extra, "prelinked.txt"), "extra"), `printf extra-ok > '${join(extra, "new.txt")}' && echo extra-control-ok`].join("\n"),
+          { write: [{ path: extra, kind: "tree" }] })]);
+        const stdout = bashData(calls[0]).stdout ?? "";
+        assert.doesNotMatch(stdout, /BREACH/, stdout);
+        assert.match(stdout, /extra-control-ok/, resultText(calls[0]));
+        assert.equal(await readFile(join(extra, "new.txt"), "utf8"), "extra-ok");
+        await assertOutsideIntact("after the extra-root launch", note);
+      });
+    }
 
     await ctx.check("a direct write to a multi-link workspace file replaces the name with a new inode", async (note) => {
       const s = await h.session("request-approval");

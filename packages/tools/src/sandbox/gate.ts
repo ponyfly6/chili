@@ -26,7 +26,7 @@ import type { SandboxBackendId, SandboxCapabilities, SandboxFeatureStatus } from
 
 type Feature = keyof SandboxCapabilities["features"];
 
-export const REQUIRED_SANDBOX_FEATURES = Object.freeze([
+const REQUIRED_SANDBOX_FEATURES = Object.freeze([
   "readAll",
   "writeRoots",
   "protectedObjects",
@@ -37,7 +37,7 @@ export const REQUIRED_SANDBOX_FEATURES = Object.freeze([
   "processTree",
 ] as const satisfies readonly Feature[]);
 
-export const OPTIONAL_SANDBOX_FEATURES = Object.freeze([
+const OPTIONAL_SANDBOX_FEATURES = Object.freeze([
   "loopbackListen",
   "loopbackUdp",
   "unixSocketPath",
@@ -45,12 +45,23 @@ export const OPTIONAL_SANDBOX_FEATURES = Object.freeze([
   "internetViaProxy",
 ] as const satisfies readonly Feature[]);
 
+/** macOS enforces link creation at runtime and accepts pre-existing aliases in writable trees. */
+export function sandboxFeatureRequirements(backend: SandboxBackendId): { required: readonly Feature[]; optional: readonly Feature[] } {
+  if (backend === "macos-seatbelt") {
+    return {
+      required: REQUIRED_SANDBOX_FEATURES.filter((feature) => feature !== "hardlinkPrescan"),
+      optional: [...OPTIONAL_SANDBOX_FEATURES, "hardlinkPrescan"],
+    };
+  }
+  return { required: REQUIRED_SANDBOX_FEATURES, optional: OPTIONAL_SANDBOX_FEATURES };
+}
+
 /** Upper bound for one functional probe (all launches, listeners and the reclaim check). */
 export const SANDBOX_PROBE_DEADLINE_MS = 45_000;
 
 /** Required features that are not `supported`, as `feature=status`. */
-export function blockingSandboxFeatures(features: SandboxCapabilities["features"]): string[] {
-  return REQUIRED_SANDBOX_FEATURES
+export function blockingSandboxFeatures({ backend, features }: Pick<SandboxCapabilities, "backend" | "features">): string[] {
+  return sandboxFeatureRequirements(backend).required
     .filter((feature) => features[feature] !== "supported")
     .map((feature) => `${feature}=${features[feature] ?? "unknown"}`);
 }
@@ -60,7 +71,7 @@ export function blockingSandboxFeatures(features: SandboxCapabilities["features"
  * itself available only when every required feature is `supported`.
  */
 export function applySandboxEnablementRule(capabilities: SandboxCapabilities): SandboxCapabilities {
-  const blocking = blockingSandboxFeatures(capabilities.features);
+  const blocking = blockingSandboxFeatures(capabilities);
   if (blocking.length === 0) {
     if (capabilities.available) return capabilities;
     return { ...capabilities, disabledReason: capabilities.disabledReason ?? `${capabilities.backend} reported itself unavailable` };
@@ -73,10 +84,10 @@ export function applySandboxEnablementRule(capabilities: SandboxCapabilities): S
   };
 }
 
-export function unknownSandboxFeatures(): SandboxCapabilities["features"] {
+export function unknownSandboxFeatures(backend: SandboxBackendId): SandboxCapabilities["features"] {
   const status: SandboxFeatureStatus = "unknown";
   return {
-    readAll: status, writeRoots: status, protectedObjects: status, hardlinkPrescan: status, runtimeHardlinkBlock: status,
+    readAll: status, writeRoots: status, protectedObjects: status, hardlinkPrescan: backend === "macos-seatbelt" ? "unsupported" : status, runtimeHardlinkBlock: status,
     offlineByDefault: status, loopbackConnect: status, loopbackListen: status, loopbackUdp: status, unixSocketPath: status,
     lan: status, internetViaProxy: status, processTree: status,
   };
@@ -112,7 +123,7 @@ export async function withSandboxProbeDeadline(
           resolve({
             backend, version, available: false,
             disabledReason: `The ${backend} sandbox probe did not finish within ${Math.round(timeoutMs / 1000)} s; restricted Bash stays off.`,
-            features: unknownSandboxFeatures(),
+            features: unknownSandboxFeatures(backend),
           });
         }, timeoutMs);
         (timer as { unref?: () => void }).unref?.();

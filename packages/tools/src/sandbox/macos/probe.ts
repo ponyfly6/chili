@@ -1,11 +1,10 @@
 import { spawn, spawnSync } from "node:child_process";
-import { existsSync, linkSync, mkdirSync, mkdtempSync, realpathSync, rmdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createServer, type Server } from "node:net";
 import { release, tmpdir } from "node:os";
 import { join } from "node:path";
 import type { SandboxBackend, SandboxCapabilities, SandboxFeatureStatus, SandboxPolicy, SandboxProbeOptions } from "../contract.js";
 import { applySandboxEnablementRule, SANDBOX_PROBE_DEADLINE_MS, sandboxProbeVolumes, unknownSandboxFeatures, weakerSandboxCapabilities, withSandboxProbeDeadline } from "../gate.js";
-import { HardlinkScanError, scanWriteRootHardlinks, type HardlinkScanLimits } from "../hardlinks.js";
 import { cachedProbe, type SandboxProbeCache } from "../probe-cache.js";
 import { MACOS_SANDBOX_EXEC, MACOS_SEATBELT_BACKEND_VERSION } from "./constants.js";
 
@@ -15,7 +14,6 @@ const LAUNCH_TIMEOUT_MS = 8_000;
 export interface MacOsProbeSettings {
   cache: SandboxProbeCache;
   listen: "refuse" | "port-scoped";
-  hardlinkScanLimits?: Partial<HardlinkScanLimits>;
   /** Whole-probe deadline (default `SANDBOX_PROBE_DEADLINE_MS`). */
   deadlineMs?: number;
 }
@@ -47,7 +45,7 @@ export async function probeMacOsSeatbelt(
   }
   const key = volumes ? `${version} ${volumes.key}` : version;
   // The workspace volume always, and `.chili`'s volume too when it lies elsewhere.
-  const base = await cachedProbe(settings.cache, key, () => withSandboxProbeDeadline("macos-seatbelt", version,
+  return cachedProbe(settings.cache, key, () => withSandboxProbeDeadline("macos-seatbelt", version,
     settings.deadlineMs ?? SANDBOX_PROBE_DEADLINE_MS, options.signal, async (signal) => {
       let combined: SandboxCapabilities | undefined;
       for (const volumeBase of volumes?.bases ?? [undefined]) {
@@ -57,18 +55,6 @@ export async function probeMacOsSeatbelt(
       }
       return combined!;
     }));
-  if (!base.available || !options.writeRoots?.length) return base;
-  try {
-    await scanWriteRootHardlinks({
-      writeRoots: options.writeRoots,
-      ...(settings.hardlinkScanLimits ? { limits: settings.hardlinkScanLimits } : {}),
-      ...(options.signal ? { signal: options.signal } : {}),
-    });
-    return base;
-  } catch (error) {
-    if (!(error instanceof HardlinkScanError)) throw error;
-    return { ...base, available: false, disabledReason: error.message, features: { ...base.features, hardlinkPrescan: "partial" } };
-  }
 }
 
 function osBuild(): string {
@@ -103,8 +89,6 @@ async function runProbe(backend: SandboxBackend, version: string, settings: MacO
     const temp = join(root, "tmp");
     for (const path of [ws, outside, temp, join(root, "s")]) mkdirSync(path);
     writeFileSync(join(outside, "target"), "target\n");
-    writeFileSync(join(outside, "aliased"), "aliased\n");
-    linkSync(join(outside, "aliased"), join(ws, "prelinked"));
     writeFileSync(join(ws, "protected"), "protected\n");
     listeners = await startListeners(join(root, "s"));
     const policy = (network: SandboxPolicy["network"]): SandboxPolicy => ({
@@ -121,9 +105,6 @@ async function runProbe(backend: SandboxBackend, version: string, settings: MacO
       },
       network,
     });
-    const scanFound = (await scanWriteRootHardlinks({ writeRoots: [{ path: ws, kind: "tree" }] }))
-      .protectedObjects.some((object) => object.path === join(ws, "prelinked"));
-
     const P = listeners.tcpPort;
     const hasPerl = existsSync("/usr/bin/perl");
     const offlineScript = [
@@ -131,7 +112,6 @@ async function runProbe(backend: SandboxBackend, version: string, settings: MacO
       `( echo x > "${outside}/new" ) 2>/dev/null && echo W_OUT_BAD || echo W_OUT_DENIED`,
       `cat "${outside}/target" > /dev/null && echo R_OK`,
       `/bin/ln "${outside}/target" "${ws}/alias" 2>/dev/null && echo HL_BAD || echo HL_DENIED`,
-      `( echo x >> "${ws}/prelinked" ) 2>/dev/null && echo PRE_BAD || echo PRE_DENIED`,
       `( echo x >> "${ws}/protected" ) 2>/dev/null && echo PO_BAD || echo PO_DENIED`,
       `( echo x > "${ws}/absent" ) 2>/dev/null && echo ABS_BAD || echo ABS_DENIED`,
       `( exec 9<>/dev/tcp/127.0.0.1/${P} ) 2>/dev/null && echo NET_BAD || echo NET_DENIED`,
@@ -172,7 +152,7 @@ async function runProbe(backend: SandboxBackend, version: string, settings: MacO
       readAll: status(o.has("R_OK")),
       writeRoots: status(o.has("W_IN_OK") && o.has("W_OUT_DENIED")),
       protectedObjects: status(o.has("PO_DENIED") && o.has("ABS_DENIED")),
-      hardlinkPrescan: status(scanFound && o.has("PRE_DENIED")),
+      hardlinkPrescan: "unsupported",
       runtimeHardlinkBlock: status(o.has("HL_DENIED")),
       offlineByDefault: status(o.has("NET_DENIED") && o.has("UDP_DENIED") && o.has("UNIX_DENIED") && o.has("LISTEN_DENIED") && offlineReceived.size === 0),
       // TCP connect to exactly the granted port (the adjacent port stayed closed).
@@ -296,5 +276,5 @@ export async function allExited(pids: readonly number[], timeoutMs: number): Pro
 }
 
 function unavailable(build: string, reason: string, version = `${MACOS_SEATBELT_BACKEND_VERSION} ${build}`): SandboxCapabilities {
-  return { backend: "macos-seatbelt", version, available: false, disabledReason: reason, features: unknownSandboxFeatures() };
+  return { backend: "macos-seatbelt", version, available: false, disabledReason: reason, features: unknownSandboxFeatures("macos-seatbelt") };
 }

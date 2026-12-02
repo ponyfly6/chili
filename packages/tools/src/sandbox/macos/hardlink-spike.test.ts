@@ -16,8 +16,8 @@
  *    excepted) is also granted at src. rename(), RENAME_SWAP and exchangedata()
  *    are refused the same way; clonefile() creates a new inode.
  * 2. Pre-existing aliases are judged by the opened path, not by "the" vnode
- *    path: writing ws/alias mutates the outside inode. A launch-time scan plus a
- *    literal deny for each unsafe alias is therefore required, and sufficient.
+ *    path: an in-place write through a writable alias changes the shared inode.
+ *    macOS accepts this for pre-existing aliases in directory grants (decision 2026-12-02).
  * 3. A path that is writable for this launch (an extra write root outside the
  *    workspace) can be linked into the shared workspace, and a multi-link file
  *    can be renamed out of it, unless that root also carries
@@ -28,9 +28,6 @@
  *    and is now part of every Chili profile.
  * 5. Inherited writable descriptors bypass Seatbelt entirely: launches must
  *    never pass a writable host fd (Bun's spawn closes non-stdio fds).
- *
- * Conclusion: runtime-created hard links are blocked; macOS needs only the
- * launch-time scan (no managed write view).
  */
 import { spawnSync } from "node:child_process";
 import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
@@ -259,8 +256,7 @@ suite("kernel rule for link(): rights at the new name must be a subset of rights
 
 suite("pre-existing aliases (created before launch) are judged by the opened path", () => {
   test("writing, truncating, chmod, utimes and xattrs through ws/alias change the outside inode", () => {
-    // Characterizes why the launch-time scan exists. If Apple ever changes
-    // this, the scan stays correct but this expectation must be revisited.
+    // This is the documented macOS boundary for names that already exist in writable trees.
     for (const mutation of ['echo PWNED >> "$R/ws/prelinked"', ': > "$R/ws/prelinked"', '/bin/chmod 600 "$R/ws/prelinked"', '/usr/bin/touch -t 200001010000 "$R/ws/prelinked"', '/usr/bin/xattr -w user.chili x "$R/ws/prelinked"']) {
       const f = fixture({ preLinked: true });
       try {

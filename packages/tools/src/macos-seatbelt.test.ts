@@ -18,7 +18,6 @@ type TestServerEvents = Pick<EventEmitter<{
 }>, "on" | "once">;
 
 test("macOS Seatbelt runner uses a fixed executable and forwards process controls", async () => {
-  // A dedicated directory: the runner now scans the whole writable workspace for hard links.
   const workspace = await mkdtemp(join(tmpdir(), "chili-seatbelt-forward-"));
   const canonicalWorkspace = await realpath(workspace);
   let seen: { command: string; args: readonly string[]; options: RunProcessOptions } | undefined;
@@ -81,6 +80,7 @@ test("macOS Seatbelt profile is deny-first and protects workspace metadata", () 
   expect(profile).toContain('(literal (param "PROTECTED_CHILI"))');
   expect(profile).toContain('(literal "/tmp/chili-seatbelt-workspace/metadata-link-target")');
   expect(profile).toContain('(subpath "/tmp/chili-seatbelt-workspace/metadata-link-target")');
+  expect(profile).toContain(String.raw`(deny file-write* (regex #"/node_modules/\.pnpm(/.*)?$"))`);
   expect(profile).not.toContain("(allow network-outbound");
   expect(profile).not.toContain("(allow network-inbound");
 });
@@ -188,46 +188,63 @@ macOsTest("macOS Seatbelt enforces scoped writes even inside an authorized comma
   }
 });
 
-macOsTest("macOS scoped writes reject existing hard links and cannot create cross-scope aliases", async () => {
+macOsTest("macOS scoped writes cannot create cross-scope hard links", async () => {
   const workspace = await mkdtemp(join(tmpdir(), "chili-seatbelt-scope-hardlink-"));
   try {
     await mkdir(join(workspace, "allowed"));
     await writeFile(join(workspace, "denied"), "original");
-    const runner = createMacOsSeatbeltBashRunner();
-    const request = {
-      ...bashRequest(workspace, "ln denied allowed/alias && printf unsafe > allowed/alias"),
+    const result = await createMacOsSeatbeltBashRunner().run({
+      ...bashRequest(workspace, "ln denied allowed/alias"),
       executionPolicy: { writeScope: ["allowed"], executeScope: ["*"] },
-    };
-    expect((await runner.run(request)).exitCode).not.toBe(0);
-    expect(await readFile(join(workspace, "denied"), "utf8")).toBe("original");
-    await link(join(workspace, "denied"), join(workspace, "allowed", "existing"));
-    await expect(runner.run({ ...request, command: "printf unsafe > allowed/existing" }))
-      .rejects.toThrow("writable file has hard-link aliases");
+    });
+    expect(result.exitCode).not.toBe(0);
+    await expect(access(join(workspace, "allowed", "alias"))).rejects.toThrow();
     expect(await readFile(join(workspace, "denied"), "utf8")).toBe("original");
   } finally { await rm(workspace, { recursive: true, force: true }); }
 });
 
-macOsTest("macOS full-workspace writes cannot reach an outside inode through a pre-existing hard link", async () => {
+test("the legacy runner refuses an exact multi-link file scope, including beside a directory scope", async () => {
+  const workspace = await mkdtemp(join(tmpdir(), "chili-seatbelt-file-scope-"));
+  try {
+    await writeFile(join(workspace, "file"), "fixture");
+    await link(join(workspace, "file"), join(workspace, "alias"));
+    const runner = createMacOsSeatbeltBashRunner({ processRunner: async () => { throw new Error("must not launch"); } });
+    for (const writeScope of [["file"], [".", "file"]]) {
+      await expect(runner.run({
+        ...bashRequest(workspace, ":"),
+        executionPolicy: { writeScope, executeScope: ["*"] },
+      })).rejects.toThrow("hard-link aliases");
+    }
+  } finally { await rm(workspace, { recursive: true, force: true }); }
+});
+
+test("a legacy directory read denial refuses an existing file with a readable hard-link alias", async () => {
+  const workspace = await mkdtemp(join(tmpdir(), "chili-seatbelt-read-deny-"));
+  try {
+    const denied = join(workspace, "denied");
+    await mkdir(denied);
+    await writeFile(join(denied, "file"), "fixture");
+    await link(join(denied, "file"), join(workspace, "alias"));
+    const runner = createMacOsSeatbeltBashRunner({ processRunner: async () => { throw new Error("must not launch"); } });
+    await expect(runner.run({
+      ...bashRequest(workspace, ":"),
+      resourceDenials: { readPaths: [denied], writePaths: [] },
+    })).rejects.toThrow("read-denied file has hard-link aliases");
+  } finally { await rm(workspace, { recursive: true, force: true }); }
+});
+
+macOsTest("pre-existing hard links in a legacy workspace tree share their inode", async () => {
   const root = await mkdtemp(join(tmpdir(), "chili-seatbelt-ws-hardlink-"));
   try {
     const workspace = join(root, "workspace");
-    await mkdir(join(workspace, "src"), { recursive: true });
-    await writeFile(join(root, "outside.txt"), "original");
-    await link(join(root, "outside.txt"), join(workspace, "src", "alias.txt"));
-    await writeFile(join(workspace, "inside-a"), "a");
-    await link(join(workspace, "inside-a"), join(workspace, "inside-b"));
-    const runner = createMacOsSeatbeltBashRunner();
-    const result = await runner.run(bashRequest(workspace, [
-      "printf unsafe >> src/alias.txt", ": > src/alias.txt", "chmod 600 src/alias.txt", "mv src src2",
-      "printf ok >> inside-a", "printf done > fresh.txt",
-    ].map((line) => `(${line}) 2>/dev/null`).join("; ")));
+    await mkdir(workspace);
+    const shared = join(root, "shared");
+    await writeFile(shared, "fixture");
+    await link(shared, join(workspace, "alias"));
+    const result = await createMacOsSeatbeltBashRunner().run(bashRequest(workspace, ": >> alias && echo ok > fresh.txt"));
     expect(result.exitCode).toBe(0);
-    expect(await readFile(join(root, "outside.txt"), "utf8")).toBe("original");
-    expect((await stat(join(root, "outside.txt"))).mode & 0o777).toBe(0o644);
-    await access(join(workspace, "src", "alias.txt"));
-    // Aliases whose names are all inside the workspace keep working.
-    expect(await readFile(join(workspace, "inside-b"), "utf8")).toBe("aok");
-    expect(await readFile(join(workspace, "fresh.txt"), "utf8")).toBe("done");
+    expect((await stat(join(workspace, "alias"))).ino).toBe((await stat(shared)).ino);
+    expect(await readFile(join(workspace, "fresh.txt"), "utf8")).toBe("ok\n");
   } finally { await rm(root, { recursive: true, force: true }); }
 });
 

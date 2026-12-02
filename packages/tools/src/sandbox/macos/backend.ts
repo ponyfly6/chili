@@ -1,4 +1,5 @@
 import { existsSync } from "node:fs";
+import { isSameOrInside } from "../../git-topology/fs-utils.js";
 import {
   SandboxLaunchRefusedError,
   type PreparedSandboxLaunch,
@@ -6,12 +7,10 @@ import {
   type SandboxLaunchRequest,
   type SandboxPolicy,
 } from "../contract.js";
-import { HardlinkScanError, scanWriteRootHardlinks, type HardlinkScanLimits } from "../hardlinks.js";
 import { createMemoryProbeCache, type SandboxProbeCache } from "../probe-cache.js";
 import { MACOS_SANDBOX_EXEC } from "./constants.js";
-import { identityMismatch, watchGrants } from "./grant-identity.js";
-import { isInside } from "../hardlinks.js";
-import { canonicalizeLoosely, exists, normalizeWriteRoot, pathSpellings, topmostMissing } from "./paths.js";
+import { assertSingleLinkFile, identityMismatch, snapshot, watchGrants } from "./grant-identity.js";
+import { canonicalizeLoosely, conventionalPnpmStores, exists, normalizeWriteRoot, pathSpellings, topmostMissing } from "./paths.js";
 import { compileSeatbeltProfile, type SeatbeltProfileInput } from "./profile.js";
 import { probeMacOsSeatbelt } from "./probe.js";
 import { reaperArguments } from "./reaper.js";
@@ -30,7 +29,6 @@ export interface MacOsSeatbeltBackendOptions {
    * reach it. `refuse` rejects listen grants as `unsupported_target`.
    */
   listen?: "refuse" | "port-scoped";
-  hardlinkScanLimits?: Partial<HardlinkScanLimits>;
   probeCache?: SandboxProbeCache;
 }
 
@@ -42,7 +40,6 @@ export function createMacOsSeatbeltBackend(options: MacOsSeatbeltBackendOptions 
     probe: (probeOptions) => probeMacOsSeatbelt(backend, {
       cache: options.probeCache ?? defaultProbeCache,
       listen: options.listen ?? "port-scoped",
-      ...(options.hardlinkScanLimits ? { hardlinkScanLimits: options.hardlinkScanLimits } : {}),
     }, probeOptions),
     prepareLaunch: (request) => prepareLaunch(request, options),
   };
@@ -55,26 +52,7 @@ async function prepareLaunch(request: SandboxLaunchRequest, options: MacOsSeatbe
   }
   if (request.signal?.aborted) throw abortError();
   const { input, offline } = normalizePolicy(request.policy, options.listen ?? "port-scoped");
-
-  let scanned;
-  try {
-    scanned = await scanWriteRootHardlinks({
-      writeRoots: [...input.writeRoots, ...(input.privateTmp ? [{ path: input.privateTmp, kind: "tree" as const }] : [])],
-      readOnly: [...input.protectedExisting, ...input.denyRead.map((path) => ({ path, kind: "tree" as const }))],
-      ...(options.hardlinkScanLimits ? { limits: options.hardlinkScanLimits } : {}),
-      ...(request.signal ? { signal: request.signal } : {}),
-    });
-  } catch (error) {
-    if (error instanceof HardlinkScanError) {
-      if (error.reason === "aborted") throw abortError();
-      throw new SandboxLaunchRefusedError("backend_unavailable", `Restricted Bash is unavailable for these write roots: ${error.message}`);
-    }
-    throw error;
-  }
-  const compiled = compileSeatbeltProfile({
-    ...input,
-    protectedExisting: [...input.protectedExisting, ...scanned.protectedObjects.flatMap((object) => pathSpellings(object.path).map((path) => ({ path, kind: object.kind })))],
-  });
+  const compiled = compileSeatbeltProfile(input);
 
   const env: Record<string, string> = { ...request.env, CHILI_SANDBOX: "macos-seatbelt" };
   if (offline) env.CHILI_SANDBOX_NETWORK_DISABLED = "1";
@@ -90,12 +68,16 @@ async function prepareLaunch(request: SandboxLaunchRequest, options: MacOsSeatbe
   }
   // Approval is bound to the object, not the name (design §2.1). Checked last, closest to spawn.
   for (const root of request.policy.filesystem.writeRoots) {
+    if (root.kind !== "file" && !root.identity) continue;
+    const path = normalizeWriteRoot(root.path);
+    const current = snapshot(path);
+    if (root.kind === "file") assertSingleLinkFile(path, current);
     if (!root.identity) continue;
-    const reason = identityMismatch(normalizeWriteRoot(root.path), root.identity);
+    const reason = identityMismatch(path, root.identity, current);
     if (reason) throw new SandboxLaunchRefusedError("not_authorizable", `The approved object changed after approval: ${reason}.`);
   }
   const singleFiles = input.writeRoots.filter((root) => root.kind === "file"
-    && !input.writeRoots.some((other) => other.kind === "tree" && isInside(other.path, root.path)));
+    && !input.writeRoots.some((other) => other.kind === "tree" && isSameOrInside(other.path, root.path)));
   const watches = new Set<() => void>();
   if (request.signal?.aborted) throw abortError();
   return {
@@ -166,12 +148,15 @@ export function normalizePolicy(policy: SandboxPolicy, listen: "refuse" | "port-
       protectedAbsent.push(topmostMissing(canonical));
     }
   }
+  const writeRoots = filesystem.writeRoots.map((root) => ({
+    path: normalizeWriteRoot(root.path),
+    kind: root.kind,
+    ...(root.origin ? { origin: root.origin } : {}),
+  }));
+  const treeRoots = writeRoots.filter((root) => root.kind === "tree").map((root) => root.path);
+  for (const path of conventionalPnpmStores(treeRoots)) protectedExisting.push({ path, kind: "tree" });
   const input: SeatbeltProfileInput = {
-    writeRoots: filesystem.writeRoots.map((root) => ({
-      path: normalizeWriteRoot(root.path),
-      kind: root.kind,
-      ...(root.origin ? { origin: root.origin } : {}),
-    })),
+    writeRoots,
     ...(filesystem.privateTmp ? { privateTmp: normalizeWriteRoot(filesystem.privateTmp) } : {}),
     denyRead: filesystem.denyRead.flatMap((path) => pathSpellings(path)),
     protectedExisting,

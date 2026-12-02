@@ -7,8 +7,9 @@ import { bashArguments } from "./bash-invocation.js";
 import { runProcess, type RunProcessOptions, type RunProcessResult } from "./process.js";
 import type { ToolResourceDenials } from "./types.js";
 import { canonicalAbsoluteResourcePath } from "./resource-policy.js";
-import { HardlinkScanError, scanWriteRootHardlinks } from "./sandbox/hardlinks.js";
-import { SEATBELT_BASE_POLICY, SEATBELT_MUTATING_FCNTL_DENY } from "./sandbox/macos/base-policy.js";
+import { conventionalPnpmStores } from "./sandbox/macos/paths.js";
+import { assertSingleLinkFile } from "./sandbox/macos/grant-identity.js";
+import { SEATBELT_BASE_POLICY, SEATBELT_MUTATING_FCNTL_DENY, SEATBELT_PNPM_STORE_DENY } from "./sandbox/macos/base-policy.js";
 
 export const MACOS_SANDBOX_EXEC_PATH = "/usr/bin/sandbox-exec";
 const MAX_PROTECTED_METADATA_ENTRIES = 100_000;
@@ -33,7 +34,8 @@ export function buildMacOsSeatbeltProfile(
   const workspace = resolve(canonicalWorkspaceRoot);
   assertProfileSafePath(workspace);
   const gitRegex = protectedPathRegex(workspace, ".git");
-  const chiliRegex = protectedPathRegex(workspace, ".chili");
+  const agentMetadataFilters = [".chili", ".agents", ".codex"]
+    .map((name) => `(require-not (regex #"${protectedPathRegex(workspace, name)}"))`).join("\n    ");
   const normalizedSymlinkTargets = [...new Set(protectedSymlinkTargets.map((path) => resolve(path)))];
   if (normalizedSymlinkTargets.length > MAX_PROTECTED_METADATA_SYMLINK_TARGETS) {
     throw new Error(
@@ -71,11 +73,12 @@ ${writeFilter ? `(allow file-write*
     (require-not (literal (param "PROTECTED_CHILI_TARGET")))
     (require-not (subpath (param "PROTECTED_CHILI_TARGET")))
     (require-not (regex #"${gitRegex}"))
-    (require-not (regex #"${chiliRegex}"))${dynamicDenials}))` : "; No workspace writes are authorized for this execution."}
+    ${agentMetadataFilters}${dynamicDenials}))` : "; No workspace writes are authorized for this execution."}
 
 ; Each invocation receives a private temporary directory that is removed by Chili.
 (allow file-write* (subpath (param "TEMP_ROOT")))
 ${resourceDenyProfile(workspace, resourceDenials)}
+${SEATBELT_PNPM_STORE_DENY}
 ${SEATBELT_MUTATING_FCNTL_DENY}
 `;
 }
@@ -102,6 +105,7 @@ export function createMacOsSeatbeltBashRunner(options: MacOsSeatbeltBashRunnerOp
       const chiliTarget = canonicalPathOrLogical(chiliPath);
       // Git objects contain historical and renamed copies of denied files. A
       // working-tree path denial alone cannot prevent reading those copies.
+      if (resourceDenials?.readPaths.length) await assertReadDenialsHaveNoHardLinks(resourceDenials.readPaths);
       const gitReadRoots = resourceDenials?.readPaths.length
         ? resolveGitReadMetadataRoots(gitPath, gitTarget)
         : [];
@@ -120,24 +124,18 @@ export function createMacOsSeatbeltBashRunner(options: MacOsSeatbeltBashRunnerOp
       const writablePaths = request.readOnly === true ? [] : request.executionPolicy
         ? resolveWritablePaths(workspaceRoot, request.executionPolicy.writeScope ?? [])
         : undefined;
-      if (writablePaths && !writablePaths.includes(workspaceRoot)) {
-        await assertScopedFilesHaveNoHardLinks(writablePaths);
-      }
-      if (resourceDenials) {
-        await assertScopedFilesHaveNoHardLinks([...resourceDenials.readPaths, ...resourceDenials.writePaths]);
-      }
-      // Writes are judged by the opened name, so a workspace name for an inode
-      // that also lives outside the workspace must be made read-only (§4.2).
-      const aliasDenials = writablePaths === undefined || writablePaths.includes(workspaceRoot)
-        ? await workspaceHardlinkAliases(workspaceRoot, [gitPath, gitTarget, chiliPath, chiliTarget])
-        : [];
+      for (const path of writablePaths ?? []) assertSingleLinkFile(path);
       const withGitReads = resourceDenials && gitReadRoots.length > 0
         ? { ...resourceDenials, readPaths: [...resourceDenials.readPaths, ...gitReadRoots, ...gitReadTargets] }
         : resourceDenials;
-      const effectiveDenials = aliasDenials.length > 0
-        ? { readPaths: withGitReads?.readPaths ?? [], writePaths: [...(withGitReads?.writePaths ?? []), ...aliasDenials] }
+      const stores = conventionalPnpmStores(writablePaths === undefined ? [workspaceRoot] : writablePaths);
+      const denials = stores.length
+        ? { readPaths: withGitReads?.readPaths ?? [], writePaths: [...(withGitReads?.writePaths ?? []), ...stores] }
         : withGitReads;
-      const profile = buildMacOsSeatbeltProfile(workspaceRoot, protectedSymlinkTargets, writablePaths, effectiveDenials);
+      const profile = buildMacOsSeatbeltProfile(workspaceRoot, [
+        ...protectedSymlinkTargets,
+        ...[".agents", ".codex"].map((name) => canonicalPathOrLogical(join(workspaceRoot, name))),
+      ], writablePaths, denials);
       const temporaryRoot = realpathSync.native(await mkdtemp(join(tmpdir(), "chili-seatbelt-")));
       const definitions = [
         `-DWORKSPACE_ROOT=${workspaceRoot}`,
@@ -241,21 +239,7 @@ function resolveWritablePaths(workspace: string, scopes: readonly string[]): str
   }))];
 }
 
-async function workspaceHardlinkAliases(workspaceRoot: string, metadata: readonly string[]): Promise<string[]> {
-  try {
-    const { protectedObjects } = await scanWriteRootHardlinks({
-      writeRoots: [{ path: workspaceRoot, kind: "tree" }],
-      // Metadata trees are already read-only; their own aliases are refused below.
-      readOnly: metadata.map((path) => ({ path, kind: "tree" as const })),
-    });
-    return protectedObjects.map((object) => object.path);
-  } catch (error) {
-    if (error instanceof HardlinkScanError) throw new Error(`Refusing to launch macOS Seatbelt: ${error.message}`);
-    throw error;
-  }
-}
-
-async function assertScopedFilesHaveNoHardLinks(roots: readonly string[]): Promise<void> {
+async function assertReadDenialsHaveNoHardLinks(roots: readonly string[]): Promise<void> {
   const pending = [...roots];
   const seen = new Set<string>();
   while (pending.length > 0) {
@@ -263,16 +247,14 @@ async function assertScopedFilesHaveNoHardLinks(roots: readonly string[]): Promi
     if (seen.has(path)) continue;
     seen.add(path);
     if (seen.size > MAX_PROTECTED_METADATA_ENTRIES) {
-      throw new Error("Refusing scoped shell execution: write scopes exceed the hard-link inspection limit.");
+      throw new Error("Refusing scoped shell execution: read denials exceed the hard-link inspection limit.");
     }
     let info: Stats;
     try { info = await lstat(path); }
     catch (error) { if (isNotFound(error)) continue; throw error; }
     if (info.isFile() && info.nlink > 1) {
-      throw new Error(`Refusing scoped shell execution: writable file has hard-link aliases: ${path}`);
+      throw new Error(`Refusing scoped shell execution: read-denied file has hard-link aliases: ${path}`);
     }
-    // Seatbelt resolves symlinks at access time against the canonical write
-    // filter; following them here would incorrectly widen the inspected scope.
     if (!info.isDirectory()) continue;
     const directory = await opendir(path);
     for await (const item of directory) pending.push(join(path, item.name));

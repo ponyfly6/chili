@@ -3,8 +3,7 @@ import type { SandboxCapabilities } from "./contract.js";
 import {
   applySandboxEnablementRule,
   blockingSandboxFeatures,
-  OPTIONAL_SANDBOX_FEATURES,
-  REQUIRED_SANDBOX_FEATURES,
+  sandboxFeatureRequirements,
   sandboxProbeVolumes,
   weakerSandboxCapabilities,
   withSandboxProbeDeadline,
@@ -19,30 +18,34 @@ const supported: SandboxCapabilities = {
   },
 };
 
-test("every feature is either required or optional, never both", () => {
-  const all = Object.keys(supported.features).sort();
-  expect([...REQUIRED_SANDBOX_FEATURES, ...OPTIONAL_SANDBOX_FEATURES].map(String).sort()).toEqual(all);
-  expect(REQUIRED_SANDBOX_FEATURES.filter((feature) => (OPTIONAL_SANDBOX_FEATURES as readonly string[]).includes(feature))).toEqual([]);
-});
+for (const backend of ["macos-seatbelt", "linux-bwrap", "windows-helper"] as const) {
+  const { required, optional } = sandboxFeatureRequirements(backend);
 
-test("a required feature that is partial, unsupported or unknown disables restricted Bash", () => {
-  for (const status of ["partial", "unsupported", "unknown"] as const) {
-    for (const feature of REQUIRED_SANDBOX_FEATURES) {
-      const result = applySandboxEnablementRule({ ...supported, features: { ...supported.features, [feature]: status } });
-      expect(result.available).toBe(false);
-      expect(result.disabledReason).toContain(`${feature}=${status}`);
-    }
-  }
-});
+  test(`${backend} classifies each feature once and requires runtime link denial`, () => {
+    expect(Object.keys(supported.features).sort()).toEqual([...required, ...optional].sort());
+    expect(required).toContain("runtimeHardlinkBlock");
+    expect(required.includes("hardlinkPrescan")).toBe(backend !== "macos-seatbelt");
+  });
 
-test("optional features that are partial or unsupported keep the backend available", () => {
-  for (const feature of OPTIONAL_SANDBOX_FEATURES) {
+  test(`${backend} disables restricted Bash if a required feature is partial, unsupported or unknown`, () => {
     for (const status of ["partial", "unsupported", "unknown"] as const) {
-      expect(applySandboxEnablementRule({ ...supported, features: { ...supported.features, [feature]: status } }).available).toBe(true);
+      for (const feature of required) {
+        const result = applySandboxEnablementRule({ ...supported, backend, features: { ...supported.features, [feature]: status } });
+        expect(result.available).toBe(false);
+        expect(result.disabledReason).toContain(`${feature}=${status}`);
+      }
     }
-  }
-  expect(blockingSandboxFeatures(supported.features)).toEqual([]);
-});
+  });
+
+  test(`${backend} stays available with partial, unsupported or unknown optional features`, () => {
+    for (const feature of optional) {
+      for (const status of ["partial", "unsupported", "unknown"] as const) {
+        expect(applySandboxEnablementRule({ ...supported, backend, features: { ...supported.features, [feature]: status } }).available).toBe(true);
+      }
+    }
+    expect(blockingSandboxFeatures({ ...supported, backend })).toEqual([]);
+  });
+}
 
 test("a backend that reported itself unavailable stays unavailable and keeps its reason", () => {
   const result = applySandboxEnablementRule({ ...supported, available: false, disabledReason: "launch failed" });

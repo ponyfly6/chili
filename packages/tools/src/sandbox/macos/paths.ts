@@ -87,6 +87,26 @@ export function pathSpellings(path: string): string[] {
   return resolved === logical ? [logical] : [logical, resolved];
 }
 
+/** Existing conventional stores at declared tree roots, including resolved symlink targets.
+ * These named lookups let us pin their ancestors without anchoring unrelated npm directories.
+ */
+export function conventionalPnpmStores(roots: readonly string[]): string[] {
+  const stores = new Set<string>();
+  for (const root of roots) {
+    const store = join(root, "node_modules", ".pnpm");
+    try {
+      if (exists(store)) {
+        for (const path of pathSpellings(store)) stores.add(path);
+      }
+    } catch (error) {
+      if (!(error instanceof Error && "code" in error && (error.code === "EACCES" || error.code === "EPERM"))) throw error;
+      // Pin the logical store and its ancestors if this one named lookup is inaccessible.
+      stores.add(store);
+    }
+  }
+  return [...stores];
+}
+
 /**
  * The highest ancestor of `path` (or `path` itself) that does not exist yet.
  * Denying its creation also stops a prepared directory from being renamed into

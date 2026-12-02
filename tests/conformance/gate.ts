@@ -1,5 +1,5 @@
 import { statSync } from "node:fs";
-import { OPTIONAL_SANDBOX_FEATURES, REQUIRED_SANDBOX_FEATURES, type SandboxBackend, type SandboxCapabilities } from "@chili/tools";
+import { sandboxFeatureRequirements, type SandboxBackend, type SandboxCapabilities } from "@chili/tools";
 import type { EnablementGate } from "./types.js";
 
 /**
@@ -11,6 +11,7 @@ export async function evaluateEnablementGate(backend: SandboxBackend, workspaceR
   const started = Date.now();
   const capabilities = await backend.probe({ workspaceRoot, writeRoots: [{ path: workspaceRoot, kind: "tree", origin: "workspace" }] });
   const pick = (keys: readonly string[]) => Object.fromEntries(keys.map((key) => [key, capabilities.features[key as keyof SandboxCapabilities["features"]] ?? "unsupported"]));
+  const { required, optional } = sandboxFeatureRequirements(backend.id);
   let probedVolume: string | undefined;
   try { probedVolume = `dev ${statSync(workspaceRoot).dev}`; } catch { /* reported as unknown */ }
   return {
@@ -20,8 +21,8 @@ export async function evaluateEnablementGate(backend: SandboxBackend, workspaceR
       ...(probedVolume ? { probedVolume } : {}),
       available: capabilities.available,
       ...(capabilities.disabledReason ? { disabledReason: capabilities.disabledReason } : {}),
-      required: pick(REQUIRED_SANDBOX_FEATURES),
-      optional: pick(OPTIONAL_SANDBOX_FEATURES),
+      required: pick(required),
+      optional: pick(optional),
       durationMs: Date.now() - started,
     },
   };

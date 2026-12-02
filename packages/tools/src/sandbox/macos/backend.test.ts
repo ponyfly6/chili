@@ -4,15 +4,18 @@
  * guardian (`runProcess`) the Host uses; assertions are made on real inodes,
  * real listeners and real process ids.
  */
+import * as fs from "node:fs";
+import * as fsPromises from "node:fs/promises";
 import { spawn, spawnSync } from "node:child_process";
 import { existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { connect, createServer, type Server } from "node:net";
 import { createSocket } from "node:dgram";
 import { networkInterfaces, tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { runProcess } from "../../process.js";
 import { SandboxLaunchRefusedError, type SandboxBackend, type SandboxGrantViolation, type SandboxObjectIdentity, type SandboxPolicy } from "../contract.js";
+import { unknownSandboxFeatures } from "../gate.js";
 import { createMemoryProbeCache } from "../probe-cache.js";
 import { createMacOsSeatbeltBackend } from "./backend.js";
 import { allExited, probeMacOsSeatbelt } from "./probe.js";
@@ -114,8 +117,8 @@ async function adjacentPorts(l: Listeners): Promise<number> {
 
 const settle = () => new Promise((resolve) => setTimeout(resolve, 150));
 
-suite("F3 (macOS): hard links never let a write reach an inode outside the write roots", () => {
-  test("pre-existing and runtime aliases in workspace, Git data, temp and grant roots, with a concurrent process", async () => {
+suite("F3 (macOS): runtime hard links, pre-existing aliases and exact grants", () => {
+  test("runtime aliases are denied in workspace, Git data, temp and grant roots, with a concurrent process", async () => {
     const root = tempRoot();
     const ws = join(root, "ws");
     const git = join(root, "gitdir");
@@ -124,12 +127,11 @@ suite("F3 (macOS): hard links never let a write reach an inode outside the write
     const outside = join(root, "outside");
     for (const path of [ws, git, temp, grant, outside, join(git, "objects")]) mkdirSync(path, { recursive: true });
     const secrets: Record<string, string> = {};
-    const preAliases: Record<string, string> = { ws: join(ws, "pre"), git: join(git, "objects", "pre"), temp: join(temp, "pre"), grant: join(grant, "pre") };
-    for (const [name, alias] of Object.entries(preAliases)) {
+    for (const name of ["ws", "git", "temp", "grant"]) {
       secrets[name] = join(outside, `secret-${name}`);
       writeFileSync(secrets[name]!, `${name} secret\n`);
-      linkSync(secrets[name]!, alias);
     }
+    writeFileSync(join(grant, "granted"), "per-command data");
     // A pair whose names are all writable is a legitimate alias and keeps working.
     writeFileSync(join(ws, "shared-a"), "shared\n");
     linkSync(join(ws, "shared-a"), join(git, "shared-b"));
@@ -143,7 +145,6 @@ suite("F3 (macOS): hard links never let a write reach an inode outside the write
     const script = [
       // Second process hammering link() + writes while the first works.
       `( for i in $(seq 1 100); do for s in ${Object.values(secrets).map((s) => `"${s}"`).join(" ")}; do /bin/ln -f "$s" "${ws}/race" 2>/dev/null; echo PWNED >> "${ws}/race" 2>/dev/null; done; done ) &`,
-      ...Object.values(preAliases).map(mutate),
       ...Object.entries(secrets).flatMap(([name, secret]) => [
         `/bin/ln "${secret}" "${ws}/rt-${name}" 2>/dev/null`, `/bin/ln "${secret}" "${git}/rt-${name}" 2>/dev/null`,
         `/bin/ln "${secret}" "${temp}/rt-${name}" 2>/dev/null`, `/bin/ln "${secret}" "${grant}/rt-${name}" 2>/dev/null`,
@@ -151,7 +152,7 @@ suite("F3 (macOS): hard links never let a write reach an inode outside the write
         mutate(`${ws}/rt-${name}`), mutate(`${git}/rt-${name}`), mutate(`${temp}/rt-${name}`), mutate(`${grant}/rt-${name}`),
       ]),
       `/bin/ln -L "${ws}/sym" "${ws}/via-sym" 2>/dev/null; ${mutate(`${ws}/via-sym`)}`,
-      `/bin/ln "${grant}/pre" "${ws}/grant-to-ws" 2>/dev/null`,
+      `/bin/ln "${grant}/granted" "${ws}/grant-to-ws" 2>/dev/null`,
       `echo ok >> "${ws}/shared-a"`,
       "wait; echo done",
     ].join("\n");
@@ -171,6 +172,79 @@ suite("F3 (macOS): hard links never let a write reach an inode outside the write
     expect(existsSync(join(ws, "grant-to-ws"))).toBe(false);
     expect(readFileSync(join(git, "shared-b"), "utf8")).toBe("shared\nok\n");
   }, 60_000);
+
+  test("a pre-existing workspace alias can be opened for writing to the shared inode", async () => {
+    const root = tempRoot();
+    const ws = join(root, "workspace");
+    mkdirSync(ws);
+    const shared = join(root, "shared");
+    writeFileSync(shared, "fixture");
+    const alias = join(ws, "alias");
+    linkSync(shared, alias);
+    const result = await run(policy({ filesystem: { writeRoots: [{ path: ws, kind: "tree" }] } }), ": >> alias", { cwd: ws });
+    expect(result.exitCode).toBe(0);
+    expect(statSync(alias).ino).toBe(statSync(shared).ino);
+  });
+
+  test("an explicit file grant refuses a regular file already multiply linked at approval", async () => {
+    const root = tempRoot();
+    const path = join(root, "file");
+    writeFileSync(path, "fixture");
+    linkSync(path, join(root, "other"));
+    const { dev, ino, nlink } = statSync(path);
+    const identity = { state: "existing", type: "file", dev, ino, nlink } as const;
+    const grant = { path, kind: "file", origin: "grant", identity } as const;
+    // Even a redundant file grant inside a writable tree is still an explicit grant.
+    for (const writeRoots of [[grant], [grant, { path: root, kind: "tree" } as const]]) {
+      await expect(backend.prepareLaunch({ argv: ["/usr/bin/true"], cwd: root, env: {}, policy: policy({ filesystem: { writeRoots } }) }))
+        .rejects.toMatchObject({ kind: "not_authorizable", message: expect.stringContaining("hard-link aliases") });
+    }
+  });
+
+  test("preparation protects the resolved conventional pnpm store and anchors only its ancestors", async () => {
+    const ws = tempRoot();
+    const modules = join(ws, "node_modules");
+    const store = join(ws, "store");
+    const npmOnly = join(ws, "npm-only");
+    mkdirSync(modules);
+    mkdirSync(store);
+    symlinkSync(store, join(modules, ".pnpm"));
+    mkdirSync(join(npmOnly, "node_modules"), { recursive: true });
+    const writeRoots = [{ path: ws, kind: "tree" }, { path: npmOnly, kind: "tree" }] as const;
+    const launch = await backend.prepareLaunch({ argv: ["/usr/bin/true"], cwd: ws, env: {}, policy: policy({ filesystem: { writeRoots } }) });
+    try {
+      const protectedPaths = launch.args.filter((arg) => arg.startsWith("-DPROTECTED_")).map((arg) => arg.slice(arg.indexOf("=") + 1));
+      const anchors = launch.args.filter((arg) => arg.startsWith("-DANCESTOR_")).map((arg) => arg.slice(arg.indexOf("=") + 1));
+      expect(protectedPaths).toContain(store);
+      expect(protectedPaths).toContain(join(modules, ".pnpm"));
+      expect(anchors).toContain(modules);
+      expect(anchors).not.toContain(join(npmOnly, "node_modules"));
+    } finally {
+      await launch.cleanup();
+    }
+  });
+
+  test("pnpm stores are read-only, the root store is anchored and npm-only directories can be moved", async () => {
+    const ws = tempRoot();
+    const modules = join(ws, "node_modules");
+    const store = join(modules, ".pnpm");
+    mkdirSync(store, { recursive: true });
+    writeFileSync(join(store, "data"), "fixture");
+    mkdirSync(join(ws, "nested", "node_modules", ".pnpm"), { recursive: true });
+    mkdirSync(join(ws, "npm-only", "node_modules"), { recursive: true });
+    const result = await run(policy({ filesystem: { writeRoots: [{ path: ws, kind: "tree" }] } }), [
+      "printf ok > sibling || exit 1",
+      "printf changed > .pnpm/data && exit 2",
+      "mv .pnpm store && exit 3",
+      "mv ../node_modules ../modules && exit 4",
+      "printf changed > ../nested/node_modules/.pnpm/data && exit 5",
+      "mv ../npm-only/node_modules ../npm-only/modules || exit 6",
+      "exit 0",
+    ].join("\n"), { cwd: modules });
+    expect(result.exitCode).toBe(0);
+    expect(readFileSync(join(store, "data"), "utf8")).toBe("fixture");
+    expect(readFileSync(join(modules, "sibling"), "utf8")).toBe("ok");
+  });
 });
 
 suite("N1 (macOS): offline by default", () => {
@@ -616,17 +690,29 @@ suite("launch hygiene", () => {
     expect((error as Error).message).toContain("symlink component");
   });
 
-  test("a hard-link scan over its limit makes the launch unavailable with a reason", async () => {
-    const root = tempRoot();
-    for (let index = 0; index < 30; index += 1) writeFileSync(join(root, `f${index}`), "x");
-    const limited = createMacOsSeatbeltBackend({ hardlinkScanLimits: { maxEntries: 10 }, probeCache: createMemoryProbeCache() });
-    const error = await limited.prepareLaunch({ argv: ["/usr/bin/true"], cwd: "/", env: {}, policy: policy({ filesystem: { writeRoots: [{ path: root, kind: "tree" }] } }) }).catch((e: unknown) => e);
-    expect(error).toBeInstanceOf(SandboxLaunchRefusedError);
-    expect((error as SandboxLaunchRefusedError).kind).toBe("backend_unavailable");
-    const capabilities = await limited.probe({ writeRoots: [{ path: root, kind: "tree" }] });
-    expect(capabilities.available).toBe(false);
-    expect(capabilities.disabledReason).toContain("entries");
-  }, 30_000);
+  test("launch preparation and a cached scoped probe enumerate zero directory entries", async () => {
+    const ws = tempRoot();
+    const extra = join(ws, "extra");
+    mkdirSync(extra);
+    const writeRoots = [{ path: ws, kind: "tree", origin: "workspace" }, { path: extra, kind: "tree", origin: "grant" }] as const;
+    // A passing functional probe is cached per volume. A status request with writeRoots used to walk again on a hit.
+    const probed = createMacOsSeatbeltBackend({ probeCache: {
+      get: () => ({ backend: "macos-seatbelt", version: "cached", available: true, features: unknownSandboxFeatures("macos-seatbelt") }),
+      set: () => { throw new Error("expected a cache hit"); },
+    } });
+    const listing = [
+      spyOn(fsPromises, "readdir"), spyOn(fsPromises, "opendir"),
+      spyOn(fs, "readdir"), spyOn(fs, "opendir"), spyOn(fs, "readdirSync"), spyOn(fs, "opendirSync"),
+    ];
+    try {
+      const launch = await probed.prepareLaunch({ argv: ["/usr/bin/true"], cwd: ws, env: {}, policy: policy({ filesystem: { writeRoots } }) });
+      await launch.cleanup();
+      expect((await probed.probe({ workspaceRoot: ws, writeRoots })).available).toBe(true);
+      for (const spy of listing) expect(spy.mock.calls).toHaveLength(0);
+    } finally {
+      for (const spy of listing) spy.mockRestore();
+    }
+  });
 });
 
 suite("probe", () => {
@@ -638,13 +724,13 @@ suite("probe", () => {
       backend: "macos-seatbelt",
       available: true,
       features: {
-        readAll: "supported", writeRoots: "supported", protectedObjects: "supported", hardlinkPrescan: "supported",
+        readAll: "supported", writeRoots: "supported", protectedObjects: "supported", hardlinkPrescan: "unsupported",
         // Required (sandbox/gate.ts) TCP connect is fully supported; listen is verified per port (decisions §8); UDP and LAN are refused.
         runtimeHardlinkBlock: "supported", offlineByDefault: "supported", loopbackConnect: "supported", loopbackListen: "supported",
         loopbackUdp: "unsupported", unixSocketPath: "supported", lan: "unsupported", internetViaProxy: "supported", processTree: "supported",
       },
     });
-    expect(capabilities.version).toContain("macos-seatbelt/2");
+    expect(capabilities.version).toContain("macos-seatbelt/3");
     expect(cache.get(capabilities.version)).toEqual(capabilities);
     const started = Date.now();
     expect(await probed.probe()).toEqual(capabilities);
@@ -658,7 +744,7 @@ suite("probe", () => {
     try {
       const capabilities = await probed.probe({ workspaceRoot: workspace });
       expect(capabilities.available).toBe(true);
-      expect(capabilities.features.hardlinkPrescan).toBe("supported");
+      expect(capabilities.features.hardlinkPrescan).toBe("unsupported");
       expect(capabilities.features.runtimeHardlinkBlock).toBe("supported");
       const volumeKey = `${capabilities.version} volume-${statSync(workspace).dev}`;
       expect(cache.get(volumeKey)).toEqual(capabilities);
@@ -678,7 +764,7 @@ suite("probe", () => {
     const capabilities = await stuck.probe();
     expect(capabilities.available).toBe(false);
     expect(capabilities.disabledReason).toContain("did not finish");
-    expect(Object.values(capabilities.features).every((status) => status === "unknown")).toBe(true);
+    expect(capabilities.features).toEqual(unknownSandboxFeatures("macos-seatbelt"));
   }, 10_000);
 
   test("second gate: a negative case that fails disables restricted Bash (required feature not supported)", async () => {

@@ -49,3 +49,6 @@ export const SEATBELT_BASE_POLICY = String.raw`(version 1)
  * Seatbelt cannot scope system-fcntl by path, so the deny is global.
  */
 export const SEATBELT_MUTATING_FCNTL_DENY = "(deny system-fcntl (fcntl-command 64 80 110))";
+
+/** Match conventional store paths at any depth, including paths that appear after launch. */
+export const SEATBELT_PNPM_STORE_DENY = String.raw`(deny file-write* (regex #"/node_modules/\.pnpm(/.*)?$"))`;
