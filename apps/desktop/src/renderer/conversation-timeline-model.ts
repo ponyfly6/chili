@@ -71,8 +71,6 @@ export function historyToolStatus(status: string): string {
   return ({ pending: "准备中", validating: "检查中", running: "执行中", waiting_for_approval: "等待审查", completed: "已完成", failed: "未成功", cancelled: "已停止", rejected: "审查拦截", interrupted: "已中断" } as Record<string, string>)[status] ?? status;
 }
 
-export type ProcessState = "running" | "completed" | "warning" | "stopped";
-export interface ProcessOverview { state: ProcessState; steps: number; label: string }
 export type FailureImpact = "none" | "recovered" | "impactful" | "blocked";
 export interface FailureAssessment {
   impact: FailureImpact;
@@ -204,36 +202,54 @@ export function assessToolFailures(parts: readonly HistoryPart[], options: Proce
   return assessments;
 }
 
-/** One line describing a task's tool work: live while active, then a compact outcome with its duration. */
-export function processOverview(parts: readonly HistoryPart[], active: boolean, duration?: string, options: ProcessOverviewOptions = {}): ProcessOverview {
-  const tools = parts.filter((part) => part.callId);
-  const steps = tools.length;
-  const took = duration ? ` · ${duration}` : "";
-  const current = tools.findLast((part) => part.status === "running" || part.status === "waiting_for_approval" || part.status === "pending" || part.status === "validating");
-  if (active || current) {
-    const subject = visibleToolSubject(current?.subject);
-    const detail = current ? ` · ${historyToolTitle(current.toolName ?? "tool")}${subject ? ` ${subject}` : ""}` : "";
-    return { state: "running", steps, label: steps ? `工作中 · ${steps} 步${detail}` : "正在思考…" };
-  }
-  if (!steps) return { state: "completed", steps, label: parts.some((part) => part.type === "compaction") ? "整理上下文" : "思考过程" };
-  if (tools.at(-1)?.status === "cancelled") return { state: "stopped", steps, label: `已停止 · ${steps} 步${took}` };
-  // A restart cut the work off; it neither completed nor failed on its own.
-  if (tools.some((part) => part.status === "interrupted")) return { state: "stopped", steps, label: `已中断 · ${steps} 步${took}` };
-  // Procedural errors that the model self-corrected stay quiet; only impactful failures or review blocks surface on the summary line.
+/** A failure the person should see without opening the work log. */
+export interface WorkAlert { callId: string; kind: "failed" | "blocked"; title: string; text?: string }
+
+const MAX_WORK_ALERTS = 3;
+
+/**
+ * Only review blocks and failures nothing recovered from leave the work log. Self-corrected
+ * errors stay inside it, and a failure in a running task may still be retried, so it waits.
+ */
+export function workAlerts(parts: readonly HistoryPart[], active: boolean, options: ProcessOverviewOptions = {}): WorkAlert[] {
   const assessments = assessToolFailures(parts, options);
-  const impactful = tools.filter((part) => assessments.get(part.callId!)?.impact === "impactful");
-  const blocked = tools.filter((part) => assessments.get(part.callId!)?.impact === "blocked");
-  if (impactful.length || blocked.length) {
-    const notes = [impactful.length ? `${impactful.length} 次未成功` : "", blocked.length ? `${blocked.length} 次被审查拦截` : ""].filter(Boolean).join(" · ");
-    const latest = [...tools].reverse().find((part) => {
-      const assessment = assessments.get(part.callId!);
-      return (assessment?.impact === "impactful" || assessment?.impact === "blocked") && Boolean(assessment.consequence || part.errorSummary);
-    });
-    const assessment = latest ? assessments.get(latest.callId!) : undefined;
-    const summaryText = assessment?.consequence?.replace(/^拦截原因：/u, "") ?? latest?.errorSummary;
-    return { state: "warning", steps, label: `已完成 · ${steps} 步${took} · ${notes}${summaryText ? `：${summaryText.slice(0, 100)}` : ""}` };
-  }
-  return { state: "completed", steps, label: `已完成 · ${steps} 步${took}` };
+  return parts.flatMap((part): WorkAlert[] => {
+    const assessment = part.callId ? assessments.get(part.callId) : undefined;
+    const blocked = assessment?.impact === "blocked";
+    if (!blocked && (assessment?.impact !== "impactful" || active)) return [];
+    const subject = visibleToolSubject(part.subject);
+    const text = assessment?.consequence?.replace(/^拦截原因：/u, "") ?? part.errorSummary;
+    return [{ callId: part.callId!, kind: blocked ? "blocked" : "failed",
+      title: `${blocked ? "审查拦截" : "未成功"} · ${historyToolTitle(part.toolName ?? "tool")}${subject ? ` ${subject}` : ""}`,
+      ...(text ? { text: text.slice(0, 160) } : {}) }];
+  }).slice(-MAX_WORK_ALERTS);
+}
+
+/** A finished work log is one quiet line: how long it worked, and whether it was cut short. */
+export function workDoneLabel(parts: readonly HistoryPart[], duration?: string): string {
+  const tools = parts.filter((part) => part.callId);
+  const worked = duration ? `已工作 ${duration}` : undefined;
+  const ending = tools.at(-1)?.status === "cancelled" ? "已停止"
+    // A restart cut the work off; it neither completed nor failed on its own.
+    : tools.some((part) => part.status === "interrupted") ? "已中断" : undefined;
+  return [ending, worked].filter(Boolean).join(" · ") || "工作过程";
+}
+
+const CJK = /[\u3400-\u9fff]/u;
+
+/**
+ * The single live line of a running work log: the latest progress note when it reads as a
+ * Chinese stage description, else the current action, never a raw command.
+ */
+export function workLiveLine(parts: readonly HistoryPart[], state: { waiting?: boolean; answering?: boolean } = {}): string {
+  if (state.waiting) return "等待你的批准";
+  if (state.answering) return "正在整理回答…";
+  const note = parts.findLast((part) => part.type === "text" && !isProcessPart(part) && part.text.trim());
+  const line = note ? reasoningSnippet(note.text) : undefined;
+  if (line && CJK.test(line)) return line;
+  const current = parts.findLast((part) => part.callId && ACTIVE_TOOL_STATUSES.has(part.status ?? ""));
+  if (current) return TOOL_TITLES[current.toolName ?? ""] ? `正在${historyToolTitle(current.toolName!)}…` : "正在调用工具…";
+  return "正在思考…";
 }
 
 export function formatElapsed(ms: number): string {
@@ -368,46 +384,126 @@ export function codeModeHeadline(children: readonly HistoryTool[]): { title: str
   return undefined;
 }
 
-export type TaskSegment =
+export type TaskBlock =
   | { kind: "public"; key: string; message: HistoryMessage }
-  | { kind: "process"; key: string; messages: HistoryMessage[] };
+  | { kind: "work"; key: string; messages: HistoryMessage[] };
+
+/** Typed by the person, as opposed to background-work notices and messages from other agents. */
+function isPersonMessage(message: HistoryMessage): boolean {
+  return message.role === "user" && !message.notice && !message.senderAgentPath;
+}
+
+/** While a task runs, trailing text leaves the work log once it reads as an answer, not as a one-line progress note. */
+function readsAsAnswer(parts: readonly HistoryPart[]): boolean {
+  const text = parts.map((part) => part.text).join("\n").trim();
+  return parts.some((part) => part.phase === "final_answer" || part.hasMore) || text.includes("\n") || text.length > 120;
+}
 
 /**
- * Thinking, tool steps, and sub-agent completion notices between two replies form one process
- * group; any reply or user text starts the next one, so interim answers stay in reading order.
+ * Everything a task did between two things the person typed — thinking, tools, sub-agent
+ * notices and progress notes — is one work log; only the reply after the last step stays in
+ * the conversation. A running task always has a work log, so its live line has a home.
  */
-export function taskSegments(messages: readonly HistoryMessage[]): TaskSegment[] {
-  const segments: TaskSegment[] = [];
-  let group: Extract<TaskSegment, { kind: "process" }> | undefined;
+export function taskBlocks(messages: readonly HistoryMessage[], active = false): TaskBlock[] {
+  const blocks: TaskBlock[] = [];
+  let span: HistoryMessage[] = [];
+  let anchor = "start";
   for (const message of messages) {
-    if (message.role === "user" && message.notice?.kind === "agent") {
-      if (!group) { group = { kind: "process", key: `process:${message.id}`, messages: [] }; segments.push(group); }
-      group.messages.push(message);
-      continue;
-    }
-    let visible: HistoryPart[] = [];
-    const flush = () => {
-      if (!visible.length) return;
-      segments.push({ kind: "public", key: `public:${message.id}:${visible[0]!.id}`, message: { ...message, parts: visible } });
-      visible = [];
-      group = undefined;
-    };
-    for (const part of message.parts) {
-      if (!isProcessPart(part)) {
-        // Providers sometimes store empty text between tool calls; it should not split a group.
-        if (part.type !== "text" || part.text.trim() || part.hasMore || part.completion) visible.push(part);
-        continue;
-      }
-      flush();
-      if (!group) { group = { kind: "process", key: `process:${part.id}`, messages: [] }; segments.push(group); }
-      const last = group.messages.at(-1);
-      if (last?.id === message.id) last.parts.push(part);
-      else group.messages.push({ ...message, parts: [part] });
-    }
-    flush();
-    if (!message.parts.length && message.nextPartOffset !== undefined) segments.push({ kind: "public", key: `public:${message.id}`, message });
+    if (!isPersonMessage(message)) { span.push(message); continue; }
+    blocks.push(...spanBlocks(span, false, anchor));
+    span = [];
+    anchor = message.id;
+    if (message.parts.length || message.nextPartOffset !== undefined) blocks.push({ kind: "public", key: `public:${message.id}`, message });
   }
-  return segments;
+  blocks.push(...spanBlocks(span, active, anchor));
+  return blocks;
+}
+
+function spanBlocks(span: readonly HistoryMessage[], live: boolean, anchor: string): TaskBlock[] {
+  const entries: Array<{ message: HistoryMessage; part?: HistoryPart }> = [];
+  const unloaded: HistoryMessage[] = [];
+  for (const message of span) {
+    // Notices and messages from other agents are work as a whole.
+    if (message.role === "user") { entries.push({ message }); continue; }
+    if (!message.parts.length && message.nextPartOffset !== undefined) unloaded.push(message);
+    for (const part of message.parts) {
+      // Providers sometimes store empty text between tool calls; it is not a reply.
+      if (part.type === "text" && !part.text.trim() && !part.hasMore && !part.completion) continue;
+      entries.push({ message, part });
+    }
+  }
+  const lastWork = entries.findLastIndex((entry) => !entry.part || isProcessPart(entry.part));
+  let answer = entries.slice(lastWork + 1);
+  if (live && !readsAsAnswer(answer.map((entry) => entry.part!))) answer = [];
+  const work = entries.slice(0, entries.length - answer.length);
+  const blocks: TaskBlock[] = [];
+  if (work.length || live) blocks.push({ kind: "work", key: `work:${anchor}`, messages: byMessage(work) });
+  for (const message of byMessage(answer)) blocks.push({ kind: "public", key: `public:${message.id}:${message.parts[0]!.id}`, message });
+  for (const message of unloaded) blocks.push({ kind: "public", key: `public:${message.id}`, message });
+  return blocks;
+}
+
+/** Consecutive parts of one message read as that message; whole-message entries stay whole. */
+function byMessage(entries: ReadonlyArray<{ message: HistoryMessage; part?: HistoryPart }>): HistoryMessage[] {
+  const messages: HistoryMessage[] = [];
+  for (const { message, part } of entries) {
+    const last = messages.at(-1);
+    if (!part) messages.push(message);
+    else if (last?.id === message.id && last.role !== "user") last.parts.push(part);
+    else messages.push({ ...message, parts: [part] });
+  }
+  return messages;
+}
+
+export type WorkItem =
+  | { kind: "note"; key: string; message: HistoryMessage; parts: HistoryPart[] }
+  | { kind: "thinking"; key: string; parts: HistoryPart[] }
+  | { kind: "tool"; key: string; part: HistoryPart }
+  | { kind: "tools"; key: string; category: "read" | "search"; parts: HistoryPart[] }
+  | { kind: "message"; key: string; message: HistoryMessage }
+  | { kind: "part"; key: string; part: HistoryPart };
+
+/**
+ * The opened work log, in reading order. Adjacent thinking is one row (empty provider reasoning
+ * shows nothing), and runs of finished reads or searches fold into one line.
+ */
+export function workItems(messages: readonly HistoryMessage[]): WorkItem[] {
+  const items: WorkItem[] = [];
+  for (const message of messages) {
+    if (message.role === "user") { items.push({ kind: "message", key: message.id, message }); continue; }
+    for (const part of message.parts) {
+      const last = items.at(-1);
+      if (part.type === "reasoning") {
+        if (!part.text.trim() && !part.hasMore) continue;
+        if (last?.kind === "thinking") last.parts.push(part);
+        else items.push({ kind: "thinking", key: part.id, parts: [part] });
+      } else if (part.callId) {
+        const category = stepCategory(part);
+        const foldable = (category === "read" || category === "search") && part.status === "completed";
+        if (foldable && last?.kind === "tools" && last.category === category) last.parts.push(part);
+        else if (foldable && last?.kind === "tool" && last.part.status === "completed" && stepCategory(last.part) === category) {
+          items[items.length - 1] = { kind: "tools", key: last.key, category, parts: [last.part, part] };
+        } else items.push({ kind: "tool", key: part.id, part });
+      } else if (!isProcessPart(part)) {
+        if (last?.kind === "note" && last.message.id === message.id) last.parts.push(part);
+        else items.push({ kind: "note", key: part.id, message, parts: [part] });
+      } else items.push({ kind: "part", key: part.id, part });
+    }
+  }
+  return items;
+}
+
+/** "思考 · 6 秒" when every part of the run knows how long it took; just "思考" otherwise. */
+export function thinkingLabel(parts: readonly HistoryPart[]): string {
+  if (!parts.length || parts.some((part) => part.durationMs === undefined)) return "思考";
+  return `思考 · ${formatElapsed(parts.reduce((total, part) => total + part.durationMs!, 0))}`;
+}
+
+/** The files (or queries) of a folded run, each once: 读取 3 个文件. */
+export function toolRunLabel(category: "read" | "search", parts: readonly HistoryPart[]): { title: string; subjects: string[] } {
+  const subjects = [...new Set(parts.flatMap((part) => visibleToolSubject(part.subject) ?? []))];
+  const unnamed = parts.filter((part) => !visibleToolSubject(part.subject)).length;
+  return { title: category === "read" ? `读取 ${subjects.length + unnamed} 个文件` : `搜索 ${parts.length} 次`, subjects };
 }
 
 export type StepCategory = "think" | "read" | "search" | "edit" | "command" | "web" | "agent" | "other";
@@ -426,50 +522,7 @@ export function stepCategory(part: Pick<HistoryPart, "type" | "toolName">): Step
   return TOOL_CATEGORIES[part.toolName ?? ""] ?? "other";
 }
 
-const CATEGORY_PHRASES: Record<Exclude<StepCategory, "think">, (count: number) => string> = {
-  read: (count) => `读取了 ${count} 个文件`, search: (count) => `搜索了 ${count} 次`, edit: (count) => `修改了 ${count} 个文件`,
-  command: (count) => `执行了 ${count} 条命令`, web: (count) => `查阅了 ${count} 个网页`, agent: (count) => `协调了 ${count} 次子任务`,
-  other: (count) => `调用了 ${count} 次工具`,
-};
-
-const PASSIVE_AGENT_TOOLS = new Set(["agent_wait", "agent_list"]);
-
-/** A finished group reads as what it did, in order of first appearance: 读取了 2 个文件，执行了 3 条命令。 */
-export function processGroupSummary(parts: readonly HistoryPart[]): string {
-  const counts = new Map<Exclude<StepCategory, "think">, { calls: number; files: Set<string>; unnamed: number }>();
-  const hasNonPollingTools = parts.some((part) => part.callId && !PASSIVE_AGENT_TOOLS.has(part.toolName ?? ""));
-  for (const part of parts) {
-    if (!part.callId) continue;
-    if (hasNonPollingTools && PASSIVE_AGENT_TOOLS.has(part.toolName ?? "")) continue;
-    const category = stepCategory(part) as Exclude<StepCategory, "think">;
-    const entry = counts.get(category) ?? { calls: 0, files: new Set<string>(), unnamed: 0 };
-    entry.calls += 1;
-    const subject = visibleToolSubject(part.subject);
-    if (subject) entry.files.add(subject); else entry.unnamed += 1;
-    counts.set(category, entry);
-  }
-  if (!counts.size) return parts.some((part) => part.type === "compaction") ? "整理上下文" : "思考过程";
-  // Reading or editing one file twice is still one file.
-  const phrases = [...counts].map(([category, entry]) => CATEGORY_PHRASES[category](
-    category === "read" || category === "edit" ? entry.files.size + entry.unnamed : entry.calls));
-  return phrases.length > 3 ? `${phrases.slice(0, 3).join("，")}等` : phrases.join("，");
-}
-
 const ACTIVE_TOOL_STATUSES = new Set(["running", "pending", "validating", "waiting_for_approval"]);
-
-/** The single live line for the group being worked on: the current tool, else a quiet thinking state. */
-export function processActivity(parts: readonly HistoryPart[]): string {
-  const current = parts.findLast((part) => part.callId && ACTIVE_TOOL_STATUSES.has(part.status ?? ""));
-  if (current) {
-    const name = current.toolName ?? "tool";
-    const title = historyToolTitle(name);
-    const subject = visibleToolSubject(current.subject);
-    if (current.status === "validating" || current.status === "waiting_for_approval") return `审查中 · ${title}${subject ? ` ${subject}` : ""}`;
-    const action = TOOL_TITLES[name] ? `正在${title}` : `正在调用 ${title}`;
-    return subject ? `${action} · ${subject}` : action;
-  }
-  return "正在思考…";
-}
 
 /** One plain line of thinking: the first line as a preview, or the latest line while it streams. */
 export function reasoningSnippet(text: string, which: "first" | "last" = "first"): string | undefined {

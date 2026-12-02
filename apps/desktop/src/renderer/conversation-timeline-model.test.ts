@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import type { HistoryMessage } from "@chili/protocol";
 import type { HistoryPart } from "@chili/protocol";
-import { agentsByTask, assessToolFailures, codeModeHeadline, conversationStatusNote, failureReasonText, mergeHistoryParts, overlayLiveText, conversationTasks, formatElapsed, formatStepDuration, historyToolStatus, historyToolTitle, isProcessPart, messageTime, outputTail, processActivity, processEntries, processGroupSummary, processOverview, reasoningSnippet, taskSegments } from "./conversation-timeline-model.js";
+import { agentsByTask, assessToolFailures, codeModeHeadline, conversationStatusNote, failureReasonText, mergeHistoryParts, overlayLiveText, conversationTasks, formatElapsed, formatStepDuration, historyToolStatus, historyToolTitle, isProcessPart, messageTime, outputTail, processEntries, reasoningSnippet, taskBlocks, thinkingLabel, toolRunLabel, workAlerts, workDoneLabel, workItems, workLiveLine } from "./conversation-timeline-model.js";
 
 const message = (id: string, workId: string, role: HistoryMessage["role"] = "assistant"): HistoryMessage => ({ id, workId, sessionId: "s", role, createdAt: 1, parts: [{ id: `${id}_text`, type: "text", text: id, hasMore: false }] });
 test("loading an earlier page extends the same task without reordering supplements or requiring the whole task", () => {
@@ -17,22 +17,18 @@ test("progress and final answers stay readable while tools and reasoning form on
   expect(isProcessPart({ id: "p", type: "reasoning", text: "thinking", hasMore: false })).toBe(true);
 });
 const tool = (id: string, status: string, extra: Partial<HistoryPart> = {}): HistoryPart => ({ id, type: "tool_call", callId: id, toolName: "bash", status, text: "", hasMore: true, ...extra });
-test("the process overview stays live while working and collapses to an outcome afterwards", () => {
-  expect(processOverview([tool("a", "completed"), tool("b", "running", { subject: "bun test" })], false))
-    .toEqual({ state: "running", steps: 2, label: "工作中 · 2 步 · 运行命令 bun test" });
-  expect(processOverview([], true).label).toBe("正在思考…");
-  expect(processOverview([tool("a", "completed"), tool("b", "completed")], false)).toEqual({ state: "completed", steps: 2, label: "已完成 · 2 步" });
-  expect(processOverview([tool("a", "completed"), tool("b", "cancelled")], false).state).toBe("stopped");
-  // Self-corrected failure followed by a completed step stays quiet in the summary line.
-  expect(processOverview([tool("a", "failed", { errorSummary: "exit 1" }), tool("b", "completed")], false))
-    .toEqual({ state: "completed", steps: 2, label: "已完成 · 2 步" });
-  expect(processOverview([tool("a", "rejected", { errorSummary: "会删除用户目录" }), tool("b", "completed")], false).label)
-    .toBe("已完成 · 2 步 · 1 次被审查拦截：会删除用户目录");
-  expect(processOverview([tool("a", "rejected"), tool("b", "failed", { errorSummary: "exit 1" })], false).label)
-    .toBe("已完成 · 2 步 · 1 次未成功 · 1 次被审查拦截：exit 1");
-  expect(processOverview([{ id: "r", type: "reasoning", text: "thinking", hasMore: false }], false).label).toBe("思考过程");
-  expect(processOverview([tool("a", "completed")], false, "13 秒").label).toBe("已完成 · 1 步 · 13 秒");
-  expect(processOverview([tool("a", "failed", { errorSummary: "exit 1" })], false, "13 秒").label).toBe("已完成 · 1 步 · 13 秒 · 1 次未成功：exit 1");
+test("a finished work log is one quiet line, and only failures nothing recovered from leave it", () => {
+  expect(workDoneLabel([tool("a", "completed"), tool("b", "completed")], "8 分 6 秒")).toBe("已工作 8 分 6 秒");
+  expect(workDoneLabel([tool("a", "completed")])).toBe("工作过程");
+  expect(workDoneLabel([tool("a", "completed"), tool("b", "cancelled")], "13 秒")).toBe("已停止 · 已工作 13 秒");
+  // Self-corrected failure followed by a completed step stays inside the log.
+  expect(workAlerts([tool("a", "failed", { errorSummary: "exit 1" }), tool("b", "completed")], false)).toEqual([]);
+  expect(workAlerts([tool("a", "rejected", { errorSummary: "会删除用户目录", subject: "rm -rf ~/x" }), tool("b", "completed")], false))
+    .toEqual([{ callId: "a", kind: "blocked", title: "审查拦截 · 运行命令 rm -rf ~/x", text: "会删除用户目录" }]);
+  expect(workAlerts([tool("a", "failed", { errorSummary: "exit 1" })], false)).toEqual([{ callId: "a", kind: "failed", title: "未成功 · 运行命令", text: "exit 1" }]);
+  // A running task may still retry a failed step, so it waits; a review block needs the person now.
+  expect(workAlerts([tool("a", "failed", { errorSummary: "exit 1" })], true)).toEqual([]);
+  expect(workAlerts([tool("a", "rejected")], true).map((alert) => alert.kind)).toEqual(["blocked"]);
 });
 
 test("procedural self-corrected failures stay quiet while side-effect, sandbox, and unrecovered failures remain prominent", () => {
@@ -43,7 +39,7 @@ test("procedural self-corrected failures stay quiet while side-effect, sandbox, 
     tool("cm1", "failed", { toolName: "code_mode", errorSummary: waitScriptError }),
     tool("cm2", "completed", { toolName: "code_mode" }),
   ];
-  expect(processOverview(recoveredParts, false, "12 秒")).toEqual({ state: "completed", steps: 4, label: "已完成 · 4 步 · 12 秒" });
+  expect(workAlerts(recoveredParts, false)).toEqual([]);
   const recoveredMap = assessToolFailures(recoveredParts);
   expect(recoveredMap.get("g1")).toEqual({ impact: "recovered" });
   expect(recoveredMap.get("cm1")).toEqual({ impact: "recovered" });
@@ -56,11 +52,7 @@ test("procedural self-corrected failures stay quiet while side-effect, sandbox, 
     }),
     tool("fix", "completed", { toolName: "read" }),
   ];
-  expect(processOverview(editFailure, false)).toEqual({
-    state: "warning",
-    steps: 2,
-    label: "已完成 · 2 步 · 1 次未成功：这一步改了 2 个文件后失败，改动未撤销",
-  });
+  expect(workAlerts(editFailure, false)).toEqual([{ callId: "cm_edit", kind: "failed", title: "未成功 · 执行操作", text: "这一步改了 2 个文件后失败，改动未撤销" }]);
   expect(assessToolFailures(editFailure).get("cm_edit")).toEqual({
     impact: "impactful",
     consequence: "这一步改了 2 个文件后失败，改动未撤销",
@@ -88,7 +80,7 @@ test("procedural self-corrected failures stay quiet while side-effect, sandbox, 
     tool("ok", "completed", { toolName: "read" }),
   ];
   expect(assessToolFailures(sandboxParts).get("sb")).toEqual({ impact: "impactful" });
-  expect(processOverview(sandboxParts, false).state).toBe("warning");
+  expect(workAlerts(sandboxParts, false).map((alert) => alert.callId)).toEqual(["sb"]);
 
   const ordinaryAuthOrGitErrors = [
     tool("ssh", "failed", { toolName: "bash", errorSummary: "git@github.com: Permission denied (publickey)." }),
@@ -97,7 +89,7 @@ test("procedural self-corrected failures stay quiet while side-effect, sandbox, 
   ];
   expect(assessToolFailures(ordinaryAuthOrGitErrors).get("ssh")).toEqual({ impact: "recovered" });
   expect(assessToolFailures(ordinaryAuthOrGitErrors).get("push")).toEqual({ impact: "recovered" });
-  expect(processOverview(ordinaryAuthOrGitErrors, false)).toEqual({ state: "completed", steps: 3, label: "已完成 · 3 步" });
+  expect(workAlerts(ordinaryAuthOrGitErrors, false)).toEqual([]);
 
   // Builtin read-only tools (activate_skill, present_file) and backend readOnly: true flags
   // never trigger false side-effect warnings inside a failed code_mode step.
@@ -115,13 +107,11 @@ test("procedural self-corrected failures stay quiet while side-effect, sandbox, 
   ]]]);
   expect(assessToolFailures(readOnlyCodeMode, { codeModeChildren: roChildren }).get("cm_ro_fallback")).toEqual({ impact: "recovered" });
   expect(assessToolFailures(readOnlyCodeMode, { codeModeChildren: roChildren }).get("cm_ro_flag")).toEqual({ impact: "recovered" });
-  expect(processOverview(readOnlyCodeMode, false, undefined, { codeModeChildren: roChildren })).toEqual({
-    state: "completed", steps: 3, label: "已完成 · 3 步",
-  });
+  expect(workAlerts(readOnlyCodeMode, false, { codeModeChildren: roChildren })).toEqual([]);
 
   // If the whole round ended in failure, earlier failures remain impactful.
   expect(assessToolFailures(recoveredParts, { taskFailed: true }).get("cm1")).toEqual({ impact: "impactful" });
-  expect(processOverview(recoveredParts, false, undefined, { taskFailed: true }).state).toBe("warning");
+  expect(workAlerts(recoveredParts, false, { taskFailed: true }).map((alert) => alert.callId)).toEqual(["g1", "cm1"]);
 });
 test("durations and live output are compact enough for one step row", () => {
   expect(formatStepDuration(420)).toBe("0.4s");
@@ -155,8 +145,7 @@ test("loaded mixed parts stay in their task process after refresh, without losin
 test("validating tools read as checking in Chinese and keep the process live", () => {
   expect(historyToolStatus("validating")).toBe("检查中");
   expect(historyToolTitle("tool_search")).toBe("查找工具");
-  expect(processOverview([tool("a", "validating", { subject: "bun test" })], false))
-    .toEqual({ state: "running", steps: 1, label: "工作中 · 1 步 · 运行命令 bun test" });
+  expect(workLiveLine([tool("a", "validating", { subject: "bun test" })])).toBe("正在运行命令…");
 });
 
 test("adjacent thinking forms one disclosure and empty provider reasoning is hidden", () => {
@@ -187,7 +176,7 @@ test("each round shows only the agents it started, so later questions do not inh
 });
 
 test("a restart reads as an interruption in plain language, never as completed work or a raw code", () => {
-  expect(processOverview([tool("a", "completed"), tool("b", "interrupted")], false)).toEqual({ state: "stopped", steps: 2, label: "已中断 · 2 步" });
+  expect(workDoneLabel([tool("a", "completed"), tool("b", "interrupted")], "2 分 1 秒")).toBe("已中断 · 已工作 2 分 1 秒");
   expect(historyToolStatus("interrupted")).toBe("已中断");
   expect(conversationStatusNote([], "s", "failed", "input_execution_interrupted")).toBe(`处理未完成：${failureReasonText("input_execution_interrupted")}`);
   expect(failureReasonText("input_execution_interrupted")).toContain("继续处理");
@@ -200,38 +189,59 @@ const call = (id: string, toolName: string, status: string, subject?: string): H
   ({ id, type: "tool_call", callId: id, toolName, status, text: "", hasMore: true, ...(subject ? { subject } : {}) });
 const turn = (id: string, role: HistoryMessage["role"], parts: HistoryPart[]): HistoryMessage => ({ id, workId: "w", sessionId: "s", role, createdAt: 1, parts });
 
-test("an interim reply splits the process into groups that stay in reading order", () => {
-  const segments = taskSegments([
+const blockIds = (blocks: ReturnType<typeof taskBlocks>) => blocks.map((block) => block.kind === "public"
+  ? block.message.parts.map((part) => part.id).join("+") || block.message.id
+  : `work[${block.messages.flatMap((message) => message.parts.length ? message.parts.map((part) => part.id) : [message.id]).join("+")}]`);
+
+test("a task's whole process is one work log; only the reply after the last step stays outside", () => {
+  const messages = [
     turn("u", "user", [text("u1", "fix the form")]),
     turn("a1", "assistant", [thought("r1", "look first"), call("c1", "read", "completed", "Login.tsx"), text("t1", "")]),
     turn("t", "tool", [call("c2", "bash", "failed", "bun test")]),
-    turn("a2", "assistant", [text("p1", "Tests pass; updating docs next."), call("c3", "edit", "completed", "README.md")]),
+    turn("a2", "assistant", [text("p1", "测试通过了，接下来更新文档。"), call("c3", "edit", "completed", "README.md")]),
     turn("a3", "assistant", [text("f1", "Done.")]),
-  ]);
-  expect(segments.map((segment) => segment.kind === "public" ? segment.message.parts.map((part) => part.id).join("+")
-    : segment.messages.flatMap((message) => message.parts.map((part) => part.id)).join("+")))
-    .toEqual(["u1", "r1+c1+c2", "p1", "c3", "f1"]);
-  expect(segments[1]).toMatchObject({ kind: "process", messages: [{ id: "a1" }, { id: "t" }] });
+  ];
+  expect(blockIds(taskBlocks(messages))).toEqual(["u1", "work[r1+c1+c2+p1+c3]", "f1"]);
+  expect(taskBlocks(messages)[1]).toMatchObject({ kind: "work", key: "work:u", messages: [{ id: "a1" }, { id: "t" }, { id: "a2" }] });
+  // A simple answer without any steps has no work log at all.
+  expect(blockIds(taskBlocks([turn("u", "user", [text("u1", "hi")]), turn("a", "assistant", [text("f1", "Hello")])]))).toEqual(["u1", "f1"]);
+  // Something the person types mid-task starts a new log; the reply before it stays readable.
+  expect(blockIds(taskBlocks([...messages.slice(0, 3), turn("s", "user", [text("s1", "also docs")]), ...messages.slice(3)])))
+    .toEqual(["u1", "work[r1+c1+c2]", "s1", "work[p1+c3]", "f1"]);
+});
+
+test("while a task runs, a short trailing note stays in the work log until it reads as an answer", () => {
+  const start = [turn("u", "user", [text("u1", "go")]), turn("a1", "assistant", [call("c1", "read", "completed", "a.ts")])];
+  expect(blockIds(taskBlocks(start, true))).toEqual(["u1", "work[c1]"]);
+  expect(blockIds(taskBlocks([turn("u", "user", [text("u1", "go")])], true))).toEqual(["u1", "work[]"]);
+  const note = turn("a2", "assistant", [text("p1", "我先看看测试。")]);
+  expect(blockIds(taskBlocks([...start, note], true))).toEqual(["u1", "work[c1+p1]"]);
+  const answer = turn("a2", "assistant", [text("f1", "结论如下。\n\n一、这是什么")]);
+  expect(blockIds(taskBlocks([...start, answer], true))).toEqual(["u1", "work[c1]", "f1"]);
+  expect(blockIds(taskBlocks([...start, note]))).toEqual(["u1", "work[c1]", "p1"]);
+  expect(blockIds(taskBlocks([...start, turn("a2", "assistant", [text("f1", "ok", { phase: "final_answer" })])], true))).toEqual(["u1", "work[c1]", "f1"]);
 });
 
 test("an unloaded message keeps its place so its parts can be loaded", () => {
   const unloaded = { ...turn("a", "assistant", []), nextPartOffset: 0 };
-  expect(taskSegments([unloaded])).toEqual([{ kind: "public", key: "public:a", message: unloaded }]);
-  expect(taskSegments([turn("b", "assistant", [])])).toEqual([]);
+  expect(taskBlocks([unloaded])).toEqual([{ kind: "public", key: "public:a", message: unloaded }]);
+  expect(taskBlocks([turn("b", "assistant", [])])).toEqual([]);
 });
 
-test("a group summary counts what was done, files once each", () => {
-  expect(processGroupSummary([call("a", "read", "completed", "a.ts"), call("b", "read", "completed", "a.ts"), call("c", "bash", "completed", "bun test"),
-    call("d", "grep", "completed", "validateEmail"), call("e", "bash", "failed", "bun test")])).toBe("读取了 1 个文件，执行了 2 条命令，搜索了 1 次");
-  expect(processGroupSummary([call("a", "read", "completed"), call("b", "edit", "completed"), call("c", "bash", "completed"), call("d", "web_fetch", "completed")]))
-    .toBe("读取了 1 个文件，修改了 1 个文件，执行了 1 条命令等");
-  expect(processGroupSummary([call("s1", "agent_spawn", "completed", "a"), call("s2", "agent_spawn", "completed", "b"),
-    call("w1", "agent_wait", "completed"), call("w2", "agent_wait", "completed"), call("l1", "agent_list", "completed"),
-    call("b1", "bash", "completed", "ls")])).toBe("协调了 2 次子任务，执行了 1 条命令");
-  expect(processGroupSummary([thought("r", "hmm")])).toBe("思考过程");
+test("the opened log folds finished runs of reads into one line, files once each", () => {
+  const items = workItems([turn("a", "assistant", [call("r1", "read", "completed", "a.ts"), call("r2", "read", "completed", "a.ts"), call("r3", "read", "completed", "b.ts"),
+    thought("t1", "plan"), thought("t2", ""), thought("t3", "more"), call("g1", "grep", "completed", "x"), call("r4", "read", "failed", "c.ts"), call("r5", "read", "completed", "d.ts"),
+    text("n1", "我先看一下。"), call("b1", "bash", "completed", "ls")])]);
+  expect(items.map((item) => item.kind === "tools" ? `${item.category}:${item.parts.map((part) => part.id).join("+")}`
+    : item.kind === "thinking" ? `think:${item.parts.map((part) => part.id).join("+")}` : item.kind === "message" ? item.message.id
+      : item.kind === "note" ? `note:${item.parts.map((part) => part.id).join("+")}` : item.part.id))
+    .toEqual(["read:r1+r2+r3", "think:t1+t3", "g1", "r4", "r5", "note:n1", "b1"]);
+  expect(toolRunLabel("read", [call("r1", "read", "completed", "a.ts"), call("r2", "read", "completed", "a.ts"), call("r3", "read", "completed")]))
+    .toEqual({ title: "读取 2 个文件", subjects: ["a.ts"] });
+  expect(toolRunLabel("search", [call("g1", "grep", "completed", "x"), call("g2", "glob", "completed", "x")]).title).toBe("搜索 2 次");
 });
 
-test("sub-agent completion notices fold into the surrounding process group while process notices stay visible", () => {
+test("sub-agent and background-command notices both fold into the work log", () => {
   const agentNotice: HistoryMessage = {
     ...turn("n1", "user", [text("nt1", "Agent /root/plugin-cli finished input i1 (completed).\nFinal response:\nDone")]),
     notice: { kind: "agent", agentId: "agent_1", inputId: "i1", outcome: "completed" },
@@ -240,7 +250,7 @@ test("sub-agent completion notices fold into the surrounding process group while
     ...turn("n2", "user", [text("nt2", "Background process p1 (bun test) exited with code 0 after 1000 ms.")]),
     notice: { kind: "process", processId: "p1", status: "exited" },
   };
-  const segments = taskSegments([
+  const blocks = taskBlocks([
     turn("u", "user", [text("u1", "inspect plugins")]),
     turn("a1", "assistant", [call("c1", "agent_spawn", "completed", "plugin-cli")]),
     agentNotice,
@@ -248,18 +258,26 @@ test("sub-agent completion notices fold into the surrounding process group while
     processNotice,
     turn("a3", "assistant", [text("f1", "All set.")]),
   ]);
-  expect(segments.map((segment) => segment.kind)).toEqual(["public", "process", "public", "public"]);
-  expect(segments[1]).toMatchObject({ kind: "process", messages: [{ id: "a1" }, { id: "n1" }, { id: "a2" }] });
-  expect(segments[2]).toMatchObject({ kind: "public", message: { id: "n2" } });
+  expect(blocks.map((block) => block.kind)).toEqual(["public", "work", "public"]);
+  expect(blocks[1]).toMatchObject({ kind: "work", messages: [{ id: "a1" }, { id: "n1" }, { id: "a2" }, { id: "n2" }] });
+  expect(workItems((blocks[1] as Extract<typeof blocks[number], { kind: "work" }>).messages).map((item) => item.kind)).toEqual(["tool", "message", "thinking", "tool", "message"]);
 });
 
-test("the live line names the current tool, else stays quietly thinking", () => {
-  expect(processActivity([call("a", "read", "completed", "a.ts"), call("b", "bash", "running", "bun test src/pages")])).toBe("正在运行命令 · bun test src/pages");
-  expect(processActivity([call("a", "bash", "validating", "rm -rf build")])).toBe("审查中 · 运行命令 rm -rf build");
-  expect(processActivity([call("a", "mcp__docs__search", "running")])).toBe("正在调用 mcp__docs__search");
-  expect(processActivity([call("a", "read", "completed"), thought("r", "# Plan\n- **check** the `form` first\n4. then the tests")])).toBe("正在思考…");
-  expect(processActivity([thought("r", "old"), call("a", "read", "completed")])).toBe("正在思考…");
+test("the live line is the latest Chinese stage note, else the current action, never a raw command", () => {
+  expect(workLiveLine([text("p1", "工作区有 3 个独立仓库，我并行派 3 个 Agent 分别深入。"), call("b", "bash", "running", "Inspect remaining directories")]))
+    .toBe("工作区有 3 个独立仓库，我并行派 3 个 Agent 分别深入。");
+  expect(workLiveLine([text("p1", "Let me check the tests."), call("b", "bash", "running", "bun test src/pages")])).toBe("正在运行命令…");
+  expect(workLiveLine([call("a", "mcp__docs__search", "running")])).toBe("正在调用工具…");
+  expect(workLiveLine([call("a", "read", "completed"), thought("r", "# Plan\n- **check** the `form` first")])).toBe("正在思考…");
+  expect(workLiveLine([call("a", "bash", "running")], { waiting: true })).toBe("等待你的批准");
+  expect(workLiveLine([call("a", "bash", "completed")], { answering: true })).toBe("正在整理回答…");
   expect(reasoningSnippet("\n## Plan\n- **check** the form\nmore")).toBe("Plan");
+});
+
+test("thinking shows how long it took only when every part knows", () => {
+  expect(thinkingLabel([{ ...thought("r1", "a"), durationMs: 4_200 }, { ...thought("r2", "b"), durationMs: 1_900 }])).toBe("思考 · 6 秒");
+  expect(thinkingLabel([{ ...thought("r1", "a"), durationMs: 4_200 }, thought("r2", "b")])).toBe("思考");
+  expect(thinkingLabel([thought("r1", "a")])).toBe("思考");
 });
 
 test("message times show the clock today and the date otherwise", () => {

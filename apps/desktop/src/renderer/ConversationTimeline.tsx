@@ -1,9 +1,9 @@
 import { useVisibleClock } from "./visible-clock.js";
-import { Fragment, useEffect, useMemo, useState, useRef, useSyncExternalStore, type ReactNode } from "react";
+import { Fragment, useEffect, useLayoutEffect, useMemo, useState, useRef, useSyncExternalStore, type ReactNode } from "react";
 import { agentInputBody, type AgentPath, type ConversationOutline, type HistoryContent, type HistoryMessage, type HistoryPart, type HistoryTool, type RuntimeInputNotice, type RuntimeInputQueue, type RuntimeSessionInput, type RuntimeSessionStatus } from "@chili/protocol";
 import type { ControlTransport } from "./transport.js";
 import { historyKey, initialHistoryState, MessageHistory, pendingHistory, rememberedHistory, rememberHistory } from "./message-history.js";
-import { TimelineViewport } from "./TimelineViewport.js";
+import { TimelineViewport, useTimelineScroll } from "./TimelineViewport.js";
 import { ConversationRail } from "./ConversationRail.js";
 import { ConversationFind } from "./ConversationFind.js";
 import { mergeRailTurns, railTurnsFromTasks } from "./conversation-rail-model.js";
@@ -11,8 +11,8 @@ import { MarkdownText } from "./App.js";
 import { DeliveryCard } from "./DeliveryCard.js";
 import { localResultPath } from "./result-model.js";
 import { agentSenderName, agentsByTask, overlayLiveText, assessToolFailures, codeModeHeadline, mergeHistoryParts, conversationTasks, formatElapsed, historyToolStatus, historyToolTitle, messageTime, noticeDisplay, outputTail, partTool,
-  processActivity, processEntries, processGroupSummary, processOverview, reasoningSnippet, stepCategory, taskSegments,
-  type ConversationTask, type FailureAssessment, type ProcessEntry, type ProcessState, type StepCategory, type TaskSegment } from "./conversation-timeline-model.js";
+  processEntries, stepCategory, taskBlocks, thinkingLabel, toolRunLabel, workAlerts, workDoneLabel, workItems, workLiveLine,
+  type ConversationTask, type FailureAssessment, type ProcessEntry, type StepCategory, type TaskBlock, type WorkAlert } from "./conversation-timeline-model.js";
 import "./conversation-timeline.css";
 import { submissionOutbox } from "./submission-outbox.js";
 import { agentChipSummary, type AgentChip } from "./progress-model.js";
@@ -39,7 +39,7 @@ interface HistoryProps { transport: ControlTransport; sessionId: string; targetS
   refreshed?: unknown;
   /** A summary card shown at the end of the task that produced the given turn. */
   changeCard?: { turnId: string; node: ReactNode } | undefined;
-  /** Open process groups by default instead of showing only their one-line summary. */
+  /** Open each task's work log by default (a debugging aid); otherwise it is one quiet line. */
   expandWork?: boolean | undefined;
   /** Newer text for a still-streaming part, from the live runtime projection. */
   livePartText?: ((messageId: string, partId: string) => string | undefined) | undefined; }
@@ -204,43 +204,51 @@ type PartLoads = Record<string, { loading?: boolean; error?: string }>;
 
 function TaskHistory({ task, active, latest, loadParts, partLoads, ...props }: HistoryProps & { task: ConversationTask; active: boolean; latest: boolean;
   loadParts: (message: HistoryMessage) => Promise<void>; partLoads: PartLoads }) {
-  const segments = taskSegments(task.messages);
-  const firstProcess = segments.findIndex((segment) => segment.kind === "process");
-  const lastProcess = segments.findLastIndex((segment) => segment.kind === "process");
-  const finalReply = active ? -1 : segments.findLastIndex((segment) => segment.kind === "public" && segment.message.role === "assistant");
-  const taskParts = segments.flatMap((segment) => segment.kind === "process" ? segment.messages.flatMap((message) => message.parts) : []);
-  const steps = taskParts.filter((part) => part.callId).length;
+  const blocks = taskBlocks(task.messages, active);
+  const firstWork = blocks.findIndex((block) => block.kind === "work");
+  const lastWork = blocks.findLastIndex((block) => block.kind === "work");
+  const finalReply = active ? -1 : blocks.findLastIndex((block) => block.kind === "public" && block.message.role === "assistant");
+  const workParts = blocks.flatMap((block) => block.kind === "work" ? block.messages.flatMap((message) => message.parts) : []);
   const taskFailed = (latest && props.status === "failed") || task.messages.some((message) => message.parts.some((part) => part.completion === "failed"));
-  const codeModeChildren = useTaskCodeModeChildren(props, taskParts);
-  const failureAssessments = assessToolFailures(taskParts, { taskFailed, codeModeChildren });
+  const codeModeChildren = useTaskCodeModeChildren(props, workParts);
+  const failureAssessments = assessToolFailures(workParts, { taskFailed, codeModeChildren });
   const startedAt = task.messages[0]?.workStartedAt ?? task.messages[0]?.createdAt;
   // Settlement time when the runtime knows it; older history falls back to the last message.
   const finishedAt = task.messages.findLast((message) => message.workEndedAt !== undefined)?.workEndedAt ?? task.messages.at(-1)?.createdAt;
-  const duration = !active && startedAt !== undefined && finishedAt !== undefined && finishedAt > startedAt ? formatElapsed(finishedAt - startedAt) : undefined;
-  // Per-message extras (part paging, deliveries) follow the last segment that shows the message.
-  const lastSegmentOf = new Map<string, number>();
-  segments.forEach((segment, index) => { for (const message of segment.kind === "public" ? [segment.message] : segment.messages) lastSegmentOf.set(message.id, index); });
-  // Agents read as part of the task's work, directly under its first steps.
+  // A work log lasts until whatever follows it; the last one until the task settled.
+  const durationOf = (index: number): string | undefined => {
+    if (active && index === lastWork) return undefined;
+    const block = blocks[index]!;
+    const start = index === firstWork ? startedAt : block.kind === "work" ? block.messages[0]?.createdAt : undefined;
+    const end = blocks.slice(index + 1).find((next) => next.kind === "work" || isPersonBlock(next));
+    const until = end ? (end.kind === "work" ? end.messages[0]?.createdAt : end.message.createdAt) : finishedAt;
+    return start !== undefined && until !== undefined && until > start ? formatElapsed(until - start) : undefined;
+  };
+  // Per-message extras (part paging, deliveries) follow the last block that shows the message.
+  const lastBlockOf = new Map<string, number>();
+  blocks.forEach((block, index) => { for (const message of block.kind === "public" ? [block.message] : block.messages) lastBlockOf.set(message.id, index); });
   const agentStrip = props.agents?.length && props.onOpenAgents ? <AgentStrip agents={props.agents} onOpen={props.onOpenAgents} /> : null;
   const waiting = active && props.status === "waiting_for_approval";
-  const hasLiveProcess = active && segments.at(-1)?.kind === "process";
+  const answering = active && blocks.at(-1)?.kind === "public" && (blocks.at(-1) as Extract<TaskBlock, { kind: "public" }>).message.role === "assistant";
   return <section className={`conversation-task${latest ? " is-latest" : ""}`} data-waiting-for-approval={waiting || undefined} data-work-id={task.id}>
-    {segments.map((segment, index) => <Fragment key={segment.key}>
-      {segment.kind === "public"
-        ? <HistoryMessageView message={segment.message} {...props}
-          actions={index === finalReply || (segment.message.role === "user" && !segment.message.senderAgentPath && !segment.message.notice)}
-          quotable={segment.message.role === "assistant" && (!active || settledText(segment.message.parts))} />
-        : <ProcessGroup segment={segment} {...props} live={active && !waiting && index === segments.length - 1}
-          startedAt={startedAt} steps={steps} failureAssessments={failureAssessments} codeModeChildren={codeModeChildren}
-          outcome={!active && index === lastProcess ? processOverview(taskParts, false, duration, { taskFailed, codeModeChildren }) : undefined} />}
-      {index === firstProcess ? agentStrip : null}
-      {task.messages.filter((message) => lastSegmentOf.get(message.id) === index).map((message) =>
+    {blocks.map((block, index) => <Fragment key={block.key}>
+      {block.kind === "public"
+        ? <HistoryMessageView message={block.message} {...props}
+          actions={index === finalReply || isPersonBlock(block)}
+          quotable={block.message.role === "assistant" && (!active || settledText(block.message.parts))} />
+        : <WorkLog messages={block.messages} {...props} live={active && index === lastWork} waiting={waiting} answering={answering}
+          startedAt={startedAt} duration={durationOf(index)} agentStrip={index === firstWork ? agentStrip : null}
+          failureAssessments={failureAssessments} codeModeChildren={codeModeChildren} taskFailed={taskFailed} />}
+      {task.messages.filter((message) => lastBlockOf.get(message.id) === index).map((message) =>
         <MessageExtras key={`extras:${message.id}`} message={message} loadParts={loadParts} partLoads={partLoads} {...props} />)}
     </Fragment>)}
-    {firstProcess < 0 ? agentStrip : null}
-    {active && !waiting && !hasLiveProcess ? <TaskTimer startedAt={startedAt} steps={steps} /> : null}
+    {firstWork < 0 ? agentStrip : null}
     {!active && props.changeCard && task.messages.some((message) => message.turnId === props.changeCard!.turnId) ? props.changeCard.node : null}
   </section>;
+}
+
+function isPersonBlock(block: TaskBlock): boolean {
+  return block.kind === "public" && block.message.role === "user" && !block.message.senderAgentPath && !block.message.notice;
 }
 
 function MessageExtras({ message, loadParts, partLoads, ...props }: HistoryProps & { message: HistoryMessage;
@@ -257,79 +265,71 @@ function MessageExtras({ message, loadParts, partLoads, ...props }: HistoryProps
 }
 
 /**
- * Work between two replies folds into one line: the live action while it runs, what it did
- * afterwards, and the task outcome on the last group. Rows (and live output) only on request.
+ * A task's whole working process is one quiet line: what it is doing and for how long while it
+ * runs, "已工作 X ›" afterwards. It opens in place into the full log; the opened header sticks to
+ * the top, and toggling keeps it where the reader's eye is. Only review blocks and failures that
+ * nothing recovered from stay visible outside it.
  */
-function ProcessGroup({ segment, live, outcome, startedAt, steps, failureAssessments, codeModeChildren, ...props }: HistoryProps & { segment: Extract<TaskSegment, { kind: "process" }>; live: boolean;
-  startedAt?: number | undefined; steps?: number | undefined;
-  failureAssessments?: ReadonlyMap<string, FailureAssessment> | undefined;
-  codeModeChildren?: ReadonlyMap<string, readonly HistoryTool[]> | undefined;
-  outcome?: { state: ProcessState; label: string } | undefined }) {
-  const parts = segment.messages.flatMap((message) => message.parts);
+export function WorkLog({ messages, live, waiting, answering, startedAt, duration, agentStrip, failureAssessments, codeModeChildren, taskFailed, ...props }: HistoryProps & {
+  messages: readonly HistoryMessage[]; live: boolean; waiting: boolean; answering: boolean; startedAt: number | undefined; duration: string | undefined;
+  agentStrip: ReactNode; failureAssessments: ReadonlyMap<string, FailureAssessment>; codeModeChildren: ReadonlyMap<string, readonly HistoryTool[]>; taskFailed: boolean }) {
   const [toggled, setToggled] = useState<boolean>();
   const open = toggled ?? Boolean(props.expandWork);
-  const tone = live ? "running" : outcome?.state ?? "group";
-  const label = live ? processActivity(parts) : outcome?.label ?? processGroupSummary(parts);
-  return <details className={`conversation-process process-${tone}`} open={open} data-message-ids={segment.messages.map((message) => message.id).join(" ")}
-    onToggle={(event) => { if (event.currentTarget.open !== open) setToggled(event.currentTarget.open); }}>
-    <summary title={label}>
-      {tone === "group" ? null : <span className="process-icon" aria-hidden="true" />}
-      <span className="process-label">{label}</span>
-      {live ? <ProcessMeta startedAt={startedAt} steps={steps ?? 0} /> : null}
-      <span className="process-toggle"><span className="sr-only">{open ? "收起" : "展开"}</span></span>
-    </summary>
-    <ProcessRows follow={live}>{processEntries(segment.messages).flatMap(({ message, entries }) => {
-      if (message.role === "user" && message.notice) {
-        const text = message.parts.filter((part) => part.type === "text").map((part) => part.text).join("\n");
-        return [<NoticeMessageView key={message.id} notice={message.notice} text={text} messageId={message.id} />];
-      }
-      return entries.map((entry) => entry.kind === "reasoning"
-        ? <ReasoningRow key={entry.id} parts={entry.parts} quotable={!live || settledText(entry.parts)} {...props} />
-        : entry.part.callId ? <ToolHistory key={entry.part.id} tool={partTool(entry.part)} failure={failureAssessments?.get(entry.part.callId)}
-            codeModeChildren={codeModeChildren?.get(entry.part.callId)} deferCodeModeFetch={codeModeChildren !== undefined} {...props} />
-          : <HistoryPartView key={entry.part.id} part={entry.part} {...props} />);
-    })}</ProcessRows>
-  </details>;
+  const header = useRef<HTMLButtonElement>(null);
+  const anchor = useRef<number | undefined>(undefined);
+  const scroll = useTimelineScroll();
+  const parts = messages.flatMap((message) => message.parts);
+  useLayoutEffect(() => {
+    const before = anchor.current;
+    anchor.current = undefined;
+    const viewport = scroll?.viewport();
+    if (before === undefined || !header.current || !viewport) return;
+    // Opening or closing never moves the header under the pointer, and stops following new output.
+    scroll!.revealOffset(viewport.scrollTop + header.current.getBoundingClientRect().top - before, "instant");
+  }, [open]);
+  useLayoutEffect(() => {
+    // Stick to the very top of the conversation, above its padding, so nothing shows above the header.
+    const viewport = scroll?.viewport();
+    if (open && header.current && viewport) header.current.style.top = `-${parseFloat(getComputedStyle(viewport).paddingTop) || 0}px`;
+  });
+  const toggle = () => {
+    anchor.current = header.current?.getBoundingClientRect().top;
+    setToggled(!open);
+  };
+  const label = live ? workLiveLine(parts, { waiting, answering }) : workDoneLabel(parts, duration);
+  const alerts = open ? [] : workAlerts(parts, live, { taskFailed, codeModeChildren });
+  return <div className={`work-log${open ? " is-open" : ""}${live ? " is-live" : ""}`} data-message-ids={messages.map((message) => message.id).join(" ")}>
+    <button ref={header} type="button" className="work-log-header" aria-expanded={open} onClick={toggle} title={label}>
+      {live ? <span className={`work-log-spinner${waiting ? " is-paused" : ""}`} aria-hidden="true" /> : null}
+      <span className="work-log-label">{label}</span>
+      {live ? <WorkElapsed since={startedAt} /> : null}
+      <span className="work-log-chevron" aria-hidden="true">{open ? "⌄" : "›"}</span>
+    </button>
+    {alerts.map((alert) => <WorkAlertRow key={alert.callId} alert={alert} correction={props.liveTool?.(alert.callId)?.correction} />)}
+    {open ? <div className="work-log-body">
+      {agentStrip}
+      {workItems(messages).map((item) => {
+        if (item.kind === "note") return <div key={item.key} className="work-log-note">{item.parts.map((part) => <HistoryPartView key={part.id} part={part} {...props} />)}</div>;
+        if (item.kind === "thinking") return <ThinkingRow key={item.key} parts={item.parts} quotable={!live || settledText(item.parts)} {...props} />;
+        if (item.kind === "tools") return <ToolRun key={item.key} category={item.category} parts={item.parts} {...props} />;
+        if (item.kind === "tool") return <ToolHistory key={item.key} tool={partTool(item.part)} failure={failureAssessments.get(item.part.callId!)}
+          codeModeChildren={codeModeChildren.get(item.part.callId!)} deferCodeModeFetch {...props} />;
+        if (item.kind === "message") return <HistoryMessageView key={item.key} message={item.message} {...props} />;
+        return <HistoryPartView key={item.key} part={item.part} {...props} />;
+      })}
+    </div> : null}
+  </div>;
 }
 
-function ProcessMeta({ startedAt, steps }: { startedAt: number | undefined; steps: number }) {
-  const elapsed = useElapsed(startedAt);
-  const parts = [elapsed !== undefined ? formatElapsed(elapsed) : undefined, steps ? `${steps} 步` : undefined].filter(Boolean);
-  if (!parts.length) return null;
-  return <span className="process-meta">{parts.join(" · ")}</span>;
+function WorkElapsed({ since }: { since: number | undefined }) {
+  const elapsed = useElapsed(since);
+  return elapsed === undefined ? null : <span className="work-log-elapsed">· {formatElapsed(elapsed)}</span>;
 }
 
-/** A long group scrolls inside itself; a live one stays pinned to its newest step unless scrolled up. */
-function ProcessRows({ follow, children }: { follow: boolean; children: ReactNode }) {
-  const scroller = useRef<HTMLDivElement>(null);
-  const content = useRef<HTMLDivElement>(null);
-  const pinned = useRef(follow);
-  const [fade, setFade] = useState(false);
-  useEffect(() => {
-    const element = scroller.current;
-    if (!element) return;
-    const update = () => {
-      const remaining = element.scrollHeight - element.scrollTop - element.clientHeight;
-      pinned.current = follow && remaining < 8;
-      setFade(remaining > 4);
-    };
-    const grow = () => { if (pinned.current) element.scrollTop = element.scrollHeight; update(); };
-    grow();
-    element.addEventListener("scroll", update, { passive: true });
-    const observer = typeof ResizeObserver === "undefined" ? undefined : new ResizeObserver(grow);
-    if (content.current) observer?.observe(content.current);
-    return () => { element.removeEventListener("scroll", update); observer?.disconnect(); };
-  }, [follow]);
-  return <div ref={scroller} className="process-steps" data-fade={fade ? "" : undefined}><div ref={content}>{children}</div></div>;
-}
-
-function TaskTimer({ startedAt, steps }: { startedAt: number | undefined; steps: number }) {
-  const elapsed = useElapsed(startedAt);
-  const meta = [elapsed !== undefined ? formatElapsed(elapsed) : undefined, steps ? `${steps} 步` : undefined].filter(Boolean).join(" · ");
-  return <div className="task-timer" role="status">
-    <span className="process-icon step-spinner" aria-hidden="true" />
-    <span className="process-label">正在思考…</span>
-    {meta ? <span className="process-meta">{meta}</span> : null}
+function WorkAlertRow({ alert, correction }: { alert: WorkAlert; correction: LiveToolState["correction"] }) {
+  return <div className={`work-log-alert work-log-alert-${alert.kind}`} role="note">
+    <p><span className="work-log-alert-title">{alert.title}</span>{alert.text ? <span className="work-log-alert-text">{alert.text}</span> : null}</p>
+    {alert.kind === "blocked" && correction ? <ToolCorrection {...correction} /> : null}
   </div>;
 }
 
@@ -487,21 +487,39 @@ function StepIcon({ category, running = false }: { category: StepCategory; runni
     : <svg className="step-glyph" viewBox="0 0 24 24" aria-hidden="true"><path d={STEP_ICON_PATHS[category]} /></svg>;
 }
 
-/** A run of thinking is one row: its first line as a preview, the full text on request. */
-function ReasoningRow({ parts, quotable, ...props }: HistoryProps & { parts: readonly HistoryPart[]; quotable?: boolean }) {
+/** A run of thinking is one quiet row, "思考 · 6 秒 ›"; its text only on request. */
+function ThinkingRow({ parts, quotable, ...props }: HistoryProps & { parts: readonly HistoryPart[]; quotable?: boolean }) {
+  const [open, setOpen] = useState(false);
   const visible = parts.filter((part) => part.text.trim() || part.hasMore);
   if (!visible.length) return null;
   const incomplete = incompleteNote(visible.at(-1)!.completion);
-  return <details className="process-row-details process-reasoning">
-    <summary className="process-row">
+  const label = visible.some((part) => !part.completion) && props.status === "running" ? "思考中…" : thinkingLabel(visible);
+  return <div className="work-log-thinking">
+    <button type="button" className="process-row work-log-row" aria-expanded={open} onClick={() => setOpen(!open)}>
       <StepIcon category="think" />
-      <span className="step-title">思考</span>
-      <span className="step-preview">{reasoningSnippet(visible.map((part) => part.text).join("\n")) ?? "…"}</span>
+      <span className="step-title">{label}</span>
       {incomplete ? <small className="step-status">{incomplete}</small> : null}
-    </summary>
-    <div className="process-row-body" data-quote-source={quotable && props.onQuote ? "reasoning" : undefined}>{visible.map((part) => <Fragment key={part.id}>
-      {part.text.trim() ? <MarkdownText text={part.text} compact /> : null}{part.hasMore ? <FullPartText {...props} part={part} /> : null}</Fragment>)}</div>
-  </details>;
+      <span className="work-log-row-chevron" aria-hidden="true">{open ? "⌄" : "›"}</span>
+    </button>
+    {open ? <div className="process-row-body" data-quote-source={quotable && props.onQuote ? "reasoning" : undefined}>{visible.map((part) => <Fragment key={part.id}>
+      {part.text.trim() ? <MarkdownText text={part.text} compact /> : null}{part.hasMore ? <FullPartText {...props} part={part} /> : null}</Fragment>)}</div> : null}
+  </div>;
+}
+
+/** A finished run of reads (or searches) is one row; its individual steps on request. */
+function ToolRun({ category, parts, ...props }: HistoryProps & { category: "read" | "search"; parts: readonly HistoryPart[] }) {
+  const [open, setOpen] = useState(false);
+  const { title, subjects } = toolRunLabel(category, parts);
+  const shown = subjects.slice(0, 2).join("、") + (subjects.length > 2 ? `、+${subjects.length - 2}` : "");
+  return <div className="work-log-run">
+    <button type="button" className="process-row work-log-row" aria-expanded={open} onClick={() => setOpen(!open)}>
+      <StepIcon category={category} />
+      <span className="step-title">{title}</span>
+      {shown ? <span className="step-preview" title={subjects.join("\n")}>{shown}</span> : null}
+      <span className="work-log-row-chevron" aria-hidden="true">{open ? "⌄" : "›"}</span>
+    </button>
+    {open ? <div className="work-log-run-steps">{parts.map((part) => <ToolHistory key={part.id} tool={partTool(part)} {...props} />)}</div> : null}
+  </div>;
 }
 
 export function ToolHistory({ tool, failure, codeModeChildren, deferCodeModeFetch = false, ...props }: HistoryProps & { tool: HistoryTool;
@@ -522,7 +540,7 @@ export function ToolHistory({ tool, failure, codeModeChildren, deferCodeModeFetc
         <span className="step-title">{delegated?.title ?? historyToolTitle(tool.name)}</span>
         {subject ? <code className="history-tool-subject" title={subject}>{subject}</code> : null}
         {tone === "done" ? null : tone === "recovered"
-          ? <small className="step-status step-status-recovered">出错，已重试</small>
+          ? <small className="step-status step-status-recovered">已重试</small>
           : <small className={`step-pill step-pill-${tone}`}>{tone === "blocked" ? historyToolStatus("rejected") : historyToolStatus(tool.status)}</small>}
       </summary>
       {open ? <div className="process-row-body">

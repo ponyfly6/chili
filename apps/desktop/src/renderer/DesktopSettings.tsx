@@ -57,7 +57,7 @@ export function DesktopSettings({ page, onPage, project, defaults, config, model
             {themeSaveFailed ? <p role="alert" className="field-error">外观已应用，但保存失败。<button className="text-button" onClick={() => onAppearance(appearance)}>重试保存</button></p> : null}
           </SettingsSection>
           <SettingsSection title="阅读" scope="整个客户端">
-            <label className="settings-row"><span>默认展开工作过程<small>查看 Chili 做了哪些步骤。</small></span><input type="checkbox" checked={preferences.expandWork} onChange={(event) => onPreferences({ ...preferences, expandWork: event.target.checked })} /></label>
+            <label className="settings-row"><span>默认展开工作过程（调试）<small>默认收起成一行「已工作 X 分 X 秒」，点开即可查看。调试时打开，让每个任务的过程默认展开。</small></span><input type="checkbox" checked={preferences.expandWork} onChange={(event) => onPreferences({ ...preferences, expandWork: event.target.checked })} /></label>
             {preferenceSaveFailed ? <p role="alert" className="field-error">此次偏好未能保存，重启后将恢复上次保存的设置。</p> : null}
           </SettingsSection>
           <p className="settings-note">Chili 需要保持打开才能继续处理。重新打开后，可以接着已有会话。</p>

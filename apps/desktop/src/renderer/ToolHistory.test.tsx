@@ -30,7 +30,8 @@ test("recovered procedural failures render quietly without a red badge or inline
   );
   expect(html).toContain("step-recovered");
   expect(html).toContain("等待子任务");
-  expect(html).toContain("出错，已重试");
+  expect(html).toContain(">已重试<");
+  expect(html).toContain("step-status-recovered");
   expect(html).not.toContain("step-pill-failed");
   expect(html).not.toContain("未成功");
   expect(html).not.toContain("history-tool-error");

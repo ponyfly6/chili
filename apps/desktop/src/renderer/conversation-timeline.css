@@ -1,35 +1,44 @@
 .conversation-task { min-width: 0; }
-/* Work stays quiet: one line per process group; its rows and live output open only on request. */
-.conversation-process { margin: 4px 0 12px; color: var(--text-secondary); }
-.conversation-process > summary { display: inline-flex; align-items: center; gap: 8px; max-width: 100%; min-width: 0; min-height: 30px; padding: 3px 8px 3px 2px; border: 0; border-radius: 8px; background: transparent; list-style: none; cursor: pointer; font-size: 13px; line-height: 1.5; }
-.conversation-process > summary::-webkit-details-marker { display: none; }
-.conversation-process > summary:hover { background: var(--panel-hover); }
-.conversation-process > summary:hover .process-label, .conversation-process > summary:hover .process-toggle { color: var(--text); }
-.process-label { flex: 0 1 auto; min-width: 0; overflow: hidden; color: var(--text-secondary); text-overflow: ellipsis; white-space: nowrap; }
-.process-running .process-label { color: var(--text); }
-.process-meta { flex: none; color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; white-space: nowrap; }
-.process-meta::before { content: "· "; }
-.process-toggle { flex: none; color: var(--muted); font-size: 12px; }
-.process-toggle::after { content: " ›"; }
-.conversation-process[open] > summary .process-toggle::after { content: " ⌄"; }
-.process-icon, .step-icon { position: relative; display: inline-grid; flex: none; place-items: center; width: 16px; height: 16px; border-radius: 50%; }
-.process-completed .process-icon { background: var(--green); }
-.process-completed .process-icon::after { content: ""; width: 6px; height: 3.5px; margin-top: -2px; border: solid light-dark(#fff, #10170e); border-width: 0 0 1.6px 1.6px; transform: rotate(-45deg); }
-.process-running .process-icon, .step-spinner { border: 2px solid color-mix(in srgb, var(--accent) 22%, transparent); border-top-color: var(--accent); animation: process-spin .8s linear infinite; }
-.process-warning .process-icon { background: var(--yellow); }
-.process-warning .process-icon::after { content: "!"; color: light-dark(#fff, #1a1410); font-size: 11px; font-weight: 700; line-height: 1; }
-.process-stopped .process-icon { background: var(--muted); }
-.process-stopped .process-icon::after { content: ""; width: 5px; height: 5px; border-radius: 1px; background: var(--canvas); }
+/* A task's work is one quiet line ("已工作 8 分 6 秒 ›"); it opens in place into a light log. */
+.work-log { min-width: 0; margin: 0 0 4px; }
+.work-log-header { display: inline-flex; align-items: center; gap: 6px; max-width: 100%; min-width: 0; min-height: 26px; padding: 1px 4px 1px 0; border: 0; border-radius: 0; background: transparent; color: var(--muted); font: inherit; font-size: 13px; line-height: 1.5; text-align: left; cursor: pointer; }
+.work-log-header:hover, .work-log-header:focus-visible { color: var(--text-secondary); }
+.work-log.is-live .work-log-header { color: var(--text-secondary); font-size: 13.5px; }
+.work-log-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.work-log-elapsed { flex: none; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.work-log-chevron { flex: none; width: 10px; text-align: center; }
+.work-log-spinner { flex: none; width: 11px; height: 11px; border: 1.4px solid color-mix(in srgb, var(--accent) 22%, transparent); border-top-color: var(--accent); border-radius: 50%; animation: process-spin 1s linear infinite; }
+.work-log-spinner.is-paused { animation: none; border-color: var(--muted); }
 @keyframes process-spin { to { transform: rotate(360deg); } }
+/* Opened, the header stays at the top of the conversation so the log can be closed from anywhere. */
+.work-log.is-open > .work-log-header { position: sticky; top: 0; z-index: 2; display: flex; width: 100%; padding-block: 4px; background: var(--canvas); box-shadow: 0 1px 0 color-mix(in srgb, var(--line) 70%, transparent); }
+.work-log-body { margin: 6px 0 10px; }
+.work-log .step-preview { flex: 0 1 auto; }
+.work-log-note { margin: 8px 0 4px; color: var(--text-secondary); }
+.work-log-note .markdown { font-size: 13.5px; color: var(--text-secondary); }
+.work-log-note:first-child { margin-top: 0; }
+.work-log .process-row { gap: 8px; min-height: 26px; }
+.work-log-row { width: 100%; border: 0; background: none; font: inherit; text-align: left; }
+.work-log-row-chevron { flex: none; color: var(--muted); font-size: 12px; }
+.work-log-run-steps { margin: 0 0 4px 25px; }
+.work-log .step-title { min-width: 0; font-weight: 450; }
+.work-log code.history-tool-subject { padding: 0; background: none; color: var(--muted); }
+.work-log .step-status-recovered { color: var(--muted); opacity: 1; }
+.work-log-alert { margin: 0 0 4px; font-size: 12.5px; line-height: 1.6; }
+.work-log-alert p { margin: 0; overflow-wrap: anywhere; }
+.work-log-alert-title { color: light-dark(var(--red), #e99a8d); }
+.work-log-alert-blocked .work-log-alert-title { color: light-dark(color-mix(in srgb, var(--accent) 70%, var(--red)), #e9a58d); }
+.work-log-alert-text { color: var(--muted); }
+.work-log-alert-text::before { content: "："; }
+.work-log-alert .history-tool-correction { margin: 4px 0 2px; }
 
-.process-steps { margin: 2px 0 4px; padding: 0 2px; max-height: min(420px, 50vh); overflow-y: auto; overscroll-behavior: contain; }
-.process-steps[data-fade] { mask-image: linear-gradient(to bottom, #000 calc(100% - 28px), transparent); }
 .process-row-details { margin: 0; }
 .process-row { display: flex; align-items: center; gap: 10px; min-width: 0; min-height: 28px; padding: 2px 0; list-style: none; cursor: pointer; font-size: 13px; line-height: 1.5; color: var(--text-secondary); }
 .process-row::-webkit-details-marker { display: none; }
 .process-row:hover .step-title { color: var(--text); }
 .step-glyph { flex: none; width: 15px; height: 15px; fill: none; stroke: var(--muted); stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }
-.step-spinner { width: 15px; height: 15px; }
+.step-icon { position: relative; display: inline-grid; flex: none; place-items: center; border-radius: 50%; }
+.step-spinner { width: 15px; height: 15px; border: 2px solid color-mix(in srgb, var(--accent) 22%, transparent); border-top-color: var(--accent); animation: process-spin .8s linear infinite; }
 .step-title { flex: none; min-width: 4em; color: var(--text-secondary); font-weight: 500; }
 .step-preview { flex: 1; min-width: 0; overflow: hidden; color: var(--muted); text-overflow: ellipsis; white-space: nowrap; }
 /* A minmax-free flex child with min-width 0 keeps long commands from widening the column; they truncate instead. */
@@ -48,10 +57,9 @@ code.history-tool-subject { padding: 1px 7px; border-radius: 6px; background: va
 .process-row-body details > summary { color: var(--muted); font-size: 12px; cursor: pointer; padding: 3px 0; }
 .process-row-body .markdown { font-size: 13px; color: var(--text-secondary); }
 .step-live-output { margin: 2px 0 8px 25px; max-height: 132px; overflow: auto; padding: 8px 12px; border-radius: 9px; background: light-dark(#2b2723, #121110); color: light-dark(#ece6dd, #ddd6cb); font: 12px/1.65 ui-monospace, "SFMono-Regular", Menlo, monospace; white-space: pre-wrap; overflow-wrap: anywhere; }
-.conversation-process .history-content pre { max-height: 420px; overflow: auto; }
 
 .task-timer { display: inline-flex; align-items: center; gap: 8px; max-width: 100%; min-width: 0; min-height: 30px; padding: 3px 8px 3px 2px; border: 0; border-radius: 8px; background: transparent; color: var(--text); font-size: 13px; line-height: 1.5; font-variant-numeric: tabular-nums; }
-@media (prefers-reduced-motion: reduce) { .process-running .process-icon, .step-spinner, .agent-chip-running .agent-chip-indicator { animation: none; } }
+@media (prefers-reduced-motion: reduce) { .work-log-spinner, .step-spinner, .agent-chip-running .agent-chip-indicator { animation: none; } }
 
 .message.has-actions { flex-wrap: wrap; }
 .message-actions { display: flex; flex-basis: 100%; align-items: center; gap: 4px; margin: 4px 0 0; color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; opacity: 0; transition: opacity .15s; }
@@ -79,7 +87,7 @@ code.history-tool-subject { padding: 1px 7px; border-radius: 6px; background: va
 .agent-chip-running .agent-chip-indicator { width: 10px; height: 10px; border: 1.6px solid color-mix(in srgb, var(--accent) 25%, transparent); border-top-color: var(--accent); border-radius: 50%; animation: process-spin .8s linear infinite; }
 .agent-chip-done .agent-chip-indicator { color: var(--green); }
 .agent-chip-warning .agent-chip-indicator { color: var(--yellow); }
-.conversation-process .history-content pre { max-height: 420px; overflow: auto; }
+.work-log .history-content pre { max-height: 240px; overflow: auto; }
 .pending-message .message-content { opacity: .8; }
 .agent-message { max-width: 100%; margin: 0; padding: 10px 14px; border: 1px solid var(--line); border-left: 3px solid color-mix(in srgb, var(--accent) 55%, var(--line)); border-radius: 10px; background: var(--panel); }
 .agent-message-from { display: flex; align-items: center; gap: 6px; margin: 0 0 4px; color: var(--muted); font-size: 12px; }
@@ -102,7 +110,7 @@ code.history-tool-subject { padding: 1px 7px; border-radius: 6px; background: va
 .history-tool-correction p { margin: 0; color: var(--muted); font-size: 12px; }
 .history-tool-correction p[role="alert"] { color: light-dark(var(--red), #e99a8d); }
 
-.conversation-task[data-waiting-for-approval] :is(.step-spinner, .agent-chip-indicator) { animation: none; }
+.conversation-task[data-waiting-for-approval] :is(.step-spinner, .agent-chip-indicator, .work-log-spinner) { animation: none; }
 
 /* A quick load shows nothing; the notice only fades in when reading takes a while. */
 .timeline-loading { color: var(--muted); font-size: 13px; animation: timeline-loading-in 160ms ease 400ms both; }

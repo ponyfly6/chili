@@ -201,7 +201,7 @@ button { cursor: pointer; }
 /* Turns read as evenly spaced groups: messages, steps, and cards inside one task. */
 .conversation-task { display: flex; flex-direction: column; gap: 12px; }
 .conversation-task + .conversation-task { margin-top: 8px; }
-.conversation-task > .conversation-process { margin: 0; }
+.conversation-task > .work-log { margin: 0; }
 .sidebar-search { display: grid; gap: 6px; }
 .sidebar-search .session-search { display: flex; align-items: center; gap: 8px; height: 34px; padding: 0 10px; border: 1px solid var(--line); border-radius: 9px; background: var(--panel-raised); color: var(--muted); }
 .sidebar-search .session-search:focus-within { border-color: var(--line-strong); }
